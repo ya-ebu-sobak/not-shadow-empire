@@ -7524,13 +7524,19 @@ export function preSimulateNeutralCities(state: GameState, turns = 6): void {
   seedInitialAssetsFromWorld(state);
   for (let i = 0; i < Math.max(0, turns); i++) {
     runNeutralPropertyEconomyTurn(state);
-    advanceNeutralCityArmies(state.cities, undefined, state, state.lastTransferLedger);
+    state.lastTransferLedger ??= [];
+    advanceNeutralCityArmies(state.cities, (record) => {
+      state.lastTransferLedger!.push(record);
+    }, state);
   }
 }
 
 export function advanceNeutralWorldTurn(state: GameState): void {
   runNeutralPropertyEconomyTurn(state);
-  advanceNeutralCityArmies(state.cities, undefined, state, state.lastTransferLedger);
+  state.lastTransferLedger ??= [];
+    advanceNeutralCityArmies(state.cities, (record) => {
+      state.lastTransferLedger!.push(record);
+    }, state);
   runMigration(state);
 }
 
