@@ -172,7 +172,8 @@ export interface ResourceDeposit {
 }
 
 export interface RuinsDeposit {
-  credits: number;
+  credits: number; // display compatibility; canonical balance is creditsCents
+  creditsCents?: number; // integer cents, migrated from credits for older saves
   steel: number;
   fuel: number;
   rare: number;
