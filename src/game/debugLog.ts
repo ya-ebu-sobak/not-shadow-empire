@@ -261,7 +261,7 @@ function sumLinesForWallet(
     if (ln.to === wallet) inflows += ln.amount;
     if (ln.from === wallet) outflows += ln.amount;
   }
-  return { inflows: r1(inflows), outflows: r1(outflows) };
+  return { inflows: r2(inflows), outflows: r2(outflows) };
 }
 
 function buildWalletAudit(

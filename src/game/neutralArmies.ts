@@ -90,11 +90,6 @@ export function advanceNeutralCityArmies(
       return paid;
     };
 
-    let artisanalAmmoCents = 0;
-    let recruitCents = 0;
-    let steelUsed = 0;
-    let recruited = 0;
-    let deserted = 0;
 
     // Wealth and available labour determine the sustainable garrison size.
     const wealthFactor = Math.min(1, getPoolCents() / 120000);
@@ -118,8 +113,7 @@ export function advanceNeutralCityArmies(
     ) {
       city.privateStock.derived.steel = Number((steelStock - ARTISANAL_AMMO_STEEL_COST).toFixed(2));
       city.privateStock.derived.ammo = Number((ammoStock + ARTISANAL_AMMO_OUTPUT).toFixed(2));
-      artisanalAmmoCents = doTransfer(ARTISANAL_AMMO_COST_CENTS, 'militia_artisanal_ammo');
-      steelUsed += ARTISANAL_AMMO_STEEL_COST;
+      doTransfer(ARTISANAL_AMMO_COST_CENTS, 'militia_artisanal_ammo');
     }
 
     const foodNeed = (army.personnel / 1000) * FOOD_PER_1000;
@@ -143,7 +137,6 @@ export function advanceNeutralCityArmies(
     // Grow slowly, only when the private pool and physical inputs can pay for it.
     const room = Math.max(0, army.targetPersonnel - army.personnel);
     const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, pop, workers * 0.08));
-    let totalAmmoUsed = ammoTaken;
     if (fullyPaid && fullySupplied && recruit >= 1) {
       const reqCents = recruit * RECRUIT_CENTS_PER_PERSON;
       const ammo = recruit * RECRUIT_AMMO_PER_PERSON;
@@ -153,14 +146,12 @@ export function advanceNeutralCityArmies(
         (city.privateStock.derived.ammo ?? 0) >= ammo &&
         (city.privateStock.derived.steel ?? 0) >= steel;
       if (hasInputs) {
-        recruitCents = doTransfer(reqCents, 'militia_recruit');
+        doTransfer(reqCents, 'militia_recruit');
         city.privateStock.derived.ammo = Number((city.privateStock.derived.ammo - ammo).toFixed(2));
         city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
         city.pop = Math.max(0, city.pop - Math.floor(recruit));
         army.personnel += Math.floor(recruit);
-        steelUsed += steel;
-        totalAmmoUsed += ammo;
-        recruited = Math.floor(recruit);
+
       }
     }
 
@@ -169,7 +160,6 @@ export function advanceNeutralCityArmies(
       const returned = Math.min(desertions, army.personnel);
       army.personnel -= returned;
       city.pop += returned;
-      deserted = returned;
     }
 
 
