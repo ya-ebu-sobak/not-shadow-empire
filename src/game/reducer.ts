@@ -3387,6 +3387,9 @@ function gameReducerCore(
     }
     case 'EXPAND_ASSET': {
       const next = structuredClone(state);
+      const asset = next.assets.find((a) => a.id === action.assetId);
+      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       const res = expandAssetForOwner(next, action.assetId, action.units, 'state');
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось расширить актив');
@@ -3396,12 +3399,16 @@ function gameReducerCore(
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const added = res.addedUnits ?? 0;
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
-      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote})`);
+      const timberNote = res.materials?.timber ? `, −${res.materials.timber} древесины` : '';
+      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote}${timberNote})`);
       next.log = next.log.slice(-10);
       return next;
     }
     case 'BUY_ASSET_SHARES': {
       const next = structuredClone(state);
+      const asset = next.assets.find((a) => a.id === action.assetId);
+      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       const res = tradeAssetEquity(next, action.assetId, 'privatePool', 'state', action.amountCents);
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось выкупить долю');
