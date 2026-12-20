@@ -10,6 +10,7 @@ import {
   unitCostCents,
 } from '../game/constants';
 import { hexDistance, hexKey } from '../game/hexMath';
+import { findAutoRoadPlan } from '../game/logistics';
 import { formatCreditsFromCents, getOwnershipShares, totalEquityCents } from '../game/money';
 import {
   checkAssetMaterialCost,
@@ -18,6 +19,7 @@ import {
   getReserveRatioForAsset,
 } from '../game/propertyEconomy';
 import type { AssetSector, City, GameAction, GameState, HexTile, PropertyAsset } from '../game/types';
+import { CostLabel } from './CostLabel';
 
 function formatMatCost(steel: number, timber: number): string {
   const parts: string[] = [];
@@ -72,7 +74,11 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       starterUnits: number;
       payback: number | null;
       matCheck: ReturnType<typeof checkAssetMaterialCost>;
+      roadPlan: ReturnType<typeof findAutoRoadPlan>;
     }> = [];
+    const roadPlan = !city && regionCity.owner >= 0
+      ? findAutoRoadPlan(state, tile.x, tile.y, regionCity.owner, 'steel')
+      : { pathTiles: [], neededTiles: [], cost: {} };
     for (const sector of ASSET_SECTOR_LIST) {
       const def = SECTOR_DEFS[sector];
       if (city && !def.isUrban) continue;
@@ -88,6 +94,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
         starterUnits: preview.openCost.starterUnits,
         payback: preview.paybackTurns,
         matCheck,
+        roadPlan: !def.isUrban ? roadPlan : { pathTiles: [], neededTiles: [], cost: {} },
       });
     }
     return out;
@@ -306,7 +313,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           </button>
           {showOpenList && (
             <div className="mt-1.5 space-y-1 max-h-48 overflow-y-auto pr-0.5">
-              {candidateSectors.map(({ sector, openCostCents, starterUnits, payback, matCheck }) => {
+              {candidateSectors.map(({ sector, openCostCents, starterUnits, payback, matCheck, roadPlan }) => {
                 const def = SECTOR_DEFS[sector];
                 const openBreakdown = hexOpenTotalCostCents(
                   sector,
@@ -338,6 +345,12 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       {matText ? ` · ${matText}` : ''}
                       {payback ? ` · ${payback}х` : ''}
                     </span>
+                    {roadPlan.neededTiles.length > 0 && (
+                      <span className="col-span-2 inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
+                        Автодорога ({roadPlan.neededTiles.length} гекс.):
+                        <CostLabel cost={roadPlan.cost} stockpile={state.stockpiles[regionCity.owner]} compact />
+                      </span>
+                    )}
                   </button>
                 );
               })}

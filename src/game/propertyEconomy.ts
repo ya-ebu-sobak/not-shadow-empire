@@ -33,6 +33,7 @@ import {
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
+import { findAutoRoadPlan, type AutoRoadPlan } from './logistics';
 import {
   getNeighbors,
   hexDistance,
@@ -1572,7 +1573,7 @@ export function openHexAssetForOwner(
   sector: AssetSector,
   owner: OwnerKey,
   resource?: RawResourceType
-): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost } {
+): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost; roadPlan?: AutoRoadPlan } {
   ensureStateMoneyCents(state);
   const def = SECTOR_DEFS[sector];
   if (owner === 'state' && city.owner < 0) {
@@ -1615,7 +1616,10 @@ export function openHexAssetForOwner(
     cashCents: 0,
     resource,
   });
-  return { ok: true, asset, materials: matCheck.cost };
+  const roadPlan = owner === 'state' && city.owner >= 0
+    ? findAutoRoadPlan(state, tile.x, tile.y, city.owner, 'steel')
+    : undefined;
+  return { ok: true, asset, materials: matCheck.cost, roadPlan };
 }
 
 /** Expand an existing asset by `addUnits` (strict transfer to citizens construction wages + material deduction). */

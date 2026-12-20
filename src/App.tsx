@@ -1198,9 +1198,6 @@ export default function App() {
           onChangeBuildMaterial={setBuildMaterial}
           onClose={() => setContextMenu(null)}
           onDispatch={dispatch}
-          onBuildHex={(bx, by, building, resource, material) =>
-            dispatch({ type: 'BUILD_HEX', x: bx, y: by, building, resource, material })
-          }
           onBuildCity={(cityId, building, material) =>
             dispatch({ type: 'BUILD_CITY', cityId, building, material })
           }
