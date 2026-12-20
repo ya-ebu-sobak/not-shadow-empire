@@ -598,7 +598,6 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                        <span className="w-8 shrink-0 text-[10px] text-[#22C55E]">Ход</span>
                         <FlowLabel flows={cityPreview.flows} compact />
                       </div>
                       <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
@@ -709,8 +708,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         onClick={() => { onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector }); onClose(); }}
                         className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left space-y-1">
                         <div className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</div>
-                        <div className="text-[10px] text-[#EF4444]">Цена: {formatCreditsFromCents(hitechCost.totalCents)} Кр · {hitechMaterials.cost.steel} Ст · {hitechMaterials.cost.timber} Др</div>
-                        <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(hitechSector)}</div>
+                        <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(hitechSector)}</div>
+                        <div className="text-[10px] text-[#EF4444]">Цена: {formatCreditsFromCents(hitechCost.totalCents)} Кр {hitechMaterials.cost.steel} Ст {hitechMaterials.cost.timber} Др</div>
                       </button>
                     );
                   })()}
