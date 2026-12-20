@@ -797,7 +797,7 @@ function reserveProjectMaterialsInSectorCity(
   const supplyCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
   if (supplyCity) ensureCityStocks(supplyCity);
   const baseCredits = cost.derived?.credits ?? 0;
-  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < baseCredits) {
+  if (toCents(state.stockpiles[faction]?.derived?.credits ?? 0) < toCents(baseCredits)) {
     return {
       ok: false,
       requiredMaterials: {},
@@ -3385,7 +3385,7 @@ function gameReducerCore(
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       const roadPlan = res.roadPlan;
       let roadProjectsQueued = 0;
-      let roadProjectsBlocked = 0;
+      let roadProjectsBlocked = false;
       if (roadPlan && roadPlan.neededTiles.length > 0) {
         const faction = next.currentFaction;
         for (const roadTile of roadPlan.neededTiles) {
@@ -3393,14 +3393,9 @@ function gameReducerCore(
           const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
           const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
           const resolvedRoad = getRoadBuildSpec(1, 'steel');
-          const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
-          if ((next.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < roadCredits) {
-            roadProjectsBlocked++;
-            break;
-          }
           const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
           if (!roadRes.ok) {
-            roadProjectsBlocked++;
+            roadProjectsBlocked = true;
             break;
           }
           const roadRegionId = payBuilderWages(next, faction, roadTile.x, roadTile.y, roadCredits, roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined);
@@ -3419,8 +3414,8 @@ function gameReducerCore(
         syncFactionStockpilesFromCities(next, faction);
       }
       const roadNote = roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : '';
-      const roadWarning = roadProjectsBlocked > 0
-        ? '; автодорога не завершена: не удалось зарезервировать следующий участок'
+      const roadWarning = roadProjectsBlocked
+        ? '; автодорога проложена частично: не хватило кредитов для следующего участка'
         : '';
       next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadNote}${roadWarning}`);
       if (auditWalletsBefore && auditStocksBefore) {

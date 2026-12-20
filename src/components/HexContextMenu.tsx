@@ -27,7 +27,7 @@ import {
 import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { checkAssetMaterialCost, evaluateAssetSite } from '../game/propertyEconomy';
-import { getOwnerWallet, getWalletBalanceCents } from '../game/money';
+import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { validateBuildRoad } from '../game/reducer';
 import type {
   BuildMaterial,
@@ -717,7 +717,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           <div className="flex items-center justify-between gap-2">
                             <span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span>
                             <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
-                              {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
+                              {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр` : '—'}
                             </span>
                           </div>
                           {status.materials && <div className="text-[10px] text-[#94A3B8]">
@@ -758,7 +758,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
                       <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
-                        {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
+                        {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр` : '—'}
                       </span>
                     </div>
                     {status.materials && <div className="text-[10px] text-[#94A3B8]">
@@ -813,7 +813,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span>
                         <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
-                          {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
+                          {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр` : '—'}
                         </span>
                       </div>
                       {status.materials && <div className="text-[10px] text-[#94A3B8]">
