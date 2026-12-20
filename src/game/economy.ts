@@ -6490,23 +6490,34 @@ export function applyEconomyTurn(
   eco.citizenCreditsTotal = ownedCities.reduce((acc, c) => acc + c.privateEco.citizenCredits, 0);
   eco.regionalPoolTotal = ownedCities.reduce((acc, c) => acc + c.privateEco.regionalPool, 0);
 
-  // Reset per-turn market trade counters
+  // Populate authoritative marketStats directly from assetSummaries and current city stocks (no legacy zeroing)
   const ownedCityMap = new Map<string, City>();
+  const summaryMap = new Map(assetSummaries.map((s) => [s.cityId, s]));
   for (const c of ownedCities) {
     ensureCityMarketPrices(c);
     ownedCityMap.set(c.id, c);
     if (!c.marketStats) c.marketStats = {};
+    const citySummary = summaryMap.get(c.id);
     for (const key of PHYSICAL_RESOURCE_KEYS) {
       const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
+      const prevStat = c.marketStats[key];
       const curP = c.marketPrices?.[key] ?? base;
+      const localProd = Number((citySummary?.produced[key] ?? prevStat?.localProd ?? 0).toFixed(1));
+      const localCons = Number((citySummary?.consumed[key] ?? prevStat?.localCons ?? 0).toFixed(1));
+      const localStock = Number(
+        (
+          getStockpilePhysicalValue(c.publicStock, key) +
+          getStockpilePhysicalValue(c.privateStock, key)
+        ).toFixed(1)
+      );
       c.marketStats[key] = {
         price: curP,
-        prevPrice: c.marketStats[key]?.prevPrice ?? curP,
+        prevPrice: prevStat?.prevPrice ?? curP,
         basePrice: base,
-        localProd: 0,
-        localCons: 0,
-        localStock: 0,
-        pressure: c.marketStats[key]?.pressure ?? 'balanced',
+        localProd,
+        localCons,
+        localStock,
+        pressure: citySummary?.pressures[key] ?? prevStat?.pressure ?? 'balanced',
         publicBought: 0,
         publicSold: 0,
         publicCredits: 0,
@@ -6523,29 +6534,8 @@ export function applyEconomyTurn(
     }
   }
 
-  // Update city demographics & QoL from the real simulation pass
-  const regionMap = new Map(eco.regions.map((r) => [r.cityId, r]));
+  // Keep city demographics & QoL independent of legacy eco.regions; only reroll ancient generator output
   for (const c of ownedCities) {
-    const reg = regionMap.get(c.id);
-    if (reg) {
-      c.civTier = reg.civTier;
-      c.health = reg.health;
-      c.safety = reg.safety;
-      c.entertainment = reg.entertainment;
-      c.qol = reg.qol;
-      c.qolBreakdown = reg.qolBreakdown;
-      const prevPop = c.pop;
-      const nextPop = Math.max(200, prevPop + reg.birthsEst - reg.deathsEst);
-      c.pop = nextPop;
-      c.demographics = {
-        births: reg.birthsEst,
-        deaths: reg.deathsEst,
-        overcrowdingDeaths: reg.overcrowdingDeathsEst,
-        starvationDeaths: sumFoodDeficit > 0.25 ? Math.round(prevPop * 0.028) : 0,
-        migrationIn: 0,
-        netChange: nextPop - prevPop,
-      };
-    }
     c.powerGridOutput = rollAncientGeneratorOutput();
   }
 

@@ -86,6 +86,16 @@ function makeInitialCity(
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
   const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : neutralJobs;
+  const startingCitizenCredits = isCapital
+    ? Math.max(1, Math.round(650 * (pop / 15000)))
+    : owner === -1
+      ? Math.round((pop / 1000) * (28 + r() * 20))
+      : 280;
+  const startingRegionalPool = isCapital
+    ? 200
+    : owner === -1
+      ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22)))
+      : 80;
   return {
     id,
     name,
@@ -125,12 +135,10 @@ function makeInitialCity(
     },
     privateEco: {
       // Preserve 650 starting credits per 15,000 residents (stored authoritatively in integer cents).
-      citizenCredits: isCapital ? Math.max(1, Math.round(650 * (pop / 15000))) : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280,
-      regionalPool: isCapital ? 200 : owner === -1 ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22))) : 80,
-      citizenCreditsCents:
-        (isCapital ? Math.max(1, Math.round(650 * (pop / 15000))) : owner === -1 ? Math.round((pop / 1000) * (28 + r() * 20)) : 280) * 100,
-      regionalPoolCents:
-        (isCapital ? 200 : owner === -1 ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22))) : 80) * 100,
+      citizenCredits: startingCitizenCredits,
+      regionalPool: startingRegionalPool,
+      citizenCreditsCents: startingCitizenCredits * 100,
+      regionalPoolCents: startingRegionalPool * 100,
       lastWagesPaidPublic: 0,
       lastWagesPaidPrivate: 0,
       lastIncomeTax: 0,

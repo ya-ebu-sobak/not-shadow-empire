@@ -2914,6 +2914,30 @@ export function hexOpenTotalCostCents(
   };
 }
 
+export interface AssetMaterialCost {
+  steel: number;
+  timber: number;
+}
+
+/**
+ * Compute required physical materials (steel / timber) to open or expand `units` of a sector.
+ * Derived from `SECTOR_DEFS[sector].steelPer10Units` (plus +20% foundation surcharge when opening non-urban hexes).
+ */
+export function computeAssetMaterialCost(
+  sector: AssetSector,
+  units: number,
+  isOpening = false
+): AssetMaterialCost {
+  const count = Math.max(0, Math.trunc(units));
+  if (count <= 0) return { steel: 0, timber: 0 };
+  const def = SECTOR_DEFS[sector];
+  const steelRate = Math.max(0, def.steelPer10Units ?? 0);
+  if (steelRate <= 0) return { steel: 0, timber: 0 };
+  const mult = isOpening && !def.isUrban ? 1.2 : 1.0;
+  const steel = Math.max(1, Math.ceil((steelRate * count * mult) / 10));
+  return { steel, timber: 0 };
+}
+
 /** Effective cost per starter unit to open a new hex (used for expansion vs new hex comparison). */
 export function effectiveHexOpenCostPerUnitCents(
   sector: AssetSector,

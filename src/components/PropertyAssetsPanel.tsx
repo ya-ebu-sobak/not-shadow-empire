@@ -11,8 +11,19 @@ import {
 } from '../game/constants';
 import { hexDistance, hexKey } from '../game/hexMath';
 import { formatCreditsFromCents, getOwnershipShares, totalEquityCents } from '../game/money';
-import { computeCityPropertyPreview, evaluateAssetSite } from '../game/propertyEconomy';
+import {
+  checkAssetMaterialCost,
+  computeCityPropertyPreview,
+  evaluateAssetSite,
+} from '../game/propertyEconomy';
 import type { AssetSector, City, GameAction, GameState, HexTile, PropertyAsset } from '../game/types';
+
+function formatMatCost(steel: number, timber: number): string {
+  const parts: string[] = [];
+  if (steel > 0) parts.push(`${steel} Ст`);
+  if (timber > 0) parts.push(`${timber} Др`);
+  return parts.join(', ');
+}
 
 interface PropertyAssetsPanelProps {
   state: GameState;
@@ -54,7 +65,13 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   const candidateSectors = useMemo(() => {
     if (!regionCity) return [];
     const riverSet = new Set(state.riverEdges);
-    const out: Array<{ sector: AssetSector; openCostCents: number; starterUnits: number; payback: number | null }> = [];
+    const out: Array<{
+      sector: AssetSector;
+      openCostCents: number;
+      starterUnits: number;
+      payback: number | null;
+      matCheck: ReturnType<typeof checkAssetMaterialCost>;
+    }> = [];
     for (const sector of ASSET_SECTOR_LIST) {
       const def = SECTOR_DEFS[sector];
       if (city && !def.isUrban) continue;
@@ -63,11 +80,13 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       const ev = evaluateAssetSite(state, regionCity, sector, def.isUrban ? null : tile, riverSet);
       if (!ev.valid) continue;
       const preview = computeCityPropertyPreview(state, regionCity, sector, def.isUrban ? null : tile, null);
+      const matCheck = checkAssetMaterialCost(regionCity, 'state', sector, preview.openCost.starterUnits, true);
       out.push({
         sector,
         openCostCents: preview.openCost.totalCents,
         starterUnits: preview.openCost.starterUnits,
         payback: preview.paybackTurns,
+        matCheck,
       });
     }
     return out;
@@ -77,6 +96,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
 
   const isNeutral = (regionCity?.owner ?? tile.owner) < 0;
   const driftCents = state.lastMoneyDriftCents ?? 0;
+  const treasuryCents = !isNeutral && regionCity ? Math.trunc(state.treasuryCents?.[regionCity.owner] ?? 0) : 0;
 
   return (
     <div className="rounded-lg border border-[#2A3441] bg-[#0F141B]/90 p-2.5 space-y-2">
@@ -107,8 +127,25 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const cap = asset.hardCap ?? MAX_ASSET_UNITS;
           const capText = asset.hardCap === null ? '∞' : String(asset.hardCap);
           const totalEq = totalEquityCents(asset.equityCents);
+          const add10 = Math.min(10, Math.max(0, cap - asset.units));
           const nextCost1 = unitCostCents(asset.sector, asset.units, 1);
-          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, Math.min(10, Math.max(0, cap - asset.units)), 1);
+          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, 1);
+          const matCheck1 = regionCity
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false)
+            : null;
+          const matCheck10 = regionCity
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false)
+            : null;
+          const canExpand1 =
+            asset.units < cap &&
+            treasuryCents >= nextCost1 &&
+            Boolean(matCheck1?.ok);
+          const canExpand10 =
+            add10 > 0 &&
+            treasuryCents >= nextCost10 &&
+            Boolean(matCheck10?.ok);
+          const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.timber) : '';
+          const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.timber) : '';
           const dist =
             !def.isUrban && regionCity
               ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width)
@@ -186,19 +223,33 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 <div className="flex flex-wrap gap-1 pt-1">
                   <button
                     type="button"
-                    disabled={asset.units >= cap}
+                    disabled={!canExpand1}
+                    title={
+                      asset.units >= cap
+                        ? 'Достигнут предел гекса'
+                        : treasuryCents < nextCost1
+                          ? 'Недостаточно средств'
+                          : matCheck1?.reason ?? undefined
+                    }
                     onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: 1 })}
                     className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
                   >
-                    +1 ({formatCreditsFromCents(nextCost1)})
+                    +1 ({formatCreditsFromCents(nextCost1)}{matText1 ? ` · ${matText1}` : ''})
                   </button>
                   <button
                     type="button"
-                    disabled={asset.units >= cap}
-                    onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: 10 })}
+                    disabled={!canExpand10}
+                    title={
+                      add10 <= 0
+                        ? 'Достигнут предел гекса'
+                        : treasuryCents < nextCost10
+                          ? 'Недостаточно средств'
+                          : matCheck10?.reason ?? undefined
+                    }
+                    onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: add10 })}
                     className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
                   >
-                    +10 ({formatCreditsFromCents(nextCost10)})
+                    +{add10 || 10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` · ${matText10}` : ''})
                   </button>
                   {buyChunkCents > 0 && (
                     <button
@@ -253,28 +304,37 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           </button>
           {showOpenList && (
             <div className="mt-1.5 space-y-1 max-h-48 overflow-y-auto pr-0.5">
-              {candidateSectors.map(({ sector, openCostCents, starterUnits, payback }) => {
+              {candidateSectors.map(({ sector, openCostCents, starterUnits, payback, matCheck }) => {
                 const def = SECTOR_DEFS[sector];
                 const openBreakdown = hexOpenTotalCostCents(
                   sector,
                   regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) : 0
                 );
+                const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber);
+                const canAfford = treasuryCents >= openCostCents && matCheck.ok;
+                const reasonText =
+                  treasuryCents < openCostCents
+                    ? 'Недостаточно средств'
+                    : matCheck.reason ?? '';
                 return (
                   <button
                     key={sector}
                     type="button"
+                    disabled={!canAfford}
                     onClick={() => {
                       onDispatch({ type: 'OPEN_HEX_ASSET', x: tile.x, y: tile.y, sector });
                       setShowOpenList(false);
                     }}
-                    className="w-full text-left rounded border border-[#253040] bg-[#101720] hover:bg-[#182433] px-2 py-1 flex items-center justify-between gap-2 text-[10px]"
-                    title={`Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}`}
+                    className="w-full text-left rounded border border-[#253040] bg-[#101720] hover:bg-[#182433] disabled:opacity-45 disabled:hover:bg-[#101720] px-2 py-1 flex items-center justify-between gap-2 text-[10px]"
+                    title={`${reasonText ? `${reasonText} · ` : ''}Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}${matText ? ` + мат.: ${matText}` : ''}`}
                   >
                     <span className="text-[#E2E8F0] truncate">
                       {def.name} ({starterUnits} ед.)
                     </span>
-                    <span className="font-mono text-[#FACC15] shrink-0">
-                      {formatCreditsFromCents(openCostCents)} Кр{payback ? ` · ${payback}х` : ''}
+                    <span className={`font-mono shrink-0 ${canAfford ? 'text-[#FACC15]' : 'text-[#F87171]'}`}>
+                      {formatCreditsFromCents(openCostCents)} Кр
+                      {matText ? ` · ${matText}` : ''}
+                      {payback ? ` · ${payback}х` : ''}
                     </span>
                   </button>
                 );

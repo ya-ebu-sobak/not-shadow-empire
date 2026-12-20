@@ -333,6 +333,33 @@ export function transfer(
   return actual;
 }
 
+/**
+ * Credit pre-existing ancient credits salvaged from a map ruins tile to a wallet.
+ * Enforces integer cents and logs the exact origin hex in the ledger.
+ */
+export function creditFromRuinsCents(
+  state: GameState,
+  to: WalletRef,
+  amountCents: number,
+  sourceHexId: string,
+  reason: string,
+  ledger?: MoneyTransferRecord[]
+): number {
+  const actual = Math.max(0, Math.trunc(amountCents));
+  if (actual === 0) return 0;
+  addWalletBalanceCents(state, to, actual);
+  if (ledger) {
+    ledger.push({
+      turn: state.turn,
+      from: `ruins:${sourceHexId}`,
+      to: walletRefKey(to),
+      amountCents: actual,
+      reason,
+    });
+  }
+  return actual;
+}
+
 /** Compute the exact total money in the entire world (all treasuries, cities, and assets) in integer cents. */
 export function sumAllMoneyCents(state: GameState): number {
   let total = 0;

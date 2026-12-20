@@ -135,7 +135,6 @@ import {
   closeAssetAndLiquidate,
   expandAssetForOwner,
   openHexAssetForOwner,
-  seedInitialAssetsFromWorld,
   tradeAssetEquity,
 } from './propertyEconomy';
 import type {
@@ -443,7 +442,6 @@ export function startGameState(state: GameState): GameState {
   }
   syncFactionStockpilesFromCities(next);
   ensureStateMoneyCents(next);
-  seedInitialAssetsFromWorld(next);
   preSimulateNeutralCities(next, 6);
   ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
@@ -2108,258 +2106,12 @@ function gameReducerCore(
       return createSetupState(state.config);
     }
     case 'BUILD_HEX': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile) return state;
-      const preferredMat: BuildMaterial = action.material ?? 'steel';
-      const check = validateBuildOnHex(
-        next,
-        tile,
-        action.building,
-        faction,
-        action.resource,
-        preferredMat
-      );
-      if (!check.ok) return state;
-      const def = HEX_BUILDING_DEFS[action.building];
-      const resolved = resolveHexBuildWithRoad(next, tile, def, preferredMat, faction);
-      const onSite = next.cities.some((c) => c.owner === faction && c.x === tile.x && c.y === tile.y);
-      const roadPlan = resolved.roadPlan;
-
-      const bRes = reserveProjectMaterialsInSectorCity(
-        next,
-        faction,
-        resolved.buildingCost,
-        tile.x,
-        tile.y,
-        tile.regionCityId ?? undefined,
-        onSite
-      );
-      if (!bRes.ok) return state;
-
-      // Reserve roads separately if needed
-      let totalProcCredits = bRes.procurementCredits;
-      let totalWages = resolved.buildingCost.derived?.credits ?? 0;
-
-      const uniqueSuffix = `${tile.buildings.length + tile.buildingProjects.length}-${Math.random().toString(36).slice(2, 6)}`;
-      const projId = `b-${tile.x}-${tile.y}-${next.turn}-${uniqueSuffix}`;
-      const bRegionId = payBuilderWages(
-        next,
-        faction,
-        tile.x,
-        tile.y,
-        totalWages,
-        bRes.supplyCityId ?? tile.regionCityId ?? undefined
-      );
-
-      tile.buildingProjects.push({
-        id: projId,
-        faction,
-        kind: 'building',
-        buildingType: action.building,
-        ownership: 'public',
-        regionCityId: bRegionId,
-        supplyCityId: bRes.supplyCityId ?? bRegionId,
-        turnsDone: 0,
-        turnsTotal: resolved.buildTurns,
-        materialsTotal: computeCostMaterialWeight(resolved.buildingCost),
-        materialsDelivered: onSite
-          ? Math.round(Object.values(bRes.deliveredMaterials).reduce((s, v) => s + (v ?? 0), 0))
-          : 0,
-        requiredMaterials: bRes.requiredMaterials,
-        reservedMaterials: bRes.reservedMaterials,
-        deliveredMaterials: bRes.deliveredMaterials,
-        cost: resolved.buildingCost,
-        resource: action.resource,
-        material: resolved.material,
-      });
-
-      if (roadPlan.neededTiles.length > 0) {
-        const roadSpec = getRoadBuildSpec(1, resolved.material);
-        const roadMat = computeCostMaterialWeight(roadSpec.cost);
-        const roadCredits = roadSpec.cost.derived?.credits ?? 0;
-        for (const rt of roadPlan.neededTiles) {
-          const pIdx = roadPlan.pathTiles.indexOf(rt);
-          const prevT = pIdx > 0 ? roadPlan.pathTiles[pIdx - 1] : undefined;
-          const connectTo: [number, number][] = prevT ? [[prevT.x, prevT.y]] : [];
-          if (
-            prevT &&
-            ((rt.roadProject?.targetRoad ?? 0) >= 1 &&
-              rt.roadProject?.roadConnectTo?.some(([px, py]) => px === prevT.x && py === prevT.y) ||
-              (prevT.roadProject?.targetRoad ?? 0) >= 1 &&
-                prevT.roadProject?.roadConnectTo?.some(([px, py]) => px === rt.x && py === rt.y))
-          ) {
-            continue;
-          }
-          const hostTile =
-            rt.roadProject?.fundedByPool && prevT && prevT.owner === faction && !prevT.roadProject?.fundedByPool
-              ? prevT
-              : !rt.roadProject?.fundedByPool
-                ? rt
-                : null;
-          if (!hostTile) continue;
-          const edgeTarget = hostTile === rt ? prevT : rt;
-          const edgeConnectTo: [number, number][] = edgeTarget ? [[edgeTarget.x, edgeTarget.y]] : connectTo;
-          const rRes = reserveProjectMaterialsInSectorCity(
-            next,
-            faction,
-            roadSpec.cost,
-            hostTile.x,
-            hostTile.y,
-            hostTile.regionCityId ?? undefined,
-            false
-          );
-          if (!rRes.ok) break;
-          totalProcCredits += rRes.procurementCredits;
-          totalWages += roadCredits;
-          const rRegionId = payBuilderWages(
-            next,
-            faction,
-            hostTile.x,
-            hostTile.y,
-            roadCredits,
-            rRes.supplyCityId ?? hostTile.regionCityId ?? undefined
-          );
-          if (hostTile.roadProject && !hostTile.roadProject.fundedByPool && (hostTile.roadProject.targetRoad ?? 0) >= 1) {
-            if (!hostTile.roadProject.roadConnectTo) hostTile.roadProject.roadConnectTo = [];
-            for (const [cx, cy] of edgeConnectTo) {
-              if (!hostTile.roadProject.roadConnectTo.some(([px, py]) => px === cx && py === cy)) {
-                hostTile.roadProject.roadConnectTo.push([cx, cy]);
-              }
-            }
-            hostTile.roadProject.cost = addResourceCosts(hostTile.roadProject.cost, roadSpec.cost);
-            hostTile.roadProject.materialsTotal += roadMat;
-            if (!hostTile.roadProject.requiredMaterials) hostTile.roadProject.requiredMaterials = {};
-            if (!hostTile.roadProject.reservedMaterials) hostTile.roadProject.reservedMaterials = {};
-            for (const [mk, mv] of Object.entries(rRes.requiredMaterials) as [PhysicalResourceKey, number][]) {
-              hostTile.roadProject.requiredMaterials[mk] = Number(((hostTile.roadProject.requiredMaterials[mk] ?? 0) + mv).toFixed(2));
-            }
-            for (const [mk, mv] of Object.entries(rRes.reservedMaterials) as [PhysicalResourceKey, number][]) {
-              hostTile.roadProject.reservedMaterials[mk] = Number(((hostTile.roadProject.reservedMaterials[mk] ?? 0) + mv).toFixed(2));
-            }
-            continue;
-          }
-          hostTile.roadProject = {
-            id: `r-${hostTile.x}-${hostTile.y}-${next.turn}`,
-            faction,
-            kind: 'road',
-            targetRoad: 1,
-            material: roadSpec.material,
-            regionCityId: rRegionId,
-            supplyCityId: rRes.supplyCityId ?? rRegionId,
-            turnsDone: 0,
-            turnsTotal: roadSpec.buildTurns,
-            materialsTotal: roadMat,
-            materialsDelivered: 0,
-            requiredMaterials: rRes.requiredMaterials,
-            reservedMaterials: rRes.reservedMaterials,
-            deliveredMaterials: rRes.deliveredMaterials,
-            cost: roadSpec.cost,
-            roadConnectTo: edgeConnectTo.length > 0 ? edgeConnectTo : undefined,
-          };
-        }
-      }
-
-      const resLabel =
-        action.building === 'deep_extractor' && action.resource
-          ? ` [${RAW_RESOURCE_META[action.resource].symbol}]`
-          : '';
-      const matLabel = resolved.material === 'timber' ? ' (дерево)' : '';
-      const roadNote =
-        roadPlan.neededTiles.length > 0
-          ? ` + автодорога (${roadPlan.neededTiles.length} гекс.)`
-          : '';
-      const wageNote = totalWages > 0 ? ` · з/п жителям +${totalWages}` : '';
-      const procNote =
-        totalProcCredits > 0 ? ` · докупка с рынка ${totalProcCredits.toFixed(1)} Кред` : '';
-      next.log.push(
-        `Заложено: ${def.name}${resLabel}${matLabel} (${tile.x}, ${tile.y}) · ${resolved.buildTurns} ход.${roadNote}${wageNote}${procNote}`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      // Legacy hex construction disabled; all construction goes through PropertyAsset actions.
+      return state;
     }
     case 'UPGRADE_HEX': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== faction) return state;
-      const building = tile.buildings.find((b) => b.id === action.buildingId);
-      if (
-        !building ||
-        building.ownership !== 'public' ||
-        building.level >= MAX_HEX_LEVEL ||
-        building.demolishPending
-      ) {
-        return state;
-      }
-      const alreadyUpgrading = tile.buildingProjects.some(
-        (p) => p.kind === 'upgrade' && p.targetBuildingId === building.id
-      );
-      if (alreadyUpgrading) return state;
-
-      const def = HEX_BUILDING_DEFS[building.type];
-      const nextLevel = (building.level + 1) as HexUpgradeLevel;
-      const resolved = resolveUpgradeMaterial(
-        next.stockpiles[faction],
-        building.type,
-        building.level,
-        action.material ?? 'steel',
-        getPrivateStockpile(next, faction),
-        isAutoProcureEnabled(next, faction)
-      );
-      if (!resolved) return state;
-      const onSite = next.cities.some((c) => c.owner === faction && c.x === tile.x && c.y === tile.y);
-      const uRes = reserveProjectMaterialsInSectorCity(
-        next,
-        faction,
-        resolved.buildingCost,
-        tile.x,
-        tile.y,
-        tile.regionCityId ?? undefined,
-        onSite
-      );
-      if (!uRes.ok) return state;
-
-      const upgradeCredits = resolved.buildingCost.derived?.credits ?? 0;
-      const uRegionId = payBuilderWages(
-        next,
-        faction,
-        tile.x,
-        tile.y,
-        upgradeCredits,
-        uRes.supplyCityId ?? tile.regionCityId ?? undefined
-      );
-      tile.buildingProjects.push({
-        id: `u-${building.id}-${next.turn}`,
-        faction,
-        kind: 'upgrade',
-        buildingType: building.type,
-        targetBuildingId: building.id,
-        targetLevel: nextLevel,
-        ownership: 'public',
-        regionCityId: uRegionId,
-        supplyCityId: uRes.supplyCityId ?? uRegionId,
-        turnsDone: 0,
-        turnsTotal: resolved.buildTurns,
-        materialsTotal: computeCostMaterialWeight(resolved.buildingCost),
-        materialsDelivered: onSite
-          ? Math.round(Object.values(uRes.deliveredMaterials).reduce((s, v) => s + (v ?? 0), 0))
-          : 0,
-        requiredMaterials: uRes.requiredMaterials,
-        reservedMaterials: uRes.reservedMaterials,
-        deliveredMaterials: uRes.deliveredMaterials,
-        cost: resolved.buildingCost,
-        material: resolved.material,
-      });
-      const matLabel = resolved.material === 'timber' ? ' (дерево)' : '';
-      const wageNote = upgradeCredits > 0 ? ` · з/п жителям +${upgradeCredits}` : '';
-      const procNote = uRes.procurementCredits > 0 ? ` · рынок +${uRes.procurementCredits}` : '';
-      next.log.push(
-        `Модернизация ${def.name} до ур. ${nextLevel}${matLabel} (${resolved.buildTurns} ход.)${wageNote}${procNote}`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      // Legacy hex upgrade disabled; expand assets via EXPAND_ASSET.
+      return state;
     }
     case 'CANCEL_HEX_PROJECT': {
       const next = structuredClone(state);
@@ -2441,37 +2193,8 @@ function gameReducerCore(
       return next;
     }
     case 'DEMOLISH_HEX': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== faction) return state;
-      const b = tile.buildings.find((item) => item.id === action.buildingId);
-      if (!b || b.ownership !== 'public' || b.demolishPending) return state;
-      const name = HEX_BUILDING_DEFS[b.type].name;
-      b.demolishPending = true;
-      // Refund and remove any pending upgrade project targeting this building
-      tile.buildingProjects = tile.buildingProjects.filter((p) => {
-        if (p.kind === 'upgrade' && p.targetBuildingId === action.buildingId) {
-          if (p.faction === faction && !p.fundedByPool) {
-            refundProjectWithWages(
-              next,
-              faction,
-              p.cost,
-              p.turnsDone,
-              p.turnsTotal,
-              tile.x,
-              tile.y,
-              p.supplyCityId ?? p.regionCityId ?? tile.regionCityId ?? undefined,
-              { projectId: p.id, reservedMaterials: p.reservedMaterials }
-            );
-          }
-          return false;
-        }
-        return true;
-      });
-      next.log.push(`Намечен снос на след. ход: ${name} (${tile.x}, ${tile.y}) · возврат 50%`);
-      next.log = next.log.slice(-10);
-      return next;
+      // Legacy hex demolish disabled; close assets via CLOSE_ASSET.
+      return state;
     }
     case 'CANCEL_DEMOLISH_HEX': {
       const next = structuredClone(state);
@@ -2827,51 +2550,8 @@ function gameReducerCore(
       return next;
     }
     case 'BUILD_CITY': {
-      if (action.building === 'power_grid') return state;
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== faction || city.construction) return state;
-      const def = CITY_BUILDING_DEFS[action.building];
-      const resolved = resolveBuildingMaterial(
-        next.stockpiles[faction],
-        def,
-        action.material ?? 'steel',
-        {},
-        getPrivateStockpile(next, faction),
-        isAutoProcureEnabled(next, faction)
-      );
-      const cRes = reserveProjectMaterialsInSectorCity(
-        next,
-        faction,
-        resolved.buildingCost,
-        city.x,
-        city.y,
-        city.id,
-        true
-      );
-      if (!cRes.ok) return state;
-      const cityCredits = resolved.buildingCost.derived?.credits ?? 0;
-      payBuilderWages(next, faction, city.x, city.y, cityCredits, city.id);
-      city.construction = {
-        id: `cproj-${city.id}-${next.turn}`,
-        building: action.building,
-        turnsDone: 0,
-        turnsTotal: resolved.buildTurns,
-        cost: resolved.buildingCost,
-        fundedByPrivate: false,
-        material: resolved.material,
-        supplyCityId: city.id,
-        requiredMaterials: cRes.requiredMaterials,
-        reservedMaterials: cRes.reservedMaterials,
-        deliveredMaterials: cRes.deliveredMaterials,
-      };
-      const matLabel = resolved.material === 'timber' ? ' (дерево)' : '';
-      const wageNote = cityCredits > 0 ? ` · з/п жителям +${cityCredits}` : '';
-      const procNote = cRes.procurementCredits > 0 ? ` · рынок +${cRes.procurementCredits}` : '';
-      next.log.push(`${city.name}: заложено «${def.name}»${matLabel} (${resolved.buildTurns} ход.)${wageNote}${procNote}`);
-      next.log = next.log.slice(-10);
-      return next;
+      // Legacy city construction disabled; all construction goes through PropertyAsset actions.
+      return state;
     }
     case 'TOGGLE_PAUSE_CITY_BUILDING': {
       const next = structuredClone(state);
@@ -2920,19 +2600,8 @@ function gameReducerCore(
       return next;
     }
     case 'DEMOLISH_CITY_BUILDING': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      const total = city.buildings[action.building] ?? 0;
-      const pending = city.pendingDemolishes?.[action.building] ?? 0;
-      if (total <= pending) return state;
-      if (!city.pendingDemolishes) city.pendingDemolishes = {};
-      city.pendingDemolishes[action.building] = pending + 1;
-      next.log.push(
-        `${city.name}: намечен снос «${CITY_BUILDING_DEFS[action.building].name}» на след. ход (возврат 50%)`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      // Legacy city building demolish disabled; close assets via CLOSE_ASSET.
+      return state;
     }
     case 'CANCEL_DEMOLISH_CITY_BUILDING': {
       const next = structuredClone(state);
@@ -3710,7 +3379,9 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       }
-      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.`);
+      syncFactionStockpilesFromCities(next, next.currentFaction);
+      const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
+      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}`);
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3722,7 +3393,10 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       }
-      next.log.push(`Расширен актив ${action.assetId}: +${action.units} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам)`);
+      syncFactionStockpilesFromCities(next, next.currentFaction);
+      const added = res.addedUnits ?? 0;
+      const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
+      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote})`);
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3754,11 +3428,17 @@ function gameReducerCore(
       const next = structuredClone(state);
       const asset = next.assets.find((a) => a.id === action.assetId);
       if (!asset) return state;
+      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       asset.paused = !asset.paused;
       return next;
     }
     case 'CLOSE_ASSET': {
       const next = structuredClone(state);
+      const asset = next.assets.find((a) => a.id === action.assetId);
+      if (!asset) return state;
+      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       if (!closeAssetAndLiquidate(next, action.assetId)) return state;
       next.log.push(`Актив ${action.assetId} закрыт, остаток средств возвращён владельцам`);
       next.log = next.log.slice(-10);

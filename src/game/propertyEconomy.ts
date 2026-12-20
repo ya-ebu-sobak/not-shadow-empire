@@ -20,6 +20,7 @@ import {
   addStockpilePhysicalValue,
   assetEnergyNeedPerUnit,
   compareExpandVsOpen,
+  computeAssetMaterialCost,
   computeAssetPaybackTurns,
   computeHexHardCap,
   computeNextCityResourcePriceCents,
@@ -30,6 +31,7 @@ import {
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
   unitCostCents,
+  type AssetMaterialCost,
 } from './constants';
 import {
   getNeighbors,
@@ -39,6 +41,7 @@ import {
   tileHasSeaNeighbor,
 } from './hexMath';
 import {
+  creditFromRuinsCents,
   ensureStateMoneyCents,
   fromCents,
   getOwnerWallet,
@@ -58,6 +61,7 @@ import type {
   AssetSector,
   City,
   EquityMap,
+  FactionStockpile,
   GameState,
   HexTile,
   LogisticsSnapshot,
@@ -67,6 +71,76 @@ import type {
   PropertyAsset,
   RawResourceType,
 } from './types';
+
+export function getOwnerMaterialStock(city: City, owner: OwnerKey): FactionStockpile {
+  // Citizens share city.privateStock because City only maintains publicStock and privateStock warehouses.
+  return owner === 'state' ? city.publicStock : city.privateStock;
+}
+
+export function checkAssetMaterialCost(
+  city: City,
+  owner: OwnerKey,
+  sector: AssetSector,
+  units: number,
+  isOpening = false
+): { ok: boolean; cost: AssetMaterialCost; avail: AssetMaterialCost; reason?: string } {
+  const cost = computeAssetMaterialCost(sector, units, isOpening);
+  const stock = getOwnerMaterialStock(city, owner);
+  const availSteel = Math.max(0, getStockpilePhysicalValue(stock, 'steel'));
+  const availTimber = Math.max(0, getStockpilePhysicalValue(stock, 'timber'));
+  const missing: string[] = [];
+  if (availSteel < cost.steel) {
+    missing.push(`сталь ${Math.floor(availSteel)}/${cost.steel}`);
+  }
+  if (availTimber < cost.timber) {
+    missing.push(`дерево ${Math.floor(availTimber)}/${cost.timber}`);
+  }
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      cost,
+      avail: { steel: availSteel, timber: availTimber },
+      reason: `Недостаточно материалов: ${missing.join(', ')}`,
+    };
+  }
+  return {
+    ok: true,
+    cost,
+    avail: { steel: availSteel, timber: availTimber },
+  };
+}
+
+export function consumeAssetMaterialCost(
+  city: City,
+  owner: OwnerKey,
+  sector: AssetSector,
+  units: number,
+  isOpening = false
+): { ok: boolean; cost: AssetMaterialCost; reason?: string } {
+  const check = checkAssetMaterialCost(city, owner, sector, units, isOpening);
+  if (!check.ok) return { ok: false, cost: check.cost, reason: check.reason };
+  const stock = getOwnerMaterialStock(city, owner);
+  if (check.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', -check.cost.steel);
+  if (check.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -check.cost.timber);
+  return { ok: true, cost: check.cost };
+}
+
+function distributeResourceToCityStocks(
+  city: City,
+  equityCents: EquityMap,
+  resource: PhysicalResourceKey,
+  amount: number,
+  isNeutral: boolean
+): void {
+  if (amount <= 0) return;
+  const shares = getOwnershipShares(equityCents);
+  const stateAmt = isNeutral ? 0 : amount * shares.state;
+  // City has no separate citizen warehouse: privatePool and citizens physical shares go into privateStock.
+  // (Monetary flows — dividends and salvaged ruins credits — split strictly 3 ways: state / privatePool / citizens.)
+  const privAmt = Math.max(0, amount - stateAmt);
+  if (stateAmt > 0) addStockpilePhysicalValue(city.publicStock, resource, stateAmt);
+  if (privAmt > 0) addStockpilePhysicalValue(city.privateStock, resource, privAmt);
+}
 
 export interface SiteEvaluation {
   valid: boolean;
@@ -490,6 +564,7 @@ export interface CityTurnSummary {
   totalDividendsCents: number;
   totalLossInjectionsCents: number;
   totalInvestmentsCents: number;
+  salvagedCreditsCents: number;
   assetsClosed: number;
   assetsExpanded: number;
   assetsOpened: number;
@@ -497,6 +572,7 @@ export interface CityTurnSummary {
   produced: Partial<Record<PhysicalResourceKey, number>>;
   consumed: Partial<Record<PhysicalResourceKey, number>>;
   deficits: Partial<Record<PhysicalResourceKey, number>>;
+  pressures: Partial<Record<PhysicalResourceKey, 'deficit' | 'surplus' | 'balanced'>>;
 }
 
 function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
@@ -560,6 +636,7 @@ export function runCityPropertyTurn(
     totalDividendsCents: 0,
     totalLossInjectionsCents: 0,
     totalInvestmentsCents: 0,
+    salvagedCreditsCents: 0,
     assetsClosed: 0,
     assetsExpanded: 0,
     assetsOpened: 0,
@@ -567,6 +644,7 @@ export function runCityPropertyTurn(
     produced: {},
     consumed: {},
     deficits: {},
+    pressures: {},
   };
 
   // --- STEP 1: Snapshot Opening Stock (strictly from end of previous turn!) ---
@@ -831,18 +909,22 @@ export function runCityPropertyTurn(
         const waterOut = (tile.ruins.water ?? 0) * frac;
         const foodOut = (tile.ruins.food ?? 0) * frac;
         const htOut = (tile.ruins.hitech ?? 0) * frac;
-        const credOut = (tile.ruins.credits ?? 0) * frac;
+        const prevCredits = Math.max(0, tile.ruins.credits ?? 0);
+        const credOutCents = Math.max(
+          0,
+          Math.min(Math.round(prevCredits * 100), Math.round(prevCredits * frac * 100))
+        );
         tile.ruins.steel = Math.max(0, (tile.ruins.steel ?? 0) - steelOut);
         tile.ruins.fuel = Math.max(0, (tile.ruins.fuel ?? 0) - fuelOut);
         tile.ruins.rare = Math.max(0, (tile.ruins.rare ?? 0) - rareOut);
         tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterOut);
         tile.ruins.food = Math.max(0, (tile.ruins.food ?? 0) - foodOut);
         tile.ruins.hitech = Math.max(0, (tile.ruins.hitech ?? 0) - htOut);
-        tile.ruins.credits = Math.max(0, (tile.ruins.credits ?? 0) - credOut);
+        tile.ruins.credits = Math.max(0, prevCredits - credOutCents / 100);
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
-          addStockpilePhysicalValue(city.privateStock, rk, val);
+          distributeResourceToCityStocks(city, a.equityCents, rk, val, isNeutral);
         };
         addR('steel', steelOut);
         addR('fuel', fuelOut);
@@ -850,6 +932,24 @@ export function runCityPropertyTurn(
         addR('water', waterOut);
         addR('food', foodOut);
         addR('hitech', htOut);
+        if (credOutCents > 0) {
+          const sourceHexId = a.hexId ?? hexKey(tile.x, tile.y);
+          const credSplit = splitProportionalCents(credOutCents, a.equityCents);
+          for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+            const shareCents = credSplit[owner];
+            if (shareCents <= 0) continue;
+            const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
+            const credited = creditFromRuinsCents(
+              state,
+              wRef,
+              shareCents,
+              sourceHexId,
+              `ruins_credits:${a.id}:${owner}`,
+              ledger
+            );
+            summary.salvagedCreditsCents += credited;
+          }
+        }
       }
     } else if (outResource) {
       output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
@@ -859,11 +959,7 @@ export function runCityPropertyTurn(
       }
       if (output > 0) {
         summary.produced[outResource] = (summary.produced[outResource] ?? 0) + output;
-        const shares = getOwnershipShares(a.equityCents);
-        const stateAmt = isNeutral ? 0 : output * shares.state;
-        const privAmt = output - stateAmt;
-        if (stateAmt > 0) addStockpilePhysicalValue(city.publicStock, outResource, stateAmt);
-        if (privAmt > 0) addStockpilePhysicalValue(city.privateStock, outResource, privAmt);
+        distributeResourceToCityStocks(city, a.equityCents, outResource, output, isNeutral);
       }
     }
 
@@ -1092,16 +1188,18 @@ export function runCityPropertyTurn(
     summary.assetsOpened = investResult.openedCount;
   }
 
-  // --- STEP 7: Soft-Step Dynamic Market Price Update ---
+  // --- STEP 7: Soft-Step Dynamic Market Price Update & authoritative marketStats ---
+  if (!city.marketStats) city.marketStats = {};
   for (const key of PHYSICAL_RESOURCE_KEYS) {
     const curCents = getCityMarketPriceCents(city, key);
+    const prevPrice = city.marketPrices![key] ?? fromCents(curCents);
     const localProd = summary.produced[key] ?? 0;
     const localCons = summary.consumed[key] ?? 0;
     const localStock =
       getStockpilePhysicalValue(city.publicStock, key) +
       getStockpilePhysicalValue(city.privateStock, key);
     const avgCons = city.avgConsumption?.[key] ?? localCons;
-    const { nextPriceCents } = computeNextCityResourcePriceCents({
+    const { nextPriceCents, pressure } = computeNextCityResourcePriceCents({
       resource: key,
       currentPriceCents: curCents,
       localProd,
@@ -1111,6 +1209,23 @@ export function runCityPropertyTurn(
     });
     city.marketPricesCents![key] = nextPriceCents;
     city.marketPrices![key] = fromCents(nextPriceCents);
+    summary.pressures[key] = pressure;
+    const prevStat = city.marketStats[key];
+    city.marketStats[key] = {
+      price: fromCents(nextPriceCents),
+      prevPrice,
+      basePrice: fromCents(getBaseMarketPriceCents(key)),
+      localProd: Number(localProd.toFixed(1)),
+      localCons: Number(localCons.toFixed(1)),
+      localStock: Number(localStock.toFixed(1)),
+      pressure,
+      publicBought: prevStat?.publicBought ?? 0,
+      publicSold: prevStat?.publicSold ?? 0,
+      publicCredits: prevStat?.publicCredits ?? 0,
+      privateBought: prevStat?.privateBought ?? 0,
+      privateSold: prevStat?.privateSold ?? 0,
+      privateCredits: prevStat?.privateCredits ?? 0,
+    };
     const hist = city.marketPriceHistory![key] ?? [];
     hist.push(fromCents(nextPriceCents));
     city.marketPriceHistory![key] =
@@ -1128,7 +1243,8 @@ export function runCityPropertyTurn(
   ).length;
 
   const moneyAfter = isNeutral ? sumCityMoneyCents(state, city.id) : sumAllMoneyCents(state);
-  summary.driftCents = moneyAfter - moneyBefore;
+  // Salvaged ruins credits are explicitly tracked pre-existing treasure entering circulation.
+  summary.driftCents = moneyAfter - moneyBefore - summary.salvagedCreditsCents;
   return summary;
 }
 
@@ -1148,16 +1264,76 @@ function runCityPaybackInvestment(
   const isNeutral = city.owner < 0;
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
-
-  // Keep a small working reserve in privatePool before investing
-  const poolAvail = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - 5000);
-  const maxPoolSpendThisTurn = Math.floor(poolAvail * 0.45);
-  if (maxPoolSpendThisTurn < 200) {
-    return { investedCents, expandedCount, openedCount };
-  }
-
   const cityAssets = state.assets.filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
-  // Rank assets by shortest payback (using same formula as UI preview)
+
+  const hasSector = (s: AssetSector) => cityAssets.some((a) => a.sector === s && a.units > 0);
+  const hasAnyWater =
+    hasSector('water') || hasSector('glacier_water') || hasSector('wind_water');
+  const CORE_MISSING_SECTORS: AssetSector[] = [
+    'farm',
+    'water',
+    'glacier_water',
+    'wind_water',
+    'timber',
+    'iron',
+    'coal',
+    'oil',
+    'steel_mill',
+    'refinery',
+    'coal_power',
+    'wood_power',
+    'truck_station',
+    'housing',
+  ];
+
+  // Collect candidate missing core sectors to open (not just expanding existing ones)
+  const openCandidates: Array<{
+    sector: AssetSector;
+    tile: HexTile | null;
+    dist: number;
+    hardCap: number | null;
+    openSpec: ReturnType<typeof hexOpenTotalCostCents>;
+    payback: number;
+  }> = [];
+
+  for (const sector of CORE_MISSING_SECTORS) {
+    if (hasSector(sector)) continue;
+    if ((sector === 'water' || sector === 'glacier_water' || sector === 'wind_water') && hasAnyWater) {
+      continue;
+    }
+    if (sector === 'steel_mill' && (!hasSector('iron') || !hasSector('coal'))) continue;
+    if (sector === 'refinery' && !hasSector('oil')) continue;
+    if (sector === 'coal_power' && !hasSector('coal')) continue;
+    if (sector === 'wood_power' && !hasSector('timber')) continue;
+
+    const def = SECTOR_DEFS[sector];
+    let tile: HexTile | null = null;
+    let dist = 0;
+    let hardCap: number | null = null;
+    if (!def.isUrban) {
+      const found = findCandidateHexForSector(state, city, sector);
+      if (!found) continue;
+      tile = found.tile;
+      dist = found.dist;
+      hardCap = found.hardCap;
+    }
+    const preview = computeCityPropertyPreview(state, city, sector, tile, null);
+    if (!preview.site.valid) continue;
+    const isVital = def.priority === 1;
+    const payback = preview.paybackTurns ?? (isVital ? PAYBACK_MAX_TURNS : 999);
+    if (!isVital && payback > PAYBACK_MAX_TURNS) continue;
+    openCandidates.push({
+      sector,
+      tile,
+      dist,
+      hardCap,
+      openSpec: preview.openCost,
+      payback: isVital ? Math.min(payback, 5) : payback,
+    });
+  }
+  openCandidates.sort((x, y) => x.payback - y.payback);
+
+  // Rank existing assets by shortest payback (using same formula as UI preview)
   const candidates: Array<{
     asset: PropertyAsset;
     payback: number;
@@ -1176,95 +1352,158 @@ function runCityPaybackInvestment(
     }
   }
   candidates.sort((x, y) => x.payback - y.payback);
-
-  // Distribute investment budget across top candidates (max 40% to any single hex to avoid over-concentration)
-  let remainingBudget = maxPoolSpendThisTurn;
   const top = candidates.slice(0, 5);
-  const perAssetCap = Math.max(500, Math.floor(maxPoolSpendThisTurn * 0.4));
 
-  for (const cand of top) {
-    if (remainingBudget <= 0) break;
-    const a = cand.asset;
-    const tile = getTileByHexId(state, a.hexId);
+  const tryOpenSectorForOwner = (
+    owner: OwnerKey,
+    budgetCents: number
+  ): { spentCents: number; opened: boolean } => {
+    const payer = getOwnerWallet(city, owner);
+    if (!payer) return { spentCents: 0, opened: false };
+    for (let i = 0; i < openCandidates.length; i++) {
+      const oc = openCandidates[i];
+      if (budgetCents < oc.openSpec.totalCents) continue;
+      if (getWalletBalanceCents(state, payer) < oc.openSpec.totalCents) continue;
+      const matCheck = checkAssetMaterialCost(city, owner, oc.sector, oc.openSpec.starterUnits, true);
+      if (!matCheck.ok) continue;
+      const paid = transfer(state, payer, citizensRef, oc.openSpec.totalCents, `open_core:${oc.sector}`, {
+        capToAvailable: true,
+        ledger: opts.ledger,
+      });
+      if (paid >= oc.openSpec.totalCents) {
+        consumeAssetMaterialCost(city, owner, oc.sector, oc.openSpec.starterUnits, true);
+        const eq = makeEmptyEquity();
+        eq[owner] = paid;
+        createPropertyAsset(state, {
+          cityId: city.id,
+          hexId: oc.tile ? hexKey(oc.tile.x, oc.tile.y) : null,
+          sector: oc.sector,
+          units: oc.openSpec.starterUnits,
+          hardCap: oc.hardCap,
+          equityCents: eq,
+          cashCents: 0,
+        });
+        openCandidates.splice(i, 1);
+        return { spentCents: paid, opened: true };
+      }
+    }
+    return { spentCents: 0, opened: false };
+  };
 
-    // Check expansion vs opening a new hex (using the EXACT same compareExpandVsOpen rule!)
-    const def = SECTOR_DEFS[a.sector];
-    if (!def.isUrban && tile) {
-      const comp = compareExpandVsOpen(
-        a.sector,
-        a.units,
-        cand.reserveRatio,
-        Math.max(1, hexDistance(city.x, city.y, tile.x, tile.y, state.width) + 1)
-      );
-      if (comp.shouldOpenNewHex) {
-        const newHex = findCandidateHexForSector(state, city, a.sector);
-        if (newHex) {
-          const openSpec = hexOpenTotalCostCents(a.sector, newHex.dist);
-          if (remainingBudget >= openSpec.totalCents) {
-            const paid = transfer(state, privatePoolRef, citizensRef, openSpec.totalCents, `open_hex:${a.sector}`, {
-              capToAvailable: true,
-              ledger: opts.ledger,
-            });
-            if (paid >= openSpec.totalCents) {
-              createPropertyAsset(state, {
-                cityId: city.id,
-                hexId: hexKey(newHex.tile.x, newHex.tile.y),
-                sector: a.sector,
-                units: openSpec.starterUnits,
-                hardCap: newHex.hardCap,
-                equityCents: {
-                  state: 0,
-                  privatePool: paid,
-                  citizens: 0,
-                },
-                cashCents: 0,
+  // --- Private Pool investments ---
+  const poolAvail = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - 5000);
+  const maxPoolSpendThisTurn = Math.floor(poolAvail * 0.45);
+  if (maxPoolSpendThisTurn >= 200) {
+    let remainingBudget = maxPoolSpendThisTurn;
+
+    // First allow privatePool to open one missing core sector if affordable
+    if (openCandidates.length > 0) {
+      const resOpen = tryOpenSectorForOwner('privatePool', remainingBudget);
+      if (resOpen.opened) {
+        remainingBudget -= resOpen.spentCents;
+        investedCents += resOpen.spentCents;
+        openedCount++;
+      }
+    }
+
+    // Distribute remaining investment budget across top expansion candidates (max 40% to any single hex)
+    const perAssetCap = Math.max(500, Math.floor(maxPoolSpendThisTurn * 0.4));
+    for (const cand of top) {
+      if (remainingBudget <= 0) break;
+      const a = cand.asset;
+      const tile = getTileByHexId(state, a.hexId);
+
+      // Check expansion vs opening a new hex (using the EXACT same compareExpandVsOpen rule!)
+      const def = SECTOR_DEFS[a.sector];
+      if (!def.isUrban && tile) {
+        const comp = compareExpandVsOpen(
+          a.sector,
+          a.units,
+          cand.reserveRatio,
+          Math.max(1, hexDistance(city.x, city.y, tile.x, tile.y, state.width) + 1)
+        );
+        if (comp.shouldOpenNewHex) {
+          const newHex = findCandidateHexForSector(state, city, a.sector);
+          if (newHex) {
+            const openSpec = hexOpenTotalCostCents(a.sector, newHex.dist);
+            const matOk = checkAssetMaterialCost(city, 'privatePool', a.sector, openSpec.starterUnits, true).ok;
+            if (remainingBudget >= openSpec.totalCents && matOk) {
+              const paid = transfer(state, privatePoolRef, citizensRef, openSpec.totalCents, `open_hex:${a.sector}`, {
+                capToAvailable: true,
+                ledger: opts.ledger,
               });
-              remainingBudget -= paid;
-              investedCents += paid;
-              openedCount++;
-              continue;
+              if (paid >= openSpec.totalCents) {
+                consumeAssetMaterialCost(city, 'privatePool', a.sector, openSpec.starterUnits, true);
+                createPropertyAsset(state, {
+                  cityId: city.id,
+                  hexId: hexKey(newHex.tile.x, newHex.tile.y),
+                  sector: a.sector,
+                  units: openSpec.starterUnits,
+                  hardCap: newHex.hardCap,
+                  equityCents: {
+                    state: 0,
+                    privatePool: paid,
+                    citizens: 0,
+                  },
+                  cashCents: 0,
+                });
+                remainingBudget -= paid;
+                investedCents += paid;
+                openedCount++;
+                continue;
+              }
             }
           }
         }
       }
-    }
 
-    // Fund asset's investmentBufferCents (increases privatePool's equity!)
-    const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
-    const alloc = Math.min(remainingBudget, perAssetCap, cand.nextCost * INVEST_MAX_STEP_UNITS);
-    const transferred = transfer(state, privatePoolRef, bufRef, alloc, `invest:${a.id}`, {
-      capToAvailable: true,
-      ledger: opts.ledger,
-    });
-    if (transferred > 0) {
-      a.equityCents.privatePool += transferred;
-      remainingBudget -= transferred;
-      investedCents += transferred;
-    }
-
-    // Convert investmentBufferCents into real units whenever funded (paying citizens construction wages!)
-    const cap = a.hardCap ?? MAX_ASSET_UNITS;
-    let stepsAdded = 0;
-    while (a.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
-      const stepCost = unitCostCents(a.sector, a.units, cand.reserveRatio);
-      if (a.investmentBufferCents < stepCost) break;
-      const paid = transfer(state, bufRef, citizensRef, stepCost, `expand:${a.id}`, {
+      // Fund asset's investmentBufferCents (increases privatePool's equity!)
+      const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
+      const alloc = Math.min(remainingBudget, perAssetCap, cand.nextCost * INVEST_MAX_STEP_UNITS);
+      const transferred = transfer(state, privatePoolRef, bufRef, alloc, `invest:${a.id}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
-      if (paid < stepCost) break;
-      a.units += 1;
-      stepsAdded++;
-      expandedCount++;
+      if (transferred > 0) {
+        a.equityCents.privatePool += transferred;
+        remainingBudget -= transferred;
+        investedCents += transferred;
+      }
+
+      // Convert investmentBufferCents into real units whenever funded and materials exist
+      const cap = a.hardCap ?? MAX_ASSET_UNITS;
+      let stepsAdded = 0;
+      while (a.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
+        const stepCost = unitCostCents(a.sector, a.units, cand.reserveRatio);
+        if (a.investmentBufferCents < stepCost) break;
+        if (!checkAssetMaterialCost(city, 'privatePool', a.sector, 1, false).ok) break;
+        const paid = transfer(state, bufRef, citizensRef, stepCost, `expand:${a.id}`, {
+          capToAvailable: true,
+          ledger: opts.ledger,
+        });
+        if (paid < stepCost) break;
+        consumeAssetMaterialCost(city, 'privatePool', a.sector, 1, false);
+        a.units += 1;
+        stepsAdded++;
+        expandedCount++;
+      }
     }
   }
 
-  // Optional AI state investment into high-payback assets (non-neutral only)
-  if (opts.allowStateInvestment && !isNeutral && top.length > 0) {
+  // Optional AI state investment into missing core sectors or high-payback assets (non-neutral only)
+  if (opts.allowStateInvestment && !isNeutral) {
     const stateRef = { kind: 'state' as const, faction: city.owner };
     const stateAvail = Math.max(0, getWalletBalanceCents(state, stateRef) - 25000);
-    const stateBudget = Math.floor(stateAvail * 0.25);
-    if (stateBudget >= 1000) {
+    let stateBudget = Math.floor(stateAvail * 0.25);
+    if (stateBudget >= 1000 && openCandidates.length > 0) {
+      const resOpen = tryOpenSectorForOwner('state', stateBudget);
+      if (resOpen.opened) {
+        stateBudget -= resOpen.spentCents;
+        investedCents += resOpen.spentCents;
+        openedCount++;
+      }
+    }
+    if (stateBudget >= 1000 && top.length > 0) {
       const best = top[0].asset;
       const bufRef = { kind: 'assetBuffer' as const, assetId: best.id };
       const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * 5), `state_invest:${best.id}`, {
@@ -1275,15 +1514,19 @@ function runCityPaybackInvestment(
         best.equityCents.state += paid;
         investedCents += paid;
         const cap = best.hardCap ?? MAX_ASSET_UNITS;
-        while (best.units < cap) {
+        let stepsAdded = 0;
+        while (best.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
           const stepCost = unitCostCents(best.sector, best.units, top[0].reserveRatio);
           if (best.investmentBufferCents < stepCost) break;
+          if (!checkAssetMaterialCost(city, 'state', best.sector, 1, false).ok) break;
           const cp = transfer(state, bufRef, citizensRef, stepCost, `expand:${best.id}`, {
             capToAvailable: true,
             ledger: opts.ledger,
           });
           if (cp < stepCost) break;
+          consumeAssetMaterialCost(city, 'state', best.sector, 1, false);
           best.units += 1;
+          stepsAdded++;
           expandedCount++;
         }
       }
@@ -1317,7 +1560,7 @@ function findCandidateHexForSector(
   return best ? { tile: best.tile, dist: best.dist, hardCap: best.hardCap } : null;
 }
 
-/** Open a new hex asset on behalf of the player/faction state (strict transfer, zero external sink). */
+/** Open a new hex asset on behalf of the player/faction state (strict transfer + material deduction). */
 export function openHexAssetForOwner(
   state: GameState,
   city: City,
@@ -1325,7 +1568,7 @@ export function openHexAssetForOwner(
   sector: AssetSector,
   owner: OwnerKey,
   resource?: RawResourceType
-): { ok: boolean; reason?: string; asset?: PropertyAsset } {
+): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost } {
   ensureStateMoneyCents(state);
   const def = SECTOR_DEFS[sector];
   if (owner === 'state' && city.owner < 0) {
@@ -1346,11 +1589,16 @@ export function openHexAssetForOwner(
   if (avail < cost.totalCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
+  const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true);
+  if (!matCheck.ok) {
+    return { ok: false, reason: matCheck.reason };
+  }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, cost.totalCents, `open_asset:${sector}`, {
     capToAvailable: true,
     ledger: state.lastTransferLedger,
   });
+  consumeAssetMaterialCost(city, owner, sector, cost.starterUnits, true);
   const equity = makeEmptyEquity();
   equity[owner] = paid;
   const asset = createPropertyAsset(state, {
@@ -1363,16 +1611,16 @@ export function openHexAssetForOwner(
     cashCents: 0,
     resource,
   });
-  return { ok: true, asset };
+  return { ok: true, asset, materials: matCheck.cost };
 }
 
-/** Expand an existing asset by `addUnits` (strict transfer to citizens construction wages). */
+/** Expand an existing asset by `addUnits` (strict transfer to citizens construction wages + material deduction). */
 export function expandAssetForOwner(
   state: GameState,
   assetId: string,
   addUnits: number,
   owner: OwnerKey
-): { ok: boolean; reason?: string; costCents?: number } {
+): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost } {
   ensureStateMoneyCents(state);
   const asset = state.assets.find((a) => a.id === assetId && a.units > 0);
   if (!asset) return { ok: false, reason: 'Актив не найден' };
@@ -1392,14 +1640,19 @@ export function expandAssetForOwner(
   if (getWalletBalanceCents(state, payer) < costCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
+  const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  if (!matCheck.ok) {
+    return { ok: false, reason: matCheck.reason };
+  }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {
     capToAvailable: true,
     ledger: state.lastTransferLedger,
   });
+  consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
-  return { ok: true, costCents: paid };
+  return { ok: true, costCents: paid, addedUnits: actualAdd, materials: matCheck.cost };
 }
 
 /** Buy equity shares of an asset from privatePool -> state (book value transfer, zero money destroyed). */
@@ -1492,8 +1745,9 @@ export function runFactionPropertyEconomyTurn(
   }
 
   const after = sumAllMoneyCents(state);
+  const totalSalvagedCents = results.reduce((acc, r) => acc + r.salvagedCreditsCents, 0);
   state.lastTransferLedger = ledger;
-  state.lastMoneyDriftCents = after - before;
+  state.lastMoneyDriftCents = after - before - totalSalvagedCents;
   syncDisplayCreditsFromCents(state);
   return results;
 }
@@ -1575,17 +1829,30 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
     outpost: 'outpost',
   };
 
+  const computeStarterCashCents = (city: City, sector: AssetSector, units: number): number => {
+    const def = SECTOR_DEFS[sector];
+    const wageRate =
+      city.owner < 0
+        ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
+        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
+    const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
+    const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
+    // Seed a 2-turn working buffer so newly generated assets don't immediately hit a loss/downsize on turn 1.
+    return Math.max(200, (starterWages + starterUpkeep) * Math.max(2, TARGET_WORKING_BUFFER_TURNS));
+  };
+
   for (const city of state.cities) {
     ensureCityMarketPricesCents(city);
     const isNeutral = city.owner < 0;
 
-    // Seed urban city assets from city.buildings counts (10 units per level-1 building)
+    // Seed urban city assets from city.buildings counts using SECTOR_DEFS.starterUnits
     for (const [bKey, count] of Object.entries(city.buildings ?? {})) {
       const cnt = Math.max(0, Math.trunc(count ?? 0));
       if (cnt <= 0) continue;
       const sector = cityBuildingToSector[bKey];
       if (!sector) continue;
-      const units = Math.min(MAX_ASSET_UNITS, cnt * 10);
+      const baseStarter = SECTOR_DEFS[sector].starterUnits;
+      const units = Math.min(MAX_ASSET_UNITS, cnt * baseStarter);
       const bookVal = expansionRangeCostCents(sector, 0, units, 1);
       const equity: EquityMap = isNeutral
         ? {
@@ -1605,7 +1872,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         units,
         hardCap: null,
         equityCents: equity,
-        cashCents: 0,
+        cashCents: computeStarterCashCents(city, sector, units),
       });
     }
 
@@ -1616,7 +1883,8 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         const sector = hexBuildingToSector[b.type];
         if (!sector) continue;
         const ev = evaluateAssetSite(state, city, sector, tile, riverSet, b.resource);
-        const units = Math.min(ev.hardCap ?? MAX_ASSET_UNITS, Math.max(10, (b.level ?? 1) * 10));
+        const baseStarter = SECTOR_DEFS[sector].starterUnits;
+        const units = Math.min(ev.hardCap ?? MAX_ASSET_UNITS, Math.max(baseStarter, (b.level ?? 1) * baseStarter));
         const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
         const isPriv = isNeutral || b.ownership === 'private';
         const equity: EquityMap = isPriv
@@ -1637,9 +1905,143 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
           units,
           hardCap: ev.hardCap,
           equityCents: equity,
-          cashCents: 0,
+          cashCents: computeStarterCashCents(city, sector, units),
           resource: b.resource,
         });
+      }
+    }
+
+    // Bootstrap critical starter sectors for player and AI capitals (not just neutrals)
+    if (!isNeutral && city.isCapital) {
+      const cityAssetsNow = () => state.assets.filter((a) => a.cityId === city.id && a.units > 0);
+      const hasSectorNow = (s: AssetSector) => cityAssetsNow().some((a) => a.sector === s);
+      const seedCapitalAsset = (
+        sector: AssetSector,
+        tile: HexTile | null,
+        unitsOverride?: number,
+        privOwned = false
+      ) => {
+        const def = SECTOR_DEFS[sector];
+        const ev = evaluateAssetSite(state, city, sector, def.isUrban ? null : tile, riverSet);
+        if (!ev.valid) return null;
+        const units = Math.min(
+          ev.hardCap ?? MAX_ASSET_UNITS,
+          Math.max(def.starterUnits, Math.trunc(unitsOverride ?? def.starterUnits))
+        );
+        const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
+        const equity: EquityMap = privOwned
+          ? {
+              state: 0,
+              privatePool: Math.round(bookVal * 0.8),
+              citizens: bookVal - Math.round(bookVal * 0.8),
+            }
+          : {
+              state: Math.round(bookVal * 0.7),
+              privatePool: Math.round(bookVal * 0.2),
+              citizens: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
+            };
+        return createPropertyAsset(state, {
+          cityId: city.id,
+          hexId: def.isUrban || !tile ? null : hexKey(tile.x, tile.y),
+          sector,
+          units,
+          hardCap: ev.hardCap,
+          equityCents: equity,
+          cashCents: computeStarterCashCents(city, sector, units),
+        });
+      };
+
+      const cityTile = state.tiles[city.y * state.width + city.x];
+      const cityOnRiver = tileHasRiver(riverSet, city.x, city.y, state.width, state.height);
+
+      // Ensure truck_station exists on the capital hex and starter fuel covers its operation.
+      if (cityTile && !hasSectorNow('truck_station')) {
+        seedCapitalAsset('truck_station', cityTile, undefined, false);
+      }
+      if (getStockpilePhysicalValue(city.publicStock, 'fuel') < 60) {
+        addStockpilePhysicalValue(
+          city.publicStock,
+          'fuel',
+          60 - getStockpilePhysicalValue(city.publicStock, 'fuel')
+        );
+      }
+
+      // 1. Water extractor if the capital is not on a river.
+      if (
+        !cityOnRiver &&
+        !hasSectorNow('water') &&
+        !hasSectorNow('glacier_water') &&
+        !hasSectorNow('wind_water')
+      ) {
+        const waterNeed = (city.pop / 1000) * 1.0 * 1.25;
+        const glacier = findCandidateHexForSector(state, city, 'glacier_water');
+        const pump = findCandidateHexForSector(state, city, 'water');
+        if (glacier) {
+          const ev = evaluateAssetSite(state, city, 'glacier_water', glacier.tile, riverSet);
+          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
+          seedCapitalAsset('glacier_water', glacier.tile, u, true);
+        } else if (pump) {
+          const ev = evaluateAssetSite(state, city, 'water', pump.tile, riverSet);
+          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
+          seedCapitalAsset('water', pump.tile, u, true);
+        } else if (cityTile) {
+          const ev = evaluateAssetSite(state, city, 'wind_water', cityTile, riverSet);
+          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
+          seedCapitalAsset('wind_water', cityTile, u, true);
+        }
+      }
+
+      // 2. Ensure food production has a healthy buffer (at least 1.35x baseline need, not bare minimum).
+      const foodNeed = (city.pop / 1000) * 2.0 * 1.35;
+      const calcFoodProd = () =>
+        cityAssetsNow()
+          .filter((a) => a.sector === 'farm')
+          .reduce((sum, a) => {
+            const t = getTileByHexId(state, a.hexId);
+            const ev = evaluateAssetSite(state, city, 'farm', t ?? null, riverSet);
+            return sum + a.units * ev.outputPerUnit;
+          }, 0);
+
+      let estFood = calcFoodProd();
+      let guard = 0;
+      while (estFood < foodNeed && guard++ < 4) {
+        const existingFarm = cityAssetsNow().find(
+          (a) => a.sector === 'farm' && a.units < (a.hardCap ?? MAX_ASSET_UNITS)
+        );
+        if (existingFarm) {
+          const t = getTileByHexId(state, existingFarm.hexId);
+          const ev = evaluateAssetSite(state, city, 'farm', t ?? null, riverSet);
+          const deficit = foodNeed - estFood;
+          const addU = ev.outputPerUnit > 0 ? Math.max(5, Math.ceil(deficit / ev.outputPerUnit)) : 5;
+          const cap = existingFarm.hardCap ?? MAX_ASSET_UNITS;
+          existingFarm.units = Math.min(cap, existingFarm.units + addU);
+          existingFarm.cashCents = Math.max(
+            existingFarm.cashCents,
+            computeStarterCashCents(city, 'farm', existingFarm.units)
+          );
+          estFood = calcFoodProd();
+        } else {
+          const newFarmHex = findCandidateHexForSector(state, city, 'farm');
+          if (!newFarmHex) break;
+          const ev = evaluateAssetSite(state, city, 'farm', newFarmHex.tile, riverSet);
+          const u = ev.outputPerUnit > 0 ? Math.ceil((foodNeed - estFood) / ev.outputPerUnit) : undefined;
+          seedCapitalAsset('farm', newFarmHex.tile, u, true);
+          estFood = calcFoodProd();
+        }
+      }
+
+      // 3. Basic extractors for nearby owned deposits (iron, coal, oil).
+      for (const depSector of ['iron', 'coal', 'oil'] as AssetSector[]) {
+        if (hasSectorNow(depSector)) continue;
+        const found = findCandidateHexForSector(state, city, depSector);
+        if (found) {
+          seedCapitalAsset(depSector, found.tile, undefined, false);
+        }
+      }
+
+      // 4. Refinery if oil extractor exists nearby (so fuel chain works out of the box).
+      if (hasSectorNow('oil') && !hasSectorNow('refinery')) {
+        seedCapitalAsset('refinery', null, undefined, false);
       }
     }
   }
