@@ -739,9 +739,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                           className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
                           <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
-
-                          <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
+                          <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
                         </button>
                       </div>
                     );
@@ -777,9 +776,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                     className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left">
                     <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
-                    <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
-
-                    <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
+                    <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
                     {autoRoadPlan.neededTiles.length > 0 && <div className="text-[10px] text-[#94A3B8]">
                       Автодорога ({autoRoadPlan.neededTiles.length} гекс.): <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
                     </div>}
@@ -829,9 +827,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                       className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
                       <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
-                      <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
-
-                      <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
+                      <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
                     </button>
                   </div>
                 );
