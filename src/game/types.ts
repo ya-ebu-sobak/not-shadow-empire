@@ -989,7 +989,7 @@ export interface GameState {
   winner: number | null;
 }
 
-export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'external';
+export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'asset' | 'assetBuffer' | 'ruins' | 'external';
 
 export type MoneyFlowStage =
   | 'prep'
