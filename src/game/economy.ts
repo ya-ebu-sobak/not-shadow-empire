@@ -6509,6 +6509,10 @@ export function applyEconomyTurn(
         localProd,
         localCons,
         localStock,
+        publicProd: Number((citySummary?.publicProduced[key] ?? 0).toFixed(1)),
+        publicCons: Number((citySummary?.publicConsumed[key] ?? 0).toFixed(1)),
+        privateProd: Number((citySummary?.privateProduced[key] ?? 0).toFixed(1)),
+        privateCons: Number((citySummary?.privateConsumed[key] ?? 0).toFixed(1)),
         pressure: citySummary?.pressures[key] ?? prevStat?.pressure ?? 'balanced',
         publicBought: 0,
         publicSold: 0,
@@ -6812,14 +6816,14 @@ function _unusedLegacyApplyHelper(
     if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
     const stats = c.logisticsStats;
     stats.publicProd = {};
-    stats.publicCons = { ...stats.publicCons };
+    stats.publicCons = {};
     stats.privateProd = {};
     stats.privateCons = {};
     stats.deficits = {};
     stats.overflowBlocked = {};
     stats.overflowSold = {};
 
-    const pubConsMap: Partial<Record<PhysicalResourceKey, number>> = { ...(stats.publicCons ?? {}) };
+    const pubConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
     const privConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
 
     if (fl) {
