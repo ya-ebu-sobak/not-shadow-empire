@@ -270,6 +270,7 @@ function buildLedgerFlowLines(
 ): MoneyFlowLine[] {
   const grouped = new Map<string, MoneyFlowLine>();
   const walletId = (key: string): WalletId => {
+    if (!relevantWalletKeys.has(key)) return 'external';
     if (key.startsWith('state:')) return 'treasury';
     if (key.startsWith('citizens:')) return 'citizens';
     if (key.startsWith('privatePool:')) return 'privatePool';
