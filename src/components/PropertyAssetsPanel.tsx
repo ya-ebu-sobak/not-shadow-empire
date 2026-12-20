@@ -76,6 +76,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       matCheck: ReturnType<typeof checkAssetMaterialCost>;
       roadPlan: ReturnType<typeof findAutoRoadPlan>;
     }> = [];
+    const roadPlan = !city && regionCity.owner >= 0
+      ? findAutoRoadPlan(state, tile.x, tile.y, regionCity.owner, 'steel')
+      : { pathTiles: [], neededTiles: [], cost: {} };
     for (const sector of ASSET_SECTOR_LIST) {
       const def = SECTOR_DEFS[sector];
       if (city && !def.isUrban) continue;
@@ -91,9 +94,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
         starterUnits: preview.openCost.starterUnits,
         payback: preview.paybackTurns,
         matCheck,
-        roadPlan: !def.isUrban && regionCity.owner >= 0
-          ? findAutoRoadPlan(state, tile.x, tile.y, regionCity.owner, 'steel')
-          : { pathTiles: [], neededTiles: [], cost: {} },
+        roadPlan: !def.isUrban ? roadPlan : { pathTiles: [], neededTiles: [], cost: {} },
       });
     }
     return out;

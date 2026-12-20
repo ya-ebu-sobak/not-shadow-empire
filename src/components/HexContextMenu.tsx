@@ -12,6 +12,7 @@ import {
   TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   getCityBuildingDemolishRefund,
+  hexOpenTotalCostCents,
 } from '../game/constants';
 import {
   getCityBuildingPreview,
@@ -27,6 +28,8 @@ import {
 } from '../game/economy';
 import { tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
+import { checkAssetMaterialCost, evaluateAssetSite } from '../game/propertyEconomy';
+import { getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { validateBuildOnHex, validateBuildRoad } from '../game/reducer';
 import type {
   BuildMaterial,
@@ -135,6 +138,26 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
   if (!tile) return null;
 
+  const getAssetOpenStatus = (building: HexBuildingType, resource?: RawResourceType) => {
+    const sector = HEX_BUILDING_ASSET_SECTOR[building];
+    if (!sector) return { ok: false, reason: 'Неизвестный сектор актива' };
+    const ownerCity =
+      state.cities.find((c) => c.id === tile.regionCityId && c.owner === faction) ??
+      state.cities.find((c) => c.owner === faction);
+    if (!ownerCity) return { ok: false, reason: 'Нет города-владельца' };
+    if (state.assets.some((a) => a.hexId === `${tile.x},${tile.y}` && a.sector === sector && a.units > 0)) {
+      return { ok: false, reason: 'Актив этого сектора уже открыт на гексе' };
+    }
+    const site = evaluateAssetSite(state, ownerCity, sector, tile, undefined, resource);
+    if (!site.valid) return { ok: false, reason: site.reason ?? 'Неподходящий гекс' };
+    const openCost = hexOpenTotalCostCents(sector, site.distFromCity);
+    const wallet = getOwnerWallet(ownerCity, 'state');
+    if (!wallet || getWalletBalanceCents(state, wallet) < openCost.totalCents) {
+      return { ok: false, reason: 'Недостаточно средств' };
+    }
+    const materials = checkAssetMaterialCost(ownerCity, 'state', sector, openCost.starterUnits, true);
+    return { ok: materials.ok, reason: materials.reason, openCost, materials };
+  };
   const openAssetForBuilding = (building: HexBuildingType, resource?: RawResourceType) => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
     if (!sector) return;
@@ -183,7 +206,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
   const autoRoadPlan =
     isOwned && !hasCity && tile.terrain !== 0 && tile.terrain !== 6
-      ? findAutoRoadPlan(state, tile.x, tile.y, faction, buildMaterial)
+      ? findAutoRoadPlan(state, tile.x, tile.y, faction, 'steel')
       : { pathTiles: [], neededTiles: [], cost: {} };
 
   const showMaterialToggle = isOwned || Boolean(city && city.owner === faction);
@@ -665,100 +688,34 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     Экономические объекты в городе
                   </div>
                   {cityEconHexList.map((bType) => {
-                    if (bType === 'farm' && TERRAIN_FERTILITY[tile.terrain] <= 0) return null;
                     if (!isBuildingUnlocked(state, faction, bType)) return null;
                     const isDeep = bType === 'deep_extractor';
-                    const def = HEX_BUILDING_DEFS[bType];
-                    const check = validateBuildOnHex(
-                      state,
-                      tile,
-                      bType,
-                      faction,
-                      isDeep ? deepResource : undefined,
-                      buildMaterial
-                    );
-                    const preview = getHexBuildingPreview(
-                      state,
-                      tile,
-                      bType,
-                      waterBonus,
-                      isDeep ? deepResource : undefined
-                    );
-                    const resolved = resolveHexBuildWithRoad(
-                      state,
-                      tile,
-                      def,
-                      buildMaterial,
-                      faction
-                    );
+                    const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
                     return (
                       <div key={bType} className="space-y-1">
                         {isDeep && (
                           <div className="px-1 pt-1 flex items-center gap-1 whitespace-nowrap">
-                            {DEEP_EXTRACTOR_RESOURCES.map((rKey) => {
-                              const rMeta = RAW_RESOURCE_META[rKey];
-                              const active = deepResource === rKey;
-                              return (
-                                <button
-                                  key={rKey}
-                                  type="button"
-                                  onClick={() => setDeepResource(rKey)}
-                                  title={rMeta.name}
-                                  className={`px-2 py-0.5 rounded text-[10.5px] font-mono-tabular border transition-colors whitespace-nowrap ${
-                                    active
-                                      ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3] font-semibold'
-                                      : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
-                                  }`}
-                                >
-                                  {rMeta.symbol}
-                                </button>
-                              );
-                            })}
+                            {DEEP_EXTRACTOR_RESOURCES.map((rKey) => (
+                              <button key={rKey} type="button" onClick={() => setDeepResource(rKey)} title={RAW_RESOURCE_META[rKey].name}
+                                className={`px-2 py-0.5 rounded text-[10.5px] font-mono-tabular border ${
+                                  deepResource === rKey ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3]' : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8]'
+                                }`}>{RAW_RESOURCE_META[rKey].symbol}</button>
+                            ))}
                           </div>
                         )}
-                        <button
-                          type="button"
-                          disabled={!check.ok}
-                          title={check.reason ?? `${def.description} (${preview.factorsText})`}
-                          onClick={() => {
-                            openAssetForBuilding(bType, isDeep ? deepResource : undefined);
-                          }}
-                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
-                        >
-                          <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                            <span className="text-[#E6EDF3] font-medium truncate">
-                              {def.name}{' '}
-                              <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
-                                · {resolved.buildTurns} х.
-                                {resolved.autoSwitched && (
-                                  <span className="text-[#F59E0B]">
-                                    {' '}
-                                    [{resolved.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                                  </span>
-                                )}
-                              </span>
-                            </span>
-                            <span className="inline-flex items-center gap-1 font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-                              <Users className="w-3 h-3 text-[#64748B]" />
-                              {preview.workers} раб.
+                        <button type="button" disabled={!status.ok}
+                          title={status.reason ?? 'Открыть экономический актив'}
+                          onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
+                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span>
+                            <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
+                              {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
                             </span>
                           </div>
-                          <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                            <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Ход</span>
-                            <FlowLabel flows={preview.flows} compact />
-                          </div>
-                          <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                            <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                            <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                            {resolved.procurementCredits > 0 ? (
-                              <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                                рынок +{resolved.procurementCredits} Кр
-                              </span>
-                            ) : !resolved.affordable &&
-                              stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
-                              <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
-                            ) : null}
-                          </div>
+                          {status.materials && <div className="text-[10px] text-[#94A3B8]">
+                            Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
+                          </div>}
                         </button>
                       </div>
                     );
@@ -776,58 +733,32 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               {hasCity ? 'Разбор городских руин' : 'Добыча ресурсов и разбор руин'}
             </div>
             {specialBuilds.filter((bType) => Boolean(HEX_BUILDING_ASSET_SECTOR[bType])).map((bType) => {
-              const def = HEX_BUILDING_DEFS[bType];
-              const check = validateBuildOnHex(state, tile, bType, faction, undefined, buildMaterial);
-              const preview = getHexBuildingPreview(state, tile, bType, waterBonus);
-              const resolved = resolveHexBuildWithRoad(state, tile, def, buildMaterial, faction);
+              const isDeep = bType === 'deep_extractor';
+              const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
               return (
-                <button
-                  key={bType}
-                  type="button"
-                  disabled={!check.ok}
-                  title={check.reason ?? `${def.description} (${preview.factorsText})`}
-                  onClick={() => {
-                    openAssetForBuilding(bType);
-                  }}
-                  className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left transition-colors space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                    <span className="text-[#E6EDF3] font-semibold truncate">
-                      {def.name}{' '}
-                      <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
-                        · {resolved.buildTurns} х.
-                        {resolved.autoSwitched && (
-                          <span className="text-[#F59E0B]">
-                            {' '}
-                            [{resolved.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                          </span>
-                        )}
-                        {resolved.roadPlan.neededTiles.length > 0 &&
-                          ` + дор. (${resolved.roadPlan.neededTiles.length})`}
+                <div key={bType} className="space-y-1">
+                  {isDeep && <div className="px-1 pt-1 flex items-center gap-1 whitespace-nowrap">
+                    {DEEP_EXTRACTOR_RESOURCES.map((rKey) => <button key={rKey} type="button"
+                      onClick={() => setDeepResource(rKey)} title={RAW_RESOURCE_META[rKey].name}
+                      className={`px-2 py-0.5 rounded text-[10.5px] font-mono-tabular border ${
+                        deepResource === rKey ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3]' : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8]'
+                      }`}>{RAW_RESOURCE_META[rKey].symbol}</button>)}
+                  </div>}
+                  <button type="button" disabled={!status.ok}
+                    title={status.reason ?? 'Открыть экономический актив'}
+                    onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
+                    className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
+                      <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
+                        {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
                       </span>
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-                      <Users className="w-3 h-3 text-[#64748B]" />
-                      {preview.workers} раб.
-                    </span>
-                  </div>
-                  <div className="flex items-start gap-2">
-                    <span className="w-8 shrink-0 text-[10px] text-[#64748B] pt-0.5">Ход</span>
-                    <FlowLabel flows={preview.flows} compact />
-                  </div>
-                  <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                    <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                    <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                    {resolved.procurementCredits > 0 ? (
-                      <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                        рынок +{resolved.procurementCredits} Кр
-                      </span>
-                    ) : !resolved.affordable &&
-                      stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
-                      <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
-                    ) : null}
-                  </div>
-                </button>
+                    </div>
+                    {status.materials && <div className="text-[10px] text-[#94A3B8]">
+                      Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
+                    </div>}
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -855,99 +786,29 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                 if (bType === 'farm' && TERRAIN_FERTILITY[tile.terrain] <= 0) return null;
                 if (!isBuildingUnlocked(state, faction, bType)) return null;
                 const isDeep = bType === 'deep_extractor';
-                const def = HEX_BUILDING_DEFS[bType];
-                const check = validateBuildOnHex(
-                  state,
-                  tile,
-                  bType,
-                  faction,
-                  isDeep ? deepResource : undefined,
-                  buildMaterial
-                );
-                const preview = getHexBuildingPreview(
-                  state,
-                  tile,
-                  bType,
-                  waterBonus,
-                  isDeep ? deepResource : undefined
-                );
-                const resolved = resolveHexBuildWithRoad(
-                  state,
-                  tile,
-                  def,
-                  buildMaterial,
-                  faction
-                );
+                const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
                 return (
                   <div key={bType} className="space-y-1">
-                    {isDeep && (
-                      <div className="px-1 pt-1 flex items-center gap-1 whitespace-nowrap">
-                        {DEEP_EXTRACTOR_RESOURCES.map((rKey) => {
-                          const rMeta = RAW_RESOURCE_META[rKey];
-                          const active = deepResource === rKey;
-                          return (
-                            <button
-                              key={rKey}
-                              type="button"
-                              onClick={() => setDeepResource(rKey)}
-                              title={rMeta.name}
-                              className={`px-2 py-0.5 rounded text-[10.5px] font-mono-tabular border transition-colors whitespace-nowrap ${
-                                active
-                                  ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3] font-semibold'
-                                  : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
-                              }`}
-                            >
-                              {rMeta.symbol}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      disabled={!check.ok}
-                      title={check.reason ?? `${def.description} (${preview.factorsText})`}
-                      onClick={() => {
-                        openAssetForBuilding(bType, isDeep ? deepResource : undefined);
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-                        <span className="text-[#E6EDF3] font-medium truncate">
-                          {def.name}{' '}
-                          <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
-                            · {resolved.buildTurns} х.
-                            {resolved.autoSwitched && (
-                              <span className="text-[#F59E0B]">
-                                {' '}
-                                [{resolved.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
-                              </span>
-                            )}
-                            {resolved.roadPlan.neededTiles.length > 0 &&
-                              ` + дор. (${resolved.roadPlan.neededTiles.length})`}
-                          </span>
-                        </span>
-                        <span className="inline-flex items-center gap-1 font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-                          <Users className="w-3 h-3 text-[#64748B]" />
-                          {preview.workers} раб.
+                    {isDeep && <div className="px-1 pt-1 flex items-center gap-1 whitespace-nowrap">
+                      {DEEP_EXTRACTOR_RESOURCES.map((rKey) => <button key={rKey} type="button"
+                        onClick={() => setDeepResource(rKey)} title={RAW_RESOURCE_META[rKey].name}
+                        className={`px-2 py-0.5 rounded text-[10.5px] font-mono-tabular border ${
+                          deepResource === rKey ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3]' : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8]'
+                        }`}>{RAW_RESOURCE_META[rKey].symbol}</button>)}
+                    </div>}
+                    <button type="button" disabled={!status.ok}
+                      title={status.reason ?? 'Открыть экономический актив'}
+                      onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
+                      className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span>
+                        <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">
+                          {status.openCost ? `${(status.openCost.totalCents / 100).toFixed(2)} Кр` : '—'}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                        <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Ход</span>
-                        <FlowLabel flows={preview.flows} compact />
-                      </div>
-                      <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                        <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
-                        <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-                        {resolved.procurementCredits > 0 ? (
-                          <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                            рынок +{resolved.procurementCredits} Кр
-                          </span>
-                        ) : !resolved.affordable &&
-                          stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0) ? (
-                          <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
-                        ) : null}
-                      </div>
+                      {status.materials && <div className="text-[10px] text-[#94A3B8]">
+                        Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
+                      </div>}
                     </button>
                   </div>
                 );

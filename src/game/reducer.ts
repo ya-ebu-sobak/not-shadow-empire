@@ -3385,6 +3385,7 @@ function gameReducerCore(
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       const roadPlan = res.roadPlan;
       let roadProjectsQueued = 0;
+      let roadProjectsBlocked = 0;
       if (roadPlan && roadPlan.neededTiles.length > 0) {
         const faction = next.currentFaction;
         for (const roadTile of roadPlan.neededTiles) {
@@ -3392,9 +3393,16 @@ function gameReducerCore(
           const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
           const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
           const resolvedRoad = getRoadBuildSpec(1, 'steel');
-          const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
-          if (!roadRes.ok) break;
           const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+          if ((next.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < roadCredits) {
+            roadProjectsBlocked++;
+            break;
+          }
+          const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
+          if (!roadRes.ok) {
+            roadProjectsBlocked++;
+            break;
+          }
           const roadRegionId = payBuilderWages(next, faction, roadTile.x, roadTile.y, roadCredits, roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined);
           roadTile.roadProject = {
             id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
@@ -3408,8 +3416,13 @@ function gameReducerCore(
           };
           roadProjectsQueued++;
         }
+        syncFactionStockpilesFromCities(next, faction);
       }
-      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : ''}`);
+      const roadNote = roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : '';
+      const roadWarning = roadProjectsBlocked > 0
+        ? `; автодорога проложена частично: не хватило средств или ресурсов для следующих участков (${roadProjectsBlocked} гекс. не поставлено)`
+        : '';
+      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadNote}${roadWarning}`);
       if (auditWalletsBefore && auditStocksBefore) {
         recordActionEventIfChanged(next, next.currentFaction, 'OPEN_HEX_ASSET', `Открытие актива ${action.sector} (${action.x}, ${action.y})`, auditWalletsBefore, auditStocksBefore);
       }
