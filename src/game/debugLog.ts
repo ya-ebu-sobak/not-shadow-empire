@@ -1306,19 +1306,21 @@ export function buildDebugLogCsv(state: GameState): string {
       .join(';');
   });
   const assetHeaders = ['ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ед.', 'Cash cents', 'Investment buffer cents', 'State equity cents', 'Private pool equity cents', 'Citizens equity cents', 'Output', 'Input ratio', 'LIS efficiency'];
-  const assetRows = (state.assets ?? []).map((a) => [
+  const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
+  const padCsvRow = (cells: Array<string | number | null | undefined>) =>
+    [...cells, ...Array(Math.max(0, headers.length - cells.length)).fill('')].map(csvCell).join(';');
+  const assetRows = (state.assets ?? []).map((a) => padCsvRow([
     'ASSET', state.turn, a.id, a.cityId, a.sector, a.units, a.cashCents,
     a.investmentBufferCents, a.equityCents.state, a.equityCents.privatePool,
     a.equityCents.citizens, a.lastOutput ?? '', a.lastInputRatio ?? '', a.lastLisEff ?? '',
-  ].map(csvCell).join(';'));
-  const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
+  ]));
   const ledgerRows = (state.lastTransferLedger ?? []).map((t) =>
-    ['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.reason].map(csvCell).join(';')
+    padCsvRow(['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.reason])
   );
-  const driftRow = ['DRIFT', state.turn, state.lastMoneyDriftCents ?? 0].map(csvCell).join(';');
+  const driftRow = padCsvRow(['DRIFT', state.turn, state.lastMoneyDriftCents ?? 0]);
   return '\uFEFF' + [
     headers.map(csvCell).join(';'), ...rows, '',
-    assetHeaders.map(csvCell).join(';'), ...assetRows, '',
-    ledgerHeaders.map(csvCell).join(';'), ...ledgerRows, driftRow,
+    padCsvRow(assetHeaders), ...assetRows, '',
+    padCsvRow(ledgerHeaders), ...ledgerRows, driftRow,
   ].join('\r\n');
 }
