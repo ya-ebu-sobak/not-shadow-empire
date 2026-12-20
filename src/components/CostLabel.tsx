@@ -74,19 +74,18 @@ export const FlowLabel: React.FC<FlowLabelProps> = ({ flows, compact = false }) 
   if (flows.length === 0) {
     return <span className="font-mono-tabular text-[11px] text-[#64748B] whitespace-nowrap">—</span>;
   }
-
+  const ordered = [...flows].sort((a, b) =>
+    a.direction === b.direction ? 0 : a.direction === 'in' ? -1 : 1
+  );
+  const formatFlow = (label: string) => {
+    const match = label.match(/^([+−-])\s*([\d.,]+)\s+(.+)$/);
+    return match ? `${match[3]} ${match[1]}${match[2]}/ход` : label;
+  };
   return (
-    <span
-      className={`font-mono-tabular ${
-        compact ? 'text-[10.5px] gap-x-1.5 gap-y-0.5' : 'text-[11px] gap-x-2 gap-y-0.5'
-      } inline-flex flex-wrap items-center`}
-    >
-      {flows.map((f, idx) => (
-        <span
-          key={idx}
-          className={f.direction === 'in' ? 'text-[#22C55E] font-medium' : 'text-[#F87171]'}
-        >
-          {f.label}
+    <span className={`font-mono-tabular ${compact ? 'text-[10.5px] gap-x-2' : 'text-[11px] gap-x-2'} inline-flex flex-wrap items-center`}>
+      {ordered.map((f, idx) => (
+        <span key={idx} className={f.direction === 'in' ? 'text-[#22C55E] font-medium' : 'text-[#F87171]'}>
+          {formatFlow(f.label)}
         </span>
       ))}
     </span>
