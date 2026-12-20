@@ -4,6 +4,7 @@ import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HQ_MAX_ATTACHED,
+  SECTOR_DEFS,
   RAW_RESOURCE_META,
   getFactionColor,
   getRaiderFillColor,
@@ -24,6 +25,8 @@ import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from '
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
+import { getLargestOwner, getOwnershipShares } from '../game/money';
+import type { PropertyAsset } from '../game/types';
 import type { UnitMoveArrow } from '../game/movement';
 import {
   DIRS_ODD_R,
@@ -907,184 +910,69 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
-    // 4. Hex Buildings (Outside Cities, plus compact badge for city-hex Recyclers)
+    // 4. Property assets: one compact marker per active asset, scaled by units.
+    const assetsByHex = new Map<string, PropertyAsset[]>();
+    for (const asset of state.assets ?? []) {
+      if (!asset.hexId || asset.units <= 0) continue;
+      const list = assetsByHex.get(asset.hexId) ?? [];
+      list.push(asset);
+      assetsByHex.set(asset.hexId, list);
+    }
+
+    const ownerColors = {
+      state: '#3B82F6',
+      privatePool: '#F59E0B',
+      citizens: '#22C55E',
+    } as const;
+
     for (const tile of state.tiles) {
-      if (tile.buildings.length === 0) continue;
       const k = hexKey(tile.x, tile.y);
-      if (!visible.has(k)) continue;
+      const hexAssets = assetsByHex.get(k);
+      if (!hexAssets?.length || !visible.has(k)) continue;
       const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const ownerColor = tile.owner >= 0 ? FACTION_COLORS[tile.owner] : '#94A3B8';
-      const logi = logistics.hexes[k];
       const onCity = cityKeys.has(k);
-      const count = tile.buildings.length;
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
-        if (count === 1) {
-          const b = tile.buildings[0];
-          const def = HEX_BUILDING_DEFS[b.type];
-          const noNetwork =
-            tile.owner === viewerFaction &&
-            def.lisDemand > 0 &&
-            (!logi || logi.availableLis <= 0);
-          const isPrivate = b.ownership === 'private';
-          const boxX = onCity ? cx + 6 : cx - 10;
-          const boxY = onCity ? cy - 19 : cy + 3;
+        const rowHeight = Math.min(13, 8 + hexAssets.length * 1.5);
+        hexAssets.forEach((asset, index) => {
+          const shares = getOwnershipShares(asset.equityCents);
+          const largestOwner = getLargestOwner(asset.equityCents);
+          const def = SECTOR_DEFS[asset.sector];
+          const boxW = Math.min(25, 13 + Math.log2(Math.max(1, asset.units)) * 2.2);
+          const boxH = Math.min(12, 8 + Math.log10(Math.max(1, asset.units)) * 1.5);
+          const boxX = cx - boxW / 2 + (onCity ? 12 : 0);
+          const boxY =
+            (onCity ? cy - 24 : cy + 3) +
+            (index - (hexAssets.length - 1) / 2) * rowHeight;
 
           ctx.save();
-          ctx.fillStyle = b.paused ? '#334155' : isPrivate ? '#1C222B' : '#182028';
-          ctx.strokeStyle = b.demolishPending
-            ? '#EF4444'
-            : noNetwork
-              ? '#EF4444'
-              : isPrivate
-                ? '#FACC15'
-                : ownerColor;
-          ctx.lineWidth = 1.6;
-          ctx.fillRect(boxX, boxY, 20, 11);
-          ctx.strokeRect(boxX, boxY, 20, 11);
+          ctx.fillStyle = asset.paused ? '#334155' : '#182028';
+          ctx.strokeStyle = ownerColors[largestOwner];
+          ctx.lineWidth = 1.25;
+          ctx.fillRect(boxX, boxY, boxW, boxH);
+          ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-          const labelText =
-            b.type === 'deep_extractor' && b.resource
-              ? `∞${RAW_RESOURCE_META[b.resource].symbol}`
-              : def.short;
-          ctx.fillStyle = b.paused
-            ? '#94A3B8'
-            : b.type === 'deep_extractor' && b.resource
-              ? RAW_RESOURCE_META[b.resource].color
-              : isPrivate
-                ? '#FEF08A'
-                : '#E6EDF3';
-          ctx.font =
-            labelText.length > 3
-              ? '700 6px "JetBrains Mono", monospace'
-              : '700 7.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = '#E6EDF3';
+          ctx.font = '700 6px "JetBrains Mono", monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(labelText, boxX + 10, boxY + 5.8);
+          ctx.fillText(def.short, boxX + boxW / 2, boxY + boxH / 2);
 
-          for (let lv = 0; lv < b.level; lv++) {
-            ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-            ctx.fillRect(boxX + 1.5 + lv * 2.5, boxY - 2, 2, 2);
-          }
-
-          if (isPrivate) {
-            ctx.fillStyle = '#FACC15';
-            ctx.fillRect(boxX - 2, boxY - 2, 6, 6);
-            ctx.fillStyle = '#0F1419';
-            ctx.font = 'bold 5.5px sans-serif';
-            ctx.fillText('Ч', boxX + 1, boxY + 1.3);
-          }
-
-          if (noNetwork) {
-            ctx.fillStyle = '#EF4444';
-            ctx.beginPath();
-            ctx.arc(boxX + 21, boxY, 4.5, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.fillStyle = '#fff';
-            ctx.font = 'bold 7px sans-serif';
-            ctx.fillText('!', boxX + 21, boxY + 0.5);
+          const barY = boxY + boxH - 1.5;
+          const barW = Math.max(0, boxW - 2);
+          let barX = boxX + 1;
+          for (const owner of ['state', 'privatePool', 'citizens'] as const) {
+            const segmentW = barW * shares[owner];
+            if (segmentW <= 0) continue;
+            ctx.fillStyle = ownerColors[owner];
+            ctx.fillRect(barX, barY, segmentW, 1.5);
+            barX += segmentW;
           }
           ctx.restore();
-        } else {
-          const shown = count > 4 ? tile.buildings.slice(0, 3) : tile.buildings.slice(0, 4);
-          const bw = 17;
-          const bh = 10;
-          const gapX = 2;
-          const gapY = 3;
-          const cols = 2;
-          const totalW = cols * bw + gapX;
-          const baseX = onCity ? cx + 3 : cx - totalW / 2;
-          const baseY = onCity ? cy - 22 : count <= 2 ? cy + 3 : cy - 4;
-
-          shown.forEach((b, idx) => {
-            const def = HEX_BUILDING_DEFS[b.type];
-            const noNetwork =
-              tile.owner === viewerFaction &&
-              def.lisDemand > 0 &&
-              (!logi || logi.availableLis <= 0);
-            const isPrivate = b.ownership === 'private';
-            const col = idx % 2;
-            const row = Math.floor(idx / 2);
-            const boxX = baseX + col * (bw + gapX);
-            const boxY = baseY + row * (bh + gapY);
-
-            ctx.save();
-            ctx.fillStyle = b.paused ? '#334155' : isPrivate ? '#1C222B' : '#182028';
-            ctx.strokeStyle = b.demolishPending
-              ? '#EF4444'
-              : noNetwork
-                ? '#EF4444'
-                : isPrivate
-                  ? '#FACC15'
-                  : ownerColor;
-            ctx.lineWidth = 1.4;
-            ctx.fillRect(boxX, boxY, bw, bh);
-            ctx.strokeRect(boxX, boxY, bw, bh);
-
-            const labelText =
-              b.type === 'deep_extractor' && b.resource
-                ? `∞${RAW_RESOURCE_META[b.resource].symbol}`
-                : def.short;
-            ctx.fillStyle = b.paused
-              ? '#94A3B8'
-              : b.type === 'deep_extractor' && b.resource
-                ? RAW_RESOURCE_META[b.resource].color
-                : isPrivate
-                  ? '#FEF08A'
-                  : '#E6EDF3';
-            ctx.font =
-              labelText.length > 3
-                ? '700 5.5px "JetBrains Mono", monospace'
-                : '700 6.5px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(labelText, boxX + bw / 2, boxY + bh / 2 + 0.4);
-
-            for (let lv = 0; lv < b.level; lv++) {
-              ctx.fillStyle = isPrivate ? '#FACC15' : '#E08A3C';
-              ctx.fillRect(boxX + 1 + lv * 2.3, boxY - 2, 1.8, 2);
-            }
-
-            if (isPrivate) {
-              ctx.fillStyle = '#FACC15';
-              ctx.fillRect(boxX - 1.5, boxY - 1.5, 5, 5);
-              ctx.fillStyle = '#0F1419';
-              ctx.font = 'bold 5px sans-serif';
-              ctx.fillText('Ч', boxX + 1, boxY + 1.2);
-            }
-
-            if (noNetwork) {
-              ctx.fillStyle = '#EF4444';
-              ctx.beginPath();
-              ctx.arc(boxX + bw, boxY, 3.6, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.fillStyle = '#fff';
-              ctx.font = 'bold 6px sans-serif';
-              ctx.fillText('!', boxX + bw, boxY + 0.4);
-            }
-            ctx.restore();
-          });
-
-          if (count > 4) {
-            const boxX = baseX + (bw + gapX);
-            const boxY = baseY + (bh + gapY);
-            ctx.save();
-            ctx.fillStyle = '#182028';
-            ctx.strokeStyle = ownerColor;
-            ctx.lineWidth = 1.4;
-            ctx.fillRect(boxX, boxY, bw, bh);
-            ctx.strokeRect(boxX, boxY, bw, bh);
-            ctx.fillStyle = '#E08A3C';
-            ctx.font = '700 7px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(`+${count - 3}`, boxX + bw / 2, boxY + bh / 2 + 0.4);
-            ctx.restore();
-          }
-        }
+        });
       }
     }
 

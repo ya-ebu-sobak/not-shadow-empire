@@ -575,7 +575,7 @@ export interface CityTurnSummary {
   pressures: Partial<Record<PhysicalResourceKey, 'deficit' | 'surplus' | 'balanced'>>;
 }
 
-function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
+export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
   const def = SECTOR_DEFS[asset.sector];
   if (!def.depletable) return 1;
   const tile = getTileByHexId(state, asset.hexId);
@@ -909,10 +909,13 @@ export function runCityPropertyTurn(
         const waterOut = (tile.ruins.water ?? 0) * frac;
         const foodOut = (tile.ruins.food ?? 0) * frac;
         const htOut = (tile.ruins.hitech ?? 0) * frac;
-        const prevCredits = Math.max(0, tile.ruins.credits ?? 0);
+        const prevCreditsCents = Math.max(
+          0,
+          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
+        );
         const credOutCents = Math.max(
           0,
-          Math.min(Math.round(prevCredits * 100), Math.round(prevCredits * frac * 100))
+          Math.min(prevCreditsCents, Math.round(prevCreditsCents * frac))
         );
         tile.ruins.steel = Math.max(0, (tile.ruins.steel ?? 0) - steelOut);
         tile.ruins.fuel = Math.max(0, (tile.ruins.fuel ?? 0) - fuelOut);
@@ -920,7 +923,8 @@ export function runCityPropertyTurn(
         tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterOut);
         tile.ruins.food = Math.max(0, (tile.ruins.food ?? 0) - foodOut);
         tile.ruins.hitech = Math.max(0, (tile.ruins.hitech ?? 0) - htOut);
-        tile.ruins.credits = Math.max(0, prevCredits - credOutCents / 100);
+        tile.ruins.creditsCents = prevCreditsCents - credOutCents;
+        tile.ruins.credits = fromCents(tile.ruins.creditsCents);
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
@@ -1506,7 +1510,7 @@ function runCityPaybackInvestment(
     if (stateBudget >= 1000 && top.length > 0) {
       const best = top[0].asset;
       const bufRef = { kind: 'assetBuffer' as const, assetId: best.id };
-      const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * 5), `state_invest:${best.id}`, {
+      const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * INVEST_MAX_STEP_UNITS), `state_invest:${best.id}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
@@ -2014,7 +2018,22 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
           const deficit = foodNeed - estFood;
           const addU = ev.outputPerUnit > 0 ? Math.max(5, Math.ceil(deficit / ev.outputPerUnit)) : 5;
           const cap = existingFarm.hardCap ?? MAX_ASSET_UNITS;
-          existingFarm.units = Math.min(cap, existingFarm.units + addU);
+          const previousUnits = existingFarm.units;
+          const nextUnits = Math.min(cap, previousUnits + addU);
+          const addedUnits = nextUnits - previousUnits;
+          if (addedUnits > 0) {
+            const addedBookValue = expansionRangeCostCents(
+              'farm',
+              previousUnits,
+              addedUnits,
+              getReserveRatioForAsset(state, existingFarm)
+            );
+            const addedEquity = splitProportionalCents(addedBookValue, existingFarm.equityCents);
+            existingFarm.equityCents.state += addedEquity.state;
+            existingFarm.equityCents.privatePool += addedEquity.privatePool;
+            existingFarm.equityCents.citizens += addedEquity.citizens;
+          }
+          existingFarm.units = nextUnits;
           existingFarm.cashCents = Math.max(
             existingFarm.cashCents,
             computeStarterCashCents(city, 'farm', existingFarm.units)

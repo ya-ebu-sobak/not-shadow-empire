@@ -15,6 +15,7 @@ import {
   checkAssetMaterialCost,
   computeCityPropertyPreview,
   evaluateAssetSite,
+  getReserveRatioForAsset,
 } from '../game/propertyEconomy';
 import type { AssetSector, City, GameAction, GameState, HexTile, PropertyAsset } from '../game/types';
 
@@ -128,8 +129,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const capText = asset.hardCap === null ? '∞' : String(asset.hardCap);
           const totalEq = totalEquityCents(asset.equityCents);
           const add10 = Math.min(10, Math.max(0, cap - asset.units));
-          const nextCost1 = unitCostCents(asset.sector, asset.units, 1);
-          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, 1);
+          const reserveRatio = getReserveRatioForAsset(state, asset);
+          const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio);
+          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio);
           const matCheck1 = regionCity
             ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false)
             : null;
@@ -249,7 +251,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: add10 })}
                     className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
                   >
-                    +{add10 || 10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` · ${matText10}` : ''})
+                    +{add10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` · ${matText10}` : ''})
                   </button>
                   {buyChunkCents > 0 && (
                     <button
@@ -308,7 +310,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 const def = SECTOR_DEFS[sector];
                 const openBreakdown = hexOpenTotalCostCents(
                   sector,
-                  regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) : 0
+                  regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1
                 );
                 const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber);
                 const canAfford = treasuryCents >= openCostCents && matCheck.ok;
