@@ -6812,14 +6812,14 @@ function _unusedLegacyApplyHelper(
     if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
     const stats = c.logisticsStats;
     stats.publicProd = {};
-    stats.publicCons = {};
+    stats.publicCons = { ...stats.publicCons };
     stats.privateProd = {};
     stats.privateCons = {};
     stats.deficits = {};
     stats.overflowBlocked = {};
     stats.overflowSold = {};
 
-    const pubConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
+    const pubConsMap: Partial<Record<PhysicalResourceKey, number>> = { ...(stats.publicCons ?? {}) };
     const privConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
 
     if (fl) {
