@@ -764,6 +764,9 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     {status.materials && <div className="text-[10px] text-[#94A3B8]">
                       Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
                     </div>}
+                    {autoRoadPlan.neededTiles.length > 0 && <div className="text-[10px] text-[#94A3B8]">
+                      Автодорога ({autoRoadPlan.neededTiles.length} гекс.): <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
+                    </div>}
                   </button>
                 </div>
               );
