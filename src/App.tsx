@@ -64,6 +64,7 @@ import type {
   RoadTier,
   Unit,
   UnitModel,
+  PhysicalResourceKey,
 } from './game/types';
 
 const SAVE_KEY = 'shadow_colony_save_v10';
@@ -491,6 +492,29 @@ export default function App() {
     () => computeFactionEconomy(state, viewerFaction, logistics),
     [state, viewerFaction, logistics]
   );
+
+  const resourceMarketFlows = useMemo(() => {
+    const flows: Partial<Record<PhysicalResourceKey, {
+      publicProd: number;
+      publicCons: number;
+      privateProd: number;
+      privateCons: number;
+    }>> = {};
+    for (const city of state.cities) {
+      if (city.owner !== viewerFaction) continue;
+      for (const key of PHYSICAL_RESOURCE_KEYS) {
+        const stat = city.marketStats?.[key];
+        const flow = flows[key] ?? (flows[key] = {
+          publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0,
+        });
+        flow.publicProd += stat?.publicProd ?? 0;
+        flow.publicCons += stat?.publicCons ?? 0;
+        flow.privateProd += stat?.privateProd ?? 0;
+        flow.privateCons += stat?.privateCons ?? 0;
+      }
+    }
+    return flows;
+  }, [state.cities, viewerFaction]);
 
   const advisorNotes = useMemo(
     () => (state.phase === 'play' ? computeAdvisor(state, viewerFaction, economy) : []),
@@ -1002,6 +1026,7 @@ export default function App() {
           </div>
 
           <ResourceStrip
+            marketFlows={resourceMarketFlows}
             stockpile={state.stockpiles[viewerFaction]}
             privateStockpile={getPrivateStockpile(state, viewerFaction)}
             economy={economy}
