@@ -247,7 +247,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: 1 })}
                     className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
                   >
-                    +1 ({formatCreditsFromCents(nextCost1)}{matText1 ? ` · ${matText1}` : ''})
+                    +1 ({formatCreditsFromCents(nextCost1)}{matText1 ? ` ${matText1}` : ''})
                   </button>
                   <button
                     type="button"
@@ -264,7 +264,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     onClick={() => onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: add10 })}
                     className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
                   >
-                    +{add10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` · ${matText10}` : ''})
+                    +{add10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` ${matText10}` : ''})
                   </button>
                   {buyChunkCents > 0 && (
                     <button
@@ -341,7 +341,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       setShowOpenList(false);
                     }}
                     className="w-full text-left rounded border border-[#253040] bg-[#101720] hover:bg-[#182433] disabled:opacity-45 disabled:hover:bg-[#101720] px-2 py-1 flex items-center justify-between gap-2 text-[10px]"
-                    title={`${reasonText ? `${reasonText} · ` : ''}Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}${matText ? ` + мат.: ${matText}` : ''}`}
+                    title={`${reasonText ? `${reasonText} ` : ''}Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}${matText ? ` + мат.: ${matText}` : ''}`}
                   >
                     <span className="text-[#E2E8F0] truncate">
                       {def.name} ({starterUnits} ед.)
@@ -349,8 +349,8 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     </span>
                     <span className="font-mono shrink-0 text-[#F87171]">
                       {formatCreditsFromCents(openCostCents)} Кр
-                      {matText ? ` · ${matText}` : ''}
-                      {payback ? ` · ${payback}х` : ''}
+                      {matText ? ` ${matText}` : ''}
+                      {payback ? ` ${payback}х` : ''}
                     </span>
                     {roadPlan.neededTiles.length > 0 && (
                       <span className="col-span-2 inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
