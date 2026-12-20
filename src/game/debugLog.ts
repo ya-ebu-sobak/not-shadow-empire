@@ -1193,6 +1193,23 @@ export function buildDebugLogJson(state: GameState): string {
       seed: state.config.seed,
       turn: state.turn,
       exportedAt: new Date().toISOString(),
+      // Authoritative PropertyAsset diagnostics (integer cents; legacy float wallets are retained only for compatibility).
+      moneyAudit: {
+        lastMoneyDriftCents: state.lastMoneyDriftCents ?? 0,
+        lastTransferLedger: state.lastTransferLedger ?? [],
+      },
+      assets: (state.assets ?? []).map((asset) => ({
+        ...asset,
+        cashCents: asset.cashCents,
+        investmentBufferCents: asset.investmentBufferCents,
+        equityCents: { ...asset.equityCents },
+      })),
+      neutrals: state.cities.filter((city) => city.owner === -1).map((city) => ({
+        id: city.id,
+        name: city.name,
+        pop: city.pop,
+        assets: (state.assets ?? []).filter((asset) => asset.cityId === city.id),
+      })),
       ...log,
     },
     null,
@@ -1288,5 +1305,20 @@ export function buildDebugLogCsv(state: GameState): string {
       .map(csvCell)
       .join(';');
   });
-  return '\uFEFF' + [headers.map(csvCell).join(';'), ...rows].join('\r\n');
+  const assetHeaders = ['ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ед.', 'Cash cents', 'Investment buffer cents', 'State equity cents', 'Private pool equity cents', 'Citizens equity cents', 'Output', 'Input ratio', 'LIS efficiency'];
+  const assetRows = (state.assets ?? []).map((a) => [
+    'ASSET', state.turn, a.id, a.cityId, a.sector, a.units, a.cashCents,
+    a.investmentBufferCents, a.equityCents.state, a.equityCents.privatePool,
+    a.equityCents.citizens, a.lastOutput ?? '', a.lastInputRatio ?? '', a.lastLisEff ?? '',
+  ].map(csvCell).join(';'));
+  const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
+  const ledgerRows = (state.lastTransferLedger ?? []).map((t) =>
+    ['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.reason].map(csvCell).join(';')
+  );
+  const driftRow = ['DRIFT', state.turn, state.lastMoneyDriftCents ?? 0].map(csvCell).join(';');
+  return '\uFEFF' + [
+    headers.map(csvCell).join(';'), ...rows, '',
+    assetHeaders.map(csvCell).join(';'), ...assetRows, '',
+    ledgerHeaders.map(csvCell).join(';'), ...ledgerRows, driftRow,
+  ].join('\r\n');
 }
