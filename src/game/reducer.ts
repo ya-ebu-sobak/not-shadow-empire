@@ -3383,7 +3383,33 @@ function gameReducerCore(
       }
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
-      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}`);
+      const roadPlan = res.roadPlan;
+      let roadProjectsQueued = 0;
+      if (roadPlan && roadPlan.neededTiles.length > 0) {
+        const faction = next.currentFaction;
+        for (const roadTile of roadPlan.neededTiles) {
+          if (roadTile.roadProject) continue;
+          const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
+          const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
+          const resolvedRoad = resolveRoadMaterial(next.stockpiles[faction], 1, 'steel', getPrivateStockpile(next, faction), isAutoProcureEnabled(next, faction));
+          const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
+          if (!roadRes.ok) break;
+          const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+          const roadRegionId = payBuilderWages(next, faction, roadTile.x, roadTile.y, roadCredits, roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined);
+          roadTile.roadProject = {
+            id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
+            faction, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
+            regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
+            turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
+            materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
+            requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+            deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
+            roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
+          };
+          roadProjectsQueued++;
+        }
+      }
+      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : ''}`);
       if (auditWalletsBefore && auditStocksBefore) {
         recordActionEventIfChanged(next, next.currentFaction, 'OPEN_HEX_ASSET', `Открытие актива ${action.sector} (${action.x}, ${action.y})`, auditWalletsBefore, auditStocksBefore);
       }

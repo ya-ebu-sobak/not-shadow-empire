@@ -37,6 +37,7 @@ import type {
   HexBuildingType,
   LogisticsSnapshot,
   RawResourceType,
+  AssetSector,
   RoadTier,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
@@ -56,17 +57,20 @@ interface HexContextMenuProps {
   onChangeBuildMaterial: (m: BuildMaterial) => void;
   onClose: () => void;
   onDispatch: (action: GameAction) => void;
-  onBuildHex: (
-    x: number,
-    y: number,
-    building: HexBuildingType,
-    resource?: RawResourceType,
-    material?: BuildMaterial
-  ) => void;
   onBuildCity?: (cityId: string, building: CityBuildingType, material?: BuildMaterial) => void;
   onCancelCityProject?: (cityId: string) => void;
   onStartRoadDrag: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
 }
+
+const HEX_BUILDING_ASSET_SECTOR: Partial<Record<HexBuildingType, AssetSector>> = {
+  farm: 'farm', sawmill: 'timber', water_pump: 'water', glacier_water_pump: 'glacier_water',
+  wind_catcher: 'wind_water', iron_mine: 'iron', coal_mine: 'coal', oil_derrick: 'oil',
+  rare_mine: 'rare', uranium_mine: 'uranium', deep_extractor: 'deep_extractor',
+  recycler: 'recycler', wood_power: 'wood_power', coal_power: 'coal_power',
+  nuclear_plant: 'nuclear_plant', solar_panel: 'solar_panel', steel_mill: 'steel_mill',
+  refinery: 'refinery', biofuel_plant: 'biofuel_plant', ammo_plant: 'ammo_plant',
+  truck_station: 'truck_station', depot: 'depot', outpost: 'outpost',
+};
 
 const GENERAL_BUILDINGS: HexBuildingType[] = [
   'farm',
@@ -99,7 +103,6 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   onChangeBuildMaterial,
   onClose,
   onDispatch,
-  onBuildHex,
   onBuildCity,
   onCancelCityProject,
   onStartRoadDrag,
@@ -131,6 +134,13 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   }, [onClose]);
 
   if (!tile) return null;
+
+  const openAssetForBuilding = (building: HexBuildingType, resource?: RawResourceType) => {
+    const sector = HEX_BUILDING_ASSET_SECTOR[building];
+    if (!sector) return;
+    onDispatch({ type: 'OPEN_HEX_ASSET', x, y, sector, resource });
+    onClose();
+  };
 
   // Clamp popup inside viewport cleanly
   const menuW = 376;
@@ -646,7 +656,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               const cityEconHexList: HexBuildingType[] = [
                 ...citySpecialHexBuilds,
                 ...CITY_ECON_HEX_BUILDINGS,
-              ];
+              ].filter((bType) => Boolean(HEX_BUILDING_ASSET_SECTOR[bType]));
 
               return (
                 <>
@@ -711,14 +721,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           disabled={!check.ok}
                           title={check.reason ?? `${def.description} (${preview.factorsText})`}
                           onClick={() => {
-                            onBuildHex(
-                              x,
-                              y,
-                              bType,
-                              isDeep ? deepResource : undefined,
-                              resolved.material
-                            );
-                            onClose();
+                            openAssetForBuilding(bType, isDeep ? deepResource : undefined);
                           }}
                           className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
                         >
@@ -772,7 +775,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             <div className="px-1 text-[11px] font-semibold text-[#8B98A8]">
               {hasCity ? 'Разбор городских руин' : 'Добыча ресурсов и разбор руин'}
             </div>
-            {specialBuilds.map((bType) => {
+            {specialBuilds.filter((bType) => Boolean(HEX_BUILDING_ASSET_SECTOR[bType])).map((bType) => {
               const def = HEX_BUILDING_DEFS[bType];
               const check = validateBuildOnHex(state, tile, bType, faction, undefined, buildMaterial);
               const preview = getHexBuildingPreview(state, tile, bType, waterBonus);
@@ -784,8 +787,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   disabled={!check.ok}
                   title={check.reason ?? `${def.description} (${preview.factorsText})`}
                   onClick={() => {
-                    onBuildHex(x, y, bType, undefined, resolved.material);
-                    onClose();
+                    openAssetForBuilding(bType);
                   }}
                   className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left transition-colors space-y-1"
                 >
@@ -849,7 +851,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
                 </div>
               )}
-              {GENERAL_BUILDINGS.map((bType) => {
+              {GENERAL_BUILDINGS.filter((bType) => Boolean(HEX_BUILDING_ASSET_SECTOR[bType])).map((bType) => {
                 if (bType === 'farm' && TERRAIN_FERTILITY[tile.terrain] <= 0) return null;
                 if (!isBuildingUnlocked(state, faction, bType)) return null;
                 const isDeep = bType === 'deep_extractor';
@@ -906,14 +908,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       disabled={!check.ok}
                       title={check.reason ?? `${def.description} (${preview.factorsText})`}
                       onClick={() => {
-                        onBuildHex(
-                          x,
-                          y,
-                          bType,
-                          isDeep ? deepResource : undefined,
-                          resolved.material
-                        );
-                        onClose();
+                        openAssetForBuilding(bType, isDeep ? deepResource : undefined);
                       }}
                       className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left transition-colors space-y-1"
                     >
