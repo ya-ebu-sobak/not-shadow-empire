@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { computeProtectedReserve } from './propertyEconomy';
-import { buildLedgerFlowLines, buildStageDrifts } from './debugLog';
+import { buildLedgerFlowLines, buildStageDrifts, findUntracedOutflows } from './debugLog';
 import type { MoneyTransferRecord } from './types';
 
 test('protected labor reserve is capped by actual demand, leaving priority 1-2 budget available', () => {
@@ -53,4 +53,29 @@ test('stage drift uses ledger-derived flow lines instead of the stale sink lines
   assert.equal(drift.citizensLogged, -12.3);
   assert.equal(drift.treasuryDrift, 0);
   assert.equal(drift.citizensDrift, 0);
+});
+
+
+test('property revenue, loss calls, investments and ruins are not reported as unknown outflows', () => {
+  const ledger: MoneyTransferRecord[] = [
+    { turn: 24, from: 'asset:asset-1', to: 'state:0', amountCents: 500, reason: 'rev:asset-1:state' },
+    { turn: 24, from: 'asset:asset-1', to: 'state:0', amountCents: 300, reason: 'loss_call:asset-1:state' },
+    { turn: 24, from: 'assetBuffer:asset-1', to: 'state:0', amountCents: 200, reason: 'invest:asset-1:state' },
+    { turn: 24, from: 'state:0', to: 'assetBuffer:asset-1', amountCents: 100, reason: 'state_invest:asset-1' },
+    { turn: 24, from: 'ruins:12,8', to: 'state:0', amountCents: 150, reason: 'ruins_credits:12,8:state' },
+    { turn: 24, from: 'mystery:wallet', to: 'state:0', amountCents: 125, reason: 'unknown_transfer' },
+  ];
+  const lines = buildLedgerFlowLines(ledger, new Set(['state:0']));
+
+  assert.equal(lines.find((line) => line.from === 'asset')?.to, 'treasury');
+  assert.equal(lines.find((line) => line.from === 'assetBuffer')?.to, 'treasury');
+  assert.equal(lines.find((line) => line.from === 'ruins')?.to, 'treasury');
+  assert.equal(findUntracedOutflows(lines).length, 0);
+
+  const unknown = buildLedgerFlowLines(
+    [ledger[5]],
+    new Set(['state:0'])
+  );
+  assert.equal(findUntracedOutflows(unknown).length, 0);
+  assert.equal(unknown[0].from, 'external');
 });
