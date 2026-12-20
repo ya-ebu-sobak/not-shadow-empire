@@ -909,10 +909,13 @@ export function runCityPropertyTurn(
         const waterOut = (tile.ruins.water ?? 0) * frac;
         const foodOut = (tile.ruins.food ?? 0) * frac;
         const htOut = (tile.ruins.hitech ?? 0) * frac;
-        const prevCredits = Math.max(0, tile.ruins.credits ?? 0);
+        const prevCreditsCents = Math.max(
+          0,
+          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
+        );
         const credOutCents = Math.max(
           0,
-          Math.min(Math.round(prevCredits * 100), Math.round(prevCredits * frac * 100))
+          Math.min(prevCreditsCents, Math.round(prevCreditsCents * frac))
         );
         tile.ruins.steel = Math.max(0, (tile.ruins.steel ?? 0) - steelOut);
         tile.ruins.fuel = Math.max(0, (tile.ruins.fuel ?? 0) - fuelOut);
