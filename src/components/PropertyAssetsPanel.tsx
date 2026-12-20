@@ -341,9 +341,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   >
                     <span className="text-[#E2E8F0] truncate">
                       {def.name} ({starterUnits} ед.)
-                      <span className="block text-[9px] text-[#94A3B8] font-mono whitespace-normal">{formatAssetSectorFlow(sector)} / ед.·ход</span>
+                      <span className="block text-[9px] text-[#22C55E] font-mono whitespace-normal">+{formatAssetSectorFlow(sector)} / ед.·ход</span>
                     </span>
-                    <span className={`font-mono shrink-0 ${canAfford ? 'text-[#FACC15]' : 'text-[#F87171]'}`}>
+                    <span className="font-mono shrink-0 text-[#F87171]">
                       {formatCreditsFromCents(openCostCents)} Кр
                       {matText ? ` · ${matText}` : ''}
                       {payback ? ` · ${payback}х` : ''}
