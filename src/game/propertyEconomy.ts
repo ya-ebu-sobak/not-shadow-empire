@@ -167,16 +167,17 @@ export function getTileByHexId(state: GameState, hexId: string | null): HexTile 
 
 export function formatAssetSectorFlow(sector: AssetSector): string {
   const def = SECTOR_DEFS[sector];
-  const parts: string[] = [];
+  const income: string[] = [];
+  const expenses: string[] = [];
   const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
-  if (def.outputResource && def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} ${getPhysicalResourceShort(def.outputResource)}`);
-  else if (def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} из руин`);
+  if (def.outputResource && def.outputPerUnit > 0) income.push(`${getPhysicalResourceShort(def.outputResource)} +${amount(def.outputPerUnit)}/ход`);
+  else if (def.outputPerUnit > 0) income.push(`Из руин +${amount(def.outputPerUnit)}/ход`);
   for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
-    if (value && value > 0) parts.push(`−${amount(value)} ${getPhysicalResourceShort(resource as PhysicalResourceKey)}`);
+    if (value && value > 0) expenses.push(`${getPhysicalResourceShort(resource as PhysicalResourceKey)} −${amount(value)}/ход`);
   }
-  if (def.energyNeedPerUnit > 0) parts.push(`−${amount(def.energyNeedPerUnit)} эн.`);
-  if (def.energyProdPerUnit > 0) parts.push(`+${amount(def.energyProdPerUnit)} эн.`);
-  return parts.length ? parts.join(' · ') : 'Без материального выпуска';
+  if (def.energyProdPerUnit > 0) income.push(`Энергия +${amount(def.energyProdPerUnit)}/ход`);
+  if (def.energyNeedPerUnit > 0) expenses.push(`Энергия −${amount(def.energyNeedPerUnit)}/ход`);
+  return [...income, ...expenses].join('   ') || 'Без материального выпуска';
 }
 
 export function getCityAssets(state: GameState, cityId: string): PropertyAsset[] {
