@@ -17,6 +17,7 @@ import {
   computeCityPropertyPreview,
   evaluateAssetSite,
   getReserveRatioForAsset,
+  formatAssetSectorFlow,
 } from '../game/propertyEconomy';
 import type { AssetSector, City, GameAction, GameState, HexTile, PropertyAsset } from '../game/types';
 import { CostLabel } from './CostLabel';
@@ -27,6 +28,7 @@ function formatMatCost(steel: number, timber: number): string {
   if (timber > 0) parts.push(`${timber} Др`);
   return parts.join(', ');
 }
+
 
 interface PropertyAssetsPanelProps {
   state: GameState;
@@ -83,7 +85,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       const def = SECTOR_DEFS[sector];
       if (city && !def.isUrban) continue;
       if (!city && def.isUrban) continue;
-      if (!city && assets.some((a) => a.sector === sector)) continue;
+      if (assets.some((a) => a.units > 0 && a.sector === sector)) continue;
       const ev = evaluateAssetSite(state, regionCity, sector, def.isUrban ? null : tile, riverSet);
       if (!ev.valid) continue;
       const preview = computeCityPropertyPreview(state, regionCity, sector, def.isUrban ? null : tile, null);
@@ -339,6 +341,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   >
                     <span className="text-[#E2E8F0] truncate">
                       {def.name} ({starterUnits} ед.)
+                      <span className="block text-[9px] text-[#94A3B8] font-mono whitespace-normal">{formatAssetSectorFlow(sector)} / ед.·ход</span>
                     </span>
                     <span className={`font-mono shrink-0 ${canAfford ? 'text-[#FACC15]' : 'text-[#F87171]'}`}>
                       {formatCreditsFromCents(openCostCents)} Кр

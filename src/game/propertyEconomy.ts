@@ -28,6 +28,7 @@ import {
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   getPhysicalResourceCategory,
+  getPhysicalResourceShort,
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
   unitCostCents,
@@ -162,6 +163,20 @@ export function getTileByHexId(state: GameState, hexId: string | null): HexTile 
   if (!Number.isInteger(x) || !Number.isInteger(y)) return undefined;
   if (x < 0 || y < 0 || x >= state.width || y >= state.height) return undefined;
   return state.tiles[y * state.width + x];
+}
+
+export function formatAssetSectorFlow(sector: AssetSector): string {
+  const def = SECTOR_DEFS[sector];
+  const parts: string[] = [];
+  const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
+  if (def.outputResource && def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} ${getPhysicalResourceShort(def.outputResource)}`);
+  else if (def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} из руин`);
+  for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
+    if (value && value > 0) parts.push(`−${amount(value)} ${getPhysicalResourceShort(resource as PhysicalResourceKey)}`);
+  }
+  if (def.energyNeedPerUnit > 0) parts.push(`−${amount(def.energyNeedPerUnit)} эн.`);
+  if (def.energyProdPerUnit > 0) parts.push(`+${amount(def.energyProdPerUnit)} эн.`);
+  return parts.length ? parts.join(' · ') : 'Без материального выпуска';
 }
 
 export function getCityAssets(state: GameState, cityId: string): PropertyAsset[] {
@@ -1580,8 +1595,8 @@ export function openHexAssetForOwner(
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
-  if (!def.isUrban && state.assets.some((a) => a.hexId === hKey && a.sector === sector && a.units > 0)) {
-    return { ok: false, reason: 'Актив этого сектора уже открыт на гексе' };
+  if (state.assets.some((a) => (def.isUrban ? a.cityId === city.id && a.hexId === null : a.hexId === hKey) && a.sector === sector && a.units > 0)) {
+    return { ok: false, reason: def.isUrban ? 'Городской актив этого сектора уже открыт' : 'Актив этого сектора уже открыт на гексе' };
   }
   const ev = evaluateAssetSite(state, city, sector, def.isUrban ? null : tile, undefined, resource);
   if (!ev.valid) {

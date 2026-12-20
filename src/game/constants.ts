@@ -134,7 +134,6 @@ export const CITY_INFRA_BUILDINGS: CityBuildingType[] = [
 
 export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [
   'power_grid',
-  'hitech_fab',
 ];
 
 export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
