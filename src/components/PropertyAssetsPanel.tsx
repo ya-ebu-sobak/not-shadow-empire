@@ -266,7 +266,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   >
                     +{add10} ({formatCreditsFromCents(nextCost10)}{matText10 ? ` ${matText10}` : ''})
                   </button>
-                  {buyChunkCents > 0 && (
+                  {!isNeutral && buyChunkCents > 0 && (
                     <button
                       type="button"
                       onClick={() => onDispatch({ type: 'BUY_ASSET_SHARES', assetId: asset.id, amountCents: buyChunkCents })}
