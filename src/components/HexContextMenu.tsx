@@ -9,6 +9,7 @@ import {
   HEX_BUILDING_DEFS,
   RAW_RESOURCE_META,
   ROAD_META,
+  SECTOR_DEFS,
   TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   getCityBuildingDemolishRefund,
@@ -691,6 +692,28 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               return (
                 <>
                   {CITY_ECON_CITY_BUILDINGS.map(renderCityRow)}
+                  {(() => {
+                    const hitechSector: AssetSector = 'hitech_fab';
+                    const hitechSite = evaluateAssetSite(state, city, hitechSector, null, riverSet);
+                    const hitechCost = hexOpenTotalCostCents(hitechSector, 0);
+                    const hitechMaterials = checkAssetMaterialCost(city, 'state', hitechSector, hitechCost.starterUnits, true);
+                    const hitechWallet = getOwnerWallet(city, 'state');
+                    const alreadyOpen = state.assets.some((a) => a.cityId === city.id && a.hexId === null && a.sector === hitechSector && a.units > 0);
+                    const hitechOk = hitechSite.valid && !alreadyOpen && Boolean(hitechWallet) && getWalletBalanceCents(state, hitechWallet!) >= hitechCost.totalCents && hitechMaterials.ok;
+                    const reason = alreadyOpen ? 'Актив уже открыт' : !hitechSite.valid ? hitechSite.reason : !hitechWallet || getWalletBalanceCents(state, hitechWallet) < hitechCost.totalCents ? 'Недостаточно средств' : hitechMaterials.reason;
+                    return (
+                      <button type="button" disabled={!hitechOk}
+                        title={reason ?? 'Открыть городской актив'}
+                        onClick={() => { onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector }); onClose(); }}
+                        className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</span>
+                          <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">{formatCreditsFromCents(hitechCost.totalCents)} Кр</span>
+                        </div>
+                        <div className="text-[10px] text-[#94A3B8]">Материалы: {hitechMaterials.cost.steel} Ст · {hitechMaterials.cost.timber} Др</div>
+                      </button>
+                    );
+                  })()}
                   <div className="pt-1 px-1 text-[11px] font-semibold text-[#8B98A8]">
                     Экономические объекты в городе
                   </div>
