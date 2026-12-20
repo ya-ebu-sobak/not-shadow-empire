@@ -135,7 +135,6 @@ import type {
   RoadTier,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
-import { HexBuildingCard } from './HexBuildingCard';
 
 interface HexInspectorProps {
   state: GameState;
@@ -1552,46 +1551,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   Добыча на жиле открывается через панель «Активы гекса».
                 </div>
               )}
-            </div>
-          )}
-
-          {/* Existing Hex Building Cards */}
-          {tile.buildings.length > 0 && (
-            <div className="divide-y divide-[#2A3441] border-b border-[#2A3441]">
-              {canAct &&
-                isOwnedByCurrent &&
-                tile.buildings.some(
-                  (b) =>
-                    (b.ownership === 'public' && b.level < MAX_HEX_LEVEL) ||
-                    (b.ownership === 'private' &&
-                      tile.buildings.some(
-                        (o) =>
-                          o.ownership === 'public' &&
-                          o.type === b.type &&
-                          o.level < MAX_HEX_LEVEL &&
-                          (o.type !== 'deep_extractor' || o.resource === b.resource)
-                      ))
-                ) && (
-                  <div className="px-4 py-2.5 bg-[#141A21]/60">
-                    {renderMaterialSelector()}
-                  </div>
-                )}
-              {tile.buildings.map((b) => (
-                <HexBuildingCard
-                  key={b.id}
-                  state={state}
-                  tile={tile}
-                  building={b}
-                  viewerFaction={viewerFaction}
-                  canAct={canAct}
-                  logistics={logistics}
-                  economy={economy}
-                  waterBonus={waterFarmBonus}
-                  buildMaterial={buildMaterial}
-                  neutralEco={neutralEco}
-                  onDispatch={onDispatch}
-                />
-              ))}
             </div>
           )}
 
