@@ -575,7 +575,7 @@ export interface CityTurnSummary {
   pressures: Partial<Record<PhysicalResourceKey, 'deficit' | 'surplus' | 'balanced'>>;
 }
 
-function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
+export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
   const def = SECTOR_DEFS[asset.sector];
   if (!def.depletable) return 1;
   const tile = getTileByHexId(state, asset.hexId);
@@ -1507,7 +1507,7 @@ function runCityPaybackInvestment(
     if (stateBudget >= 1000 && top.length > 0) {
       const best = top[0].asset;
       const bufRef = { kind: 'assetBuffer' as const, assetId: best.id };
-      const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * 5), `state_invest:${best.id}`, {
+      const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * INVEST_MAX_STEP_UNITS), `state_invest:${best.id}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
@@ -2015,7 +2015,22 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
           const deficit = foodNeed - estFood;
           const addU = ev.outputPerUnit > 0 ? Math.max(5, Math.ceil(deficit / ev.outputPerUnit)) : 5;
           const cap = existingFarm.hardCap ?? MAX_ASSET_UNITS;
-          existingFarm.units = Math.min(cap, existingFarm.units + addU);
+          const previousUnits = existingFarm.units;
+          const nextUnits = Math.min(cap, previousUnits + addU);
+          const addedUnits = nextUnits - previousUnits;
+          if (addedUnits > 0) {
+            const addedBookValue = expansionRangeCostCents(
+              'farm',
+              previousUnits,
+              addedUnits,
+              getReserveRatioForAsset(state, existingFarm)
+            );
+            const addedEquity = splitProportionalCents(addedBookValue, existingFarm.equityCents);
+            existingFarm.equityCents.state += addedEquity.state;
+            existingFarm.equityCents.privatePool += addedEquity.privatePool;
+            existingFarm.equityCents.citizens += addedEquity.citizens;
+          }
+          existingFarm.units = nextUnits;
           existingFarm.cashCents = Math.max(
             existingFarm.cashCents,
             computeStarterCashCents(city, 'farm', existingFarm.units)
