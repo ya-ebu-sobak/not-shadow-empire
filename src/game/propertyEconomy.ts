@@ -711,11 +711,14 @@ export function runCityPropertyTurn(
   const assetLisEff = new Map<string, number>();
   const assetReserveRatio = new Map<string, number>();
 
-  // 2a. Keep a workforce reserve for core extraction and processing.
-  // Priorities 1-2 may use at most 75% while priority 3-4 assets exist;
-  // the core group then shares the remaining workforce proportionally.
-  const coreAssets = [...byPriority[3], ...byPriority[4]];
-  const coreWorkerReserve = coreAssets.length > 0
+  // 2a. Keep a workforce reserve for core extraction, processing and power generation.
+  // Priority 1-2 assets may use at most 75% while protected assets exist;
+  // protected assets share the remaining workforce proportionally.
+  const protectedAssets = cityAssets.filter((a) =>
+    [3, 4].includes(SECTOR_DEFS[a.sector].priority) || SECTOR_DEFS[a.sector].energyProdPerUnit > 0
+  );
+  const protectedAssetIds = new Set(protectedAssets.map((a) => a.id));
+  const coreWorkerReserve = protectedAssets.length > 0
     ? Math.min(workersLeft, Math.ceil(summary.workersAvailable * 0.25))
     : 0;
   const allocateWorkerGroup = (group: PropertyAsset[], budget: number) => {
@@ -755,15 +758,15 @@ export function runCityPropertyTurn(
     return used;
   };
   for (const p of [1, 2] as AssetPriority[]) {
-    const group = byPriority[p];
+    const group = byPriority[p].filter((a) => !protectedAssetIds.has(a.id));
     if (group.length === 0) continue;
     const budget = Math.max(0, workersLeft - coreWorkerReserve);
     workersLeft -= allocateWorkerGroup(group, budget);
   }
-  if (coreAssets.length > 0) {
-    workersLeft -= allocateWorkerGroup(coreAssets, workersLeft);
+  if (protectedAssets.length > 0) {
+    workersLeft -= allocateWorkerGroup(protectedAssets, workersLeft);
   }
-  workersLeft -= allocateWorkerGroup(byPriority[5], workersLeft);
+  workersLeft -= allocateWorkerGroup(byPriority[5].filter((a) => !protectedAssetIds.has(a.id)), workersLeft);
 
   // 2b. Compute site multipliers, logistics efficiency, and reserve ratios
   for (const a of cityAssets) {
