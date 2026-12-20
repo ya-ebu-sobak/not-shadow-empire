@@ -118,6 +118,8 @@ export function syncFactionStockpilesFromCities(state: GameState, faction?: numb
       state.treasuryCents && Number.isInteger(state.treasuryCents[f])
         ? fromCents(state.treasuryCents[f])
         : state.stockpiles[f]?.derived?.credits ?? 0;
+    // Keep the two ownership warehouses strictly separate: the public faction stockpile
+    // is the sum of city.publicStock only; privateStock is aggregated independently.
     const pubSum = makeEmptyStockpile();
     pubSum.derived.credits = credits;
     const privSum = makeEmptyStockpile();
