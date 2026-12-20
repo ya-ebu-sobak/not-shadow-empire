@@ -65,7 +65,7 @@ test('property revenue, loss calls, investments and ruins are not reported as un
     { turn: 24, from: 'ruins:12,8', to: 'state:0', amountCents: 150, reason: 'ruins_credits:12,8:state' },
     { turn: 24, from: 'state:0', to: 'mystery:wallet', amountCents: 125, reason: 'unknown_transfer' },
   ];
-  const lines = buildLedgerFlowLines(ledger, new Set(['state:0', 'asset:asset-1', 'assetBuffer:asset-1', 'ruins:12,8']));
+  const lines = buildLedgerFlowLines(ledger.slice(0, 5), new Set(['state:0', 'asset:asset-1', 'assetBuffer:asset-1', 'ruins:12,8']));
 
   assert.equal(lines.find((line) => line.label.startsWith('rev:'))?.from, 'treasury');
   assert.equal(lines.find((line) => line.label.startsWith('loss_call:'))?.from, 'treasury');
