@@ -776,12 +776,12 @@ export function finalizeFactionTurnAudit(
   const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, sink.flowLines, 'privatePool');
 
   const { externalIn, externalOut } = computeExternalSummary(sink.flowLines);
-  const totalDelta = r1((
+  const totalDeltaCents =
     (after.treasury - before.treasury) +
     (after.citizens - before.citizens) +
-    (after.privatePool - before.privatePool)
-  ) / 100);
-  const internalBalanceDrift = r1(totalDelta - (externalIn - externalOut));
+    (after.privatePool - before.privatePool);
+  const externalNetCents = Math.round(externalIn * 100) - Math.round(externalOut * 100);
+  const internalBalanceDrift = (totalDeltaCents - externalNetCents) / 100;
 
   const totalOverflowBlocked = r1(sink.overflowEvents.reduce((s, e) => s + e.blocked, 0));
   const totalOverflowSold = r1(sink.overflowEvents.reduce((s, e) => s + e.sold, 0));
@@ -1305,8 +1305,9 @@ export function buildDebugLogCsv(state: GameState): string {
   });
   const assetHeaders = ['ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ед.', 'Cash cents', 'Investment buffer cents', 'State equity cents', 'Private pool equity cents', 'Citizens equity cents', 'Output', 'Input ratio', 'LIS efficiency'];
   const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
+  const csvWidth = Math.max(headers.length, assetHeaders.length);
   const padCsvRow = (cells: Array<string | number | null | undefined>) =>
-    [...cells, ...Array(Math.max(0, headers.length - cells.length)).fill('')].map(csvCell).join(';');
+    [...cells, ...Array(Math.max(0, csvWidth - cells.length)).fill('')].map(csvCell).join(';');
   const assetRows = (state.assets ?? []).map((a) => padCsvRow([
     'ASSET', state.turn, a.id, a.cityId, a.sector, a.units, a.cashCents,
     a.investmentBufferCents, a.equityCents.state, a.equityCents.privatePool,
@@ -1317,8 +1318,8 @@ export function buildDebugLogCsv(state: GameState): string {
   );
   const driftRow = padCsvRow(['DRIFT', state.turn, state.lastMoneyDriftCents ?? 0]);
   return '\uFEFF' + [
-    headers.map(csvCell).join(';'), ...rows, '',
-    padCsvRow(assetHeaders), ...assetRows, '',
+    headers.map(csvCell).join(';'), ...rows, padCsvRow([]),
+    padCsvRow(assetHeaders), ...assetRows, padCsvRow([]),
     padCsvRow(ledgerHeaders), ...ledgerRows, driftRow,
   ].join('\r\n');
 }
