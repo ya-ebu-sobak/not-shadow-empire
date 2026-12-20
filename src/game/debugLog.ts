@@ -28,6 +28,9 @@ export const WALLET_LABELS: Record<WalletId, string> = {
   treasury: 'Казна',
   citizens: 'Граждане',
   privatePool: 'Частный пул',
+  asset: 'Касса актива',
+  assetBuffer: 'Инвестрезерв актива',
+  ruins: 'Руины',
   external: 'Внешний мир',
 };
 
@@ -270,10 +273,12 @@ export function buildLedgerFlowLines(
 ): MoneyFlowLine[] {
   const grouped = new Map<string, { line: MoneyFlowLine; amountCents: number }>();
   const walletId = (key: string): WalletId => {
-    if (!relevantWalletKeys.has(key)) return 'external';
     if (key.startsWith('state:')) return 'treasury';
     if (key.startsWith('citizens:')) return 'citizens';
     if (key.startsWith('privatePool:')) return 'privatePool';
+    if (key.startsWith('asset:')) return 'asset';
+    if (key.startsWith('assetBuffer:')) return 'assetBuffer';
+    if (key.startsWith('ruins:')) return 'ruins';
     return 'external';
   };
   for (const transfer of ledger ?? []) {
@@ -302,10 +307,17 @@ export function buildLedgerFlowLines(
 
 function factionLedgerWalletKeys(state: GameState, faction: number): Set<string> {
   const keys = new Set<string>([`state:${faction}`]);
+  const ownedCityIds = new Set<string>();
   for (const city of state.cities) {
     if (city.owner !== faction) continue;
+    ownedCityIds.add(city.id);
     keys.add(`citizens:${city.id}`);
     keys.add(`privatePool:${city.id}`);
+  }
+  for (const asset of state.assets ?? []) {
+    if (!ownedCityIds.has(asset.cityId)) continue;
+    keys.add(`asset:${asset.id}`);
+    keys.add(`assetBuffer:${asset.id}`);
   }
   return keys;
 }
@@ -377,6 +389,10 @@ export function buildStageDrifts(
     });
   }
   return result;
+}
+
+export function findUntracedOutflows(lines: MoneyFlowLine[]): MoneyFlowLine[] {
+  return lines.filter((line) => line.to === 'external' && line.from !== 'external' && line.amount > 0.5);
 }
 
 function computeExternalSummary(lines: MoneyFlowLine[]): { externalIn: number; externalOut: number } {
@@ -473,9 +489,10 @@ function detectAnomaliesForEntry(
     }
   }
 
-  // Detect untraced external outflows (e.g., neutral militia wages/recruitment)
-  for (const ln of entry.flowLines) {
-    if (ln.to === 'external' && ln.amount > 0.5) {
+  // Detect transfers to genuinely unknown destinations. Property accounts and ruins
+  // are classified explicitly by buildLedgerFlowLines and are not leakage.
+  for (const ln of findUntracedOutflows(entry.flowLines)) {
+    if (ln.amount > 0.5) {
       push(
         'money',
         ln.amount > 10 ? 'critical' : 'warn',
