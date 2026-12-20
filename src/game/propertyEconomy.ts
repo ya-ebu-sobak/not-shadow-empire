@@ -1732,7 +1732,7 @@ export function runFactionPropertyEconomyTurn(
   options?: { logistics?: LogisticsSnapshot; allowAIExpansion?: boolean; allowStateInvestment?: boolean }
 ): CityTurnSummary[] {
   ensureStateMoneyCents(state);
-  const ledger: MoneyTransferRecord[] = [];
+  const ledger: MoneyTransferRecord[] = state.lastTransferLedger ?? (state.lastTransferLedger = []);
   const before = sumAllMoneyCents(state);
   const results: CityTurnSummary[] = [];
 
@@ -1751,7 +1751,7 @@ export function runFactionPropertyEconomyTurn(
   const after = sumAllMoneyCents(state);
   const totalSalvagedCents = results.reduce((acc, r) => acc + r.salvagedCreditsCents, 0);
   state.lastTransferLedger = ledger;
-  state.lastMoneyDriftCents = after - before - totalSalvagedCents;
+  state.lastMoneyDriftCents = (state.lastMoneyDriftCents ?? 0) + after - before - totalSalvagedCents;
   syncDisplayCreditsFromCents(state);
   return results;
 }
@@ -1759,7 +1759,8 @@ export function runFactionPropertyEconomyTurn(
 /** Run all neutral cities through the EXACT same property engine (state equity === 0). */
 export function runNeutralPropertyEconomyTurn(state: GameState): CityTurnSummary[] {
   ensureStateMoneyCents(state);
-  const ledger: MoneyTransferRecord[] = state.lastTransferLedger ? [...state.lastTransferLedger] : [];
+  const ledger: MoneyTransferRecord[] = state.lastTransferLedger ?? (state.lastTransferLedger = []);
+  const before = sumAllMoneyCents(state);
   const results: CityTurnSummary[] = [];
   for (const city of state.cities) {
     if (city.owner !== -1) continue;
@@ -1771,7 +1772,10 @@ export function runNeutralPropertyEconomyTurn(state: GameState): CityTurnSummary
       })
     );
   }
+  const after = sumAllMoneyCents(state);
+  const totalSalvagedCents = results.reduce((acc, r) => acc + r.salvagedCreditsCents, 0);
   state.lastTransferLedger = ledger;
+  state.lastMoneyDriftCents = (state.lastMoneyDriftCents ?? 0) + after - before - totalSalvagedCents;
   syncDisplayCreditsFromCents(state);
   return results;
 }

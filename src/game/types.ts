@@ -1078,8 +1078,8 @@ export interface DebugCitySummary {
   laborCompetition: boolean;
   publicWage: number;
   privateWage: number;
-  citizenCredits: number;
-  regionalPool: number;
+  citizenCreditsCents: number;
+  regionalPoolCents: number;
   foodDeficit: number;
   militiaPersonnel?: number;
   militiaWages?: number;

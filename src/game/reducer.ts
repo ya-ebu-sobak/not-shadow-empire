@@ -3367,6 +3367,8 @@ function gameReducerCore(
     }
     case 'OPEN_HEX_ASSET': {
       const next = structuredClone(state);
+      const auditWalletsBefore = isDebugLogEnabled(next) ? captureFactionWallets(next, next.currentFaction) : null;
+      const auditStocksBefore = isDebugLogEnabled(next) ? captureFactionPhysicalStocks(next, next.currentFaction) : null;
       const tile = next.tiles[action.y * next.width + action.x];
       if (!tile || tile.owner !== next.currentFaction) return state;
       const city =
@@ -3382,11 +3384,16 @@ function gameReducerCore(
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}`);
+      if (auditWalletsBefore && auditStocksBefore) {
+        recordActionEventIfChanged(next, next.currentFaction, 'OPEN_HEX_ASSET', `Открытие актива ${action.sector} (${action.x}, ${action.y})`, auditWalletsBefore, auditStocksBefore);
+      }
       next.log = next.log.slice(-10);
       return next;
     }
     case 'EXPAND_ASSET': {
       const next = structuredClone(state);
+      const auditWalletsBefore = isDebugLogEnabled(next) ? captureFactionWallets(next, next.currentFaction) : null;
+      const auditStocksBefore = isDebugLogEnabled(next) ? captureFactionPhysicalStocks(next, next.currentFaction) : null;
       const asset = next.assets.find((a) => a.id === action.assetId);
       const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
@@ -3401,6 +3408,9 @@ function gameReducerCore(
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       const timberNote = res.materials?.timber ? `, −${res.materials.timber} древесины` : '';
       next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote}${timberNote})`);
+      if (auditWalletsBefore && auditStocksBefore) {
+        recordActionEventIfChanged(next, next.currentFaction, 'EXPAND_ASSET', `Расширение актива ${action.assetId}`, auditWalletsBefore, auditStocksBefore);
+      }
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3445,12 +3455,17 @@ function gameReducerCore(
     }
     case 'CLOSE_ASSET': {
       const next = structuredClone(state);
+      const auditWalletsBefore = isDebugLogEnabled(next) ? captureFactionWallets(next, next.currentFaction) : null;
+      const auditStocksBefore = isDebugLogEnabled(next) ? captureFactionPhysicalStocks(next, next.currentFaction) : null;
       const asset = next.assets.find((a) => a.id === action.assetId);
       if (!asset) return state;
       const ownerCity = next.cities.find((c) => c.id === asset.cityId);
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       if (!closeAssetAndLiquidate(next, action.assetId)) return state;
       next.log.push(`Актив ${action.assetId} закрыт, остаток средств возвращён владельцам`);
+      if (auditWalletsBefore && auditStocksBefore) {
+        recordActionEventIfChanged(next, next.currentFaction, 'CLOSE_ASSET', `Закрытие актива ${action.assetId}`, auditWalletsBefore, auditStocksBefore);
+      }
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3464,7 +3479,12 @@ function gameReducerCore(
         let guard = 0;
         do {
           next.currentFaction = (next.currentFaction + 1) % next.players.length;
-          if (next.currentFaction === 0) next.turn++;
+          if (next.currentFaction === 0) {
+            next.turn++;
+            // PropertyAsset audit is scoped to one complete world turn, across all factions + neutrals.
+            next.lastTransferLedger = [];
+            next.lastMoneyDriftCents = 0;
+          }
           guard++;
         } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
 

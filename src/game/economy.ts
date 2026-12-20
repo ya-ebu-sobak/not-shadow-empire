@@ -82,13 +82,7 @@ import {
   syncFactionStockpilesFromCities,
 } from './logistics';
 import {
-  captureCityWallets,
   captureFactionWallets,
-  createTurnAuditSink,
-  finalizeNeutralCityTurnAudit,
-  isDebugLogEnabled,
-  type MonetaryAuditSnapshot,
-  type NeutralArmyAuditEvent,
   type TurnAuditSink,
 } from './debugLog';
 import type {
@@ -6450,13 +6444,9 @@ export function applyEconomyTurn(
   });
 
   // Compute read-only breakdown snapshot synced from the authoritative integer-cent balances & PropertyAsset results
-  let monAudit: MonetaryAuditSnapshot | null = null;
-  const eco = computeFactionEconomy(
-    state,
-    faction,
-    logistics,
-    auditSink ? (m) => { monAudit = m; } : undefined
-  );
+  // This legacy calculation is retained only as a read-only UI breakdown.
+  // Its float-based monetary audit is intentionally not fed into the PropertyAsset audit.
+  const eco = computeFactionEconomy(state, faction, logistics);
 
   // Override aggregate totals with authoritative PropertyAsset results so UI shows real simulation numbers
   let sumEnergyProd = 0;
@@ -6539,9 +6529,6 @@ export function applyEconomyTurn(
   syncDisplayCreditsFromCents(state);
   syncFactionStockpilesFromCities(state, faction);
 
-  if (auditSink && monAudit) {
-    auditSink.monetary = monAudit;
-  }
   if (sumFoodDeficit > 0.25) {
     state.log.push(`Голод во фракции ${state.players[faction]?.name ?? faction + 1}!`);
   }
@@ -7183,21 +7170,16 @@ export function computeNeutralEconomy(state: GameState): NeutralEconomySnapshot 
   return { sim, logistics, economy };
 }
 
-function runNeutralCityEconomy(state: GameState, enableDebugLog = true): void {
+function runNeutralCityEconomy(state: GameState, _enableDebugLog = true): void {
   const ctx = createNeutralEconomySim(state);
   if (!ctx) return;
   const { sim, neutralCities } = ctx;
-  const debugActive = enableDebugLog && isDebugLogEnabled(state);
-  const neutralBefore = debugActive
-    ? new Map(neutralCities.map((c) => [c.id, captureCityWallets(c)]))
-    : null;
-  const auditSink = debugActive ? createTurnAuditSink() : undefined;
 
-  advanceConstructionTurn(sim, 0, auditSink);
-  const neutralEco = applyEconomyTurn(sim, 0, auditSink);
+  // Legacy float-based neutral audit is disabled; simulation behavior remains unchanged.
+  advanceConstructionTurn(sim, 0);
+  applyEconomyTurn(sim, 0);
 
   const simulatedCities = new Map(sim.cities.map((city) => [city.id, city]));
-  const neutralAfterEconomy = debugActive ? new Map<string, ReturnType<typeof captureCityWallets>>() : null;
   for (const city of neutralCities) {
     const simulated = simulatedCities.get(city.id);
     if (!simulated) continue;
@@ -7208,9 +7190,6 @@ function runNeutralCityEconomy(state: GameState, enableDebugLog = true): void {
       policy: city.policy,
       autoOrderConfig: city.autoOrderConfig,
     });
-    if (neutralAfterEconomy) {
-      neutralAfterEconomy.set(city.id, captureCityWallets(city));
-    }
   }
 
   for (let i = 0; i < state.tiles.length; i++) {
@@ -7219,14 +7198,9 @@ function runNeutralCityEconomy(state: GameState, enableDebugLog = true): void {
     const simulated = sim.tiles[i];
     original.buildings = simulated.buildings;
     original.regionCityId = simulated.regionCityId;
-    original.buildingProjects = simulated.buildingProjects.map((project) => ({
-      ...project,
-      faction: -1,
-    }));
+    original.buildingProjects = simulated.buildingProjects.map((project) => ({ ...project, faction: -1 }));
     original.road = simulated.road;
-    original.roadProject = simulated.roadProject
-      ? { ...simulated.roadProject, faction: -1 }
-      : simulated.roadProject;
+    original.roadProject = simulated.roadProject ? { ...simulated.roadProject, faction: -1 } : simulated.roadProject;
     original.localStock = simulated.localStock;
     original.deposit = simulated.deposit;
     original.ruins = simulated.ruins;
@@ -7240,43 +7214,20 @@ function runNeutralCityEconomy(state: GameState, enableDebugLog = true): void {
         const [bx, by] = bStr.split(',').map(Number);
         const tA = state.tiles[ay * state.width + ax];
         const tB = state.tiles[by * state.width + bx];
-        if (tA?.owner === -1 && tB?.owner === -1) {
-          state.roadEdges[ek] = tier;
-        }
+        if (tA?.owner === -1 && tB?.owner === -1) state.roadEdges[ek] = tier;
       }
     }
   }
 
   const otherShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.faction !== -1);
-  const neutralShipments = (sim.cargoShipments ?? []).map((shipment) => ({
-    ...shipment,
-    faction: -1,
-  }));
+  const neutralShipments = (sim.cargoShipments ?? []).map((shipment) => ({ ...shipment, faction: -1 }));
   state.cargoShipments = [...otherShipments, ...neutralShipments];
   state.nextShipmentId = Math.max(state.nextShipmentId ?? 1, sim.nextShipmentId ?? 1);
-  // Neutral militias use the resulting private warehouses and pool, never the virtual faction stockpile.
-  const armyAudits = debugActive ? new Map<string, NeutralArmyAuditEvent>() : null;
-  advanceNeutralCityArmies(
-    neutralCities,
-    armyAudits ? (a) => { armyAudits.set(a.cityId, a); } : undefined
-  );
-  if (debugActive && auditSink && neutralBefore && neutralAfterEconomy) {
-    for (const city of neutralCities) {
-      const bef = neutralBefore.get(city.id);
-      const aftEco = neutralAfterEconomy.get(city.id);
-      if (!bef || !aftEco) continue;
-      finalizeNeutralCityTurnAudit(
-        state,
-        city,
-        bef,
-        aftEco,
-        auditSink,
-        neutralEco,
-        armyAudits?.get(city.id) ?? null
-      );
-    }
-  }
-  // Keep virtual-faction diagnostics out of the player's event log.
+
+  state.lastTransferLedger ??= [];
+  advanceNeutralCityArmies(neutralCities, (record) => {
+    state.lastTransferLedger!.push(record);
+  }, state);
 }
 
 function connectNeutralRoadBFS(
@@ -7572,13 +7523,19 @@ export function preSimulateNeutralCities(state: GameState, turns = 6): void {
   seedInitialAssetsFromWorld(state);
   for (let i = 0; i < Math.max(0, turns); i++) {
     runNeutralPropertyEconomyTurn(state);
-    advanceNeutralCityArmies(state.cities, undefined, state, state.lastTransferLedger);
+    state.lastTransferLedger ??= [];
+    advanceNeutralCityArmies(state.cities, (record) => {
+      state.lastTransferLedger!.push(record);
+    }, state);
   }
 }
 
 export function advanceNeutralWorldTurn(state: GameState): void {
   runNeutralPropertyEconomyTurn(state);
-  advanceNeutralCityArmies(state.cities, undefined, state, state.lastTransferLedger);
+  state.lastTransferLedger ??= [];
+    advanceNeutralCityArmies(state.cities, (record) => {
+      state.lastTransferLedger!.push(record);
+    }, state);
   runMigration(state);
 }
 
