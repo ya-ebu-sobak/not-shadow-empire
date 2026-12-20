@@ -156,6 +156,14 @@ export function ensureStateMoneyCents(state: GameState): void {
       state.stockpiles[i].derived.credits = fromCents(state.treasuryCents[i]);
     }
   }
+  for (const tile of state.tiles ?? []) {
+    if (tile.ruins) {
+      if (!Number.isInteger(tile.ruins.creditsCents)) {
+        tile.ruins.creditsCents = Math.max(0, Math.round((tile.ruins.credits ?? 0) * CENTS_PER_CREDIT));
+      }
+      tile.ruins.credits = fromCents(tile.ruins.creditsCents);
+    }
+  }
   for (const city of state.cities) {
     if (!Number.isInteger(city.privateEco.citizenCreditsCents)) {
       city.privateEco.citizenCreditsCents = Math.max(
