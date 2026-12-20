@@ -103,6 +103,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       const def = SECTOR_DEFS[sector];
       if (city && !def.isUrban) continue;
       if (!city && def.isUrban) continue;
+      if (city && assets.some((a) => a.sector === sector)) continue;
       if (!city && assets.some((a) => a.sector === sector)) continue;
       const ev = evaluateAssetSite(state, regionCity, sector, def.isUrban ? null : tile, riverSet);
       if (!ev.valid) continue;

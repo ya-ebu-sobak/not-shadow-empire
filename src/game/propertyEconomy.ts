@@ -1580,8 +1580,8 @@ export function openHexAssetForOwner(
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
-  if (!def.isUrban && state.assets.some((a) => a.hexId === hKey && a.sector === sector && a.units > 0)) {
-    return { ok: false, reason: 'Актив этого сектора уже открыт на гексе' };
+  if (state.assets.some((a) => a.cityId === city.id && a.hexId === hKey && a.sector === sector && a.units > 0)) {
+    return { ok: false, reason: def.isUrban ? 'Городской актив этого сектора уже открыт' : 'Актив этого сектора уже открыт на гексе' };
   }
   const ev = evaluateAssetSite(state, city, sector, def.isUrban ? null : tile, undefined, resource);
   if (!ev.valid) {
