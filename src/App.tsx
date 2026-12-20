@@ -1234,6 +1234,9 @@ export default function App() {
             logistics={logistics}
             factionName={FACTION_NAMES[viewerFaction]}
             turn={state.turn}
+            assets={state.assets}
+            transferLedger={state.lastTransferLedger ?? []}
+            moneyDriftCents={state.lastMoneyDriftCents ?? 0}
           />
 
           <EconomyLogModal

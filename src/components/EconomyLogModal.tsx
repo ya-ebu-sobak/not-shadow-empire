@@ -25,7 +25,7 @@ interface EconomyLogModalProps {
   onDispatch: (action: GameAction) => void;
 }
 
-type LogTab = 'wallets' | 'anomalies' | 'resources' | 'actions';
+type LogTab = 'wallets' | 'property' | 'anomalies' | 'resources' | 'actions';
 
 const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 const fmtSigned = (n: number) => {
@@ -334,6 +334,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
             {(
               [
                 ['wallets', 'Аудит денег'],
+                ['property', 'Активы · cents'],
                 ['anomalies', `Аномалии (${filteredAnomalies.length})`],
                 ['resources', 'Ресурсы и склады'],
                 ['actions', `Действия (${filteredActions.length})`],
@@ -420,6 +421,17 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
             </div>
           )}
 
+          {tab === 'property' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Дрейф мира за ход</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.lastMoneyDriftCents ?? 0} cents</div></div>
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.lastTransferLedger?.length ?? 0}</div></div>
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">PropertyAsset</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.assets?.length ?? 0}</div></div>
+              </div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State equity</th><th className="text-right px-2 py-2">Private equity</th><th className="text-right px-3 py-2">Citizens equity</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.privatePool}</td><td className="px-3 py-2 text-right font-mono-tabular">{a.equityCents.citizens}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto max-h-72 overflow-y-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8] sticky top-0"><tr><th className="text-left px-3 py-2">Ход</th><th className="text-left px-2 py-2">Откуда</th><th className="text-left px-2 py-2">Куда</th><th className="text-right px-2 py-2">Amount cents</th><th className="text-left px-3 py-2">Reason</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.lastTransferLedger ?? []).map((t, i) => <tr key={i}><td className="px-3 py-1.5">{t.turn}</td><td className="px-2 py-1.5">{t.from}</td><td className="px-2 py-1.5">{t.to}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{t.amountCents}</td><td className="px-3 py-1.5">{t.reason}</td></tr>)}</tbody></table></div>
+            </div>
+          )}
           {/* TAB 1: THREE-WALLET AUDIT */}
           {tab === 'wallets' && entries.length > 0 && (
             <div className="space-y-5">
@@ -982,7 +994,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                               {c.unemployed} / {c.openJobs}
                             </td>
                             <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#E6EDF3] whitespace-nowrap">
-                              {fmt(c.citizenCredits)} / {fmt(c.regionalPool)}
+                              {fmt(c.citizenCreditsCents / 100)} / {fmt(c.regionalPoolCents / 100)}
                             </td>
                             <td className="px-3 py-1.5 text-[11px] text-[#F59E0B]">
                               {c.issues.length > 0 ? c.issues.join(' · ') : <span className="text-[#22C55E]">норма</span>}

@@ -40,6 +40,8 @@ import type {
   PhysicalResourceKey,
   TradableResourceKey,
   Village,
+  PropertyAsset,
+  MoneyTransferRecord,
 } from '../game/types';
 
 interface EconomyLedgerModalProps {
@@ -60,9 +62,12 @@ interface EconomyLedgerModalProps {
   logistics?: LogisticsSnapshot;
   factionName: string;
   turn: number;
+  assets?: PropertyAsset[];
+  transferLedger?: MoneyTransferRecord[];
+  moneyDriftCents?: number;
 }
 
-type LedgerTab = 'resources' | 'demographics' | 'private' | 'logistics';
+type LedgerTab = 'resources' | 'demographics' | 'private' | 'logistics' | 'property';
 
 const fmt = (n: number) => (Number.isInteger(n) ? n.toString() : n.toFixed(1));
 const fmtSigned = (n: number) => {
@@ -88,6 +93,9 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   logistics,
   factionName,
   turn,
+  assets = [],
+  transferLedger = [],
+  moneyDriftCents = 0,
 }) => {
   const [tab, setTab] = useState<LedgerTab>('resources');
   const [allBalPct, setAllBalPct] = useState<number>(0);
@@ -168,6 +176,13 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 }`}
               >
                 Финансы и цикл денег
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('property')}
+                className={tab === 'property' ? 'px-3 py-1 rounded whitespace-nowrap bg-[#2A3441] text-[#E6EDF3] font-medium' : 'px-3 py-1 rounded whitespace-nowrap text-[#8B98A8]'}
+              >
+                PropertyAsset
               </button>
               <button
                 type="button"
@@ -1820,6 +1835,17 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
               </>
             );
           })()}
+          {tab === 'property' && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Дрейф мира за ход</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{moneyDriftCents} cents</div></div>
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Активы</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{assets.length}</div></div>
+                <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{transferLedger.length}</div></div>
+              </div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State equity</th><th className="text-right px-2 py-2">Private equity</th><th className="text-right px-3 py-2">Citizens equity</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{assets.filter(a => cities.some(c => c.id === a.cityId)).map(a => <tr key={a.id}><td className="px-3 py-1.5">{a.id}</td><td className="px-2 py-1.5">{a.sector}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.privatePool}</td><td className="px-3 py-1.5 text-right font-mono-tabular">{a.equityCents.citizens}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto max-h-72 overflow-y-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8] sticky top-0"><tr><th className="text-left px-3 py-2">Ход</th><th className="text-left px-2 py-2">Откуда</th><th className="text-left px-2 py-2">Куда</th><th className="text-right px-2 py-2">Amount cents</th><th className="text-left px-3 py-2">Причина</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{transferLedger.map((t, i) => <tr key={i}><td className="px-3 py-1.5">{t.turn}</td><td className="px-2 py-1.5">{t.from}</td><td className="px-2 py-1.5">{t.to}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{t.amountCents}</td><td className="px-3 py-1.5">{t.reason}</td></tr>)}</tbody></table></div>
+            </div>
+          )}
         </div>
       </div>
     </div>

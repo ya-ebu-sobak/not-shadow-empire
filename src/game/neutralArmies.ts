@@ -1,5 +1,4 @@
 import type { City, GameState, MoneyTransferRecord, NeutralCityArmy } from './types';
-import type { NeutralArmyAuditEvent } from './debugLog';
 import { CENTS_PER_CREDIT, fromCents, getWalletBalanceCents, transfer } from './money';
 
 /**
@@ -50,7 +49,7 @@ function takePrivateDerived(city: City, resource: 'food' | 'ammo', amount: numbe
  */
 export function advanceNeutralCityArmies(
   cities: City[],
-  onAudit?: (audit: NeutralArmyAuditEvent) => void,
+  onAudit?: (record: MoneyTransferRecord) => void,
   state?: GameState,
   ledger?: MoneyTransferRecord[]
 ): void {
@@ -72,12 +71,18 @@ export function advanceNeutralCityArmies(
       const req = Math.max(0, Math.trunc(amountCents));
       if (req === 0) return 0;
       if (state) {
-        return transfer(state, poolRef, citizensRef, req, reason, {
+        const paid = transfer(state, poolRef, citizensRef, req, reason, {
           capToAvailable: true,
-          ledger,
+          ledger: onAudit ? undefined : ledger,
         });
+        if (paid > 0 && onAudit) {
+          onAudit({ turn: state.turn, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+        }
+        return paid;
       }
       const paid = Math.min(req, Math.max(0, Math.trunc(city.privateEco.regionalPoolCents ?? 0)));
+      if (paid > 0 && onAudit) onAudit({ turn: state?.turn ?? 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+      else if (paid > 0 && ledger) ledger.push({ turn: state?.turn ?? 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
       city.privateEco.regionalPoolCents = Math.trunc(city.privateEco.regionalPoolCents ?? 0) - paid;
       city.privateEco.citizenCreditsCents = Math.trunc(city.privateEco.citizenCreditsCents ?? 0) + paid;
       city.privateEco.regionalPool = fromCents(city.privateEco.regionalPoolCents);
@@ -167,18 +172,6 @@ export function advanceNeutralCityArmies(
       deserted = returned;
     }
 
-    if (onAudit) {
-      onAudit({
-        cityId: city.id,
-        artisanalAmmoCredits: fromCents(artisanalAmmoCents),
-        wagesPaid: fromCents(wagePaidCents),
-        recruitCredits: fromCents(recruitCents),
-        foodUsed: Number(foodTaken.toFixed(2)),
-        ammoUsed: Number(totalAmmoUsed.toFixed(2)),
-        steelUsed: Number(steelUsed.toFixed(2)),
-        recruited,
-        deserted,
-      });
-    }
+
   }
 }

@@ -216,21 +216,17 @@ export function captureFactionWallets(state: GameState, faction: number): Wallet
   let privatePool = 0;
   for (const c of state.cities) {
     if (c.owner !== faction) continue;
-    citizens += c.privateEco?.citizenCredits ?? 0;
-    privatePool += c.privateEco?.regionalPool ?? 0;
+    citizens += Math.trunc(c.privateEco?.citizenCreditsCents ?? 0);
+    privatePool += Math.trunc(c.privateEco?.regionalPoolCents ?? 0);
   }
-  const treasury = state.stockpiles[faction]?.derived?.credits ?? 0;
-  return {
-    treasury: r1(treasury),
-    citizens: r1(citizens),
-    privatePool: r1(privatePool),
-  };
+  const treasury = Math.trunc(state.treasuryCents?.[faction] ?? Math.round((state.stockpiles[faction]?.derived?.credits ?? 0) * 100));
+  return { treasury, citizens, privatePool };
 }
 
 export function captureCityWallets(city: City): CityWalletSnapshot {
   return {
-    citizens: r1(city.privateEco?.citizenCredits ?? 0),
-    privatePool: r1(city.privateEco?.regionalPool ?? 0),
+    citizens: Math.trunc(city.privateEco?.citizenCreditsCents ?? 0),
+    privatePool: Math.trunc(city.privateEco?.regionalPoolCents ?? 0),
   };
 }
 
@@ -275,15 +271,17 @@ function buildWalletAudit(
   wallet: Exclude<WalletId, 'external'>
 ): WalletAudit {
   const { inflows, outflows } = sumLinesForWallet(lines, wallet);
-  const expectedAfter = r1(before + inflows - outflows);
-  const drift = r1(after - expectedAfter);
+  const inflowsCents = Math.round(inflows * 100);
+  const outflowsCents = Math.round(outflows * 100);
+  const expectedAfterCents = before + inflowsCents - outflowsCents;
+  const driftCents = after - expectedAfterCents;
   return {
-    before: r1(before),
-    after: r1(after),
-    inflows,
-    outflows,
-    expectedAfter,
-    drift,
+    before: before / 100,
+    after: after / 100,
+    inflows: inflowsCents / 100,
+    outflows: outflowsCents / 100,
+    expectedAfter: expectedAfterCents / 100,
+    drift: driftCents / 100,
   };
 }
 
@@ -301,9 +299,9 @@ function buildStageDrifts(
     const stageLines = sink.flowLines.filter((ln) => ln.stage === cp.stage);
     void nextIdx;
 
-    const tDelta = hasTreasury ? r1(cp.after.treasury - cp.before.treasury) : null;
-    const cDelta = r1(cp.after.citizens - cp.before.citizens);
-    const pDelta = r1(cp.after.privatePool - cp.before.privatePool);
+    const tDelta = hasTreasury ? (cp.after.treasury - cp.before.treasury) / 100 : null;
+    const cDelta = (cp.after.citizens - cp.before.citizens) / 100;
+    const pDelta = (cp.after.privatePool - cp.before.privatePool) / 100;
 
     const tFlow = sumLinesForWallet(stageLines, 'treasury');
     const cFlow = sumLinesForWallet(stageLines, 'citizens');
@@ -720,7 +718,7 @@ function buildCitySummary(city: City, eco: EconomyBreakdown | null): DebugCitySu
     issues.push('дефицит кадров');
   }
   if (reg?.laborCompetition) issues.push('конкуренция труда');
-  if (city.privateEco.regionalPool < 5) issues.push('пустой пул');
+  if (city.privateEco.regionalPoolCents < 500) issues.push('пустой пул');
 
   return {
     cityId: city.id,
@@ -742,8 +740,8 @@ function buildCitySummary(city: City, eco: EconomyBreakdown | null): DebugCitySu
     laborCompetition: Boolean(reg?.laborCompetition),
     publicWage: city.policy.publicWage,
     privateWage: city.privateEco.privateWage ?? 0,
-    citizenCredits: r1(city.privateEco.citizenCredits),
-    regionalPool: r1(city.privateEco.regionalPool),
+    citizenCreditsCents: Math.trunc(city.privateEco.citizenCreditsCents),
+    regionalPoolCents: Math.trunc(city.privateEco.regionalPoolCents),
     foodDeficit: r1(foodDeficit),
     militiaPersonnel: city.neutralArmy?.personnel,
     militiaWages: city.neutralArmy?.lastWages,
@@ -778,11 +776,11 @@ export function finalizeFactionTurnAudit(
   const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, sink.flowLines, 'privatePool');
 
   const { externalIn, externalOut } = computeExternalSummary(sink.flowLines);
-  const totalDelta = r1(
+  const totalDelta = r1((
     (after.treasury - before.treasury) +
     (after.citizens - before.citizens) +
     (after.privatePool - before.privatePool)
-  );
+  ) / 100);
   const internalBalanceDrift = r1(totalDelta - (externalIn - externalOut));
 
   const totalOverflowBlocked = r1(sink.overflowEvents.reduce((s, e) => s + e.blocked, 0));
@@ -1135,9 +1133,9 @@ export function recordActionEventIfChanged(
   const walletsAfter = captureFactionWallets(state, faction);
   const stocksAfter = captureFactionPhysicalStocks(state, faction);
 
-  const treasuryDelta = r1(walletsAfter.treasury - walletsBefore.treasury);
-  const citizensDelta = r1(walletsAfter.citizens - walletsBefore.citizens);
-  const poolDelta = r1(walletsAfter.privatePool - walletsBefore.privatePool);
+  const treasuryDelta = r1((walletsAfter.treasury - walletsBefore.treasury) / 100);
+  const citizensDelta = r1((walletsAfter.citizens - walletsBefore.citizens) / 100);
+  const poolDelta = r1((walletsAfter.privatePool - walletsBefore.privatePool) / 100);
   const totalDelta = r1(treasuryDelta + citizensDelta + poolDelta);
 
   const resourceDeltas: Partial<Record<PhysicalResourceKey, number>> = {};
