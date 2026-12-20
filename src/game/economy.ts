@@ -6484,7 +6484,9 @@ export function applyEconomyTurn(
     ownedCities.reduce((acc, c) => acc + Math.trunc(c.privateEco.regionalPoolCents ?? 0), 0)
   );
 
-  // Populate authoritative marketStats directly from assetSummaries and current city stocks (no legacy zeroing)
+  // Populate authoritative marketStats directly from actual PropertyAsset warehouse deltas.
+  // Civic heating, population food and army food in computeFactionEconomy are read-only estimates;
+  // they do not debit city.publicStock/privateStock and must not be counted as warehouse consumption.
   const summaryMap = new Map(assetSummaries.map((s) => [s.cityId, s]));
   for (const c of ownedCities) {
     ensureCityMarketPrices(c);
@@ -6509,10 +6511,10 @@ export function applyEconomyTurn(
         localProd,
         localCons,
         localStock,
-        publicProd: Number((citySummary?.publicProduced[key] ?? 0).toFixed(1)),
-        publicCons: Number((citySummary?.publicConsumed[key] ?? 0).toFixed(1)),
-        privateProd: Number((citySummary?.privateProduced[key] ?? 0).toFixed(1)),
-        privateCons: Number((citySummary?.privateConsumed[key] ?? 0).toFixed(1)),
+        publicProd: Number((citySummary?.publicProduced[key] ?? 0).toFixed(2)),
+        publicCons: Number((citySummary?.publicConsumed[key] ?? 0).toFixed(2)),
+        privateProd: Number((citySummary?.privateProduced[key] ?? 0).toFixed(2)),
+        privateCons: Number((citySummary?.privateConsumed[key] ?? 0).toFixed(2)),
         pressure: citySummary?.pressures[key] ?? prevStat?.pressure ?? 'balanced',
         publicBought: 0,
         publicSold: 0,
