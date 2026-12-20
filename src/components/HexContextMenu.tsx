@@ -601,7 +601,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         <FlowLabel flows={cityPreview.flows} compact />
                       </div>
                       <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-                        <span className="w-8 shrink-0 text-[10px] text-[#64748B]">Цена</span>
+                        <span className="w-8 shrink-0 text-[10px] text-[#EF4444]">Цена</span>
                         <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
                         {resolved.procurementCredits > 0 ? (
                           <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
@@ -709,7 +709,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left space-y-1">
                         <div className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</div>
                         <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(hitechSector)}</div>
-                        <div className="text-[10px] text-[#EF4444]">Цена: {formatCreditsFromCents(hitechCost.totalCents)} Кр {hitechMaterials.cost.steel} Ст {hitechMaterials.cost.timber} Др</div>
+                        <div className="text-[10px] text-[#EF4444]">Цена: Кр −{formatCreditsFromCents(hitechCost.totalCents)} Ст −{hitechMaterials.cost.steel} Др −{hitechMaterials.cost.timber}</div>
                       </button>
                     );
                   })()}
@@ -740,7 +740,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
                           <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
                           <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
                         </button>
                       </div>
                     );
@@ -777,7 +777,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left">
                     <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
                     <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
                     {autoRoadPlan.neededTiles.length > 0 && <div className="text-[10px] text-[#94A3B8]">
                       Автодорога ({autoRoadPlan.neededTiles.length} гекс.): <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
                     </div>}
@@ -828,7 +828,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
                       <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
                       <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр ${status.materials?.cost.steel ?? 0} Ст ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
+                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
                     </button>
                   </div>
                 );
