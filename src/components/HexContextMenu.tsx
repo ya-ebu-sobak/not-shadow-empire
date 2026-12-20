@@ -15,6 +15,7 @@ import {
   getCityBuildingDemolishRefund,
   hexOpenTotalCostCents,
 } from '../game/constants';
+import type { ResourceFlowToken } from '../game/economy';
 import {
   getCityBuildingPreview,
   getPrivateStockpile,
@@ -41,6 +42,7 @@ import type {
   RawResourceType,
   AssetSector,
   RoadTier,
+  ResourceCost,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
 import { HexBuildingCard } from './HexBuildingCard';
@@ -113,6 +115,12 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
+  const [buildPreview, setBuildPreview] = useState<{
+    title: string;
+    flows: ResourceFlowToken[];
+    cost: ResourceCost;
+    procurementCredits: number;
+  } | null>(null);
   const tile = state.tiles[y * state.width + x];
   const faction = state.currentFaction;
   const stockpile = state.stockpiles[faction];
@@ -221,7 +229,24 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   const showMaterialToggle = isOwned || Boolean(city && city.owner === faction);
 
   return (
-    <div
+    <>
+      {buildPreview && (
+        <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[60] pointer-events-none min-w-[280px] max-w-[min(520px,80vw)] rounded-lg border border-[#2A3441] bg-[#141A21]/95 px-4 py-3 shadow-2xl text-center">
+          <div className="mb-1 text-xs font-semibold text-[#E6EDF3]">{buildPreview.title}</div>
+          <div className="text-[11px] font-mono-tabular text-[#22C55E]">
+            <span className="mr-2 text-[#8B98A8]">На 1 ед./ход:</span>
+            <FlowLabel flows={buildPreview.flows} compact />
+          </div>
+          <div className="mt-1 text-[11px] font-mono-tabular text-[#EF4444]">
+            <span className="mr-2 text-[#8B98A8]">Строительство:</span>
+            <CostLabel cost={buildPreview.cost} stockpile={stockpile} compact />
+            {buildPreview.procurementCredits > 0 && (
+              <span className="ml-2">+{buildPreview.procurementCredits} Кр закупки</span>
+            )}
+          </div>
+        </div>
+      )}
+      <div
       ref={menuRef}
       style={{ left, top, width: menuW, maxHeight: maxMenuH }}
       className="fixed z-50 bg-[#182028] border border-[#2A3441] rounded-lg shadow-2xl overflow-hidden flex flex-col"
@@ -566,6 +591,13 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                 return (
                   <div
                     key={cbKey}
+                    onMouseEnter={() => setBuildPreview({
+                      title: cb.name,
+                      flows: cityPreview.flows,
+                      cost: resolved.totalCost,
+                      procurementCredits: resolved.procurementCredits,
+                    })}
+                    onMouseLeave={() => setBuildPreview(null)}
                     className="rounded border border-[#2A3441] bg-[#141A21] overflow-hidden"
                   >
                     <button
@@ -868,6 +900,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           )
         )}
       </div>
-    </div>
+      </div>
+    </>
   );
 };
