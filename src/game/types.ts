@@ -393,6 +393,11 @@ export interface CityMarketResourceStats {
   localProd: number;
   localCons: number;
   localStock: number;
+  /** Actual resource movement on each city warehouse during the PropertyAsset turn. */
+  publicProd?: number;
+  publicCons?: number;
+  privateProd?: number;
+  privateCons?: number;
   pressure: MarketPricePressure;
   publicBought: number;
   publicSold: number;
