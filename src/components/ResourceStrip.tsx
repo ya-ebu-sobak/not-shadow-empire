@@ -7,12 +7,14 @@ import type {
   FactionStockpile,
   RawResourceType,
   DerivedResourceType,
+  PhysicalResourceKey,
   ResourceFlowDetail,
   ResourceFlowSubDetail,
 } from '../game/types';
 
 interface ResourceStripProps {
   stockpile: FactionStockpile;
+  marketFlows: Partial<Record<PhysicalResourceKey, { publicProd: number; publicCons: number; privateProd: number; privateCons: number }>>;
   privateStockpile?: FactionStockpile;
   economy: EconomyBreakdown;
   cities: City[];
@@ -86,6 +88,7 @@ function getToneClass(tone: 'pos' | 'neg' | 'neutral' | 'warn' | undefined): str
 
 export const ResourceStrip: React.FC<ResourceStripProps> = ({
   stockpile,
+  marketFlows,
   privateStockpile,
   economy,
   cities,
@@ -294,17 +297,13 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const renderRaw = (key: RawResourceType) => {
     const meta = RAW_RESOURCE_META[key];
     const val = stockpile.raw[key];
-    const net = economy.rawNet[key];
+    const flow = marketFlows[key] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
+    const net = flow.publicProd - flow.publicCons;
     const privStock = privateStockpile?.raw[key] ?? 0;
-    const privNet = economy.privateRawNet?.[key] ?? 0;
-    const privAct = privStock > 0.05 ||
-      Math.abs(economy.privateRawProduced?.[key] ?? 0) > 0.05 ||
-      Math.abs(economy.privateRawConsumed?.[key] ?? 0) > 0.05;
+    const privNet = flow.privateProd - flow.privateCons;
+    const privAct = privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05;
     const notes: string[] = [];
-    if (economy.rawLostToLogistics[key] > 0) {
-      notes.push(`Потеряно из-за нехватки логистики: −${fmtDetail(economy.rawLostToLogistics[key])}/ход`);
-    }
-    if (privAct) notes.push(`Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
+    if (privAct) notes.push(`Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
     const tipKey = `raw:${key}`;
 
     return (
@@ -315,8 +314,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
             key: tipKey,
             title: `${meta.name} (${meta.symbol})`,
             subtitle: meta.role,
-            summary: `Запас: ${fmtDetail(val)} · Добыто: +${fmtDetail(economy.rawProduced[key])} · Расход: −${fmtDetail(economy.rawConsumed[key])} (${fmtDelta(net)}/ход)`,
-            sections: flowSections(economy.rawSources[key], economy.rawSinks[key]),
+            summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
+            sections: flowSections(
+              flow.publicProd > 0 ? [{ label: 'Активы', amount: flow.publicProd }] : [],
+              flow.publicCons > 0 ? [{ label: 'Входы активов', amount: flow.publicCons }] : []
+            ),
             extraNote: notes.length ? notes.join(' · ') : undefined,
           })
         }
@@ -335,12 +337,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const renderDerived = (key: Exclude<DerivedResourceType, 'credits'>) => {
     const meta = DERIVED_RESOURCE_META[key];
     const val = stockpile.derived[key];
-    const net = economy.derivedNet[key];
+    const flow = marketFlows[key as PhysicalResourceKey] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
+    const net = flow.publicProd - flow.publicCons;
     const privStock = privateStockpile?.derived[key] ?? 0;
-    const privNet = economy.privateDerivedNet?.[key] ?? 0;
-    const privAct = key !== 'ammo' && (privStock > 0.05 ||
-      Math.abs(economy.privateDerivedProduced?.[key] ?? 0) > 0.05 ||
-      Math.abs(economy.privateDerivedConsumed?.[key] ?? 0) > 0.05);
+    const privNet = flow.privateProd - flow.privateCons;
+    const privAct = key !== 'ammo' && (privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05);
     const isAmmo = key === 'ammo';
     const tipKey = `der:${key}`;
     const inner = (
@@ -355,8 +356,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       openTip(e, {
         key: tipKey,
         title: meta.name,
-        summary: `Запас: ${fmtDetail(val)} · Выпуск: +${fmtDetail(economy.derivedProduced[key])} · Расход: −${fmtDetail(economy.derivedConsumed[key])} (${fmtDelta(net)}/ход)`,
-        sections: flowSections(economy.derivedSources[key], economy.derivedSinks[key]),
+        summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
+        sections: flowSections(
+          flow.publicProd > 0 ? [{ label: 'Активы', amount: flow.publicProd }] : [],
+          flow.publicCons > 0 ? [{ label: 'Входы активов', amount: flow.publicCons }] : []
+        ),
         extraNote: privAct ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : undefined,
       });
 
