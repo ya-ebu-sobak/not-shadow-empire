@@ -3420,7 +3420,7 @@ function gameReducerCore(
       }
       const roadNote = roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : '';
       const roadWarning = roadProjectsBlocked > 0
-        ? `; автодорога проложена частично: не хватило средств или ресурсов для следующих участков (${roadProjectsBlocked} гекс. не поставлено)`
+        ? '; автодорога не завершена: не удалось зарезервировать следующий участок'
         : '';
       next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadNote}${roadWarning}`);
       if (auditWalletsBefore && auditStocksBefore) {
