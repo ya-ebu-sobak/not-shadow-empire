@@ -3414,6 +3414,9 @@ function gameReducerCore(
     }
     case 'SELL_ASSET_SHARES': {
       const next = structuredClone(state);
+      const asset = next.assets.find((a) => a.id === action.assetId);
+      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       const res = tradeAssetEquity(next, action.assetId, 'state', 'privatePool', action.amountCents);
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось продать долю');
