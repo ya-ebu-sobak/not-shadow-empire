@@ -6451,13 +6451,11 @@ export function applyEconomyTurn(
 
   // Compute read-only breakdown snapshot synced from the authoritative integer-cent balances & PropertyAsset results
   let monAudit: MonetaryAuditSnapshot | null = null;
-  let turnMarketTrades: CityMarketTradeEvent[] = [];
   const eco = computeFactionEconomy(
     state,
     faction,
     logistics,
-    auditSink ? (m) => { monAudit = m; } : undefined,
-    (trades) => { turnMarketTrades = trades; }
+    auditSink ? (m) => { monAudit = m; } : undefined
   );
 
   // Override aggregate totals with authoritative PropertyAsset results so UI shows real simulation numbers
@@ -6495,11 +6493,9 @@ export function applyEconomyTurn(
   );
 
   // Populate authoritative marketStats directly from assetSummaries and current city stocks (no legacy zeroing)
-  const ownedCityMap = new Map<string, City>();
   const summaryMap = new Map(assetSummaries.map((s) => [s.cityId, s]));
   for (const c of ownedCities) {
     ensureCityMarketPrices(c);
-    ownedCityMap.set(c.id, c);
     if (!c.marketStats) c.marketStats = {};
     const citySummary = summaryMap.get(c.id);
     for (const key of PHYSICAL_RESOURCE_KEYS) {
@@ -6531,12 +6527,8 @@ export function applyEconomyTurn(
       };
     }
   }
-  for (const tr of turnMarketTrades) {
-    const city = ownedCityMap.get(tr.cityId);
-    if (city) {
-      recordCityMarketTrade(city, tr.resource, tr.sector, tr.direction, tr.amount, tr.credits);
-    }
-  }
+  // PropertyAsset economy does not emit legacy building-trade events; keep these counters at zero
+  // until the ownership simulation records its own explicit market transactions.
 
   // Keep city demographics & QoL independent of legacy eco.regions; only reroll ancient generator output
   for (const c of ownedCities) {
