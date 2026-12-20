@@ -708,7 +708,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         title={reason ?? 'Открыть городской актив'}
                         onClick={() => { onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector }); onClose(); }}
                         className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left space-y-1">
-                        <div className="text-[#E6EDF3] font-medium truncate"><span className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</span></div>
+                        <div className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</div>
                         <div className="text-[10px] text-[#EF4444]">Цена: {formatCreditsFromCents(hitechCost.totalCents)} Кр · {hitechMaterials.cost.steel} Ст · {hitechMaterials.cost.timber} Др</div>
                         <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(hitechSector)}</div>
                       </button>
@@ -739,7 +739,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           title={status.reason ?? 'Открыть экономический актив'}
                           onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                           className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
-                          <div className="text-[#E6EDF3] font-medium truncate"><span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span></div>
+                          <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
                           <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
 
                           <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
@@ -777,10 +777,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     title={status.reason ?? 'Открыть экономический актив'}
                     onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                     className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
-                      
-                    </div>
+                    <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
                     <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
 
                     <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
@@ -832,7 +829,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       title={status.reason ?? 'Открыть экономический актив'}
                       onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
                       className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
-                      <div className="text-[#E6EDF3] font-medium truncate"><span className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</span></div>
+                      <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
                       <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `${formatCreditsFromCents(status.openCost.totalCents)} Кр · ${status.materials?.cost.steel ?? 0} Ст · ${status.materials?.cost.timber ?? 0} Др` : "—"}</div>
 
                       <div className="text-[10px] text-[#22C55E]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
