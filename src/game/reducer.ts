@@ -3464,7 +3464,12 @@ function gameReducerCore(
         let guard = 0;
         do {
           next.currentFaction = (next.currentFaction + 1) % next.players.length;
-          if (next.currentFaction === 0) next.turn++;
+          if (next.currentFaction === 0) {
+            next.turn++;
+            // PropertyAsset audit is scoped to one complete world turn, across all factions + neutrals.
+            next.lastTransferLedger = [];
+            next.lastMoneyDriftCents = 0;
+          }
           guard++;
         } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
 

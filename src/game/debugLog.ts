@@ -1189,6 +1189,7 @@ export function buildDebugLogJson(state: GameState): string {
   const log = state.debugLog ?? createEmptyDebugLog();
   return JSON.stringify(
     {
+      ...log,
       planetName: state.planetName,
       seed: state.config.seed,
       turn: state.turn,
@@ -1210,7 +1211,6 @@ export function buildDebugLogJson(state: GameState): string {
         pop: city.pop,
         assets: (state.assets ?? []).filter((asset) => asset.cityId === city.id),
       })),
-      ...log,
     },
     null,
     2
