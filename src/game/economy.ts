@@ -6487,8 +6487,12 @@ export function applyEconomyTurn(
   eco.housingCapTotal = sumHousingCap;
   eco.privateWagesTotal = fromCents(sumWagesCents);
   eco.salesTaxTotal = fromCents(sumTaxCents);
-  eco.citizenCreditsTotal = ownedCities.reduce((acc, c) => acc + c.privateEco.citizenCredits, 0);
-  eco.regionalPoolTotal = ownedCities.reduce((acc, c) => acc + c.privateEco.regionalPool, 0);
+  eco.citizenCreditsTotal = fromCents(
+    ownedCities.reduce((acc, c) => acc + Math.trunc(c.privateEco.citizenCreditsCents ?? 0), 0)
+  );
+  eco.regionalPoolTotal = fromCents(
+    ownedCities.reduce((acc, c) => acc + Math.trunc(c.privateEco.regionalPoolCents ?? 0), 0)
+  );
 
   // Populate authoritative marketStats directly from assetSummaries and current city stocks (no legacy zeroing)
   const ownedCityMap = new Map<string, City>();
