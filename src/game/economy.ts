@@ -3835,16 +3835,11 @@ export function computeFactionEconomy(
     // not debit warehouse coal here, so do not publish phantom warehouse consumption.
 
     // Heating delivery is a satisfaction estimate only; property warehouses are not debited here.
-    if (remHeat > 0.2) {
-      if (tier < 1) addCityDeficit(c.id, 'timber', Number(remHeat.toFixed(1)));
-    }
+    // Timber and fuel delivery are satisfaction estimates only; these paths do
+    // not debit warehouse stocks, so they must not create warehouse deficits.
 
     const pf = Math.min(availPrivFuel, fNeed);
     const sf = Math.min(availPubFuel, fNeed - pf);
-    // Civilian fuel delivery is a satisfaction estimate only; no warehouse debit occurs here.
-    if (fNeed - pf - sf > 0.2) {
-      addCityDeficit(c.id, 'fuel', Number((fNeed - pf - sf).toFixed(1)));
-    }
 
     civHeatCoalConsumed += privCoalUsed + pubCoalUsed;
     civHeatTimberConsumed += pt + st;
