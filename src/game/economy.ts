@@ -6450,13 +6450,9 @@ export function applyEconomyTurn(
   });
 
   // Compute read-only breakdown snapshot synced from the authoritative integer-cent balances & PropertyAsset results
-  let monAudit: MonetaryAuditSnapshot | null = null;
-  const eco = computeFactionEconomy(
-    state,
-    faction,
-    logistics,
-    auditSink ? (m) => { monAudit = m; } : undefined
-  );
+  // This legacy calculation is retained only as a read-only UI breakdown.
+  // Its float-based monetary audit is intentionally not fed into the PropertyAsset audit.
+  const eco = computeFactionEconomy(state, faction, logistics);
 
   // Override aggregate totals with authoritative PropertyAsset results so UI shows real simulation numbers
   let sumEnergyProd = 0;
@@ -6539,9 +6535,6 @@ export function applyEconomyTurn(
   syncDisplayCreditsFromCents(state);
   syncFactionStockpilesFromCities(state, faction);
 
-  if (auditSink && monAudit) {
-    auditSink.monetary = monAudit;
-  }
   if (sumFoodDeficit > 0.25) {
     state.log.push(`Голод во фракции ${state.players[faction]?.name ?? faction + 1}!`);
   }
