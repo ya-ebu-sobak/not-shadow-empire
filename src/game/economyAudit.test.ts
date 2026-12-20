@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { computeProtectedReserve } from './propertyEconomy';
+import { buildLedgerFlowLines, buildStageDrifts } from './debugLog';
+import type { MoneyTransferRecord } from './types';
+
+test('protected labor reserve is capped by actual demand, leaving priority 1-2 budget available', () => {
+  const availableWorkers = 100;
+  const protectedNeed = 5;
+  const reserve = computeProtectedReserve(availableWorkers, protectedNeed);
+
+  assert.equal(reserve, 5);
+  assert.equal(availableWorkers - reserve, 95);
+});
+
+test('wallet flow lines aggregate ledger amounts in cents before converting to credits', () => {
+  const ledger: MoneyTransferRecord[] = [
+    { turn: 23, from: 'citizens:city-a', to: 'state:0', amountCents: 101, reason: 'tax' },
+    { turn: 23, from: 'citizens:city-a', to: 'state:0', amountCents: 202, reason: 'tax' },
+  ];
+  const lines = buildLedgerFlowLines(
+    ledger,
+    new Set(['citizens:city-a', 'state:0'])
+  );
+
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].amount, 3.03);
+  assert.equal(lines[0].from, 'citizens');
+  assert.equal(lines[0].to, 'treasury');
+});
+
+test('stage drift uses ledger-derived flow lines instead of the stale sink lines', () => {
+  const ledger: MoneyTransferRecord[] = [
+    { turn: 23, from: 'citizens:city-a', to: 'state:0', amountCents: 1234, reason: 'tax' },
+  ];
+  const ledgerLines = buildLedgerFlowLines(
+    ledger,
+    new Set(['citizens:city-a', 'state:0'])
+  );
+  const sink = {
+    flowLines: [],
+    stageCheckpoints: [{
+      stage: 'economy',
+      before: { treasury: 0, citizens: 5000, privatePool: 0 },
+      after: { treasury: 1234, citizens: 3766, privatePool: 0 },
+      lineStartIdx: 0,
+    }],
+  };
+
+  const [drift] = buildStageDrifts(sink as never, true, ledgerLines);
+  assert.equal(drift.treasuryLogged, 12.3);
+  assert.equal(drift.citizensLogged, -12.3);
+  assert.equal(drift.treasuryDrift, 0);
+  assert.equal(drift.citizensDrift, 0);
+});
