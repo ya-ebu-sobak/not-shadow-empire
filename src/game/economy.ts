@@ -3831,8 +3831,10 @@ export function computeFactionEconomy(
       remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
-    addCityCons(c.id, 'private', 'coal', privCoalUsed);
-    addCityCons(c.id, 'public', 'coal', pubCoalUsed, 'Отопление городов');
+    if (tier >= 1) {
+      addCityCons(c.id, 'private', 'coal', privCoalUsed);
+      addCityCons(c.id, 'public', 'coal', pubCoalUsed, 'Отопление городов');
+    }
     addCityCons(c.id, 'private', 'timber', pt);
     addCityCons(c.id, 'public', 'timber', st, 'Отопление городов');
     if (remHeat > 0.2) {

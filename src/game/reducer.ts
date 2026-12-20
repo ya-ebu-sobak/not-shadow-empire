@@ -3430,7 +3430,23 @@ function gameReducerCore(
       const auditStocksBefore = isDebugLogEnabled(next) ? captureFactionPhysicalStocks(next, next.currentFaction) : null;
       const asset = next.assets.find((a) => a.id === action.assetId);
       const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
+      if (!asset) {
+        next.log.push('Не удалось расширить актив: актив не найден.');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      if (!ownerCity) {
+        next.log.push('Не удалось расширить актив: город-владелец не найден.');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      if (ownerCity.owner !== next.currentFaction) {
+        next.log.push(ownerCity.owner < 0
+          ? 'Нельзя расширить актив нейтрального города: сначала захватите город.'
+          : 'Нельзя расширить актив: город принадлежит другой фракции.');
+        next.log = next.log.slice(-10);
+        return next;
+      }
       const res = expandAssetForOwner(next, action.assetId, action.units, 'state');
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось расширить актив');
