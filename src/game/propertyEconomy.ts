@@ -727,12 +727,29 @@ export function runCityPropertyTurn(
       groupNeed += need;
     }
     if (groupNeed <= 0) return 0;
-    const ratio = budget >= groupNeed ? 1 : Math.max(0, budget / groupNeed);
+    const available = Math.max(0, Math.floor(budget));
+    const ratio = groupNeed > 0 ? Math.min(1, available / groupNeed) : 0;
     let used = 0;
+    const fractions: Array<{ asset: PropertyAsset; fraction: number; need: number }> = [];
     for (const a of group) {
-      const alloc = Math.floor((neededWorkers.get(a.id) ?? 0) * ratio);
+      const need = neededWorkers.get(a.id) ?? 0;
+      const exact = need * ratio;
+      const alloc = Math.min(need, Math.floor(exact));
       allocatedWorkers.set(a.id, alloc);
       used += alloc;
+      fractions.push({ asset: a, fraction: exact - Math.floor(exact), need });
+    }
+    // Distribute integer leftovers by largest fractional remainder so small
+    // workforce pools do not disappear through per-asset flooring.
+    let leftovers = Math.max(0, Math.min(available, Math.floor(groupNeed)) - used);
+    fractions.sort((a, b) => b.fraction - a.fraction || a.asset.id.localeCompare(b.asset.id));
+    for (const item of fractions) {
+      if (leftovers <= 0) break;
+      const current = allocatedWorkers.get(item.asset.id) ?? 0;
+      if (current >= item.need) continue;
+      allocatedWorkers.set(item.asset.id, current + 1);
+      used += 1;
+      leftovers -= 1;
     }
     summary.workersAllocated += used;
     return used;
