@@ -33,17 +33,17 @@ function formatAssetFlow(sector: AssetSector): string {
   const def = SECTOR_DEFS[sector];
   const parts: string[] = [];
   if (def.outputResource && def.outputPerUnit > 0) {
-    parts.push(`+${def.outputPerUnit.toFixed(2).replace(/\\.?0+$/, '')} ${getPhysicalResourceShort(def.outputResource)}`);
+    parts.push(`+${def.outputPerUnit.toFixed(2).replace(/\.?0+$/, '')} ${getPhysicalResourceShort(def.outputResource)}`);
   } else if (def.outputPerUnit > 0) {
-    parts.push(`+${def.outputPerUnit.toFixed(2).replace(/\\.?0+$/, '')} из руин`);
+    parts.push(`+${def.outputPerUnit.toFixed(2).replace(/\.?0+$/, '')} из руин`);
   }
   for (const [resource, amount] of Object.entries(def.inputsPerUnit)) {
     if (amount && amount > 0) {
-      parts.push(`−${amount.toFixed(2).replace(/\\.?0+$/, '')} ${getPhysicalResourceShort(resource as keyof typeof def.inputsPerUnit)}`);
+      parts.push(`−${amount.toFixed(2).replace(/\.?0+$/, '')} ${getPhysicalResourceShort(resource as keyof typeof def.inputsPerUnit)}`);
     }
   }
-  if (def.energyNeedPerUnit > 0) parts.push(`−${def.energyNeedPerUnit.toFixed(2).replace(/\\.?0+$/, '')} эн.`);
-  if (def.energyProdPerUnit > 0) parts.push(`+${def.energyProdPerUnit.toFixed(2).replace(/\\.?0+$/, '')} эн.`);
+  if (def.energyNeedPerUnit > 0) parts.push(`−${def.energyNeedPerUnit.toFixed(2).replace(/\.?0+$/, '')} эн.`);
+  if (def.energyProdPerUnit > 0) parts.push(`+${def.energyProdPerUnit.toFixed(2).replace(/\.?0+$/, '')} эн.`);
   return parts.length ? parts.join(' · ') : 'Без материального выпуска';
 }
 

@@ -95,7 +95,7 @@ const GENERAL_BUILDINGS: HexBuildingType[] = [
 function formatSectorFlow(sector: AssetSector): string {
   const def = SECTOR_DEFS[sector];
   const parts: string[] = [];
-  const amount = (value: number) => value.toFixed(2).replace(/\\.?0+$/, '');
+  const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
   if (def.outputResource && def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} ${getPhysicalResourceShort(def.outputResource)}`);
   else if (def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} из руин`);
   for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
