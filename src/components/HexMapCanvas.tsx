@@ -4,6 +4,7 @@ import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HQ_MAX_ATTACHED,
+  SECTOR_DEFS,
   RAW_RESOURCE_META,
   getFactionColor,
   getRaiderFillColor,
@@ -902,7 +903,14 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
         if (isRes && !isCityHex) {
           ctx.fillStyle = isHalfOrMore ? '#FDE047' : '#A1824A';
-          ctx.font = '600 8px "JetBrains Mono",     // 4. Property assets: one compact marker per active asset, scaled by units.
+          ctx.font = '600 8px "JetBrains Mono", monospace';
+          ctx.fillText(`R ${Math.round(rem)}`, cx, cy + 16);
+        }
+        ctx.restore();
+      }
+    }
+
+    // 4. Property assets: one compact marker per active asset, scaled by units.
     const assetsByHex = new Map<string, PropertyAsset[]>();
     for (const asset of state.assets ?? []) {
       if (!asset.hexId || asset.units <= 0) continue;
@@ -911,17 +919,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       assetsByHex.set(asset.hexId, list);
     }
 
+    const ownerColors = {
+      state: '#3B82F6',
+      privatePool: '#F59E0B',
+      citizens: '#22C55E',
+    } as const;
+
     for (const tile of state.tiles) {
       const k = hexKey(tile.x, tile.y);
       const hexAssets = assetsByHex.get(k);
       if (!hexAssets?.length || !visible.has(k)) continue;
       const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const onCity = cityKeys.has(k);
-      const ownerColors = {
-        state: '#3B82F6',
-        privatePool: '#F59E0B',
-        citizens: '#22C55E',
-      } as const;
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
@@ -935,7 +944,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           const boxW = Math.min(25, 13 + Math.log2(Math.max(1, asset.units)) * 2.2);
           const boxH = Math.min(12, 8 + Math.log10(Math.max(1, asset.units)) * 1.5);
           const boxX = cx - boxW / 2 + (onCity ? 12 : 0);
-          const boxY = (onCity ? cy - 24 : cy + 3) +
+          const boxY =
+            (onCity ? cy - 24 : cy + 3) +
             (index - (hexAssets.length - 1) / 2) * rowHeight;
 
           ctx.save();
@@ -963,13 +973,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           }
           ctx.restore();
         });
-      }
-    }
-
-xt(`+${count - 3}`, boxX + bw / 2, boxY + bh / 2 + 0.4);
-            ctx.restore();
-          }
-        }
       }
     }
 
