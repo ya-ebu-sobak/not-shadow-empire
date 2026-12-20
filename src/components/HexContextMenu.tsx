@@ -722,6 +722,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   {cityEconHexList.map((bType) => {
                     if (!isBuildingUnlocked(state, faction, bType)) return null;
                     const isDeep = bType === 'deep_extractor';
+                    const sector = HEX_BUILDING_ASSET_SECTOR[bType];
+                    if (!sector) return null;
                     const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
                     return (
                       <div key={bType} className="space-y-1">
