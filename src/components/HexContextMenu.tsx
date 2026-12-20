@@ -26,7 +26,7 @@ import {
   resolveRoadMaterial,
   ruinsTotal,
 } from '../game/economy';
-import { tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
+import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { checkAssetMaterialCost, evaluateAssetSite } from '../game/propertyEconomy';
 import { getOwnerWallet, getWalletBalanceCents } from '../game/money';
@@ -138,14 +138,23 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
   if (!tile) return null;
 
-  const getAssetOpenStatus = (building: HexBuildingType, resource?: RawResourceType) => {
+  const getAssetOpenStatus = (
+    building: HexBuildingType,
+    resource?: RawResourceType
+  ): {
+    ok: boolean;
+    reason?: string;
+    openCost?: ReturnType<typeof hexOpenTotalCostCents>;
+    materials?: ReturnType<typeof checkAssetMaterialCost>;
+  } => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
     if (!sector) return { ok: false, reason: 'Неизвестный сектор актива' };
     const ownerCity =
+      state.cities.find((c) => c.x === x && c.y === y && c.owner === faction) ??
       state.cities.find((c) => c.id === tile.regionCityId && c.owner === faction) ??
       state.cities.find((c) => c.owner === faction);
     if (!ownerCity) return { ok: false, reason: 'Нет города-владельца' };
-    if (state.assets.some((a) => a.hexId === `${tile.x},${tile.y}` && a.sector === sector && a.units > 0)) {
+    if (state.assets.some((a) => a.hexId === hexKey(tile.x, tile.y) && a.sector === sector && a.units > 0)) {
       return { ok: false, reason: 'Актив этого сектора уже открыт на гексе' };
     }
     const site = evaluateAssetSite(state, ownerCity, sector, tile, undefined, resource);
