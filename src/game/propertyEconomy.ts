@@ -143,6 +143,8 @@ function distributeResourceToCityStocks(
   isNeutral: boolean
 ): { publicAmount: number; privateAmount: number } {
   if (amount <= 0) return { publicAmount: 0, privateAmount: 0 };
+  const publicBefore = getStockpilePhysicalValue(city.publicStock, resource);
+  const privateBefore = getStockpilePhysicalValue(city.privateStock, resource);
   const shares = getOwnershipShares(equityCents);
   const stateAmt = isNeutral ? 0 : amount * shares.state;
   // City has no separate citizen warehouse: privatePool and citizens physical shares go into privateStock.
@@ -150,7 +152,10 @@ function distributeResourceToCityStocks(
   const privAmt = Math.max(0, amount - stateAmt);
   if (stateAmt > 0) addStockpilePhysicalValue(city.publicStock, resource, stateAmt);
   if (privAmt > 0) addStockpilePhysicalValue(city.privateStock, resource, privAmt);
-  return { publicAmount: stateAmt, privateAmount: privAmt };
+  return {
+    publicAmount: Number((getStockpilePhysicalValue(city.publicStock, resource) - publicBefore).toFixed(2)),
+    privateAmount: Number((getStockpilePhysicalValue(city.privateStock, resource) - privateBefore).toFixed(2)),
+  };
 }
 
 export interface SiteEvaluation {
@@ -1280,12 +1285,16 @@ export function runCityPropertyTurn(
     const takePub = isNeutral ? 0 : takeTotal * (openPub / total);
     const takePriv = takeTotal - takePub;
     if (takePub > 0) {
+      const before = getStockpilePhysicalValue(city.publicStock, key);
       addStockpilePhysicalValue(city.publicStock, key, -takePub);
-      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + takePub;
+      const actualTaken = Number((before - getStockpilePhysicalValue(city.publicStock, key)).toFixed(2));
+      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + actualTaken;
     }
     if (takePriv > 0) {
+      const before = getStockpilePhysicalValue(city.privateStock, key);
       addStockpilePhysicalValue(city.privateStock, key, -takePriv);
-      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + takePriv;
+      const actualTaken = Number((before - getStockpilePhysicalValue(city.privateStock, key)).toFixed(2));
+      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + actualTaken;
     }
   }
 
@@ -1330,10 +1339,10 @@ export function runCityPropertyTurn(
       localProd: Number(localProd.toFixed(1)),
       localCons: Number(localCons.toFixed(1)),
       localStock: Number(localStock.toFixed(1)),
-      publicProd: Number((summary.publicProduced[key] ?? 0).toFixed(1)),
-      publicCons: Number((summary.publicConsumed[key] ?? 0).toFixed(1)),
-      privateProd: Number((summary.privateProduced[key] ?? 0).toFixed(1)),
-      privateCons: Number((summary.privateConsumed[key] ?? 0).toFixed(1)),
+      publicProd: Number((summary.publicProduced[key] ?? 0).toFixed(2)),
+      publicCons: Number((summary.publicConsumed[key] ?? 0).toFixed(2)),
+      privateProd: Number((summary.privateProduced[key] ?? 0).toFixed(2)),
+      privateCons: Number((summary.privateConsumed[key] ?? 0).toFixed(2)),
       pressure,
       publicBought: prevStat?.publicBought ?? 0,
       publicSold: prevStat?.publicSold ?? 0,
