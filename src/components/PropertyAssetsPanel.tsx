@@ -230,13 +230,15 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 </div>
               )}
 
-              {canAct && !isNeutral && (
+              {canAct && (
                 <div className="flex flex-wrap gap-1 pt-1">
                   <button
                     type="button"
-                    disabled={!canExpand1}
+                    disabled={isNeutral || !canExpand1}
                     title={
-                      asset.units >= cap
+                      isNeutral
+                        ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
+                        : asset.units >= cap
                         ? 'Достигнут предел гекса'
                         : treasuryCents < nextCost1
                           ? 'Недостаточно средств'
@@ -249,9 +251,11 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={!canExpand10}
+                    disabled={isNeutral || !canExpand10}
                     title={
-                      add10 <= 0
+                      isNeutral
+                        ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
+                        : add10 <= 0
                         ? 'Достигнут предел гекса'
                         : treasuryCents < nextCost10
                           ? 'Недостаточно средств'
