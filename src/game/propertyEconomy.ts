@@ -710,10 +710,14 @@ export function runCityPropertyTurn(
   const assetLisEff = new Map<string, number>();
   const assetReserveRatio = new Map<string, number>();
 
-  // 2a. Allocate workers strictly by priority, proportionally within same priority
-  for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
-    const group = byPriority[p];
-    if (group.length === 0) continue;
+  // 2a. Keep a workforce reserve for core extraction and processing.
+  // Priorities 1-2 may use at most 75% while priority 3-4 assets exist;
+  // the core group then shares the remaining workforce proportionally.
+  const coreAssets = [...byPriority[3], ...byPriority[4]];
+  const coreWorkerReserve = coreAssets.length > 0
+    ? Math.min(workersLeft, Math.ceil(summary.workersAvailable * 0.25))
+    : 0;
+  const allocateWorkerGroup = (group: PropertyAsset[], budget: number) => {
     let groupNeed = 0;
     for (const a of group) {
       const need = a.units * SECTOR_DEFS[a.sector].workersPerUnit;
@@ -721,17 +725,27 @@ export function runCityPropertyTurn(
       summary.workersNeeded += need;
       groupNeed += need;
     }
-    if (groupNeed <= 0) continue;
-    const ratio = workersLeft >= groupNeed ? 1 : Math.max(0, workersLeft / groupNeed);
-    let usedInGroup = 0;
+    if (groupNeed <= 0) return 0;
+    const ratio = budget >= groupNeed ? 1 : Math.max(0, budget / groupNeed);
+    let used = 0;
     for (const a of group) {
       const alloc = Math.floor((neededWorkers.get(a.id) ?? 0) * ratio);
       allocatedWorkers.set(a.id, alloc);
-      usedInGroup += alloc;
+      used += alloc;
     }
-    workersLeft = Math.max(0, workersLeft - usedInGroup);
-    summary.workersAllocated += usedInGroup;
+    summary.workersAllocated += used;
+    return used;
+  };
+  for (const p of [1, 2] as AssetPriority[]) {
+    const group = byPriority[p];
+    if (group.length === 0) continue;
+    const budget = Math.max(0, workersLeft - coreWorkerReserve);
+    workersLeft -= allocateWorkerGroup(group, budget);
   }
+  if (coreAssets.length > 0) {
+    workersLeft -= allocateWorkerGroup(coreAssets, workersLeft);
+  }
+  workersLeft -= allocateWorkerGroup(byPriority[5], workersLeft);
 
   // 2b. Compute site multipliers, logistics efficiency, and reserve ratios
   for (const a of cityAssets) {
@@ -786,13 +800,10 @@ export function runCityPropertyTurn(
   }
   summary.energyProduced = Number(energyPool.toFixed(1));
 
-  // 2d. Allocate energy & non-energy opening inputs by priority 1..5, proportionally within tier
+  // 2d. Reserve part of available energy for core extraction and processing (priorities 3-4).
   let energyLeft = energyPool;
-  for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
-    const group = byPriority[p];
-    if (group.length === 0) continue;
-
-    // Energy demand for this priority tier (includes depletion energy penalty)
+  const coreEnergyAssets = [...byPriority[3], ...byPriority[4]];
+  const allocateEnergyGroup = (group: PropertyAsset[], budget: number) => {
     let groupEnergyNeed = 0;
     for (const a of group) {
       const def = SECTOR_DEFS[a.sector];
@@ -806,14 +817,34 @@ export function runCityPropertyTurn(
       summary.energyRequired += eNeed;
       groupEnergyNeed += eNeed;
     }
-    const eRatio =
-      groupEnergyNeed <= 0 ? 1 : energyLeft >= groupEnergyNeed ? 1 : Math.max(0, energyLeft / groupEnergyNeed);
+    const eRatio = groupEnergyNeed <= 0 ? 1 : Math.min(1, budget / groupEnergyNeed);
+    let used = 0;
     for (const a of group) {
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = eNeed * eRatio;
       allocatedEnergy.set(a.id, eAlloc);
-      energyLeft = Math.max(0, energyLeft - eAlloc);
+      used += eAlloc;
     }
+    return used;
+  };
+  const coreEnergyReserve = coreEnergyAssets.length > 0 ? energyPool * 0.25 : 0;
+  for (const p of [1, 2] as AssetPriority[]) {
+    const group = byPriority[p];
+    if (group.length === 0) continue;
+    const used = allocateEnergyGroup(group, Math.max(0, energyLeft - coreEnergyReserve));
+    energyLeft = Math.max(0, energyLeft - used);
+  }
+  if (coreEnergyAssets.length > 0) {
+    const used = allocateEnergyGroup(coreEnergyAssets, energyLeft);
+    energyLeft = Math.max(0, energyLeft - used);
+  }
+  {
+    const used = allocateEnergyGroup(byPriority[5], energyLeft);
+    energyLeft = Math.max(0, energyLeft - used);
+  }
+  for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
+    const group = byPriority[p];
+    if (group.length === 0) continue;
 
     // Inputs demand for non-energy assets in this priority tier (strictly proportional within tier)
     const inputAssets = group.filter((a) => SECTOR_DEFS[a.sector].energyProdPerUnit <= 0);
