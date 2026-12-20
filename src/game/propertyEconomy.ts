@@ -920,7 +920,8 @@ export function runCityPropertyTurn(
         tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterOut);
         tile.ruins.food = Math.max(0, (tile.ruins.food ?? 0) - foodOut);
         tile.ruins.hitech = Math.max(0, (tile.ruins.hitech ?? 0) - htOut);
-        tile.ruins.credits = Math.max(0, prevCredits - credOutCents / 100);
+        tile.ruins.creditsCents = prevCreditsCents - credOutCents;
+        tile.ruins.credits = fromCents(tile.ruins.creditsCents);
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
