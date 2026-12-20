@@ -3834,19 +3834,12 @@ export function computeFactionEconomy(
     // Heating is a legacy read-only satisfaction estimate. PropertyAsset turns do
     // not debit warehouse coal here, so do not publish phantom warehouse consumption.
 
-    addCityCons(c.id, 'private', 'timber', pt);
-    addCityCons(c.id, 'public', 'timber', st, 'Отопление городов');
-    if (remHeat > 0.2) {
-      addCityDeficit(c.id, tier >= 1 ? 'coal' : 'timber', Number((remHeat / (tier >= 1 ? 2.0 : 1)).toFixed(1)));
-    }
+    // Heating delivery is a satisfaction estimate only; property warehouses are not debited here.
+    // Timber and fuel delivery are satisfaction estimates only; these paths do
+    // not debit warehouse stocks, so they must not create warehouse deficits.
 
     const pf = Math.min(availPrivFuel, fNeed);
     const sf = Math.min(availPubFuel, fNeed - pf);
-    addCityCons(c.id, 'private', 'fuel', pf);
-    addCityCons(c.id, 'public', 'fuel', sf, 'Гражданский транспорт');
-    if (fNeed - pf - sf > 0.2) {
-      addCityDeficit(c.id, 'fuel', Number((fNeed - pf - sf).toFixed(1)));
-    }
 
     civHeatCoalConsumed += privCoalUsed + pubCoalUsed;
     civHeatTimberConsumed += pt + st;

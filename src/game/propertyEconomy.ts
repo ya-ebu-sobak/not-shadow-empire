@@ -72,7 +72,55 @@ import type {
   PhysicalResourceKey,
   PropertyAsset,
   RawResourceType,
+  ResourceFlowDetail,
 } from './types';
+
+
+export interface TreasuryPropertyFlowForecast {
+  produced: number;
+  consumed: number;
+  net: number;
+  sources: ResourceFlowDetail[];
+  sinks: ResourceFlowDetail[];
+}
+
+/** Read-only treasury flow forecast from the exact property-economy ledger of the latest completed turn. */
+export function getTreasuryPropertyFlowForecast(state: GameState, faction: number): TreasuryPropertyFlowForecast {
+  const stateKey = `state:${faction}`;
+  const inflows = new Map<string, number>();
+  const outflows = new Map<string, number>();
+  for (const transfer of state.lastTransferLedger ?? []) {
+    const reason = transfer.reason;
+    const incoming = transfer.to === stateKey &&
+      (/^tax:/.test(reason) || /^dividend:[^:]+:state$/.test(reason) || /^ruins_credits:[^:]+:state$/.test(reason));
+    const outgoing = transfer.from === stateKey &&
+      (/^rev:[^:]+:state$/.test(reason) || /^loss_call:[^:]+:state$/.test(reason) || /^state_invest:[^:]+$/.test(reason));
+    if (incoming) inflows.set(reason, (inflows.get(reason) ?? 0) + transfer.amountCents);
+    if (outgoing) outflows.set(reason, (outflows.get(reason) ?? 0) + transfer.amountCents);
+  }
+  const toDetails = (entries: Map<string, number>): ResourceFlowDetail[] =>
+    [...entries].map(([reason, cents]) => ({
+      label: reason.startsWith('tax:') ? 'Налог с активов'
+        : reason.startsWith('dividend:') ? 'Дивиденды государства'
+          : reason.startsWith('ruins_credits:') ? 'Добыча руин'
+            : reason.startsWith('rev:') ? 'Финансирование спроса активов'
+              : reason.startsWith('loss_call:') ? 'Покрытие убытков активов'
+                : 'Госинвестиции в активы',
+      amount: cents / 100,
+      note: reason,
+    })).filter((row) => row.amount > 0);
+  const producedCents = [...inflows.values()].reduce((sum, cents) => sum + cents, 0);
+  const consumedCents = [...outflows.values()].reduce((sum, cents) => sum + cents, 0);
+  const produced = producedCents / 100;
+  const consumed = consumedCents / 100;
+  return {
+    produced,
+    consumed,
+    net: (producedCents - consumedCents) / 100,
+    sources: toDetails(inflows),
+    sinks: toDetails(outflows),
+  };
+}
 
 export function computeProtectedReserve(available: number, protectedNeed: number, share = 0.25): number {
   return Math.min(

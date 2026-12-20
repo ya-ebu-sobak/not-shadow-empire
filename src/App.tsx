@@ -47,6 +47,7 @@ import {
   syncFactionStockpilesFromCities,
 } from './game/logistics';
 import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
+import { getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
@@ -488,10 +489,26 @@ export default function App() {
     [state, viewerFaction]
   );
 
-  const economy = useMemo(
+  const economyBase = useMemo(
     () => computeFactionEconomy(state, viewerFaction, logistics),
     [state, viewerFaction, logistics]
   );
+
+  // Treasury forecast is based on exact integer-cent PropertyAsset transfers from
+  // the latest completed world turn, not the legacy float-based economy estimate.
+  const treasuryForecast = useMemo(
+    () => getTreasuryPropertyFlowForecast(state, viewerFaction),
+    [state.lastTransferLedger, viewerFaction]
+  );
+
+  const economy = useMemo(() => ({
+    ...economyBase,
+    derivedProduced: { ...economyBase.derivedProduced, credits: treasuryForecast.produced },
+    derivedConsumed: { ...economyBase.derivedConsumed, credits: treasuryForecast.consumed },
+    derivedNet: { ...economyBase.derivedNet, credits: treasuryForecast.net },
+    derivedSources: { ...economyBase.derivedSources, credits: treasuryForecast.sources },
+    derivedSinks: { ...economyBase.derivedSinks, credits: treasuryForecast.sinks },
+  }), [economyBase, treasuryForecast]);
 
   const resourceMarketFlows = useMemo(() => {
     const flows: Partial<Record<PhysicalResourceKey, {
