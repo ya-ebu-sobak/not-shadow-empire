@@ -141,8 +141,8 @@ function distributeResourceToCityStocks(
   resource: PhysicalResourceKey,
   amount: number,
   isNeutral: boolean
-): void {
-  if (amount <= 0) return;
+): { publicAmount: number; privateAmount: number } {
+  if (amount <= 0) return { publicAmount: 0, privateAmount: 0 };
   const shares = getOwnershipShares(equityCents);
   const stateAmt = isNeutral ? 0 : amount * shares.state;
   // City has no separate citizen warehouse: privatePool and citizens physical shares go into privateStock.
@@ -150,6 +150,7 @@ function distributeResourceToCityStocks(
   const privAmt = Math.max(0, amount - stateAmt);
   if (stateAmt > 0) addStockpilePhysicalValue(city.publicStock, resource, stateAmt);
   if (privAmt > 0) addStockpilePhysicalValue(city.privateStock, resource, privAmt);
+  return { publicAmount: stateAmt, privateAmount: privAmt };
 }
 
 export interface SiteEvaluation {
@@ -598,6 +599,10 @@ export interface CityTurnSummary {
   consumed: Partial<Record<PhysicalResourceKey, number>>;
   deficits: Partial<Record<PhysicalResourceKey, number>>;
   pressures: Partial<Record<PhysicalResourceKey, 'deficit' | 'surplus' | 'balanced'>>;
+  publicProduced: Partial<Record<PhysicalResourceKey, number>>;
+  publicConsumed: Partial<Record<PhysicalResourceKey, number>>;
+  privateProduced: Partial<Record<PhysicalResourceKey, number>>;
+  privateConsumed: Partial<Record<PhysicalResourceKey, number>>;
 }
 
 export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
@@ -668,6 +673,10 @@ export function runCityPropertyTurn(
     driftCents: 0,
     produced: {},
     consumed: {},
+    publicProduced: {},
+    publicConsumed: {},
+    privateProduced: {},
+    privateConsumed: {},
     deficits: {},
     pressures: {},
   };
@@ -1017,7 +1026,9 @@ export function runCityPropertyTurn(
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
-          distributeResourceToCityStocks(city, a.equityCents, rk, val, isNeutral);
+          const split = distributeResourceToCityStocks(city, a.equityCents, rk, val, isNeutral);
+          summary.publicProduced[rk] = (summary.publicProduced[rk] ?? 0) + split.publicAmount;
+          summary.privateProduced[rk] = (summary.privateProduced[rk] ?? 0) + split.privateAmount;
         };
         addR('steel', steelOut);
         addR('fuel', fuelOut);
@@ -1052,7 +1063,9 @@ export function runCityPropertyTurn(
       }
       if (output > 0) {
         summary.produced[outResource] = (summary.produced[outResource] ?? 0) + output;
-        distributeResourceToCityStocks(city, a.equityCents, outResource, output, isNeutral);
+        const split = distributeResourceToCityStocks(city, a.equityCents, outResource, output, isNeutral);
+        summary.publicProduced[outResource] = (summary.publicProduced[outResource] ?? 0) + split.publicAmount;
+        summary.privateProduced[outResource] = (summary.privateProduced[outResource] ?? 0) + split.privateAmount;
       }
     }
 
@@ -1266,8 +1279,14 @@ export function runCityPropertyTurn(
     const takeTotal = Math.min(used, total);
     const takePub = isNeutral ? 0 : takeTotal * (openPub / total);
     const takePriv = takeTotal - takePub;
-    if (takePub > 0) addStockpilePhysicalValue(city.publicStock, key, -takePub);
-    if (takePriv > 0) addStockpilePhysicalValue(city.privateStock, key, -takePriv);
+    if (takePub > 0) {
+      addStockpilePhysicalValue(city.publicStock, key, -takePub);
+      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + takePub;
+    }
+    if (takePriv > 0) {
+      addStockpilePhysicalValue(city.privateStock, key, -takePriv);
+      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + takePriv;
+    }
   }
 
   // --- STEP 6: Payback-Driven Investment Buffer & Expansion ---
@@ -1311,6 +1330,10 @@ export function runCityPropertyTurn(
       localProd: Number(localProd.toFixed(1)),
       localCons: Number(localCons.toFixed(1)),
       localStock: Number(localStock.toFixed(1)),
+      publicProd: Number((summary.publicProduced[key] ?? 0).toFixed(1)),
+      publicCons: Number((summary.publicConsumed[key] ?? 0).toFixed(1)),
+      privateProd: Number((summary.privateProduced[key] ?? 0).toFixed(1)),
+      privateCons: Number((summary.privateConsumed[key] ?? 0).toFixed(1)),
       pressure,
       publicBought: prevStat?.publicBought ?? 0,
       publicSold: prevStat?.publicSold ?? 0,
