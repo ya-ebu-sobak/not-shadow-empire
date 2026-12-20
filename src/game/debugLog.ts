@@ -273,6 +273,7 @@ export function buildLedgerFlowLines(
 ): MoneyFlowLine[] {
   const grouped = new Map<string, { line: MoneyFlowLine; amountCents: number }>();
   const walletId = (key: string): WalletId => {
+    if (!relevantWalletKeys.has(key)) return 'external';
     if (key.startsWith('state:')) return 'treasury';
     if (key.startsWith('citizens:')) return 'citizens';
     if (key.startsWith('privatePool:')) return 'privatePool';
@@ -318,6 +319,11 @@ function factionLedgerWalletKeys(state: GameState, faction: number): Set<string>
     if (!ownedCityIds.has(asset.cityId)) continue;
     keys.add(`asset:${asset.id}`);
     keys.add(`assetBuffer:${asset.id}`);
+  }
+  for (const transfer of state.lastTransferLedger ?? []) {
+    if (transfer.to === `state:${faction}` && transfer.reason.startsWith('ruins_credits:')) {
+      keys.add(transfer.from);
+    }
   }
   return keys;
 }
@@ -492,7 +498,6 @@ function detectAnomaliesForEntry(
   // Detect transfers to genuinely unknown destinations. Asset accounts and ruins
   // are classified explicitly by buildLedgerFlowLines and are not leakage.
   for (const ln of findUntracedOutflows(entry.flowLines)) {
-    if (ln.amount > 0.5) {
       push(
         'money',
         ln.amount > 10 ? 'critical' : 'warn',
