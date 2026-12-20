@@ -16,13 +16,11 @@ import {
 } from '../game/constants';
 import {
   getCityBuildingPreview,
-  getHexBuildingPreview,
   getPrivateStockpile,
   getWaterPumpSource,
   isAutoProcureEnabled,
   isBuildingUnlocked,
   resolveBuildingMaterial,
-  resolveHexBuildWithRoad,
   resolveRoadMaterial,
   ruinsTotal,
 } from '../game/economy';
@@ -30,7 +28,7 @@ import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { checkAssetMaterialCost, evaluateAssetSite } from '../game/propertyEconomy';
 import { getOwnerWallet, getWalletBalanceCents } from '../game/money';
-import { validateBuildOnHex, validateBuildRoad } from '../game/reducer';
+import { validateBuildRoad } from '../game/reducer';
 import type {
   BuildMaterial,
   CityBuildingType,
