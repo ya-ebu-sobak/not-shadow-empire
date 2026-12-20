@@ -345,10 +345,10 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       {payback ? ` · ${payback}х` : ''}
                     </span>
                     {roadPlan.neededTiles.length > 0 && (
-                      <div className="col-span-2 flex items-center gap-1 text-[10px] text-[#94A3B8]">
-                        <span>Автодорога ({roadPlan.neededTiles.length} гекс.):</span>
+                      <span className="col-span-2 inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
+                        Автодорога ({roadPlan.neededTiles.length} гекс.):
                         <CostLabel cost={roadPlan.cost} stockpile={state.stockpiles[regionCity.owner]} compact />
-                      </div>
+                      </span>
                     )}
                   </button>
                 );

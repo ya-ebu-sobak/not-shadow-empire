@@ -3391,7 +3391,7 @@ function gameReducerCore(
           if (roadTile.roadProject) continue;
           const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
           const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-          const resolvedRoad = resolveRoadMaterial(next.stockpiles[faction], 1, 'steel', getPrivateStockpile(next, faction), isAutoProcureEnabled(next, faction));
+          const resolvedRoad = getRoadBuildSpec(1, 'steel');
           const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
           if (!roadRes.ok) break;
           const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
