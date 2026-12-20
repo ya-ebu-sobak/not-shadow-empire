@@ -22,7 +22,7 @@ export const CostLabel: React.FC<CostLabelProps> = ({ cost, stockpile, compact =
       if (!v) continue;
       const key = k as RawResourceType;
       parts.push({
-        label: `−${v} ${RAW_RESOURCE_META[key].short}`,
+        label: `${RAW_RESOURCE_META[key].short} −${v}`,
         ok: stockpile.raw[key] >= v,
         have: stockpile.raw[key],
         need: v,
@@ -34,7 +34,7 @@ export const CostLabel: React.FC<CostLabelProps> = ({ cost, stockpile, compact =
       if (!v) continue;
       const key = k as DerivedResourceType;
       parts.push({
-        label: `−${v} ${DERIVED_RESOURCE_META[key].short}`,
+        label: `${DERIVED_RESOURCE_META[key].short} −${v}`,
         ok: stockpile.derived[key] >= v,
         have: stockpile.derived[key],
         need: v,
