@@ -74,6 +74,14 @@ import type {
   RawResourceType,
 } from './types';
 
+export function computeProtectedReserve(available: number, protectedNeed: number, share = 0.25): number {
+  return Math.min(
+    Math.max(0, available),
+    Math.max(0, protectedNeed),
+    Math.ceil(Math.max(0, available) * Math.max(0, Math.min(1, share)))
+  );
+}
+
 export function getOwnerMaterialStock(city: City, owner: OwnerKey): FactionStockpile {
   // Citizens share city.privateStock because City only maintains publicStock and privateStock warehouses.
   return owner === 'state' ? city.publicStock : city.privateStock;
@@ -718,9 +726,11 @@ export function runCityPropertyTurn(
     [3, 4].includes(SECTOR_DEFS[a.sector].priority) || SECTOR_DEFS[a.sector].energyProdPerUnit > 0
   );
   const protectedAssetIds = new Set(protectedAssets.map((a) => a.id));
-  const coreWorkerReserve = protectedAssets.length > 0
-    ? Math.min(workersLeft, Math.ceil(summary.workersAvailable * 0.25))
-    : 0;
+  const protectedWorkerNeed = protectedAssets.reduce(
+    (sum, a) => sum + a.units * SECTOR_DEFS[a.sector].workersPerUnit,
+    0
+  );
+  const coreWorkerReserve = computeProtectedReserve(workersLeft, protectedWorkerNeed);
   const allocateWorkerGroup = (group: PropertyAsset[], budget: number) => {
     let groupNeed = 0;
     for (const a of group) {
@@ -848,7 +858,16 @@ export function runCityPropertyTurn(
     }
     return used;
   };
-  const coreEnergyReserve = coreEnergyAssets.length > 0 ? energyPool * 0.25 : 0;
+  const coreEnergyNeed = coreEnergyAssets.reduce((sum, a) => {
+    const def = SECTOR_DEFS[a.sector];
+    if (def.energyNeedPerUnit <= 0) return sum;
+    const wNeed = neededWorkers.get(a.id) ?? 0;
+    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
+    return sum + a.units * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
+  }, 0);
+  const coreEnergyReserve = computeProtectedReserve(energyPool, coreEnergyNeed);
   for (const p of [1, 2] as AssetPriority[]) {
     const group = byPriority[p];
     if (group.length === 0) continue;
@@ -863,6 +882,8 @@ export function runCityPropertyTurn(
     const used = allocateEnergyGroup(byPriority[5], energyLeft);
     energyLeft = Math.max(0, energyLeft - used);
   }
+  // Only labor and energy have protected reserves. Physical inputs remain strictly
+  // priority-ordered (1 -> 5), so priorities 3-4 cannot reserve stock from 1-2.
   for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
     const group = byPriority[p];
     if (group.length === 0) continue;
