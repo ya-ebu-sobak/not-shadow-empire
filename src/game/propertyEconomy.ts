@@ -109,9 +109,17 @@ export function getTreasuryPropertyFlowForecast(state: GameState, faction: numbe
       amount: cents / 100,
       note: reason,
     })).filter((row) => row.amount > 0);
-  const produced = [...inflows.values()].reduce((sum, cents) => sum + cents, 0) / 100;
-  const consumed = [...outflows.values()].reduce((sum, cents) => sum + cents, 0) / 100;
-  return { produced, consumed, net: produced - consumed, sources: toDetails(inflows), sinks: toDetails(outflows) };
+  const producedCents = [...inflows.values()].reduce((sum, cents) => sum + cents, 0);
+  const consumedCents = [...outflows.values()].reduce((sum, cents) => sum + cents, 0);
+  const produced = producedCents / 100;
+  const consumed = consumedCents / 100;
+  return {
+    produced,
+    consumed,
+    net: (producedCents - consumedCents) / 100,
+    sources: toDetails(inflows),
+    sinks: toDetails(outflows),
+  };
 }
 
 export function computeProtectedReserve(available: number, protectedNeed: number, share = 0.25): number {
