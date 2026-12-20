@@ -29,7 +29,6 @@ function formatMatCost(steel: number, timber: number): string {
   return parts.join(', ');
 }
 
-
 function formatAssetFlow(sector: AssetSector): string {
   const def = SECTOR_DEFS[sector];
   const parts: string[] = [];
