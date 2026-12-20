@@ -47,6 +47,7 @@ import {
   syncFactionStockpilesFromCities,
 } from './game/logistics';
 import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
+import { getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
@@ -65,7 +66,6 @@ import type {
   Unit,
   UnitModel,
   PhysicalResourceKey,
-  ResourceFlowDetail,
 } from './game/types';
 
 const SAVE_KEY = 'shadow_colony_save_v10';
@@ -496,42 +496,10 @@ export default function App() {
 
   // Treasury forecast is based on exact integer-cent PropertyAsset transfers from
   // the latest completed world turn, not the legacy float-based economy estimate.
-  const treasuryForecast = useMemo(() => {
-    const stateKey = `state:${viewerFaction}`;
-    const inflows = new Map<string, number>();
-    const outflows = new Map<string, number>();
-    for (const transfer of state.lastTransferLedger ?? []) {
-      const reason = transfer.reason;
-      const incoming =
-        transfer.to === stateKey &&
-        (/^tax:/.test(reason) || /^dividend:[^:]+:state$/.test(reason) || /^ruins_credits:[^:]+:state$/.test(reason));
-      const outgoing =
-        transfer.from === stateKey &&
-        (/^rev:[^:]+:state$/.test(reason) || /^loss_call:[^:]+:state$/.test(reason) || /^state_invest:[^:]+$/.test(reason));
-      if (incoming) inflows.set(reason, (inflows.get(reason) ?? 0) + transfer.amountCents);
-      if (outgoing) outflows.set(reason, (outflows.get(reason) ?? 0) + transfer.amountCents);
-    }
-    const toDetails = (entries: Map<string, number>, sign: 'income' | 'expense'): ResourceFlowDetail[] =>
-      [...entries].map(([reason, cents]) => ({
-        label: reason.startsWith('tax:') ? 'Налог с активов'
-          : reason.startsWith('dividend:') ? 'Дивиденды государства'
-            : reason.startsWith('ruins_credits:') ? 'Добыча руин'
-              : reason.startsWith('rev:') ? 'Финансирование спроса активов'
-                : reason.startsWith('loss_call:') ? 'Покрытие убытков активов'
-                  : 'Госинвестиции в активы',
-        amount: cents / 100,
-        note: reason,
-      })).filter((row) => row.amount > 0);
-    const produced = [...inflows.values()].reduce((sum, cents) => sum + cents, 0) / 100;
-    const consumed = [...outflows.values()].reduce((sum, cents) => sum + cents, 0) / 100;
-    return {
-      produced,
-      consumed,
-      net: produced - consumed,
-      sources: toDetails(inflows, 'income'),
-      sinks: toDetails(outflows, 'expense'),
-    };
-  }, [state.lastTransferLedger, viewerFaction]);
+  const treasuryForecast = useMemo(
+    () => getTreasuryPropertyFlowForecast(state, viewerFaction),
+    [state.lastTransferLedger, viewerFaction]
+  );
 
   const economy = useMemo(() => ({
     ...economyBase,
