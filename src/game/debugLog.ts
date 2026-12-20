@@ -498,15 +498,14 @@ function detectAnomaliesForEntry(
   // Detect transfers to genuinely unknown destinations. Asset accounts and ruins
   // are classified explicitly by buildLedgerFlowLines and are not leakage.
   for (const ln of findUntracedOutflows(entry.flowLines)) {
-      push(
-        'money',
-        ln.amount > 10 ? 'critical' : 'warn',
-        'untraced_outflow',
-        `Утечка без получателя: ${ln.label} (−${r1(ln.amount)} Кр)`,
-        `Перевод из «${WALLET_LABELS[ln.from]}» во «Внешний мир» на этапе «${STAGE_LABELS[ln.stage]}».`,
-        -ln.amount
-      );
-    }
+    push(
+      'money',
+      ln.amount > 10 ? 'critical' : 'warn',
+      'untraced_outflow',
+      `Утечка без получателя: ${ln.label} (−${r1(ln.amount)} Кр)`,
+      `Перевод из «${WALLET_LABELS[ln.from]}» во «Внешний мир» на этапе «${STAGE_LABELS[ln.stage]}».`,
+      -ln.amount
+    );
   }
 
   // 2. Resources, warehouse overflow, energy & logistics bottlenecks
