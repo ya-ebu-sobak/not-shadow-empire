@@ -10,7 +10,6 @@ import {
   RAW_RESOURCE_META,
   ROAD_META,
   SECTOR_DEFS,
-  getPhysicalResourceShort,
   TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   getCityBuildingDemolishRefund,
@@ -28,7 +27,7 @@ import {
 } from '../game/economy';
 import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
-import { checkAssetMaterialCost, evaluateAssetSite } from '../game/propertyEconomy';
+import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { validateBuildRoad } from '../game/reducer';
 import type {
@@ -92,19 +91,6 @@ const GENERAL_BUILDINGS: HexBuildingType[] = [
   'deep_extractor',
 ];
 
-function formatSectorFlow(sector: AssetSector): string {
-  const def = SECTOR_DEFS[sector];
-  const parts: string[] = [];
-  const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
-  if (def.outputResource && def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} ${getPhysicalResourceShort(def.outputResource)}`);
-  else if (def.outputPerUnit > 0) parts.push(`+${amount(def.outputPerUnit)} из руин`);
-  for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
-    if (value && value > 0) parts.push(`−${amount(value)} ${getPhysicalResourceShort(resource as import('../game/types').PhysicalResourceKey)}`);
-  }
-  if (def.energyNeedPerUnit > 0) parts.push(`−${amount(def.energyNeedPerUnit)} эн.`);
-  if (def.energyProdPerUnit > 0) parts.push(`+${amount(def.energyProdPerUnit)} эн.`);
-  return parts.length ? parts.join(' · ') : 'Без материального выпуска';
-}
 
 export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   state,
@@ -726,7 +712,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           <span className="font-mono-tabular text-[10.5px] text-[#FACC15] shrink-0">{formatCreditsFromCents(hitechCost.totalCents)} Кр</span>
                         </div>
                         <div className="text-[10px] text-[#94A3B8]">Материалы: {hitechMaterials.cost.steel} Ст · {hitechMaterials.cost.timber} Др</div>
-                        <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatSectorFlow(hitechSector)}</div>
+                        <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatAssetSectorFlow(hitechSector)}</div>
                       </button>
                     );
                   })()}
@@ -763,7 +749,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                             Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
                           </div>}
 
-                          <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatSectorFlow(HEX_BUILDING_ASSET_SECTOR[bType]!)}</div>
+                          <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
                         </button>
                       </div>
                     );
@@ -782,6 +768,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             </div>
             {specialBuilds.filter((bType) => Boolean(HEX_BUILDING_ASSET_SECTOR[bType])).map((bType) => {
               const isDeep = bType === 'deep_extractor';
+              const sector = HEX_BUILDING_ASSET_SECTOR[bType];
+              if (!sector) return null;
               const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
               return (
                 <div key={bType} className="space-y-1">
@@ -806,7 +794,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
                     </div>}
 
-                    <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatSectorFlow(HEX_BUILDING_ASSET_SECTOR[bType]!)}</div>
+                    <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
                     {autoRoadPlan.neededTiles.length > 0 && <div className="text-[10px] text-[#94A3B8]">
                       Автодорога ({autoRoadPlan.neededTiles.length} гекс.): <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
                     </div>}
@@ -839,6 +827,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                 if (bType === 'farm' && TERRAIN_FERTILITY[tile.terrain] <= 0) return null;
                 if (!isBuildingUnlocked(state, faction, bType)) return null;
                 const isDeep = bType === 'deep_extractor';
+                const sector = HEX_BUILDING_ASSET_SECTOR[bType];
+                if (!sector) return null;
                 const status = getAssetOpenStatus(bType, isDeep ? deepResource : undefined);
                 return (
                   <div key={bType} className="space-y-1">
@@ -863,7 +853,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         Материалы: {status.materials.cost.steel} Ст · {status.materials.cost.timber} Др
                       </div>}
 
-                      <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatSectorFlow(HEX_BUILDING_ASSET_SECTOR[bType]!)}</div>
+                      <div className="text-[10px] text-[#94A3B8]">На 1 ед./ход: {formatAssetSectorFlow(sector)}</div>
                     </button>
                   </div>
                 );
