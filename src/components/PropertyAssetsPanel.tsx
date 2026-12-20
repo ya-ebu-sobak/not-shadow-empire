@@ -308,7 +308,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 const def = SECTOR_DEFS[sector];
                 const openBreakdown = hexOpenTotalCostCents(
                   sector,
-                  regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) : 0
+                  regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1
                 );
                 const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber);
                 const canAfford = treasuryCents >= openCostCents && matCheck.ok;
