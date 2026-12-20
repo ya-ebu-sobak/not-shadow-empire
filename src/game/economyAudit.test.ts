@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { computeProtectedReserve } from './propertyEconomy';
+import { computeProtectedReserve, getTreasuryPropertyFlowForecast } from './propertyEconomy';
 import { buildLedgerFlowLines, buildStageDrifts, findUntracedOutflows } from './debugLog';
 import type { MoneyTransferRecord } from './types';
 
@@ -63,9 +63,9 @@ test('property revenue, loss calls, investments and ruins are not reported as un
     { turn: 24, from: 'assetBuffer:asset-1', to: 'state:0', amountCents: 200, reason: 'invest:asset-1:state' },
     { turn: 24, from: 'state:0', to: 'assetBuffer:asset-1', amountCents: 100, reason: 'state_invest:asset-1' },
     { turn: 24, from: 'ruins:12,8', to: 'state:0', amountCents: 150, reason: 'ruins_credits:12,8:state' },
-    { turn: 24, from: 'mystery:wallet', to: 'state:0', amountCents: 125, reason: 'unknown_transfer' },
+    { turn: 24, from: 'state:0', to: 'mystery:wallet', amountCents: 125, reason: 'unknown_transfer' },
   ];
-  const lines = buildLedgerFlowLines(ledger, new Set(['state:0']));
+  const lines = buildLedgerFlowLines(ledger, new Set(['state:0', 'asset:asset-1', 'assetBuffer:asset-1', 'ruins:12,8']));
 
   assert.equal(lines.find((line) => line.label.startsWith('rev:'))?.from, 'treasury');
   assert.equal(lines.find((line) => line.label.startsWith('loss_call:'))?.from, 'treasury');
@@ -79,4 +79,24 @@ test('property revenue, loss calls, investments and ruins are not reported as un
   );
   assert.equal(findUntracedOutflows(unknown).length, 1);
   assert.equal(unknown[0].to, 'external');
+});
+
+
+test('treasury forecast uses exact property ledger inflows and outflows only', () => {
+  const state = {
+    lastTransferLedger: [
+      { turn: 25, from: 'asset:a', to: 'state:0', amountCents: 1234, reason: 'tax:factory' },
+      { turn: 25, from: 'asset:a', to: 'state:0', amountCents: 200, reason: 'dividend:a:state' },
+      { turn: 25, from: 'ruins:1,2', to: 'state:0', amountCents: 300, reason: 'ruins_credits:1,2:state' },
+      { turn: 25, from: 'state:0', to: 'asset:a', amountCents: 400, reason: 'rev:factory:state' },
+      { turn: 25, from: 'state:0', to: 'asset:a', amountCents: 500, reason: 'loss_call:a:state' },
+      { turn: 25, from: 'state:0', to: 'assetBuffer:a', amountCents: 600, reason: 'state_invest:a' },
+      { turn: 25, from: 'privatePool:city', to: 'assetBuffer:a', amountCents: 700, reason: 'invest:a' },
+      { turn: 25, from: 'citizens:city', to: 'state:0', amountCents: 800, reason: 'unrelated' },
+    ],
+  } as never;
+  const forecast = getTreasuryPropertyFlowForecast(state, 0);
+  assert.equal(forecast.produced, 17.34);
+  assert.equal(forecast.consumed, 15);
+  assert.equal(forecast.net, 2.34);
 });
