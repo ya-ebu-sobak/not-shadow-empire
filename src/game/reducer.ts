@@ -3398,6 +3398,7 @@ function gameReducerCore(
             roadProjectsBlocked = true;
             break;
           }
+          const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
           const roadRegionId = payBuilderWages(next, faction, roadTile.x, roadTile.y, roadCredits, roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined);
           roadTile.roadProject = {
             id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
