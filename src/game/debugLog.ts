@@ -264,6 +264,56 @@ function sumLinesForWallet(
   return { inflows: r2(inflows), outflows: r2(outflows) };
 }
 
+function buildLedgerFlowLines(
+  state: GameState,
+  relevantWalletKeys: Set<string>
+): MoneyFlowLine[] {
+  const grouped = new Map<string, MoneyFlowLine>();
+  const walletId = (key: string): WalletId => {
+    if (key.startsWith('state:')) return 'treasury';
+    if (key.startsWith('citizens:')) return 'citizens';
+    if (key.startsWith('privatePool:')) return 'privatePool';
+    return 'external';
+  };
+  for (const transfer of state.lastTransferLedger ?? []) {
+    if (!relevantWalletKeys.has(transfer.from) && !relevantWalletKeys.has(transfer.to)) continue;
+    const from = walletId(transfer.from);
+    const to = walletId(transfer.to);
+    if (from === to) continue;
+    const stage: MoneyFlowStage = /militia|recruit|neutral_army/i.test(transfer.reason)
+      ? 'militia'
+      : /expand_asset|open_asset|action/i.test(transfer.reason)
+        ? 'action'
+        : 'economy';
+    const key = [from, to, transfer.reason, stage].join('|');
+    const existing = grouped.get(key);
+    const amount = transfer.amountCents / 100;
+    if (existing) existing.amount += amount;
+    else grouped.set(key, {
+      label: transfer.reason,
+      from,
+      to,
+      amount,
+      stage,
+    });
+  }
+  return [...grouped.values()].map((line) => ({ ...line, amount: r2(line.amount) }));
+}
+
+function factionLedgerWalletKeys(state: GameState, faction: number): Set<string> {
+  const keys = new Set<string>([`state:${faction}`]);
+  for (const city of state.cities) {
+    if (city.owner !== faction) continue;
+    keys.add(`citizens:${city.id}`);
+    keys.add(`privatePool:${city.id}`);
+  }
+  return keys;
+}
+
+function cityLedgerWalletKeys(cityId: string): Set<string> {
+  return new Set([`citizens:${cityId}`, `privatePool:${cityId}`]);
+}
+
 function buildWalletAudit(
   before: number,
   after: number,
@@ -771,11 +821,13 @@ export function finalizeFactionTurnAudit(
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   const player = state.players[faction];
 
-  const treasuryAudit = buildWalletAudit(before.treasury, after.treasury, sink.flowLines, 'treasury');
-  const citizensAudit = buildWalletAudit(before.citizens, after.citizens, sink.flowLines, 'citizens');
-  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, sink.flowLines, 'privatePool');
+  const ledgerLines = buildLedgerFlowLines(state, factionLedgerWalletKeys(state, faction));
+  const auditLines = ledgerLines.length > 0 ? ledgerLines : sink.flowLines;
+  const treasuryAudit = buildWalletAudit(before.treasury, after.treasury, auditLines, 'treasury');
+  const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditLines, 'citizens');
+  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, auditLines, 'privatePool');
 
-  const { externalIn, externalOut } = computeExternalSummary(sink.flowLines);
+  const { externalIn, externalOut } = computeExternalSummary(auditLines);
   const totalDeltaCents =
     (after.treasury - before.treasury) +
     (after.citizens - before.citizens) +
@@ -809,7 +861,7 @@ export function finalizeFactionTurnAudit(
       citizens: citizensAudit,
       privatePool: poolAudit,
     },
-    flowLines: sink.flowLines,
+    flowLines: auditLines,
     stageDrifts: buildStageDrifts(sink, true),
     externalIn,
     externalOut,
@@ -971,17 +1023,19 @@ export function finalizeNeutralCityTurnAudit(
     }
   }
 
-  const citizensAudit = buildWalletAudit(before.citizens, after.citizens, cityLines, 'citizens');
-  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, cityLines, 'privatePool');
-  const { externalIn, externalOut } = computeExternalSummary(cityLines);
+  const ledgerCityLines = buildLedgerFlowLines(state, cityLedgerWalletKeys(city.id));
+  const auditCityLines = ledgerCityLines.length > 0 ? ledgerCityLines : cityLines;
+  const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditCityLines, 'citizens');
+  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, auditCityLines, 'privatePool');
+  const { externalIn, externalOut } = computeExternalSummary(auditCityLines);
   const totalDelta = r1(
     (after.citizens - before.citizens) + (after.privatePool - before.privatePool)
   );
   const internalBalanceDrift = r1(totalDelta - (externalIn - externalOut));
 
   // Build two stage checkpoints: economy + militia
-  const econLines = cityLines.filter((ln) => ln.stage !== 'militia');
-  const militiaLines = cityLines.filter((ln) => ln.stage === 'militia');
+  const econLines = auditCityLines.filter((ln) => ln.stage !== 'militia');
+  const militiaLines = auditCityLines.filter((ln) => ln.stage === 'militia');
   const ecCitFlow = sumLinesForWallet(econLines, 'citizens');
   const ecPoolFlow = sumLinesForWallet(econLines, 'privatePool');
   const milCitFlow = sumLinesForWallet(militiaLines, 'citizens');
@@ -1082,7 +1136,7 @@ export function finalizeNeutralCityTurnAudit(
       citizens: citizensAudit,
       privatePool: poolAudit,
     },
-    flowLines: cityLines,
+    flowLines: auditCityLines,
     stageDrifts,
     externalIn,
     externalOut,
