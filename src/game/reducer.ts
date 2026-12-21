@@ -1747,6 +1747,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
 
   advanceCargoShipments(next, active);
   const completedAssetOrders = completePendingAssetSteelOrders(next, active);
+  syncFactionStockpilesFromCities(next, active);
   for (const order of completedAssetOrders) {
     if (!order.roadPlan?.neededTiles.length) continue;
     const pathTiles = order.roadPlan.pathTiles;
