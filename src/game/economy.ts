@@ -3599,7 +3599,7 @@ export function computeFactionEconomy(
 
     civHeatCoalConsumed += privCoalUsed + pubCoalUsed;
     civHeatTimberConsumed += pt + st;
-    civFuelConsumed += pf + sf;
+    civFuelConsumed += privFuelForHeat + pubFuelForHeat + pf + sf;
 
     heatingSatByCity.set(c.id, heatNeed > 0 ? Math.min(1, (heatNeed - remHeat) / heatNeed) : 1);
     fuelSatByCity.set(c.id, fNeed > 0 ? Math.min(1, (pf + sf) / fNeed) : 1);
