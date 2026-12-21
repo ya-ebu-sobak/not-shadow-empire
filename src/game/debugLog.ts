@@ -689,7 +689,7 @@ function detectAnomaliesForEntry(
         key === 'food' || key === 'water' ? 'critical' : 'warn',
         `deficit_${key}`,
         `Дефицит ресурса: ${name} (−${r1(snap.deficit)})`,
-        `Потребление превышает предложение (гос+частн), запас на складах: ${r1(snap.pubStock + snap.privStock)}.`,
+        `В отдельных городах есть локальный дефицит; общий запас фракции: ${r1(snap.pubStock + snap.privStock)}. Ресурс в другом городе не гарантирует доступность здесь.`,
         snap.deficit
       );
     }
@@ -708,7 +708,7 @@ function detectAnomaliesForEntry(
         'warn',
         `high_surplus_${key}`,
         `Застойный профицит: ${name} (${Math.round(snap.turnsCover)} ходов)`,
-        `Склад перегружен (${r1(snap.pubStock + snap.privStock)} ед., +${r1(snap.net)}/ход).`,
+        `Общий запас фракции велик (${r1(snap.pubStock + snap.privStock)} ед., +${r1(snap.net)}/ход); локальный дефицит в отдельных городах при этом возможен.`,
         snap.turnsCover
       );
     }

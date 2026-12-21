@@ -2509,7 +2509,6 @@ function gameReducerCore(
       return next;
     }
     case 'BUILD_CITY': {
-      if (action.building === 'power_grid') return state;
       // Legacy city construction disabled; all construction goes through PropertyAsset actions.
       return state;
     }
