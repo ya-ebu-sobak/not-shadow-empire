@@ -3473,6 +3473,11 @@ function gameReducerCore(
       if (!asset) return state;
       const ownerCity = next.cities.find((c) => c.id === asset.cityId);
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
+      for (const order of [...(next.pendingAssetOrders ?? [])]) {
+        if (order.kind === 'expand' && order.assetId === action.assetId) {
+          cancelPendingAssetSteelOrder(next, order.id, 'Расширение отменено: актив закрыт');
+        }
+      }
       if (!closeAssetAndLiquidate(next, action.assetId)) return state;
       next.log.push(`Актив ${action.assetId} закрыт, остаток средств возвращён владельцам`);
       next.log = next.log.slice(-10);
