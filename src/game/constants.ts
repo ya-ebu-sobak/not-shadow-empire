@@ -156,7 +156,7 @@ export const WORKERS_PER_CITY_BUILDING = 1250;
 export const WORKFORCE_PARTICIPATION = 0.72;
 export const BASE_PRIVATE_WAGE = 22; // Credits per 1,000 private workers per turn
 export const PUBLIC_WAGE_STEPS = [0, 5, 10, 15, 20, 25, 30, 40, 50] as const;
-export const INCOME_TAX_STEPS = [0, 5, 10, 15, 20, 25, 30, 40] as const;
+export const INCOME_TAX_STEPS = [0, 5, 10, 15, 20] as const;
 export const SALES_TAX_STEPS = [0, 5, 10, 15, 20, 25] as const;
 export const SUBSIDY_PER_TURN_STEPS = [0, 50, 100, 200, 350] as const;
 export const MIN_CITY_POP_RECRUIT = 2500;
@@ -193,7 +193,7 @@ export const CIV_TIER_META: Record<
     short: 'Тир 2 · Индустрия',
     description: 'Высокий расход угля/дров на отопление и гражданский спрос на топливо для машин.',
     heatPer1k: 1.36,
-    fuelPer1k: 0.72,
+    fuelPer1k: 0.36,
     qolCap: 84,
   },
   3: {
@@ -201,7 +201,7 @@ export const CIV_TIER_META: Record<
     short: 'Тир 3 · Технополис',
     description: 'Современный уклад: полное обеспечение теплом, топливом и развитой соцсферой.',
     heatPer1k: 1.76,
-    fuelPer1k: 1.36,
+    fuelPer1k: 0.68,
     qolCap: 100,
   },
 };
@@ -2309,7 +2309,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 9.5,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { fuel: 0.25 },
+    inputsPerUnit: { fuel: 0.025 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 9.5),
     steelPer10Units: 40,

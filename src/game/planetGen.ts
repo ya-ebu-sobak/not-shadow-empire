@@ -222,7 +222,8 @@ function makeDeposit(
 }
 
 function makeRuins(r: () => number, tier: 'capital' | 'city' | 'wild'): RuinsDeposit {
-  const mult = tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9;
+  // Ruins are a major early-game salvage source; multiply every tier's stock by 10.
+  const mult = (tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9) * 10;
   const credits = Math.round((380 + r() * 400) * mult);
   const steel = Math.round((300 + r() * 340) * mult);
   const fuel = Math.round((160 + r() * 240) * mult);

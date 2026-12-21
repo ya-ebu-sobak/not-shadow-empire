@@ -264,9 +264,9 @@ export interface HexTile {
 
 export interface RegionPolicy {
   publicWage: number; // Integer credits per 1,000 public workers per turn (default 10)
-  incomeTaxRate: number; // % (0 .. 40)
+  incomeTaxRate: number; // % (0 .. 20)
   salesTaxRate: number; // % (0 .. 25)
-  subsidyPerTurn: number; // Credits injected per turn from state treasury into regionalPool
+  subsidyPerTurn: number; // Credits injected per turn from state treasury into citizens
 }
 
 export interface CityDemographics {
