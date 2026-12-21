@@ -1062,7 +1062,7 @@ export function finalizeFactionTurnAudit(
   const factionShipments = (state.cargoShipments ?? []).filter((s) => s.faction === faction);
   const stalledShipments = factionShipments.filter((s) => s.stalled).length;
   const congestedShipments = factionShipments.filter((s) => (s.lastTurnProgress ?? 1) < 1).length;
-  const unfulfilledOrders = ownedCities.reduce((sum, c) => sum + Object.values(c.logisticsStats?.unfulfilledOrders ?? {}).reduce((n, amount) => n + (amount ?? 0), 0), 0);
+  const unfulfilledOrders = ownedCities.reduce((sum, c) => sum + Object.values(c.logisticsStats?.unfulfilledOrders ?? {}).filter((amount) => (amount ?? 0) > 0.01).length, 0);
   const stalledProjects = state.tiles.reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === faction && Boolean(p.stalledReason)).length, 0) + ownedCities.filter((c) => c.construction?.stalledReason).length;
 
   const cities = ownedCities.map((c) => buildCitySummary(c, eco));
