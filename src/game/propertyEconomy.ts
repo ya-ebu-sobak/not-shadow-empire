@@ -1995,10 +1995,42 @@ export function runCityPropertyTurn(
     return res.qtySettled;
   };
 
+  // Essential public supply prevents a city with an empty citizen wallet from
+  // leaving usable state warehouses untouched. Private stock is purchased by
+  // the treasury at market price; no credits are created.
+  const buyEssentialGood = (rk: PhysicalResourceKey, qty: number) => {
+    if (qty <= 1e-6) return 0;
+    let delivered = buyCitizenGood(rk, qty);
+    let remaining = Math.max(0, qty - delivered);
+    if (remaining <= 1e-6 || isNeutral || !stateRef) return delivered;
+
+    const publicAvailable = getStockpilePhysicalValue(city.publicStock, rk);
+    const publicRation = Math.min(remaining, publicAvailable);
+    if (publicRation > 1e-6) {
+      addStockpilePhysicalValue(city.publicStock, rk, -publicRation);
+      summary.publicConsumed[rk] = (summary.publicConsumed[rk] ?? 0) + publicRation;
+      summary.consumed[rk] = (summary.consumed[rk] ?? 0) + publicRation;
+      delivered += publicRation;
+      remaining -= publicRation;
+    }
+    if (remaining > 1e-6) {
+      const statePurchase = settleResourceSale({
+        buyer: stateRef,
+        resource: rk,
+        qty: remaining,
+        unitPriceCents: getCityMarketPriceCents(city, rk),
+        reasonPrefix: 'state_essential_supply',
+        deductPhysical: true,
+      });
+      delivered += statePurchase.qtySettled;
+    }
+    return delivered;
+  };
+
   const foodAvailBefore =
     getStockpilePhysicalValue(city.publicStock, 'food') +
     getStockpilePhysicalValue(city.privateStock, 'food');
-  const foodDelivered = buyCitizenGood('food', foodNeed);
+  const foodDelivered = buyEssentialGood('food', foodNeed);
   const foodTotalShortfall = Math.max(0, foodNeed - foodDelivered);
   const foodPhysicalShortfall = Math.max(0, foodNeed - Math.min(foodNeed, foodAvailBefore));
   const foodAffordabilityShortfall = Math.max(0, foodTotalShortfall - foodPhysicalShortfall);
@@ -2011,7 +2043,7 @@ export function runCityPropertyTurn(
   const waterAvailBefore =
     getStockpilePhysicalValue(city.publicStock, 'water') +
     getStockpilePhysicalValue(city.privateStock, 'water');
-  const waterDelivered = buyCitizenGood('water', waterNeed);
+  const waterDelivered = buyEssentialGood('water', waterNeed);
   const waterTotalShortfall = Math.max(0, waterNeed - waterDelivered);
   const waterPhysicalShortfall = Math.max(0, waterNeed - Math.min(waterNeed, waterAvailBefore));
   const waterAffordabilityShortfall = Math.max(0, waterTotalShortfall - waterPhysicalShortfall);
@@ -2023,18 +2055,22 @@ export function runCityPropertyTurn(
 
   let remHeat = heatNeed;
   if (civTier >= 1 && remHeat > 1e-4) {
-    const coalUsed = buyCitizenGood('coal', remHeat / 2.0);
+    const coalUsed = buyEssentialGood('coal', remHeat / 2.0);
     remHeat = Math.max(0, remHeat - coalUsed * 2.0);
   }
   if (remHeat > 1e-4) {
-    const timberUsed = buyCitizenGood('timber', remHeat);
+    const timberUsed = buyEssentialGood('timber', remHeat);
     remHeat = Math.max(0, remHeat - timberUsed);
   }
   if (civTier >= 1 && remHeat > 1e-4) {
-    const coalFallback = buyCitizenGood('coal', remHeat / 2.0);
+    const coalFallback = buyEssentialGood('coal', remHeat / 2.0);
     remHeat = Math.max(0, remHeat - coalFallback * 2.0);
   }
-  const fuelDelivered = fuelNeed > 1e-4 ? buyCitizenGood('fuel', fuelNeed) : 0;
+  if (remHeat > 1e-4) {
+    const fuelForHeat = buyEssentialGood('fuel', remHeat / 2.5);
+    remHeat = Math.max(0, remHeat - fuelForHeat * 2.5);
+  }
+  const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed) : 0;
   if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (fuelNeed - fuelDelivered);
   }
