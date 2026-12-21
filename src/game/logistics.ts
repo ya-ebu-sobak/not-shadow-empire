@@ -410,7 +410,7 @@ export function refundAndCancelCargoShipment(
   fallbackCity?: City
 ): { refundedCredits: number; returnedAmount: number } {
   const sourceCity =
-    state.cities.find((c) => c.id === shipment.sourceCityId) ??
+    state.cities.find((c) => c.id === shipment.sourceCityId && c.owner === shipment.faction) ??
     fallbackCity ??
     state.cities.find((c) => c.id === shipment.targetCityId && c.owner === shipment.faction);
   const targetCity = state.cities.find((c) => c.id === shipment.targetCityId);
