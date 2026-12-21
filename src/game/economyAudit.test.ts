@@ -1001,6 +1001,10 @@ test('protected core asset at starterUnits is not downsized and does not set any
   runCityPropertyTurn(state, city, { allowAIExpansion: false });
   state.lastTransferLedger = [];
   const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.ok(
+    (state.lastTransferLedger ?? []).some((t) => t.reason.startsWith('loss_call:protected-housing:')),
+    'the protected asset must have its operating deficit fully funded through loss_call'
+  );
 
   assert.equal(asset.units, starterUnits);
   assert.equal(asset.lastLossDownsize, false);
