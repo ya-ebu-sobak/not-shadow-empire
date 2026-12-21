@@ -3553,8 +3553,8 @@ export function computeFactionEconomy(
     let availPubCoal = getCityStockVal(c.id, 'public', 'coal');
     const availPrivTimber = getCityStockVal(c.id, 'private', 'timber');
     const availPubTimber = getCityStockVal(c.id, 'public', 'timber');
-    let availPrivFuel = getCityStockVal(c.id, 'private', 'fuel');
-    let availPubFuel = getCityStockVal(c.id, 'public', 'fuel');
+    const availPrivFuel = getCityStockVal(c.id, 'private', 'fuel');
+    const availPubFuel = getCityStockVal(c.id, 'public', 'fuel');
 
     let privCoalUsed = 0;
     let pubCoalUsed = 0;
