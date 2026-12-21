@@ -31,7 +31,7 @@ import {
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
-import { fromCents, getOwnerWallet, getWalletBalanceCents, toCents, transfer } from './money';
+import { fromCents, getWalletBalanceCents, toCents, transfer } from './money';
 import type {
   BuildMaterial,
   CargoShipment,
