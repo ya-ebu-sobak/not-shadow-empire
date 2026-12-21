@@ -31,7 +31,7 @@ import {
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
-import { fromCents, getWalletBalanceCents, toCents, transfer } from './money';
+import { fromCents, getOwnerWallet, getWalletBalanceCents, toCents, transfer } from './money';
 import type {
   BuildMaterial,
   CargoShipment,
@@ -415,6 +415,9 @@ export function refundAndCancelCargoShipment(
     state.cities.find((c) => c.id === shipment.targetCityId && c.owner === shipment.faction);
   const targetCity = state.cities.find((c) => c.id === shipment.targetCityId);
   const srcSector = shipment.sourceSector ?? shipment.sector;
+  const assetOrder = shipment.targetProjectId?.startsWith('asset-order-')
+    ? state.pendingAssetOrders?.find((order) => order.id === shipment.targetProjectId)
+    : undefined;
 
   let returnedAmount = 0;
   if (sourceCity) {
@@ -468,10 +471,12 @@ export function refundAndCancelCargoShipment(
       srcSector === 'public' &&
       targetCity
     ) {
+      const refundWallet = assetOrder ? getOwnerWallet(targetCity, assetOrder.owner) : { kind: 'privatePool' as const, cityId: targetCity.id };
+      if (!refundWallet) return { refundedCredits, returnedAmount };
       const paidCents = transfer(
         state,
         { kind: 'state', faction: shipment.faction },
-        { kind: 'privatePool', cityId: targetCity.id },
+        refundWallet,
         toCents(prepaid),
         'asset_steel_procurement_refund',
         { capToAvailable: true, ledger: state.lastTransferLedger }
