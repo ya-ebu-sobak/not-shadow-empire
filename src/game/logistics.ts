@@ -410,7 +410,7 @@ export function refundAndCancelCargoShipment(
   fallbackCity?: City
 ): { refundedCredits: number; returnedAmount: number } {
   const sourceCity =
-    state.cities.find((c) => c.id === shipment.sourceCityId) ??
+    state.cities.find((c) => c.id === shipment.sourceCityId && c.owner === shipment.faction) ??
     fallbackCity ??
     state.cities.find((c) => c.id === shipment.targetCityId && c.owner === shipment.faction);
   const targetCity = state.cities.find((c) => c.id === shipment.targetCityId);
@@ -1178,8 +1178,15 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
 
     if (s.purpose === 'construction' && s.targetProjectId) {
       let deliveredToProject = false;
+      const assetOrder = (state.pendingAssetOrders ?? []).find(
+        (order) => order.id === s.targetProjectId && order.faction === faction
+      );
+      if (assetOrder && s.resource === 'steel') {
+        assetOrder.deliveredSteel = Number((assetOrder.deliveredSteel + s.amount).toFixed(2));
+        deliveredToProject = true;
+      }
       const tTile = state.tiles[s.targetY * state.width + s.targetX];
-      if (tTile) {
+      if (!deliveredToProject && tTile) {
         const hp =
           tTile.buildingProjects.find((p) => p.id === s.targetProjectId) ??
           (tTile.roadProject?.id === s.targetProjectId ? tTile.roadProject : undefined);

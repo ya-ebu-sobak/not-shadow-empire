@@ -138,6 +138,8 @@ import {
   expandAssetForOwner,
   openHexAssetForOwner,
   tradeAssetEquity,
+  completePendingAssetSteelOrders,
+  cancelPendingAssetSteelOrder,
 } from './propertyEconomy';
 import type {
   BuildMaterial,
@@ -1744,6 +1746,50 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   }
 
   advanceCargoShipments(next, active);
+  const completedAssetOrders = completePendingAssetSteelOrders(next, active);
+  syncFactionStockpilesFromCities(next, active);
+  for (const order of completedAssetOrders) {
+    if (!order.roadPlan?.neededTiles.length) continue;
+    const pathTiles = order.roadPlan.pathTiles;
+    for (const point of order.roadPlan.neededTiles) {
+      const roadTile = next.tiles[point.y * next.width + point.x];
+      if (!roadTile) {
+        next.log.push(`Не удалось запустить автодорогу к активу: гекс (${point.x}, ${point.y}) отсутствует.`);
+        continue;
+      }
+      if (roadTile.roadProject) {
+        next.log.push(`Автодорога к активу частично пропущена: на гексе (${point.x}, ${point.y}) уже есть дорожный проект.`);
+        continue;
+      }
+      const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
+      const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
+      const resolvedRoad = getRoadBuildSpec(1, 'steel');
+      const roadRes = reserveProjectMaterialsInSectorCity(
+        next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
+        roadTile.regionCityId ?? undefined, false
+      );
+      if (!roadRes.ok) {
+        next.log.push(`Не удалось запустить автодорогу к активу: не хватает материалов на гексе (${point.x}, ${point.y}).`);
+        break;
+      }
+      const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+      const roadRegionId = payBuilderWages(
+        next, active, roadTile.x, roadTile.y, roadCredits,
+        roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined, 'road_wages'
+      );
+      roadTile.roadProject = {
+        id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
+        faction: active, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
+        regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
+        turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
+        materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
+        requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+        deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
+        roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
+      };
+    }
+    syncFactionStockpilesFromCities(next, active);
+  }
   const supLogi = computeFactionLogistics(next, active);
   processTrainingAndReturns(next, active);
   autoReinforceUnits(next, active, supLogi);
@@ -3300,8 +3346,19 @@ function gameReducerCore(
       const idx = shipments.findIndex((s) => s.id === action.shipmentId && s.faction === faction);
       if (idx < 0) return state;
       const target = shipments[idx];
-      const { refundedCredits, returnedAmount } = refundAndCancelCargoShipment(next, target);
-      next.cargoShipments = shipments.filter((_, i) => i !== idx);
+      const assetOrderId = target.purpose === 'construction' && target.targetProjectId?.startsWith('asset-order-')
+        ? target.targetProjectId
+        : undefined;
+      let refundedCredits = 0;
+      let returnedAmount = 0;
+      if (assetOrderId) {
+        returnedAmount = cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
+      } else {
+        const refund = refundAndCancelCargoShipment(next, target);
+        refundedCredits = refund.refundedCredits;
+        returnedAmount = refund.returnedAmount;
+        next.cargoShipments = shipments.filter((_, i) => i !== idx);
+      }
       syncFactionStockpilesFromCities(next, faction);
       const refundNote = refundedCredits > 0.01 ? `, возврат ${refundedCredits.toFixed(1)} Кр` : '';
       next.log.push(
@@ -3321,6 +3378,12 @@ function gameReducerCore(
       const res = openHexAssetForOwner(next, city, tile, action.sector, 'state', action.resource);
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось открыть актив');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      if (res.waitingForDelivery) {
+        syncFactionStockpilesFromCities(next, next.currentFaction);
+        next.log.push(res.reason ?? `Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
         next.log = next.log.slice(-10);
         return next;
       }
@@ -3392,6 +3455,12 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       }
+      if (res.waitingForDelivery) {
+        syncFactionStockpilesFromCities(next, next.currentFaction);
+        next.log.push(res.reason ?? `Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const added = res.addedUnits ?? 0;
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
@@ -3445,6 +3514,11 @@ function gameReducerCore(
       if (!asset) return state;
       const ownerCity = next.cities.find((c) => c.id === asset.cityId);
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
+      for (const order of [...(next.pendingAssetOrders ?? [])]) {
+        if (order.kind === 'expand' && order.assetId === action.assetId) {
+          cancelPendingAssetSteelOrder(next, order.id, 'Расширение отменено: актив закрыт');
+        }
+      }
       if (!closeAssetAndLiquidate(next, action.assetId)) return state;
       next.log.push(`Актив ${action.assetId} закрыт, остаток средств возвращён владельцам`);
       next.log = next.log.slice(-10);
