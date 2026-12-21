@@ -1537,6 +1537,14 @@ export function runCityPropertyTurn(
       }
     } else if (outResource) {
       output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
+      if (outResource === 'timber') {
+        // Keep a modest local reserve without filling warehouses with unsold wood.
+        const timberInStock =
+          getStockpilePhysicalValue(city.publicStock, 'timber') +
+          getStockpilePhysicalValue(city.privateStock, 'timber');
+        const timberStockTarget = Math.max(40, heatNeed * 2);
+        output = Math.min(output, Math.max(0, timberStockTarget - timberInStock));
+      }
       if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
         output = Math.min(tile.deposit.reserves, output);
         tile.deposit.reserves = Math.max(0, Math.round(tile.deposit.reserves - output));
@@ -2197,7 +2205,7 @@ export function runCityPropertyTurn(
 
   // --- STEP 5b: Income Tax & Policy Subsidies (connected to city.policy!) ---
   if (!isNeutral && stateRef) {
-    const incomeTaxRate = Math.max(0, Math.min(40, city.policy?.incomeTaxRate ?? 0));
+    const incomeTaxRate = Math.max(0, Math.min(20, city.policy?.incomeTaxRate ?? 0));
     if (incomeTaxRate > 0 && citizenGrossIncomeCents > 0) {
       const incomeTaxDueCents = Math.round((citizenGrossIncomeCents * incomeTaxRate) / 100);
       summary.incomeTaxCents = transfer(state, citizensRef, stateRef, incomeTaxDueCents, 'income_tax', {
@@ -2208,7 +2216,7 @@ export function runCityPropertyTurn(
     const subsidyPerTurn = Math.max(0, city.policy?.subsidyPerTurn ?? 0);
     if (subsidyPerTurn > 0) {
       const subsidyDueCents = Math.round(subsidyPerTurn * 100);
-      summary.subsidyCents = transfer(state, stateRef, privatePoolRef, subsidyDueCents, 'policy_subsidy', {
+      summary.subsidyCents = transfer(state, stateRef, citizensRef, subsidyDueCents, 'policy_subsidy', {
         capToAvailable: true,
         ledger,
       });

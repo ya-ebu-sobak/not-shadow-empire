@@ -6910,8 +6910,15 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       }
     }
 
-    // 7. Ensure local energy covers the pre-built enterprises (using local coal or timber).
-    const totalEnergyNeed = regionTiles.reduce(
+    // 7. Ensure local energy covers urban services and regional enterprises.
+    const urbanEnergyNeed = Object.entries(city.buildings ?? {}).reduce(
+      (sum, [key, count]) =>
+        sum +
+        (CITY_BUILDING_DEFS[key as CityBuildingType]?.energyNeed ?? 0) *
+          Math.max(0, count ?? 0),
+      0
+    );
+    const hexEnergyNeed = regionTiles.reduce(
       (s, t) =>
         s +
         t.buildings.reduce(
@@ -6920,6 +6927,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
         ),
       0
     );
+    const totalEnergyNeed = urbanEnergyNeed + hexEnergyNeed;
     const baseEnergy = city.buildings.power_grid > 0 ? city.powerGridOutput ?? 10 : 0;
     if (totalEnergyNeed > baseEnergy) {
       const powerType: HexBuildingType | null = hasTypeInRegion('coal_mine')
@@ -6934,6 +6942,30 @@ function bootstrapNeutralCityRegions(state: GameState): void {
         if (pwrTile) {
           placePrivateBuilding(pwrTile, powerType, 'pwr', true);
         }
+      }
+
+      // Fuel-based generators need opening stock, so seed a limited solar baseline.
+      let solarOutput = regionTiles.reduce(
+        (sum, t) =>
+          sum +
+          t.buildings
+            .filter((b) => b.type === 'solar_panel')
+            .reduce((bs, b) => bs + 9.5 * getHexLevelOutputMult(b.level), 0),
+        0
+      );
+      const solarTarget = Math.min(28.5, Math.max(0, totalEnergyNeed - baseEnergy));
+      let solarCount = regionTiles.reduce(
+        (sum, t) => sum + t.buildings.filter((b) => b.type === 'solar_panel').length,
+        0
+      );
+      while (solarOutput + 0.01 < solarTarget && solarCount < 3) {
+        const solarTile = getFreeTiles()
+          .filter((t) => !t.deposit)
+          .sort((a, b) => distToCity(a) - distToCity(b))[0];
+        if (!solarTile) break;
+        placePrivateBuilding(solarTile, 'solar_panel', `solar-${solarCount}`, true);
+        solarOutput += 9.5;
+        solarCount++;
       }
     }
   }

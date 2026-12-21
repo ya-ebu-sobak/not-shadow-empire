@@ -3048,7 +3048,7 @@ function gameReducerCore(
       const paidCents = transfer(
         next,
         { kind: 'state', faction },
-        { kind: 'privatePool', cityId: city.id },
+        { kind: 'citizens', cityId: city.id },
         amountCents,
         'subsidy_region',
         { capToAvailable: true, ledger: next.lastTransferLedger }
@@ -3056,7 +3056,7 @@ function gameReducerCore(
       if (paidCents <= 0) return state;
       city.privateEco.privateConfidence = Math.min(95, city.privateEco.privateConfidence + 3);
       syncFactionStockpilesFromCities(next, faction);
-      next.log.push(`${city.name}: выдана субсидия +${fromCents(paidCents).toFixed(1)} Кред в инвест-пул`);
+      next.log.push(`${city.name}: выплачена субсидия гражданам +${fromCents(paidCents).toFixed(1)} Кред`);
       next.log = next.log.slice(-10);
       return next;
     }
