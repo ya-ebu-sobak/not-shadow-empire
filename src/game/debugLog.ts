@@ -1059,9 +1059,11 @@ export function finalizeFactionTurnAudit(
 
   const totalOverflowBlocked = r1(sink.overflowEvents.reduce((s, e) => s + e.blocked, 0));
   const totalOverflowSold = r1(sink.overflowEvents.reduce((s, e) => s + e.sold, 0));
-  const stalledShipments = (state.cargoShipments ?? []).filter(
-    (s) => s.faction === faction && s.stalled
-  ).length;
+  const factionShipments = (state.cargoShipments ?? []).filter((s) => s.faction === faction);
+  const stalledShipments = factionShipments.filter((s) => s.stalled).length;
+  const congestedShipments = factionShipments.filter((s) => !s.stalled && (s.lastTurnProgress ?? 1) < 1).length;
+  const unfulfilledOrders = ownedCities.reduce((sum, c) => sum + Object.values(c.logisticsStats?.unfulfilledOrders ?? {}).reduce((citySum, amount) => citySum + (amount ?? 0), 0), 0);
+  const stalledProjects = state.tiles.reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === faction && Boolean(p.stalledReason)).length, 0) + ownedCities.filter((c) => c.construction?.stalledReason).length;
 
   const cities = ownedCities.map((c) => buildCitySummary(c, eco));
   const workforceAvailable = cities.reduce((s, c) => s + c.availableWorkers, 0);
@@ -1099,6 +1101,9 @@ export function finalizeFactionTurnAudit(
     bottleneckHexes: eco?.bottleneckHexes ?? 0,
     disconnectedBuildings: eco?.disconnectedBuildings ?? 0,
     stalledShipments,
+    unfulfilledOrders: Number(unfulfilledOrders.toFixed(2)),
+    stalledProjects,
+    congestedShipments,
     totalOverflowBlocked,
     totalOverflowSold,
     populationTotal: eco?.populationTotal ?? cities.reduce((s, c) => s + c.pop, 0),
@@ -1404,6 +1409,9 @@ export function finalizeNeutralCityTurnAudit(
     bottleneckHexes: eco?.bottleneckHexes ?? 0,
     disconnectedBuildings: eco?.disconnectedBuildings ?? 0,
     stalledShipments: 0,
+    unfulfilledOrders: 0,
+    stalledProjects: state.tiles.filter((tile) => tile.regionCityId === city.id).reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === -1 && Boolean(p.stalledReason)).length, 0) + (city.construction?.stalledReason ? 1 : 0),
+    congestedShipments: (state.cargoShipments ?? []).filter((s) => s.faction === -1 && s.targetCityId === city.id && !s.stalled && (s.lastTurnProgress ?? 1) < 1).length,
     totalOverflowBlocked,
     totalOverflowSold,
     populationTotal: city.pop,

@@ -785,6 +785,7 @@ export function evaluateAssetSite(
   resource?: RawResourceType
 ): SiteEvaluation {
   const def = SECTOR_DEFS[sector];
+  if (sector === 'power_grid') return { valid: false, reason: 'Древний генератор нельзя улучшать или расширять', siteMult: 0, hardCap: null, reserveRatio: 0, outputPerUnit: 0, energyNeedPerUnit: def.energyNeedPerUnit, distFromCity: 0 };
   if (def.isUrban) {
     return {
       valid: true,
@@ -3233,7 +3234,7 @@ export function openHexAssetForOwner(
     resource,
   });
   const roadPlan = owner === 'state' && city.owner >= 0
-    ? findAutoRoadPlan(state, tile.x, tile.y, city.owner, 'steel')
+    ? findAutoRoadPlan(state, tile.x, tile.y, city.owner, 'timber')
     : undefined;
   return { ok: true, asset, materials: matCheck.cost, roadPlan };
 }
@@ -3251,6 +3252,7 @@ export function expandAssetForOwner(
   if ((state.pendingAssetOrders ?? []).some((order) => order.assetId === assetId && order.kind === 'expand')) {
     return { ok: true, waitingForDelivery: true, reason: 'Расширение уже ожидает доставку стали' };
   }
+  if (asset.sector === 'power_grid') return { ok: false, reason: 'Древний генератор нельзя улучшать или расширять' };
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (!city) return { ok: false, reason: 'Город не найден' };
   if (owner === 'state' && city.owner < 0) {
