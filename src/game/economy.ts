@@ -209,7 +209,7 @@ export function createStarterStockpile(): FactionStockpile {
       iron: 160,
       timber: 240,
       water: 160,
-      coal: 100,
+      coal: 0,
       oil: 60,
       rare: 0,
       uranium: 0,

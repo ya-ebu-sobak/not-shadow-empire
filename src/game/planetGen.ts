@@ -171,7 +171,7 @@ function makeInitialCity(
             iron: Number((16 * neutralStockScale).toFixed(1)),
             timber: Math.max(85, Number((90 * neutralStockScale).toFixed(1))),
             water: Number((50 * neutralStockScale).toFixed(1)),
-            coal: Number((14 * neutralStockScale).toFixed(1)),
+            coal: 0,
             oil: Number((10 * neutralStockScale).toFixed(1)),
             rare: 0,
             uranium: 0,

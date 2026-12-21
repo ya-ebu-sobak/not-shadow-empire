@@ -1011,6 +1011,8 @@ export interface GameState {
   nextAssetId: number;
   /** Last turn's exact integer-cent ledger for auditing. */
   lastTransferLedger?: MoneyTransferRecord[];
+  /** Refusal reason from the most recent OPEN_HEX_ASSET action, if any. */
+  lastAssetOpenError?: string | null;
   /** Last turn's global money conservation drift in integer cents (must always be 0). */
   lastMoneyDriftCents?: number;
   cargoShipments?: CargoShipment[];

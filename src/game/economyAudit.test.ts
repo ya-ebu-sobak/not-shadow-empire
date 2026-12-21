@@ -23,11 +23,11 @@ import {
   findUntracedOutflows,
   recordActionEventIfChanged,
 } from './debugLog';
-import { advanceNeutralWorldTurn, applyEconomyTurn } from './economy';
+import { advanceNeutralWorldTurn, applyEconomyTurn, createStarterStockpile } from './economy';
 import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
-import type { MoneyTransferRecord } from './types';
+import type { AssetSector, MoneyTransferRecord } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
@@ -958,9 +958,10 @@ test('regression #5: neutral city audit logs real resource flows, net, turnsCove
 
 function prepareLossTestAsset(
   state: ReturnType<typeof makeStartedTestState>,
-  sector: 'steel_mill' | 'housing',
+  sector: AssetSector,
   units: number,
-  id: string
+  id: string,
+  stateEquityCents = 0
 ) {
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -984,7 +985,11 @@ function prepareLossTestAsset(
     builtTurn: 1,
     cashCents: 0,
     investmentBufferCents: 0,
-    equityCents: { state: 0, privatePool: 500_000, citizens: 500_000 },
+    equityCents: {
+      state: stateEquityCents,
+      privatePool: Math.max(0, 500_000 - stateEquityCents),
+      citizens: Math.max(0, 500_000 - Math.max(0, 500_000 - stateEquityCents)),
+    },
   }];
   return { city, asset: state.assets[0] };
 }
@@ -1043,6 +1048,52 @@ test('operating loss includes input, energy and logistics costs beyond wages, up
     true,
     'full accrued operating costs must classify the asset as loss-making'
   );
+});
+
+test('loss downsizing protects basic urban/infrastructure sectors and state-owned assets only', () => {
+  const ordinaryState = makeStartedTestState(720);
+  const ordinary = prepareLossTestAsset(ordinaryState, 'steel_mill', 30, 'ordinary-mill');
+  runCityPropertyTurn(ordinaryState, ordinary.city, { allowAIExpansion: false });
+  runCityPropertyTurn(ordinaryState, ordinary.city, { allowAIExpansion: false });
+  assert.ok(ordinary.asset.units < 30, 'private ordinary loss-making asset must still downsize');
+
+  const protectedSectors: AssetSector[] = [
+    'city_logistics',
+    'warehouse',
+    'truck_station',
+    'security_hq',
+    'power_grid',
+    'water',
+    'hospital',
+    'recycler',
+  ];
+  for (let i = 0; i < protectedSectors.length; i++) {
+    const sector = protectedSectors[i];
+    const state = makeStartedTestState(721 + i);
+    const prepared = prepareLossTestAsset(state, sector, 30, `protected-${sector}`);
+    runCityPropertyTurn(state, prepared.city, { allowAIExpansion: false });
+    const summary = runCityPropertyTurn(state, prepared.city, { allowAIExpansion: false });
+    assert.equal(prepared.asset.units, 30, `${sector} must not be downsized by losses`);
+    assert.equal(prepared.asset.lastLossDownsize, false);
+    assert.equal(summary.anyLossDownsized, false);
+  }
+
+  const stateOwnedState = makeStartedTestState(730);
+  const stateOwned = prepareLossTestAsset(stateOwnedState, 'steel_mill', 30, 'state-owned-mill', 100_000);
+  runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
+  const summary = runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
+  assert.equal(stateOwned.asset.units, 30, 'asset with state equity must not be downsized by losses');
+  assert.equal(stateOwned.asset.lastLossDownsize, false);
+  assert.equal(summary.anyLossDownsized, false);
+});
+
+test('starting stockpiles and generated cities have no initial coal', () => {
+  assert.equal(createStarterStockpile().raw.coal, 0);
+  const state = makeStartedTestState(731);
+  for (const city of state.cities) {
+    assert.equal(city.publicStock.raw.coal, 0, `${city.id} public coal must start at 0`);
+    assert.equal(city.privateStock.raw.coal, 0, `${city.id} private coal must start at 0`);
+  }
 });
 
 test('investmentBufferCents does not absorb more than 50% of total money supply over 30 turns', () => {

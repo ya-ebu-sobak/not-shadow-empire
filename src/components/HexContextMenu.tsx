@@ -101,13 +101,30 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   onStartRoadDrag,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const pendingOpenRef = useRef(false);
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
   const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
+  const [actionError, setActionError] = useState<string | null>(null);
   const tile = state.tiles[y * state.width + x];
   const faction = state.currentFaction;
   const stockpile = state.stockpiles[faction];
   const privStock = getPrivateStockpile(state, faction);
   const autoProcure = isAutoProcureEnabled(state, faction);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [x, y]);
+
+  useEffect(() => {
+    if (!pendingOpenRef.current) return;
+    pendingOpenRef.current = false;
+    if (state.lastAssetOpenError) {
+      setActionError(state.lastAssetOpenError);
+      return;
+    }
+    setActionError(null);
+    onClose();
+  }, [state, onClose]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -202,9 +219,19 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   };
   const openAssetForBuilding = (building: HexBuildingType, resource?: RawResourceType) => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
-    if (!sector) return;
+    if (!sector) {
+      setActionError('Неизвестный сектор актива');
+      return;
+    }
+    const status = getAssetOpenStatus(building, resource);
+    if (!status.ok) {
+      pendingOpenRef.current = false;
+      setActionError(status.reason ?? `Не удалось открыть актив: ${SECTOR_DEFS[sector].name}`);
+      return;
+    }
+    setActionError(null);
+    pendingOpenRef.current = true;
     onDispatch({ type: 'OPEN_HEX_ASSET', x, y, sector, resource });
-    onClose();
   };
 
   const renderAssetCostLine = (
@@ -283,13 +310,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     return (
       <button
         type="button"
-        disabled={!ok}
         title={reason ?? 'Открыть экономический актив'}
         onClick={onClick}
-        className={`w-full px-2.5 py-1.5 rounded border text-left space-y-1 transition-colors disabled:opacity-70 ${
+        className={`w-full px-2.5 py-1.5 rounded border text-left space-y-1 transition-colors ${
+          !ok ? 'opacity-70 ' : ''
+        }${
           highlight
-            ? 'border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:hover:bg-[#E08A3C]/10'
-            : 'border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:hover:border-[#2A3441]'
+            ? 'border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20'
+            : 'border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C]'
         }`}
       >
         <div className="flex items-center justify-between gap-2">
@@ -472,6 +500,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       )}
 
       <div className="p-2 overflow-y-auto space-y-2.5 text-xs">
+        {actionError && (
+          <div
+            role="alert"
+            className="px-2.5 py-1.5 rounded border border-[#F59E0B]/60 bg-[#F59E0B]/10 text-[11px] text-[#FCA5A5]"
+          >
+            {actionError}
+          </div>
+        )}
         {/* Existing Property Assets on Hex / City (counts, workforce, expand, buy/sell shares) */}
         {(isOwned || Boolean(city && city.owner === faction)) && hasHexAssets && (
           <PropertyAssetsPanel
@@ -862,8 +898,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                       timberHave: hitechTimberHave,
                       highlight: true,
                       onClick: () => {
+                        if (!hitechOk) {
+                          pendingOpenRef.current = false;
+                          setActionError(reason ?? 'Не удалось открыть актив');
+                          return;
+                        }
+                        setActionError(null);
+                        pendingOpenRef.current = true;
                         onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector });
-                        onClose();
                       },
                     });
                   })()}

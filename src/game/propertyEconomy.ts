@@ -89,8 +89,13 @@ import type {
 } from './types';
 
 
+// Sectors that are never shrunk or closed by loss-driven downsizing.
+// Basic urban/infrastructure services must stay available regardless of
+// temporary operating deficits (they are funded by loss_call when possible).
 const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
   'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
+  'city_logistics', 'warehouse', 'truck_station', 'security_hq',
+  'power_grid', 'recycler',
 ]);
 
 export function isAssetOperatingLoss(revenueCents: number, operatingCostCents: number): boolean {
@@ -2454,15 +2459,15 @@ export function runCityPropertyTurn(
       }
     }
 
+    // Protected sectors and any asset with state equity are never downsized or
+    // closed by the loss rule, even when deficits cannot be fully funded.
+    const protectedFromLossDownsize =
+      PROTECTED_CORE_SECTORS.has(a.sector) || (a.equityCents.state ?? 0) > 0;
     let didDownsize = false;
-    if (lossDownsized) {
+    if (lossDownsized && !protectedFromLossDownsize) {
       const prevUnits = a.units;
-      // Preserve starter-scale core supply and essential city services.
-      const minUnits = PROTECTED_CORE_SECTORS.has(a.sector)
-        ? Math.min(prevUnits, SECTOR_DEFS[a.sector].starterUnits)
-        : 0;
-      const step = Math.min(Math.max(0, prevUnits - minUnits), LOSS_DOWNSIZE_STEP);
-      const nextUnits = Math.max(minUnits, prevUnits - step);
+      const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
+      const nextUnits = Math.max(0, prevUnits - step);
       if (nextUnits < prevUnits) {
         a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
         a.units = nextUnits;

@@ -3371,17 +3371,38 @@ function gameReducerCore(
     case 'OPEN_HEX_ASSET': {
       const next = structuredClone(state);
       const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== next.currentFaction) return state;
+      if (!tile) {
+        next.lastAssetOpenError = 'Гекс не найден';
+        next.log.push('Не удалось открыть актив: гекс не найден');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      if (tile.owner !== next.currentFaction) {
+        next.lastAssetOpenError = 'Гекс вне вашей территории';
+        next.log.push('Не удалось открыть актив: гекс вне вашей территории');
+        next.log = next.log.slice(-10);
+        return next;
+      }
       const city =
+        next.cities.find(
+          (c) => c.x === action.x && c.y === action.y && c.owner === next.currentFaction
+        ) ??
         next.cities.find((c) => c.id === tile.regionCityId && c.owner === next.currentFaction) ??
         next.cities.find((c) => c.owner === next.currentFaction);
-      if (!city) return state;
+      if (!city) {
+        next.lastAssetOpenError = 'Нет города-владельца';
+        next.log.push('Не удалось открыть актив: нет города-владельца');
+        next.log = next.log.slice(-10);
+        return next;
+      }
       const res = openHexAssetForOwner(next, city, tile, action.sector, 'state', action.resource);
       if (!res.ok) {
+        next.lastAssetOpenError = res.reason ?? 'Не удалось открыть актив';
         next.log.push(res.reason ?? 'Не удалось открыть актив');
         next.log = next.log.slice(-10);
         return next;
       }
+      next.lastAssetOpenError = null;
       if (res.waitingForDelivery) {
         syncFactionStockpilesFromCities(next, next.currentFaction);
         next.log.push(res.reason ?? `Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
