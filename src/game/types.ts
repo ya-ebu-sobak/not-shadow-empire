@@ -1011,6 +1011,7 @@ export interface GameState {
   lastMoneyDriftCents?: number;
   cargoShipments?: CargoShipment[];
   nextShipmentId?: number;
+  nextPendingAssetOrderId?: number;
   pendingAssetOrders?: PendingPropertyAssetOrder[];
   autoProcurePrivate: boolean[];
   autoProcureEnergy?: boolean[];
