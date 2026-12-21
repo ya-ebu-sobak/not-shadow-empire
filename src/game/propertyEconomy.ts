@@ -2035,6 +2035,25 @@ export function runCityPropertyTurn(
       if (injected < deficitCents) {
         lossDownsized = true;
       }
+
+      // A solvent owner could fully answer every loss_call forever, masking an
+      // asset that cannot cover its own operating costs. Require losses in two
+      // consecutive turns before shrinking it, so a one-off cash-flow dip is
+      // not enough to trigger downsizing.
+      const previousOperatingLoss =
+        (a.lastRevenueCents ?? 0) <
+        (a.lastWagesCents ?? 0) + (a.lastUpkeepCents ?? 0) + (a.lastTaxCents ?? 0);
+      const currentOperatingCost =
+        wagesDueCents +
+        upkeepDueCents +
+        taxDueCents +
+        (assetInputDueCents.get(a.id) ?? 0) +
+        (assetEnergyDueCents.get(a.id) ?? 0) +
+        (assetLisDueCents.get(a.id) ?? 0);
+      const currentOperatingLoss = revPaidCents < currentOperatingCost;
+      if (previousOperatingLoss && currentOperatingLoss) {
+        lossDownsized = true;
+      }
     }
 
     const wagesPaidCents = transfer(state, assetRef, citizensRef, wagesDueCents, `wages:${a.sector}`, {
