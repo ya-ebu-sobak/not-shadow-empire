@@ -407,6 +407,7 @@ export interface PendingPropertyAssetOrder {
   hardCap: number | null;
   costCents: number;
   paidCents: number;
+  procurementCents?: number;
   requiredSteel: number;
   localSteel: number;
   deliveredSteel: number;
