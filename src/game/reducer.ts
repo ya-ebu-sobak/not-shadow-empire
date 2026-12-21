@@ -1746,7 +1746,39 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   }
 
   advanceCargoShipments(next, active);
-  completePendingAssetSteelOrders(next, active);
+  const completedAssetOrders = completePendingAssetSteelOrders(next, active);
+  for (const order of completedAssetOrders) {
+    if (!order.roadPlan?.neededTiles.length) continue;
+    const pathTiles = order.roadPlan.pathTiles;
+    for (const point of order.roadPlan.neededTiles) {
+      const roadTile = next.tiles[point.y * next.width + point.x];
+      if (!roadTile || roadTile.roadProject) continue;
+      const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
+      const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
+      const resolvedRoad = getRoadBuildSpec(1, 'steel');
+      const roadRes = reserveProjectMaterialsInSectorCity(
+        next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
+        roadTile.regionCityId ?? undefined, false
+      );
+      if (!roadRes.ok) break;
+      const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+      const roadRegionId = payBuilderWages(
+        next, active, roadTile.x, roadTile.y, roadCredits,
+        roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined, 'road_wages'
+      );
+      roadTile.roadProject = {
+        id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
+        faction: active, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
+        regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
+        turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
+        materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
+        requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+        deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
+        roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
+      };
+    }
+    syncFactionStockpilesFromCities(next, active);
+  }
   const supLogi = computeFactionLogistics(next, active);
   processTrainingAndReturns(next, active);
   autoReinforceUnits(next, active, supLogi);
