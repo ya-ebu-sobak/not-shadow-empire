@@ -520,57 +520,15 @@ export interface ResolvedRoadOption {
 export function resolveRoadMaterial(
   stockpile: FactionStockpile,
   tier: RoadTier,
-  preferredMaterial: BuildMaterial,
+  _preferredMaterial: BuildMaterial,
   privateStockpile?: FactionStockpile,
   autoProcure = true
 ): ResolvedRoadOption {
-  if (tier !== 1) {
-    const spec = getRoadBuildSpec(tier, 'steel');
-    const proc = resolveCostWithProcurement(stockpile, privateStockpile, spec.cost, autoProcure);
-    return {
-      material: 'steel',
-      autoSwitched: false,
-      buildTurns: spec.buildTurns,
-      cost: spec.cost,
-      affordable: proc.affordable,
-      procurementCredits: proc.procurementCredits,
-    };
-  }
-  const prefSpec = getRoadBuildSpec(1, preferredMaterial);
-  const prefProc = resolveCostWithProcurement(stockpile, privateStockpile, prefSpec.cost, autoProcure);
-  if (prefProc.affordable) {
-    return {
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: prefSpec.buildTurns,
-      cost: prefSpec.cost,
-      affordable: true,
-      procurementCredits: prefProc.procurementCredits,
-    };
-  }
-  const altMat: BuildMaterial = preferredMaterial === 'steel' ? 'timber' : 'steel';
-  const altSpec = getRoadBuildSpec(1, altMat);
-  const altProc = resolveCostWithProcurement(stockpile, privateStockpile, altSpec.cost, autoProcure);
-  if (altProc.affordable) {
-    return {
-      material: altMat,
-      autoSwitched: true,
-      buildTurns: altSpec.buildTurns,
-      cost: altSpec.cost,
-      affordable: true,
-      procurementCredits: altProc.procurementCredits,
-    };
-  }
-  return {
-    material: preferredMaterial,
-    autoSwitched: false,
-    buildTurns: prefSpec.buildTurns,
-    cost: prefSpec.cost,
-    affordable: false,
-    procurementCredits: prefProc.procurementCredits,
-  };
+  const spec = getRoadBuildSpec(tier);
+  const proc = resolveCostWithProcurement(stockpile, privateStockpile, spec.cost, autoProcure);
+  return { material: 'steel', autoSwitched: false, buildTurns: spec.buildTurns, cost: spec.cost,
+    affordable: proc.affordable, procurementCredits: proc.procurementCredits };
 }
-
 export function resolveUpgradeMaterial(
   stockpile: FactionStockpile,
   type: HexBuildingType,
@@ -3627,9 +3585,7 @@ export function computeFactionEconomy(
       remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
-    // Heating, timber, and fuel delivery below are read-only satisfaction estimates;
-    // PropertyAsset turns handle actual warehouse debits, so do not create phantom deficits here.
-
+    // Liquid fuel is reserved for the separate civilian transport demand.
     const pf = Math.min(availPrivFuel, fNeed);
     const sf = Math.min(availPubFuel, fNeed - pf);
 
