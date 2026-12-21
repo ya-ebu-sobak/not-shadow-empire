@@ -561,7 +561,8 @@ export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, 
   const city = state.cities.find((candidate) => candidate.id === order.cityId);
   if (city) {
     const stock = getOwnerMaterialStock(city, order.owner);
-    if (order.localSteel > 0) addStockpilePhysicalValue(stock, 'steel', order.localSteel);
+    const reservedSteel = order.localSteel + order.deliveredSteel;
+    if (reservedSteel > 0) addStockpilePhysicalValue(stock, 'steel', reservedSteel);
     // Timber was reserved with the order; derive it from the original asset cost.
     const timber = computeAssetMaterialCost(order.sector, order.units, order.kind === 'open').timber;
     if (timber > 0) addStockpilePhysicalValue(stock, 'timber', timber);
