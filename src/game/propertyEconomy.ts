@@ -1438,6 +1438,17 @@ export function runCityPropertyTurn(
     }
   }
 
+  const civTier = computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  const popK = city.pop / 1000;
+
+  const foodNeed = popK * 2.0;
+  const waterNeed = popK * 1.0;
+  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
+  const fuelNeed = popK * tMeta.fuelPer1k;
+
   // --- STEP 3: Physical Production into City Warehouses (ZERO automatic credit creation!) ---
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
@@ -1675,17 +1686,6 @@ export function runCityPropertyTurn(
   };
 
   // --- STEP 3b: Phase A — Real Non-Asset Buyers (Citizens Retail, Village Trade, Urban/Defense Services) ---
-  const civTier = computeAssetCityCivTier(state, city);
-  const tMeta = CIV_TIER_META[civTier];
-  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
-  const popK = city.pop / 1000;
-
-  const foodNeed = popK * 2.0;
-  const waterNeed = popK * 1.0;
-  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
-  const fuelNeed = popK * tMeta.fuelPer1k;
-
   // Allow citizens to spend up to 70% of current cash on vital retail + services
   const citizenRetailCap = Math.round(Math.max(0, getWalletBalanceCents(state, citizensRef)) * 0.75);
   let citizenSpent = 0;
