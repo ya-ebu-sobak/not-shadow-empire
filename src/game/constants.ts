@@ -1911,6 +1911,8 @@ export interface SectorDef {
   lisGenPerUnit: number;
   outputResource: PhysicalResourceKey | null;
   outputPerUnit: number;
+  /** Heat units supplied per unit per turn (urban heating service, no physical stockpile). */
+  heatOutputPerUnit?: number;
   inputsPerUnit: Partial<Record<PhysicalResourceKey, number>>;
   /** Maintenance cost per unit per turn paid to citizens (repair labor/parts). */
   upkeepCentsPerUnit: number;
@@ -2104,6 +2106,34 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     serviceTariffCentsPerUnit: 250,
     steelPer10Units: 30,
     iconKey: 'security_hq',
+  },
+
+  heating_plant: {
+    sector: 'heating_plant',
+    name: 'Теплоцентраль',
+    short: 'Теп',
+    category: 'urban',
+    priority: 1,
+    isUrban: true,
+    hasHexCap: false,
+    optimalUnits: 80,
+    starterUnits: 10,
+    setupCostCents: 0,
+    baseUnitCostCents: 2600,
+    distanceLogisticsFeeCentsPerHex: 0,
+    workersPerUnit: 70,
+    energyNeedPerUnit: 0.25,
+    energyProdPerUnit: 0,
+    lisDemandPerUnit: 0,
+    lisGenPerUnit: 0,
+    outputResource: null,
+    outputPerUnit: 0,
+    heatOutputPerUnit: 0.45,
+    inputsPerUnit: {},
+    upkeepCentsPerUnit: 22,
+    serviceTariffCentsPerUnit: 300,
+    steelPer10Units: 45,
+    iconKey: 'coal_power',
   },
 
   // ---- Priority 2: Energy & Logistics ----

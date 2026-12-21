@@ -95,7 +95,7 @@ import type {
 const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
   'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
   'city_logistics', 'warehouse', 'truck_station', 'security_hq',
-  'power_grid', 'recycler',
+  'power_grid', 'recycler', 'heating_plant',
 ]);
 
 export function isAssetOperatingLoss(revenueCents: number, operatingCostCents: number): boolean {
@@ -724,6 +724,7 @@ export function formatAssetSectorFlow(sector: AssetSector): string {
   const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
   if (def.outputResource && def.outputPerUnit > 0) income.push(`${getPhysicalResourceShort(def.outputResource)} +${amount(def.outputPerUnit)}/ход`);
   else if (def.outputPerUnit > 0) income.push(`Из руин +${amount(def.outputPerUnit)}/ход`);
+  if ((def.heatOutputPerUnit ?? 0) > 0) income.push(`Тепло +${amount(def.heatOutputPerUnit ?? 0)}/ход`);
   for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
     if (value && value > 0) expenses.push(`${getPhysicalResourceShort(resource as PhysicalResourceKey)} −${amount(value)}/ход`);
   }
@@ -1413,6 +1414,8 @@ export function runCityPropertyTurn(
   const assetLisDemand = new Map<string, number>();
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const assetOutputQty = new Map<string, number>();
+  const assetHeatCapacity = new Map<string, number>();
+  const assetHeatSupplied = new Map<string, number>();
   const assetRevenueCents = new Map<string, number>();
 
   const recordAssetInput = (assetId: string, rk: PhysicalResourceKey, amt: number) => {
@@ -1789,7 +1792,10 @@ export function runCityPropertyTurn(
       outResource = a.resource;
     }
 
-    if (a.sector === 'recycler' && tile?.ruins) {
+    if (a.sector === 'heating_plant') {
+      const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
+      if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
+    } else if (a.sector === 'recycler' && tile?.ruins) {
       const rem = getRuinsRemaining(tile);
       const rawOut = def.outputPerUnit * a.units * laborRatio * enRatio * lisEff;
       output = Math.min(rem, rawOut);
@@ -2068,18 +2074,109 @@ export function runCityPropertyTurn(
   summary.waterPhysicalDeficit = waterPhysicalShortfall > waterNeed * 0.01 ? waterPhysicalShortfall : 0;
   summary.waterAffordabilityDeficit = waterAffordabilityShortfall > waterNeed * 0.01 ? waterAffordabilityShortfall : 0;
 
+  // Urban & Defense Service Assets (paid by citizens / state / privatePool based on actual demand!)
+  const payServiceAsset = (a: PropertyAsset, targetCents: number, primary: 'citizens' | 'state' | 'pool') => {
+    if (targetCents <= 0) return;
+    const assetRef = { kind: 'asset' as const, assetId: a.id };
+    let paid = 0;
+    if (primary === 'citizens') {
+      const shareCit = Math.round(
+        targetCents *
+          (a.sector === 'housing' || a.sector === 'entertainment_hub' || a.sector === 'heating_plant'
+            ? 1
+            : 0.45)
+      );
+      paid += transfer(state, citizensRef, assetRef, shareCit, `service:${a.sector}:citizens`, {
+        capToAvailable: true,
+        ledger,
+      });
+      const rem = targetCents - paid;
+      if (rem > 0 && stateRef && (a.sector === 'hospital' || a.sector === 'security_hq')) {
+        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+      const rem2 = targetCents - paid;
+      if (rem2 > 0) {
+        paid += transfer(state, privatePoolRef, assetRef, rem2, `service:${a.sector}:pool`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    } else if (primary === 'state') {
+      if (stateRef) {
+        paid += transfer(state, stateRef, assetRef, targetCents, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+      const rem = targetCents - paid;
+      if (rem > 0) {
+        paid += transfer(state, privatePoolRef, assetRef, rem, `service:${a.sector}:pool`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    } else {
+      paid += transfer(state, privatePoolRef, assetRef, targetCents, `service:${a.sector}:pool`, {
+        capToAvailable: true,
+        ledger,
+      });
+      const rem = targetCents - paid;
+      if (rem > 0 && stateRef) {
+        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    }
+    creditAssetRev(a.id, paid);
+  };
+
   let remHeat = heatNeed;
-  if (civTier >= 1 && remHeat > 1e-4) {
-    const coalUsed = buyEssentialGood('coal', remHeat / 2.0);
-    remHeat = Math.max(0, remHeat - coalUsed * 2.0);
-  }
-  if (remHeat > 1e-4) {
-    const timberUsed = buyEssentialGood('timber', remHeat);
-    remHeat = Math.max(0, remHeat - timberUsed);
-  }
-  if (civTier >= 1 && remHeat > 1e-4) {
-    const coalFallback = buyEssentialGood('coal', remHeat / 2.0);
-    remHeat = Math.max(0, remHeat - coalFallback * 2.0);
+  const heatingPlants = cityAssets
+    .filter((a) => a.sector === 'heating_plant' && (assetHeatCapacity.get(a.id) ?? 0) > 1e-6)
+    .sort((x, y) => x.id.localeCompare(y.id));
+  const supplyHeatFromPlants = () => {
+    for (const a of heatingPlants) {
+      if (remHeat <= 1e-4) break;
+      const cap = assetHeatCapacity.get(a.id) ?? 0;
+      if (cap <= 1e-6) continue;
+      const delivered = Math.min(remHeat, cap);
+      if (delivered <= 1e-6) continue;
+      remHeat = Math.max(0, remHeat - delivered);
+      const def = SECTOR_DEFS[a.sector];
+      const heatOut = def.heatOutputPerUnit ?? 0;
+      const tariffPerUnit = def.serviceTariffCentsPerUnit ?? 0;
+      const targetCents = heatOut > 0 ? Math.round((delivered * tariffPerUnit) / heatOut) : 0;
+      payServiceAsset(a, targetCents, 'citizens');
+      assetHeatSupplied.set(a.id, (assetHeatSupplied.get(a.id) ?? 0) + delivered);
+      assetOutputQty.set(a.id, (assetOutputQty.get(a.id) ?? 0) + delivered);
+    }
+  };
+  const supplyHeatFromCoalTimber = () => {
+    if (civTier >= 1 && remHeat > 1e-4) {
+      const coalUsed = buyEssentialGood('coal', remHeat / 2.0);
+      remHeat = Math.max(0, remHeat - coalUsed * 2.0);
+    }
+    if (remHeat > 1e-4) {
+      const timberUsed = buyEssentialGood('timber', remHeat);
+      remHeat = Math.max(0, remHeat - timberUsed);
+    }
+    if (civTier >= 1 && remHeat > 1e-4) {
+      const coalFallback = buyEssentialGood('coal', remHeat / 2.0);
+      remHeat = Math.max(0, remHeat - coalFallback * 2.0);
+    }
+  };
+  // Tier 3+ cities prioritize district heating; otherwise coal/timber go first
+  // (including tiers 1-2 where wood and coal remain the primary heating fuels).
+  if (civTier >= 3) {
+    supplyHeatFromPlants();
+    supplyHeatFromCoalTimber();
+  } else {
+    supplyHeatFromCoalTimber();
+    supplyHeatFromPlants();
   }
   const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed) : 0;
   if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
@@ -2157,64 +2254,10 @@ export function runCityPropertyTurn(
     }
   }
 
-  // Urban & Defense Service Assets (paid by citizens / state / privatePool based on actual demand!)
-  const payServiceAsset = (a: PropertyAsset, targetCents: number, primary: 'citizens' | 'state' | 'pool') => {
-    if (targetCents <= 0) return;
-    const assetRef = { kind: 'asset' as const, assetId: a.id };
-    let paid = 0;
-    if (primary === 'citizens') {
-      const shareCit = Math.round(targetCents * (a.sector === 'housing' || a.sector === 'entertainment_hub' ? 1 : 0.45));
-      paid += transfer(state, citizensRef, assetRef, shareCit, `service:${a.sector}:citizens`, {
-        capToAvailable: true,
-        ledger,
-      });
-      const rem = targetCents - paid;
-      if (rem > 0 && stateRef && (a.sector === 'hospital' || a.sector === 'security_hq')) {
-        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-      const rem2 = targetCents - paid;
-      if (rem2 > 0) {
-        paid += transfer(state, privatePoolRef, assetRef, rem2, `service:${a.sector}:pool`, {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-    } else if (primary === 'state') {
-      if (stateRef) {
-        paid += transfer(state, stateRef, assetRef, targetCents, `service:${a.sector}:state`, {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-      const rem = targetCents - paid;
-      if (rem > 0) {
-        paid += transfer(state, privatePoolRef, assetRef, rem, `service:${a.sector}:pool`, {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-    } else {
-      paid += transfer(state, privatePoolRef, assetRef, targetCents, `service:${a.sector}:pool`, {
-        capToAvailable: true,
-        ledger,
-      });
-      const rem = targetCents - paid;
-      if (rem > 0 && stateRef) {
-        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-    }
-    creditAssetRev(a.id, paid);
-  };
-
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
     if (!def.serviceTariffCentsPerUnit || def.energyProdPerUnit > 0 || def.lisGenPerUnit > 0) continue;
+    if (a.sector === 'heating_plant') continue; // paid separately for heat actually delivered
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
@@ -2459,17 +2502,35 @@ export function runCityPropertyTurn(
       }
     }
 
-    // Protected sectors and any asset with state equity are never downsized or
-    // closed by the loss rule, even when deficits cannot be fully funded.
-    const protectedFromLossDownsize =
-      PROTECTED_CORE_SECTORS.has(a.sector) || (a.equityCents.state ?? 0) > 0;
+    // Protected sectors are never downsized. For other assets only the
+    // privately held part may be shrunk: state equity is protected in place
+    // and does not lose book value when the private portion downsizes.
     let didDownsize = false;
-    if (lossDownsized && !protectedFromLossDownsize) {
+    if (lossDownsized && !PROTECTED_CORE_SECTORS.has(a.sector)) {
       const prevUnits = a.units;
-      const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
+      const totalEq = totalEquityCents(a.equityCents);
+      const stateEq = Math.max(0, Math.trunc(a.equityCents.state ?? 0));
+      const stateProtectedUnits =
+        stateEq > 0 && totalEq > 0 ? (prevUnits * stateEq) / totalEq : 0;
+      const privateUnits = Math.max(0, prevUnits - stateProtectedUnits);
+      const step = Math.min(
+        Math.max(0, Math.floor(privateUnits + 1e-9)),
+        LOSS_DOWNSIZE_STEP
+      );
       const nextUnits = Math.max(0, prevUnits - step);
       if (nextUnits < prevUnits) {
-        a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
+        if (stateEq > 0) {
+          const remainingPrivateRatio =
+            privateUnits > 1e-9 ? Math.max(0, privateUnits - step) / privateUnits : 0;
+          a.equityCents.privatePool = Math.round(
+            a.equityCents.privatePool * remainingPrivateRatio
+          );
+          a.equityCents.citizens = Math.round(
+            a.equityCents.citizens * remainingPrivateRatio
+          );
+        } else {
+          a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
+        }
         a.units = nextUnits;
         didDownsize = true;
         anyLossDownsized = true;
@@ -2690,6 +2751,14 @@ export function runCityPropertyTurn(
     netChange: births - deaths,
   };
   city.pop = Math.max(500, city.pop + births - deaths);
+  const plantHeatSuppliedTotal = heatingPlants.reduce(
+    (sum, a) => sum + (assetHeatSupplied.get(a.id) ?? 0),
+    0
+  );
+  city.lastHeatingNeed = Number(heatNeed.toFixed(2));
+  city.lastHeatingSupplied = Number(Math.max(0, heatNeed - remHeat).toFixed(2));
+  city.lastHeatingFromPlant = Number(plantHeatSuppliedTotal.toFixed(2));
+  city.lastHeatingSatisfied = Number(heatingSat.toFixed(3));
 
   // Update privateConfidence dynamically from policy, profitability, and subsidies
   let confDelta = 0;
@@ -2993,7 +3062,9 @@ function runCityPaybackInvestment(
     'wood_power',
     'truck_station',
     'housing',
+    'heating_plant',
   ];
+  const cityCivTier = city.civTier ?? computeAssetCityCivTier(state, city);
 
   // Collect candidate missing core sectors to open (not just expanding existing ones)
   const openCandidates: Array<{
@@ -3014,6 +3085,7 @@ function runCityPaybackInvestment(
     if (sector === 'refinery' && !hasSector('oil')) continue;
     if (sector === 'coal_power' && !hasSector('coal')) continue;
     if (sector === 'wood_power' && !hasSector('timber')) continue;
+    if (sector === 'heating_plant' && cityCivTier < 3) continue;
 
     const def = SECTOR_DEFS[sector];
     let tile: HexTile | null = null;
@@ -3322,6 +3394,9 @@ export function openHexAssetForOwner(
   const def = SECTOR_DEFS[sector];
   if (owner === 'state' && city.owner < 0) {
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
+  }
+  if (def.isUrban && (tile.x !== city.x || tile.y !== city.y)) {
+    return { ok: false, reason: 'Городской актив можно открыть только в городе' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
   if ((state.pendingAssetOrders ?? []).some((order) =>

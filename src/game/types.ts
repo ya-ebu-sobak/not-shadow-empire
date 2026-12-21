@@ -99,6 +99,7 @@ export type AssetSector =
   | 'hospital'
   | 'security_hq'
   | 'entertainment_hub'
+  | 'heating_plant'
   | 'outpost';
 
 /**
@@ -472,6 +473,11 @@ export interface City {
   entertainment: number; // 0..100
   qolBreakdown: QoLBreakdown;
   demographics: CityDemographics;
+  /** Authoritative last-turn heating telemetry from PropertyAsset simulation (used by read-only UI breakdown). */
+  lastHeatingNeed?: number;
+  lastHeatingSupplied?: number;
+  lastHeatingFromPlant?: number;
+  lastHeatingSatisfied?: number;
   policy: RegionPolicy;
   privateEco: CityPrivateEconomy;
   builtUnitTurn: number;

@@ -3544,7 +3544,9 @@ export function computeFactionEconomy(
     const latitude =
       state.height > 1 ? Math.abs((c.y / (state.height - 1)) * 2 - 1) : 0;
     const climateHeatMult = 0.75 + latitude * 0.35;
-    const heatNeed = Number(((c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1));
+    const heatNeed = Number(
+      (c.lastHeatingNeed ?? (c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1)
+    );
     heatingNeedByCity.set(c.id, heatNeed);
     const fNeed = Number(((c.pop / 1000) * tMeta.fuelPer1k).toFixed(1));
     fuelNeedByCity.set(c.id, fNeed);
@@ -3558,7 +3560,11 @@ export function computeFactionEconomy(
 
     let privCoalUsed = 0;
     let pubCoalUsed = 0;
-    let remHeat = heatNeed;
+    // Authoritative PropertyAsset turn already dispatched heating (including
+    // municipal heating plants); subtract plant heat so the read-only fuel-flow
+    // breakdown only reflects the remaining coal/timber share.
+    const plantHeatSupplied = Math.max(0, c.lastHeatingFromPlant ?? 0);
+    let remHeat = Math.max(0, heatNeed - plantHeatSupplied);
 
     if (tier >= 1 && remHeat > 0) {
       const coalWanted = remHeat / 2.0;
@@ -3593,7 +3599,8 @@ export function computeFactionEconomy(
     civHeatTimberConsumed += pt + st;
     civFuelConsumed += pf + sf;
 
-    heatingSatByCity.set(c.id, heatNeed > 0 ? Math.min(1, (heatNeed - remHeat) / heatNeed) : 1);
+    const legacyHeatingSat = heatNeed > 0 ? Math.min(1, (heatNeed - remHeat) / heatNeed) : 1;
+    heatingSatByCity.set(c.id, c.lastHeatingSatisfied ?? legacyHeatingSat);
     fuelSatByCity.set(c.id, fNeed > 0 ? Math.min(1, (pf + sf) / fNeed) : 1);
 
     cityHeatingDeliv.set(c.id, {

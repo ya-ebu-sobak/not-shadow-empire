@@ -868,47 +868,50 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
               return (
                 <>
                   {CITY_ECON_CITY_BUILDINGS.map(renderCityRow)}
-                  {(() => {
-                    const hitechSector: AssetSector = 'hitech_fab';
-                    const hitechSite = evaluateAssetSite(state, city, hitechSector, null, riverSet);
-                    const hitechCost = hexOpenTotalCostCents(hitechSector, 0);
-                    const hitechMaterials = checkAssetMaterialCost(city, 'state', hitechSector, hitechCost.starterUnits, true, state, city.x, city.y);
-                    const hitechWallet = getOwnerWallet(city, 'state');
-                    const hitechCreditsHave = hitechWallet ? getWalletBalanceCents(state, hitechWallet) : 0;
-                    const hitechSteelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
-                    const hitechTimberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
-                    const alreadyOpen = state.assets.some((a) => a.cityId === city.id && a.hexId === null && a.sector === hitechSector && a.units > 0);
-                    const hitechOk = hitechSite.valid && !alreadyOpen && Boolean(hitechWallet) && hitechCreditsHave >= hitechCost.totalCents && hitechMaterials.ok;
+                  {(['hitech_fab', 'heating_plant'] as AssetSector[]).map((sector) => {
+                    const site = evaluateAssetSite(state, city, sector, null, riverSet);
+                    const cost = hexOpenTotalCostCents(sector, 0);
+                    const materials = checkAssetMaterialCost(city, 'state', sector, cost.starterUnits, true, state, city.x, city.y);
+                    const wallet = getOwnerWallet(city, 'state');
+                    const creditsHave = wallet ? getWalletBalanceCents(state, wallet) : 0;
+                    const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
+                    const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
+                    const alreadyOpen = state.assets.some((a) => a.cityId === city.id && a.hexId === null && a.sector === sector && a.units > 0);
+                    const ok = site.valid && !alreadyOpen && Boolean(wallet) && creditsHave >= cost.totalCents && materials.ok;
                     const reason = alreadyOpen
                       ? 'Актив уже открыт'
-                      : !hitechSite.valid
-                        ? hitechSite.reason
-                        : !hitechWallet || hitechCreditsHave < hitechCost.totalCents
-                          ? `Недостаточно кредитов (${formatCreditsFromCents(hitechCreditsHave)} / ${formatCreditsFromCents(hitechCost.totalCents)})`
-                          : hitechMaterials.reason;
-                    return renderAssetOpenButton({
-                      label: `${SECTOR_DEFS.hitech_fab.name} · актив`,
-                      sector: hitechSector,
-                      ok: hitechOk,
-                      reason,
-                      openCost: hitechCost,
-                      materials: hitechMaterials,
-                      creditsHaveCents: hitechCreditsHave,
-                      steelHave: hitechSteelHave,
-                      timberHave: hitechTimberHave,
-                      highlight: true,
-                      onClick: () => {
-                        if (!hitechOk) {
-                          pendingOpenRef.current = false;
-                          setActionError(reason ?? 'Не удалось открыть актив');
-                          return;
-                        }
-                        setActionError(null);
-                        pendingOpenRef.current = true;
-                        onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector });
-                      },
-                    });
-                  })()}
+                      : !site.valid
+                        ? site.reason
+                        : !wallet || creditsHave < cost.totalCents
+                          ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHave)} / ${formatCreditsFromCents(cost.totalCents)})`
+                          : materials.reason;
+                    return (
+                      <div key={sector} className="space-y-1">
+                        {renderAssetOpenButton({
+                          label: `${SECTOR_DEFS[sector].name} · актив`,
+                          sector,
+                          ok,
+                          reason,
+                          openCost: cost,
+                          materials,
+                          creditsHaveCents: creditsHave,
+                          steelHave,
+                          timberHave,
+                          highlight: sector === 'hitech_fab',
+                          onClick: () => {
+                            if (!ok) {
+                              pendingOpenRef.current = false;
+                              setActionError(reason ?? 'Не удалось открыть актив');
+                              return;
+                            }
+                            setActionError(null);
+                            pendingOpenRef.current = true;
+                            onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector });
+                          },
+                        })}
+                      </div>
+                    );
+                  })}
                   <div className="pt-1 px-1 text-[11px] font-semibold text-[#8B98A8]">
                     Экономические объекты в городе
                   </div>

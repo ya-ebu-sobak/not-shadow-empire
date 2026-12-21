@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  CIV_TIER_META,
   ENERGY_TARIFF_PRICE,
   LOGISTICS_TARIFF_PRICE,
+  PHYSICAL_RESOURCE_KEYS,
   SECTOR_DEFS,
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   unitCostCents,
 } from './constants';
 import { computeUnitReach } from './movement';
-import { computeProtectedReserve, getTreasuryPropertyFlowForecast, isAssetOperatingLoss, runCityPropertyTurn } from './propertyEconomy';
+import { computeProtectedReserve, getTreasuryPropertyFlowForecast, isAssetOperatingLoss, openHexAssetForOwner, runCityPropertyTurn } from './propertyEconomy';
 import {
   buildLedgerFlowLines,
   buildStageDrifts,
@@ -27,7 +29,7 @@ import { advanceNeutralWorldTurn, applyEconomyTurn, createStarterStockpile } fro
 import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
-import type { AssetSector, MoneyTransferRecord } from './types';
+import type { AssetSector, City, MoneyTransferRecord } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
@@ -987,8 +989,8 @@ function prepareLossTestAsset(
     investmentBufferCents: 0,
     equityCents: {
       state: stateEquityCents,
-      privatePool: Math.max(0, 500_000 - stateEquityCents),
-      citizens: Math.max(0, 500_000 - Math.max(0, 500_000 - stateEquityCents)),
+      privatePool: Math.round((1_000_000 - stateEquityCents) * 0.5),
+      citizens: 1_000_000 - stateEquityCents - Math.round((1_000_000 - stateEquityCents) * 0.5),
     },
   }];
   return { city, asset: state.assets[0] };
@@ -1066,6 +1068,7 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
     'water',
     'hospital',
     'recycler',
+    'heating_plant',
   ];
   for (let i = 0; i < protectedSectors.length; i++) {
     const sector = protectedSectors[i];
@@ -1079,12 +1082,24 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
   }
 
   const stateOwnedState = makeStartedTestState(730);
-  const stateOwned = prepareLossTestAsset(stateOwnedState, 'steel_mill', 30, 'state-owned-mill', 100_000);
+  const stateOwned = prepareLossTestAsset(stateOwnedState, 'steel_mill', 30, 'state-owned-mill', 1_000_000);
   runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
   const summary = runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
-  assert.equal(stateOwned.asset.units, 30, 'asset with state equity must not be downsized by losses');
+  assert.equal(stateOwned.asset.units, 30, 'fully state-owned asset must not be downsized by losses');
   assert.equal(stateOwned.asset.lastLossDownsize, false);
   assert.equal(summary.anyLossDownsized, false);
+
+  const partialState = makeStartedTestState(732);
+  const partial = prepareLossTestAsset(partialState, 'steel_mill', 30, 'partial-state-mill', 50_000);
+  partialState.treasuryCents[partialState.currentFaction] = 0; // isolate downsizing from state loss_call injections
+  const stateEquityBefore = partial.asset.equityCents.state;
+  runCityPropertyTurn(partialState, partial.city, { allowAIExpansion: false });
+  runCityPropertyTurn(partialState, partial.city, { allowAIExpansion: false });
+  assert.ok(partial.asset.units < 30, 'private portion of a mixed-ownership asset must still downsize');
+  assert.ok(
+    partial.asset.equityCents.state >= stateEquityBefore,
+    'state equity must not be scaled down with private downsizing'
+  );
 });
 
 test('starting stockpiles and generated cities have no initial coal', () => {
@@ -1113,4 +1128,164 @@ test('investmentBufferCents does not absorb more than 50% of total money supply 
     );
   }
   assert.ok(sawInvestmentActivity, 'expected asset investment buffers to be used during 30 turns');
+});
+
+function prepareHeatingTestState(
+  seed: number,
+  civTier: 2 | 3,
+  pop: number,
+  plantUnits: number
+) {
+  const state = makeStartedTestState(seed);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  city.pop = pop;
+  city.powerGridOutput = 0;
+  city.civTier = 0;
+  const isTier3 = civTier >= 3;
+  city.buildings = {
+    housing: 2,
+    hospital: 1,
+    security_hq: 1,
+    entertainment_hub: 1,
+    city_logistics: 1,
+    warehouse: 1,
+    hitech_fab: isTier3 ? 1 : 0,
+    power_grid: 2,
+  };
+  city.privateEco.citizenCreditsCents = 5_000_000;
+  city.privateEco.regionalPoolCents = 5_000_000;
+  state.treasuryCents[faction] = 5_000_000;
+  city.publicStock.raw.coal = 100;
+  city.publicStock.raw.timber = 100;
+  city.publicStock.raw.water = 200;
+  city.publicStock.derived.food = 200;
+  city.privateStock.raw.coal = 0;
+  city.privateStock.raw.timber = 0;
+  state.assets = [
+    {
+      id: 'heat-pg',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 20,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 500, privatePool: 500, citizens: 0 },
+    },
+    {
+      id: 'heat-plant',
+      cityId: city.id,
+      hexId: null,
+      sector: 'heating_plant',
+      units: plantUnits,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 500, privatePool: 500, citizens: 0 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  return { state, city, faction };
+}
+
+function expectedHeatNeed(state: ReturnType<typeof makeStartedTestState>, city: City, tier: 2 | 3) {
+  const tMeta = CIV_TIER_META[tier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  return (city.pop / 1000) * tMeta.heatPer1k * climateHeatMult;
+}
+
+test('heating_plant supplies city heat, is paid by citizens only for delivered heat, and adds no physical heat resource', () => {
+  const { state, city } = prepareHeatingTestState(741, 3, 12000, 60);
+  const def = SECTOR_DEFS.heating_plant;
+  const heatOut = def.heatOutputPerUnit!;
+  const tariff = def.serviceTariffCentsPerUnit!;
+  const heatNeed = expectedHeatNeed(state, city, 3);
+  const capacity = 60 * heatOut;
+  assert.ok(heatNeed > 0 && heatNeed < capacity, 'test must exercise demand below installed plant capacity');
+
+  const worldBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { ledger, allowAIExpansion: false });
+  assert.equal(summary.driftCents, 0);
+  assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, worldBefore);
+
+  const plant = state.assets.find((a) => a.id === 'heat-plant')!;
+  assert.ok(Math.abs((city.lastHeatingFromPlant ?? 0) - heatNeed) < 0.02);
+  assert.equal(city.lastHeatingSatisfied, 1);
+  assert.ok(plant.lastOutput! > 0, 'heat delivered by the plant must be recorded in lastOutput');
+  assert.equal(city.publicStock.raw.coal, 100, 'tier 3 plant must supply heat before burning coal');
+  assert.equal(city.publicStock.raw.timber, 100, 'tier 3 plant must supply heat before burning timber');
+
+  const citizenPayments = ledger.filter(
+    (t) =>
+      t.reason === 'service:heating_plant:citizens' &&
+      t.from === `citizens:${city.id}` &&
+      t.to === `asset:${plant.id}`
+  );
+  assert.equal(citizenPayments.length, 1);
+  const paidTotal = citizenPayments.reduce((sum, t) => sum + t.amountCents, 0);
+  const expectedPayment = Math.round((heatNeed * tariff) / heatOut);
+  assert.ok(Math.abs(paidTotal - expectedPayment) <= 1);
+  assert.ok(paidTotal < 60 * tariff, 'plant must not be paid for unused installed capacity');
+  assert.equal(plant.lastRevenueCents, paidTotal);
+  assert.equal(
+    PHYSICAL_RESOURCE_KEYS.includes('heat' as never),
+    false,
+    'heating must not introduce a physical heat resource'
+  );
+});
+
+test('heating dispatch prioritizes coal and timber at tiers 1-2 and the heating plant at tier 3+', () => {
+  const tier2 = prepareHeatingTestState(742, 2, 30000, 60);
+  const summary2 = runCityPropertyTurn(tier2.state, tier2.city, { allowAIExpansion: false });
+  assert.equal(summary2.driftCents, 0);
+  const plant2 = tier2.state.assets.find((a) => a.id === 'heat-plant')!;
+  assert.equal(tier2.city.lastHeatingFromPlant, 0, 'tiers 1-2 must use coal/timber before the plant');
+  assert.equal(plant2.lastRevenueCents, 0);
+  assert.ok(tier2.city.publicStock.raw.coal < 100, 'tier 2 must burn coal for heat');
+  assert.equal(tier2.city.publicStock.raw.timber, 100, 'tier 2 has enough coal so timber stays untouched');
+
+  const tier3 = prepareHeatingTestState(743, 3, 30000, 60);
+  const heatNeed3 = expectedHeatNeed(tier3.state, tier3.city, 3);
+  const capacity3 = 60 * SECTOR_DEFS.heating_plant.heatOutputPerUnit!;
+  assert.ok(heatNeed3 > capacity3, 'tier 3 test must exceed plant capacity so both plant and fuel are used');
+  const summary3 = runCityPropertyTurn(tier3.state, tier3.city, { allowAIExpansion: false });
+  assert.equal(summary3.driftCents, 0);
+  assert.ok(
+    Math.abs((tier3.city.lastHeatingFromPlant ?? 0) - capacity3) < 0.02,
+    'tier 3+ must use the heating plant first'
+  );
+  assert.ok((tier3.city.lastHeatingFromPlant ?? 0) < (tier3.city.lastHeatingNeed ?? 0));
+  assert.ok(tier3.city.publicStock.raw.coal < 100, 'remaining heat demand after the plant uses coal');
+});
+
+test('heating_plant can only be opened on the city tile and opening conserves money', () => {
+  const state = makeStartedTestState(744);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  const otherTile = state.tiles.find((t) => t.x !== city.x || t.y !== city.y)!;
+  state.assets = [];
+  state.pendingAssetOrders = [];
+  city.publicStock.derived.steel = 500;
+  state.treasuryCents[faction] = 5_000_000;
+  syncDisplayCreditsFromCents(state);
+
+  const rejected = openHexAssetForOwner(state, city, otherTile, 'heating_plant', 'state');
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason ?? '', /только в городе/);
+
+  const worldBefore = sumAllMoneyCents(state);
+  const opened = openHexAssetForOwner(state, city, cityTile, 'heating_plant', 'state');
+  assert.equal(opened.ok, true, opened.reason);
+  assert.ok(opened.asset);
+  assert.equal(opened.asset!.hexId, null);
+  assert.equal(opened.asset!.cityId, city.id);
+  assert.equal(sumAllMoneyCents(state), worldBefore);
 });
