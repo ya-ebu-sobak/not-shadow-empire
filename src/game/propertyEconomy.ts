@@ -495,7 +495,6 @@ function queueAssetSteelOrder(
 
   // Dispatch first. No local stock or money is touched until every shipment is confirmed.
   const orderId = `asset-order-${state.turn}-${state.nextShipmentId ?? 1}`;
-  const createdShipments: NonNullable<GameState['cargoShipments']> = [];
   for (const donor of allocations) {
     const shipment = dispatchCargoShipment(state, {
       faction: city.owner,
@@ -521,7 +520,6 @@ function queueAssetSteelOrder(
       state.cargoShipments = (state.cargoShipments ?? []).filter((sent) => sent.targetProjectId !== orderId);
       return { ok: false, reason: 'Не удалось отправить весь объём стали: заказ отменён без списаний' };
     }
-    createdShipments.push(shipment);
   }
 
   const paidCents = transfer(state, payer, { kind: 'citizens', cityId: city.id }, params.costCents,
