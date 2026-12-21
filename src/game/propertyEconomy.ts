@@ -2108,10 +2108,21 @@ export function runCityPropertyTurn(
     if (lossDownsized) {
       anyLossDownsized = true;
       const prevUnits = a.units;
-      const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
-      const nextUnits = Math.max(0, prevUnits - step);
-      a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
-      a.units = nextUnits;
+      // Preserve the starter-scale core supply and essential city services.
+      // These assets may be loss-making during a temporary shortage, but
+      // deleting their final operating capacity would deepen the city crisis.
+      const protectedCoreSectors = new Set<AssetSector>([
+        'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
+      ]);
+      const minUnits = protectedCoreSectors.has(a.sector)
+        ? Math.min(prevUnits, SECTOR_DEFS[a.sector].starterUnits)
+        : 0;
+      const step = Math.min(Math.max(0, prevUnits - minUnits), LOSS_DOWNSIZE_STEP);
+      const nextUnits = Math.max(minUnits, prevUnits - step);
+      if (nextUnits < prevUnits) {
+        a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
+        a.units = nextUnits;
+      }
       if (a.units === 0) {
         const remCash = Math.max(0, a.cashCents);
         if (remCash > 0) {
