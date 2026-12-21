@@ -67,7 +67,11 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
     () =>
       (state.assets ?? []).filter((a) => {
         if (a.units <= 0) return false;
-        if (city) return a.cityId === city.id && a.hexId === null;
+        // The city panel represents both urban assets (hexId === null) and
+        // assets physically built on the city's center hex (e.g. the starter
+        // recycler and truck station). Other regional hex assets stay in their
+        // own HexInspector panel.
+        if (city) return a.cityId === city.id && (a.hexId === null || a.hexId === hexId);
         return a.hexId === hexId;
       }),
     [state.assets, city, hexId]
@@ -224,6 +228,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 <div>Касса: <span className="text-[#E2E8F0]">{formatCreditsFromCents(asset.cashCents)} Кр</span></div>
                 <div>Инвест: <span className="text-[#E2E8F0]">{formatCreditsFromCents(asset.investmentBufferCents)} Кр</span></div>
                 <div>Выруч: <span className="text-[#4ADE80]">{formatCreditsFromCents(asset.lastRevenueCents ?? 0)}</span></div>
+                <div>Выпуск: <span className="text-[#4ADE80]">{(asset.lastOutput ?? 0).toFixed(1)} ед./ход</span></div>
                 <div>ЗП/Сод: <span className="text-[#F87171]">{formatCreditsFromCents((asset.lastWagesCents ?? 0) + (asset.lastUpkeepCents ?? 0))}</span></div>
                 <div>Дивид: <span className="text-[#FACC15]">{formatCreditsFromCents(asset.lastDividendCents ?? 0)}</span></div>
                 <div className="flex items-center gap-1">
@@ -243,6 +248,10 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   </span>
                 </div>
                 <div className="text-[#64748B]">{def.workersPerUnit} раб./ед.</div>
+              </div>
+
+              <div className="text-[9.5px] text-[#22C55E] font-mono leading-tight">
+                {formatAssetSectorFlow(asset.sector)}
               </div>
 
               {comp && (
