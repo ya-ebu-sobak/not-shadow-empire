@@ -1868,6 +1868,10 @@ export const SCALE_GROWTH_RATE = 0.5;
 export const LOSS_DOWNSIZE_STEP = 10;
 export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
+/** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
+export const INVEST_BUFFER_CAP_STEPS = 2;
+/** Skip funding assets whose output stockpile is this many times above the city target. */
+export const OVERPRODUCTION_STOCK_TARGET_MULT = 2;
 export const PAYBACK_MAX_TURNS = 60;
 export const PAYBACK_MIN_DIVIDEND_PER_UNIT_CENTS = 1;
 export const DEFAULT_TAX_RATE_PCT = 10;

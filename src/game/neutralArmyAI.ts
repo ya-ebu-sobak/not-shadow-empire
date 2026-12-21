@@ -113,6 +113,7 @@ function unitStrength(state: GameState, unit: Unit): number {
  * A city's army may only enter hexes currently assigned to that city's region.
  */
 export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyAIHelpers): void {
+  if (state.config.noEnemies) return;
   const model = ensureMilitiaModel(state);
   const detection = computeDetection(state, -1);
   const occupied = new Set(

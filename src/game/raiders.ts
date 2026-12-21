@@ -488,6 +488,7 @@ function pickBalancedGangId(state: GameState, r: () => number): number {
 }
 
 export function spawnInitialRaiders(state: GameState): void {
+  if (state.config.noEnemies) return;
   ensureRaiderModels(state);
   ensureLootRegionsAndGangs(state);
 
@@ -542,6 +543,7 @@ export function spawnInitialRaiders(state: GameState): void {
 }
 
 export function maybeSpawnWildRaider(state: GameState): void {
+  if (state.config.noEnemies) return;
   const lastSpawnTurn = state.lastRaiderSpawnTurn ?? 1;
   if (state.turn - lastSpawnTurn < MIN_RAIDER_SPAWN_INTERVAL) return;
   ensureRaiderModels(state);

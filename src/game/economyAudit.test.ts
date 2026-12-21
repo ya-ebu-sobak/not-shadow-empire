@@ -1044,3 +1044,22 @@ test('operating loss includes input, energy and logistics costs beyond wages, up
     'full accrued operating costs must classify the asset as loss-making'
   );
 });
+
+test('investmentBufferCents does not absorb more than 50% of total money supply over 30 turns', () => {
+  let state = makeStartedTestState(4242);
+  let sawInvestmentActivity = false;
+  for (let turn = 1; turn <= 30; turn++) {
+    state = gameReducer(state, { type: 'END_TURN' });
+    const totalMoneyCents = sumAllMoneyCents(state);
+    const bufferCents = (state.assets ?? []).reduce(
+      (sum, asset) => sum + Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0)),
+      0
+    );
+    if (bufferCents > 0) sawInvestmentActivity = true;
+    assert.ok(
+      bufferCents <= totalMoneyCents * 0.5,
+      `turn ${turn}: asset investment buffers (${bufferCents}) exceeded 50% of money supply (${totalMoneyCents})`
+    );
+  }
+  assert.ok(sawInvestmentActivity, 'expected asset investment buffers to be used during 30 turns');
+});

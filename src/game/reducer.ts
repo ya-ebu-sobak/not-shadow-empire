@@ -270,6 +270,8 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     ruggedness: 1,
     players: 2,
     debugLogEnabled: false,
+    noEnemies: false,
+    noNeutrals: false,
   };
   const world = generatePlanetWorld(config);
   const players = Array.from({ length: config.players }, (_, i) => ({
@@ -1350,8 +1352,6 @@ function moveUnitStepToTile(
     syncFactionStockpilesFromCities(next);
     next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
   }
-  const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
-  if (alive.length === 1) next.winner = alive[0];
   next.log = next.log.slice(-10);
   return true;
 }
@@ -3597,8 +3597,6 @@ function gameReducerCore(
         }
       }
 
-      const alive = next.players.map((_, i) => i).filter((i) => isFactionAlive(next, i));
-      if (alive.length === 1) next.winner = alive[0];
       next.log = next.log.slice(-10);
       return next;
     }

@@ -7,10 +7,12 @@ import {
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   DIFFICULTY_MULT,
   ENERGY_TARIFF_PRICE,
+  INVEST_BUFFER_CAP_STEPS,
   INVEST_MAX_STEP_UNITS,
   LOGISTICS_TARIFF_PRICE,
   LOSS_DOWNSIZE_STEP,
   MAX_ASSET_UNITS,
+  OVERPRODUCTION_STOCK_TARGET_MULT,
   PAYBACK_MAX_TURNS,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
@@ -2850,6 +2852,106 @@ export function runCityPropertyTurn(
   return summary;
 }
 
+/** Per-city stockpile target for a physical resource (used to spot overproduction). */
+function getCityResourceStockTarget(
+  state: GameState,
+  city: City,
+  resource: PhysicalResourceKey
+): number {
+  const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  const popK = Math.max(0, city.pop / 1000);
+  const foodNeed = popK * 2.0;
+  const waterNeed = popK * 1.0;
+  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
+  const fuelNeed = popK * tMeta.fuelPer1k;
+  const targets: Partial<Record<PhysicalResourceKey, number>> = {
+    food: Math.max(100, foodNeed * 10),
+    water: Math.max(100, waterNeed * 10),
+    coal: Math.max(100, (civTier >= 1 ? heatNeed / 2 : 0) * 10),
+    timber: Math.max(100, heatNeed * 10),
+    fuel: Math.max(100, fuelNeed * 10),
+    oil: 150,
+    iron: 150,
+    steel: 150,
+    rare: 100,
+    uranium: 75,
+    hitech: 50,
+    ammo: 100,
+  };
+  return targets[resource] ?? Math.max(100, popK * 5);
+}
+
+function getAssetOutputResource(asset: PropertyAsset): PhysicalResourceKey | null {
+  if (asset.sector === 'deep_extractor' && asset.resource) return asset.resource;
+  return SECTOR_DEFS[asset.sector].outputResource;
+}
+
+function isAssetOverproducing(state: GameState, city: City, asset: PropertyAsset): boolean {
+  const outRes = getAssetOutputResource(asset);
+  if (!outRes) return false;
+  const stock =
+    getStockpilePhysicalValue(city.publicStock, outRes) +
+    getStockpilePhysicalValue(city.privateStock, outRes);
+  const target = getCityResourceStockTarget(state, city, outRes);
+  return stock > target * OVERPRODUCTION_STOCK_TARGET_MULT;
+}
+
+function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
+  if (asset.paused || asset.units <= 0) return false;
+  const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
+  if (asset.units >= hardCap) return false;
+  if (asset.lastDividendCents === 0) return false;
+  if (isAssetOverproducing(state, city, asset)) return false;
+  return true;
+}
+
+/** Maximum idle investmentBufferCents allowed for an asset: cost of 1-2 next expansions. */
+function getAssetInvestmentBufferCapCents(state: GameState, asset: PropertyAsset): number {
+  const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
+  if (asset.units >= hardCap) return 0;
+  const stepCost = unitCostCents(asset.sector, asset.units, getReserveRatioForAsset(state, asset));
+  const remainingSteps = hardCap - asset.units;
+  return stepCost * Math.max(1, Math.min(INVEST_BUFFER_CAP_STEPS, remainingSteps));
+}
+
+/** Return idle buffer credits to owners proportionally (no credits are created or destroyed). */
+function returnInvestmentBufferCents(
+  state: GameState,
+  city: City,
+  asset: PropertyAsset,
+  amountCents: number,
+  reasonPrefix: string,
+  ledger?: MoneyTransferRecord[]
+): number {
+  const bufRef = { kind: 'assetBuffer' as const, assetId: asset.id };
+  const available = Math.max(0, getWalletBalanceCents(state, bufRef));
+  const wanted = Math.min(Math.max(0, Math.trunc(amountCents)), available);
+  if (wanted <= 0) return 0;
+  const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
+  const split = splitProportionalCents(wanted, asset.equityCents);
+  let returned = 0;
+  for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+    const share = split[owner];
+    if (share <= 0) continue;
+    const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
+    returned += transfer(state, bufRef, wRef, share, `${reasonPrefix}:${asset.id}:${owner}`, {
+      capToAvailable: true,
+      ledger,
+    });
+  }
+  const remainder = wanted - returned;
+  if (remainder > 0) {
+    returned += transfer(state, bufRef, privatePoolRef, remainder, `${reasonPrefix}:${asset.id}:privatePool`, {
+      capToAvailable: true,
+      ledger,
+    });
+  }
+  return returned;
+}
+
 /**
  * Shared payback-driven investment allocator for privatePool (and AI state treasury).
  * Prevents dumping all cash into a single hex and compares expanding vs opening a new hex.
@@ -2946,6 +3048,7 @@ function runCityPaybackInvestment(
   for (const a of cityAssets) {
     const cap = a.hardCap ?? MAX_ASSET_UNITS;
     if (a.units >= cap) continue;
+    if (!isAssetEligibleForInvestment(state, city, a)) continue;
     const rRatio = getReserveRatioForAsset(state, a);
     const nextCost = unitCostCents(a.sector, a.units, rRatio);
     const payback = a.lastPaybackTurns ?? computeAssetPaybackTurns(nextCost, a.lastDividendPerUnitCents ?? 0);
@@ -2990,6 +3093,61 @@ function runCityPaybackInvestment(
       }
     }
     return { spentCents: 0, opened: false };
+  };
+
+  const convertBufferToUnits = (
+    a: PropertyAsset,
+    reserveRatio: number,
+    materialOwner: 'privatePool' | 'state'
+  ): void => {
+    const cap = a.hardCap ?? MAX_ASSET_UNITS;
+    const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
+    let stepsAdded = 0;
+    while (a.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
+      const stepCost = unitCostCents(a.sector, a.units, reserveRatio);
+      if (a.investmentBufferCents < stepCost) break;
+      if (!checkAssetMaterialCost(city, materialOwner, a.sector, 1, false).ok) break;
+      const paid = transfer(state, bufRef, citizensRef, stepCost, `expand:${a.id}`, {
+        capToAvailable: true,
+        ledger: opts.ledger,
+      });
+      if (paid < stepCost) break;
+      consumeAssetMaterialCost(city, materialOwner, a.sector, 1, false);
+      a.units += 1;
+      stepsAdded++;
+      expandedCount++;
+    }
+  };
+
+  const fundAssetBuffer = (
+    a: PropertyAsset,
+    reserveRatio: number,
+    owner: 'privatePool' | 'state',
+    budgetCents: number,
+    reasonPrefix: string
+  ): number => {
+    const cap = a.hardCap ?? MAX_ASSET_UNITS;
+    if (a.units >= cap) return 0;
+    // Spend the existing buffer first, then only top up room below the hard buffer cap.
+    convertBufferToUnits(a, reserveRatio, owner);
+    if (a.units >= cap) return 0;
+    const bufferCap = getAssetInvestmentBufferCapCents(state, a);
+    const room = Math.max(0, bufferCap - a.investmentBufferCents);
+    const alloc = Math.min(Math.max(0, Math.trunc(budgetCents)), room);
+    if (alloc <= 0) return 0;
+    const payerRef = owner === 'state'
+      ? { kind: 'state' as const, faction: city.owner }
+      : privatePoolRef;
+    const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
+    const transferred = transfer(state, payerRef, bufRef, alloc, `${reasonPrefix}:${a.id}`, {
+      capToAvailable: true,
+      ledger: opts.ledger,
+    });
+    if (transferred > 0) {
+      a.equityCents[owner] += transferred;
+      convertBufferToUnits(a, reserveRatio, owner);
+    }
+    return transferred;
   };
 
   // --- Private Pool investments (willingness scaled by city.privateEco.privateConfidence) ---
@@ -3062,34 +3220,16 @@ function runCityPaybackInvestment(
       }
 
       // Fund asset's investmentBufferCents (increases privatePool's equity!)
-      const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
-      const alloc = Math.min(remainingBudget, perAssetCap, cand.nextCost * INVEST_MAX_STEP_UNITS);
-      const transferred = transfer(state, privatePoolRef, bufRef, alloc, `invest:${a.id}`, {
-        capToAvailable: true,
-        ledger: opts.ledger,
-      });
+      const transferred = fundAssetBuffer(
+        a,
+        cand.reserveRatio,
+        'privatePool',
+        Math.min(remainingBudget, perAssetCap, cand.nextCost * INVEST_MAX_STEP_UNITS),
+        'invest'
+      );
       if (transferred > 0) {
-        a.equityCents.privatePool += transferred;
         remainingBudget -= transferred;
         investedCents += transferred;
-      }
-
-      // Convert investmentBufferCents into real units whenever funded and materials exist
-      const cap = a.hardCap ?? MAX_ASSET_UNITS;
-      let stepsAdded = 0;
-      while (a.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
-        const stepCost = unitCostCents(a.sector, a.units, cand.reserveRatio);
-        if (a.investmentBufferCents < stepCost) break;
-        if (!checkAssetMaterialCost(city, 'privatePool', a.sector, 1, false).ok) break;
-        const paid = transfer(state, bufRef, citizensRef, stepCost, `expand:${a.id}`, {
-          capToAvailable: true,
-          ledger: opts.ledger,
-        });
-        if (paid < stepCost) break;
-        consumeAssetMaterialCost(city, 'privatePool', a.sector, 1, false);
-        a.units += 1;
-        stepsAdded++;
-        expandedCount++;
       }
     }
   }
@@ -3108,32 +3248,32 @@ function runCityPaybackInvestment(
       }
     }
     if (stateBudget >= 1000 && top.length > 0) {
-      const best = top[0].asset;
-      const bufRef = { kind: 'assetBuffer' as const, assetId: best.id };
-      const paid = transfer(state, stateRef, bufRef, Math.min(stateBudget, top[0].nextCost * INVEST_MAX_STEP_UNITS), `state_invest:${best.id}`, {
-        capToAvailable: true,
-        ledger: opts.ledger,
-      });
-      if (paid > 0) {
-        best.equityCents.state += paid;
-        investedCents += paid;
-        const cap = best.hardCap ?? MAX_ASSET_UNITS;
-        let stepsAdded = 0;
-        while (best.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
-          const stepCost = unitCostCents(best.sector, best.units, top[0].reserveRatio);
-          if (best.investmentBufferCents < stepCost) break;
-          if (!checkAssetMaterialCost(city, 'state', best.sector, 1, false).ok) break;
-          const cp = transfer(state, bufRef, citizensRef, stepCost, `expand:${best.id}`, {
-            capToAvailable: true,
-            ledger: opts.ledger,
-          });
-          if (cp < stepCost) break;
-          consumeAssetMaterialCost(city, 'state', best.sector, 1, false);
-          best.units += 1;
-          stepsAdded++;
-          expandedCount++;
-        }
-      }
+      const paid = fundAssetBuffer(
+        top[0].asset,
+        top[0].reserveRatio,
+        'state',
+        Math.min(stateBudget, top[0].nextCost * INVEST_MAX_STEP_UNITS),
+        'state_invest'
+      );
+      if (paid > 0) investedCents += paid;
+    }
+  }
+
+  // Return idle buffer money above the hard cap (and from ineligible assets) to owners
+  // so credits stay in circulation instead of being parked indefinitely.
+  for (const a of cityAssets) {
+    const eligible = isAssetEligibleForInvestment(state, city, a);
+    const maxBuffer = eligible ? getAssetInvestmentBufferCapCents(state, a) : 0;
+    const excess = Math.max(0, a.investmentBufferCents - maxBuffer);
+    if (excess > 0) {
+      returnInvestmentBufferCents(
+        state,
+        city,
+        a,
+        excess,
+        eligible ? 'return_buffer_excess' : 'return_buffer_ineligible',
+        opts.ledger
+      );
     }
   }
 

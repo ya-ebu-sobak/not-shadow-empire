@@ -946,6 +946,8 @@ export interface PlanetConfig {
   ruggedness: 0 | 1 | 2;
   players: number;
   debugLogEnabled?: boolean;
+  noEnemies?: boolean;
+  noNeutrals?: boolean;
 }
 
 export interface PlayerSlot {

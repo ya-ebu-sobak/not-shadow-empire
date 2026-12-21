@@ -138,6 +138,36 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
             </span>
           </span>
         </label>
+
+        <label className="flex items-start gap-2.5 bg-[#141A21] border border-[#2A3441] rounded px-3 py-2.5 cursor-pointer hover:border-[#8B98A8] transition-colors">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.noEnemies)}
+            onChange={(e) => update('noEnemies', e.target.checked)}
+            className="mt-0.5 accent-[#E08A3C]"
+          />
+          <span className="text-xs leading-snug">
+            <span className="block text-[#E6EDF3] font-medium">Без врагов</span>
+            <span className="block text-[11px] text-[#8B98A8] mt-0.5">
+              Не спавнит бандитов, рейдеров и отряды нейтральных городов
+            </span>
+          </span>
+        </label>
+
+        <label className="flex items-start gap-2.5 bg-[#141A21] border border-[#2A3441] rounded px-3 py-2.5 cursor-pointer hover:border-[#8B98A8] transition-colors">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.noNeutrals)}
+            onChange={(e) => update('noNeutrals', e.target.checked)}
+            className="mt-0.5 accent-[#E08A3C]"
+          />
+          <span className="text-xs leading-snug">
+            <span className="block text-[#E6EDF3] font-medium">Без нейтралов</span>
+            <span className="block text-[11px] text-[#8B98A8] mt-0.5">
+              Не создаёт нейтральные города на планете
+            </span>
+          </span>
+        </label>
       </div>
 
       {/* Preview Deposit Summary */}

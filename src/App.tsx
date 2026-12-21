@@ -274,6 +274,8 @@ function normalizeGameState(parsed: GameState): GameState {
     config: {
       ...parsed.config,
       debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
+      noEnemies: Boolean(parsed.config?.noEnemies),
+      noNeutrals: Boolean(parsed.config?.noNeutrals),
     },
     debugLog: parsed.debugLog
       ? {

@@ -497,7 +497,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   // Neutral cities
   const neutralSpots: [number, number][] = [];
   let tries = 0;
-  const targetNeutral = Math.round(5 * scale);
+  const targetNeutral = config.noNeutrals ? 0 : Math.round(5 * scale);
   while (neutralSpots.length < targetNeutral && tries++ < 600) {
     const x = Math.floor(r() * width);
     const y = Math.floor(r() * height);

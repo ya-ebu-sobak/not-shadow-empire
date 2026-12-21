@@ -53,6 +53,7 @@ export function advanceNeutralCityArmies(
   state?: GameState,
   ledger?: MoneyTransferRecord[]
 ): void {
+  if (state?.config.noEnemies) return;
   for (const city of cities) {
     if (city.owner !== -1 || !city.privateEco || !city.privateStock?.derived) continue;
     const army = ensureArmy(city);
