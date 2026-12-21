@@ -494,7 +494,14 @@ function queueAssetSteelOrder(
   }
 
   // Dispatch first. No local stock or money is touched until every shipment is confirmed.
-  const orderId = `asset-order-${state.turn}-${state.nextShipmentId ?? 1}`;
+  let orderSequence = Math.max(1, state.nextPendingAssetOrderId ?? 1);
+  let orderId = `asset-order-${state.turn}-${orderSequence}`;
+  const existingOrderIds = new Set((state.pendingAssetOrders ?? []).map((order) => order.id));
+  while (existingOrderIds.has(orderId)) {
+    orderSequence += 1;
+    orderId = `asset-order-${state.turn}-${orderSequence}`;
+  }
+  state.nextPendingAssetOrderId = orderSequence + 1;
   for (const donor of allocations) {
     const shipment = dispatchCargoShipment(state, {
       faction: city.owner,
@@ -551,32 +558,42 @@ function queueAssetSteelOrder(
 }
 
 /** Cancels the entire asset order, including sibling shipments, and releases all reservations. */
-export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, reason = 'Заказ отменён'): boolean {
+export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, reason = 'Заказ отменён'): number {
   const order = state.pendingAssetOrders?.find((candidate) => candidate.id === orderId);
-  if (!order) return false;
+  if (!order) return 0;
   const related = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId === orderId);
-  for (const shipment of related) refundAndCancelCargoShipment(state, shipment);
+  let returnedInTransit = 0;
+  for (const shipment of related) {
+    returnedInTransit += refundAndCancelCargoShipment(state, shipment).returnedAmount;
+  }
   state.cargoShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId !== orderId);
 
-  const city = state.cities.find((candidate) => candidate.id === order.cityId);
-  if (city) {
-    const stock = getOwnerMaterialStock(city, order.owner);
-    const reservedSteel = order.localSteel + order.deliveredSteel;
-    if (reservedSteel > 0) addStockpilePhysicalValue(stock, 'steel', reservedSteel);
-    // Timber was reserved with the order; derive it from the original asset cost.
+  // Never credit reserved materials to a city after it has changed hands.
+  const originalCity = state.cities.find((candidate) =>
+    candidate.id === order.cityId && candidate.owner === order.faction
+  );
+  const friendlyCity = originalCity ?? state.cities.find((candidate) => candidate.owner === order.faction);
+  if (friendlyCity) {
+    const ownerStock = getOwnerMaterialStock(friendlyCity, order.owner);
+    if (order.localSteel > 0) addStockpilePhysicalValue(ownerStock, 'steel', order.localSteel);
+    // Steel delivered by public-sector donor shipments always returns to public stock.
+    if (order.deliveredSteel > 0) addStockpilePhysicalValue(friendlyCity.publicStock, 'steel', order.deliveredSteel);
     const timber = computeAssetMaterialCost(order.sector, order.units, order.kind === 'open').timber;
-    if (timber > 0) addStockpilePhysicalValue(stock, 'timber', timber);
+    if (timber > 0) addStockpilePhysicalValue(ownerStock, 'timber', timber);
+  }
+
+  if (originalCity && order.paidCents > 0) {
     const payer = order.owner === 'state'
       ? { kind: 'state' as const, faction: order.faction }
-      : getOwnerWallet(city, order.owner);
-    if (payer && order.paidCents > 0) {
-      transfer(state, { kind: 'citizens', cityId: city.id }, payer, order.paidCents,
+      : getOwnerWallet(originalCity, order.owner);
+    if (payer) {
+      transfer(state, { kind: 'citizens', cityId: originalCity.id }, payer, order.paidCents,
         'asset_order_refund', { capToAvailable: true, ledger: state.lastTransferLedger });
     }
   }
   state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== orderId);
   state.log.push(`${reason}: ${order.sector} (${order.cityId}); резервы материалов освобождены.`);
-  return true;
+  return Number(returnedInTransit.toFixed(2));
 }
 
 /** Completes queued PropertyAsset openings/expansions once all reserved steel has arrived. */
