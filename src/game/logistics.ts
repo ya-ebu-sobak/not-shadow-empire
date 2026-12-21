@@ -2018,12 +2018,12 @@ export function runAutomaticCityOrders(
         const stock = ord.sector === 'public' ? cand.city.publicStock : cand.city.privateStock;
         const localAmount = Math.min(stillNeeded, getStockpilePhysicalValue(stock, ord.resource));
         if (localAmount > 0.01 && ord.projectId) {
-          addStockpilePhysicalValue(stock, ord.resource, -localAmount);
           const tile = state.tiles[ord.targetY * state.width + ord.targetX];
           const project = tile ? tile.buildingProjects.find((p) => p.id === ord.projectId) ?? (tile.roadProject?.id === ord.projectId ? tile.roadProject : undefined) : undefined;
           const cityProject = cand.city.construction?.id === ord.projectId ? cand.city.construction : undefined;
           const target = project ?? cityProject;
           if (target) {
+            addStockpilePhysicalValue(stock, ord.resource, -localAmount);
             if (!target.reservedMaterials) target.reservedMaterials = {};
             if (!target.deliveredMaterials) target.deliveredMaterials = {};
             target.reservedMaterials[ord.resource] = Number(((target.reservedMaterials[ord.resource] ?? 0) + localAmount).toFixed(2));
