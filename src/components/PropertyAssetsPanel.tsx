@@ -93,7 +93,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       : { pathTiles: [], neededTiles: [], cost: {} };
     for (const sector of ASSET_SECTOR_LIST) {
       const def = SECTOR_DEFS[sector];
-      if (city && !def.isUrban) continue;
+      // Recycler is a hex asset, but the city panel is anchored to the city-center hex.
+      // Allow opening it there when ruins exist; keep other non-urban sectors in hex panels.
+      if (city && !def.isUrban && sector !== 'recycler') continue;
       if (!city && def.isUrban) continue;
       if (assets.some((a) => a.units > 0 && a.sector === sector)) continue;
       const ev = evaluateAssetSite(state, regionCity, sector, def.isUrban ? null : tile, riverSet);
