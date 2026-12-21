@@ -1135,12 +1135,18 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       } else {
         s.stalled = true;
         s.stallReason = 'Маршрут перерезан';
+        s.stalledTurns = (s.stalledTurns ?? 0) + 1;
+        if (s.stalledTurns >= 10) {
+          refundAndCancelCargoShipment(state, s);
+          continue;
+        }
         remaining.push(s);
         continue;
       }
     }
 
     s.stalled = false;
+    s.stalledTurns = 0;
     s.stallReason = undefined;
 
     // Congestion slowdown if route passes through severe bottleneck
@@ -1150,6 +1156,7 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       if (info?.loadRatio && info.loadRatio > worstRatio) worstRatio = info.loadRatio;
     }
     const turnProgress = worstRatio > 1.35 ? 0.5 : 1;
+    s.lastTurnProgress = turnProgress;
     s.turnsRemaining = Math.max(0, Number((s.turnsRemaining - turnProgress).toFixed(2)));
     const progressFrac =
       s.totalTurns > 0 ? Math.min(1, Math.max(0, 1 - s.turnsRemaining / s.totalTurns)) : 1;
@@ -1832,7 +1839,7 @@ export function runAutomaticCityOrders(
     if (cp && cp.requiredMaterials) {
       const sector: 'public' | 'private' = cp.fundedByPrivate ? 'private' : 'public';
       const inTransitProj = (state.cargoShipments ?? [])
-        .filter((s) => s.targetCityId === c.id && s.purpose === 'construction' && s.targetProjectId === cp.id)
+        .filter((s) => s.faction === faction && s.purpose === 'construction' && s.targetCityId === c.id && s.targetProjectId === cp.id)
         .reduce<Partial<Record<PhysicalResourceKey, number>>>((acc, s) => {
           acc[s.resource] = (acc[s.resource] ?? 0) + s.amount;
           return acc;
@@ -1867,7 +1874,7 @@ export function runAutomaticCityOrders(
       if (!p.requiredMaterials) continue;
       const sector: 'public' | 'private' = p.ownership === 'private' ? 'private' : 'public';
       const inTransitProj = (state.cargoShipments ?? [])
-        .filter((s) => s.targetProjectId === p.id)
+        .filter((s) => s.faction === faction && s.purpose === 'construction' && s.targetProjectId === p.id)
         .reduce<Partial<Record<PhysicalResourceKey, number>>>((acc, s) => {
           acc[s.resource] = (acc[s.resource] ?? 0) + s.amount;
           return acc;
@@ -1967,7 +1974,7 @@ export function runAutomaticCityOrders(
     const candidates: { city: City; surplus: number; route: LogisticsRouteResult }[] = [];
     for (const src of ownedCities) {
       if (src.id === ord.targetCity.id && ord.reason !== 'construction') continue;
-      if (src.id === ord.targetCity.id && ord.targetX === src.x && ord.targetY === src.y) continue;
+      if (src.id === ord.targetCity.id && ord.reason !== 'construction' && ord.targetX === src.x && ord.targetY === src.y) continue;
       const srcStock = ord.sector === 'public' ? src.publicStock : src.privateStock;
       const avail = getStockpilePhysicalValue(srcStock, ord.resource);
       // Keep safety buffer on source city (2 turns consumption or min 10 for normal city)
@@ -1975,7 +1982,7 @@ export function runAutomaticCityOrders(
         (ord.sector === 'public'
           ? cityCons.get(src.id)?.pub[ord.resource] ?? 0
           : cityCons.get(src.id)?.priv[ord.resource] ?? 0);
-      const reserveBuffer = src.id === ord.targetCity.id ? 0 : Math.max(srcCons * 2, ord.priority === 'critical' ? 12 : 5);
+      const reserveBuffer = Math.max(srcCons * 2, ord.priority === 'critical' ? 12 : 5);
       const surplus = Math.max(0, avail - reserveBuffer);
       if (surplus <= 0.5) continue;
 
@@ -2007,7 +2014,24 @@ export function runAutomaticCityOrders(
       if (sendAmt <= 0.1) continue;
 
       if (cand.city.id === ord.targetCity.id && ord.reason === 'construction' && cand.route.turns === 0) {
-        // Immediate local construction handoff
+        const stock = ord.sector === 'public' ? cand.city.publicStock : cand.city.privateStock;
+        const localAmount = Math.min(stillNeeded, sendAmt);
+        if (localAmount > 0.01 && ord.projectId) {
+          const tile = state.tiles[ord.targetY * state.width + ord.targetX];
+          const project = tile ? tile.buildingProjects.find((p) => p.id === ord.projectId) ?? (tile.roadProject?.id === ord.projectId ? tile.roadProject : undefined) : undefined;
+          const cityProject = cand.city.construction?.id === ord.projectId ? cand.city.construction : undefined;
+          const target = project ?? cityProject;
+          if (target) {
+            addStockpilePhysicalValue(stock, ord.resource, -localAmount);
+            if (!target.reservedMaterials) target.reservedMaterials = {};
+            if (!target.deliveredMaterials) target.deliveredMaterials = {};
+            target.reservedMaterials[ord.resource] = Number(((target.reservedMaterials[ord.resource] ?? 0) + localAmount).toFixed(2));
+            target.deliveredMaterials[ord.resource] = Number(((target.deliveredMaterials[ord.resource] ?? 0) + localAmount).toFixed(2));
+            if ('materialsTotal' in target) target.materialsDelivered = Math.min(target.materialsTotal, Number(Object.values(target.deliveredMaterials).reduce((sum, v) => sum + (v ?? 0), 0).toFixed(2)));
+            stillNeeded = Math.max(0, stillNeeded - localAmount);
+            fulfilled += localAmount;
+          }
+        }
         continue;
       }
 
