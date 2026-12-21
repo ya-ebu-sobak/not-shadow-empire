@@ -473,6 +473,7 @@ export interface Village {
   qol: number; // Local survival QoL (12..19)
   lastMigrationOut: number;
   lastTargetCityName: string | null;
+  creditsCents?: number;
 }
 
 export interface UnitModel {
@@ -989,7 +990,7 @@ export interface GameState {
   winner: number | null;
 }
 
-export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'asset' | 'assetBuffer' | 'ruins' | 'external';
+export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'asset' | 'assetBuffer' | 'village' | 'ruins' | 'external';
 
 export type MoneyFlowStage =
   | 'prep'
@@ -1199,8 +1200,6 @@ export type GameAction =
   | { type: 'SET_HEX_PRODUCTION'; x: number; y: number; buildingId: string; delta: -10 | 10 }
   | { type: 'DEMOLISH_HEX'; x: number; y: number; buildingId: string }
   | { type: 'CANCEL_DEMOLISH_HEX'; x: number; y: number; buildingId: string }
-  | { type: 'NATIONALIZE_HEX'; x: number; y: number; buildingId: string; material?: BuildMaterial }
-  | { type: 'PRIVATIZE_HEX'; x: number; y: number; buildingId: string }
   | { type: 'BUILD_ROAD'; x: number; y: number; tier: RoadTier; material?: BuildMaterial; connectTo?: [number, number][] }
   | { type: 'BUILD_ROAD_PATH'; path: [number, number][]; tier: RoadTier; material?: BuildMaterial }
   | { type: 'BUILD_CITY'; cityId: string; building: CityBuildingType; material?: BuildMaterial }

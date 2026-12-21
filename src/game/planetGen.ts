@@ -758,6 +758,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       qol,
       lastMigrationOut: 0,
       lastTargetCityName: null,
+      creditsCents: Math.max(5000, Math.round(pop * 12)),
     });
   }
 
@@ -797,6 +798,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
           qol: Math.round(12 + r() * 7),
           lastMigrationOut: 0,
           lastTargetCityName: null,
+          creditsCents: Math.max(5000, Math.round(pop * 12)),
         });
       }
     }

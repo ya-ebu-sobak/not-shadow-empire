@@ -1,11 +1,14 @@
 import {
   ASSET_SECTOR_LIST,
+  CIV_TIER_META,
   DEEP_EXTRACTOR_YIELD,
   DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS,
   DEFAULT_TAX_RATE_PCT,
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   DIFFICULTY_MULT,
+  ENERGY_TARIFF_PRICE,
   INVEST_MAX_STEP_UNITS,
+  LOGISTICS_TARIFF_PRICE,
   LOSS_DOWNSIZE_STEP,
   MAX_ASSET_UNITS,
   PAYBACK_MAX_TURNS,
@@ -13,6 +16,8 @@ import {
   PRICE_HISTORY_LIMIT,
   RICHNESS_MULT,
   SECTOR_DEFS,
+  VILLAGE_DEMAND_PER_1K,
+  VILLAGE_TRADE_PRICE_MULT,
   TARGET_WORKING_BUFFER_TURNS,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
@@ -37,6 +42,7 @@ import {
 import { findAutoRoadPlan, type AutoRoadPlan } from './logistics';
 import {
   getNeighbors,
+  hasAnyRoadEdge,
   hexDistance,
   hexKey,
   tileHasRiver,
@@ -57,11 +63,13 @@ import {
   syncDisplayCreditsFromCents,
   totalEquityCents,
   transfer,
+  type WalletRef,
 } from './money';
 import type {
   AssetPriority,
   AssetSector,
   City,
+  CivTier,
   EquityMap,
   FactionStockpile,
   GameState,
@@ -71,8 +79,10 @@ import type {
   OwnerKey,
   PhysicalResourceKey,
   PropertyAsset,
+  QoLBreakdown,
   RawResourceType,
   ResourceFlowDetail,
+  Village,
 } from './types';
 
 
@@ -82,43 +92,235 @@ export interface TreasuryPropertyFlowForecast {
   net: number;
   sources: ResourceFlowDetail[];
   sinks: ResourceFlowDetail[];
+  /** Net delta recorded in lastTransferLedger from the previous completed turn, if available. */
+  lastTurnLedgerNet?: number;
 }
 
-/** Read-only treasury flow forecast from the exact property-economy ledger of the latest completed turn. */
-export function getTreasuryPropertyFlowForecast(state: GameState, faction: number): TreasuryPropertyFlowForecast {
+function summarizeTreasuryLedger(
+  ledger: MoneyTransferRecord[],
+  faction: number,
+  state?: Pick<GameState, 'assets' | 'cities'>
+): {
+  producedCents: number;
+  consumedCents: number;
+  sources: ResourceFlowDetail[];
+  sinks: ResourceFlowDetail[];
+} {
   const stateKey = `state:${faction}`;
-  const inflows = new Map<string, number>();
-  const outflows = new Map<string, number>();
-  for (const transfer of state.lastTransferLedger ?? []) {
-    const reason = transfer.reason;
-    const incoming = transfer.to === stateKey &&
+  const assetById = new Map<string, PropertyAsset>();
+  const cityById = new Map<string, City>();
+  for (const c of state?.cities ?? []) cityById.set(c.id, c);
+  for (const a of state?.assets ?? []) assetById.set(a.id, a);
+
+  const labelForReason = (reason: string): { category: string; detailLabel: string } => {
+    const parts = reason.split(':');
+    const kind = parts[0];
+    if (kind === 'tax') {
+      const sector = parts[1] as AssetSector;
+      const sectorName = SECTOR_DEFS[sector]?.name ?? parts[1] ?? 'актив';
+      return { category: 'Налог с активов', detailLabel: sectorName };
+    }
+    if (kind === 'dividend') {
+      const asset = assetById.get(parts[1]);
+      const name = asset ? SECTOR_DEFS[asset.sector]?.name ?? asset.id : parts[1] ?? 'актив';
+      const city = asset ? cityById.get(asset.cityId)?.name : undefined;
+      return { category: 'Дивиденды государства', detailLabel: city ? `${name} · ${city}` : name };
+    }
+    if (kind === 'ruins_credits') {
+      const asset = assetById.get(parts[1]);
+      const city = asset ? cityById.get(asset.cityId)?.name : undefined;
+      return { category: 'Добыча руин', detailLabel: city ? `Руины · ${city}` : parts[1] ?? 'Руины' };
+    }
+    if (kind === 'rev') {
+      const sector = parts[1] as AssetSector;
+      const sectorName = SECTOR_DEFS[sector]?.name ?? parts[1] ?? 'актив';
+      return { category: 'Финансирование спроса активов', detailLabel: sectorName };
+    }
+    if (kind === 'loss_call') {
+      const asset = assetById.get(parts[1]);
+      const name = asset ? SECTOR_DEFS[asset.sector]?.name ?? asset.id : parts[1] ?? 'актив';
+      const city = asset ? cityById.get(asset.cityId)?.name : undefined;
+      return { category: 'Покрытие убытков активов', detailLabel: city ? `${name} · ${city}` : name };
+    }
+    if (kind === 'state_invest') {
+      const asset = assetById.get(parts[1]);
+      const name = asset ? SECTOR_DEFS[asset.sector]?.name ?? asset.id : parts[1] ?? 'актив';
+      return { category: 'Госинвестиции в активы', detailLabel: name };
+    }
+    return { category: reason, detailLabel: reason };
+  };
+
+  const groupBucket = (
+    bucket: Map<string, { cents: number; items: Map<string, number> }>,
+    reason: string,
+    amountCents: number
+  ) => {
+    const { category, detailLabel } = labelForReason(reason);
+    let entry = bucket.get(category);
+    if (!entry) {
+      entry = { cents: 0, items: new Map<string, number>() };
+      bucket.set(category, entry);
+    }
+    entry.cents += amountCents;
+    entry.items.set(detailLabel, (entry.items.get(detailLabel) ?? 0) + amountCents);
+  };
+
+  const inflows = new Map<string, { cents: number; items: Map<string, number> }>();
+  const outflows = new Map<string, { cents: number; items: Map<string, number> }>();
+  let producedCents = 0;
+  let consumedCents = 0;
+
+  for (const t of ledger) {
+    const reason = t.reason;
+    const incoming =
+      t.to === stateKey &&
       (/^tax:/.test(reason) || /^dividend:[^:]+:state$/.test(reason) || /^ruins_credits:[^:]+:state$/.test(reason));
-    const outgoing = transfer.from === stateKey &&
+    const outgoing =
+      t.from === stateKey &&
       (/^rev:[^:]+:state$/.test(reason) || /^loss_call:[^:]+:state$/.test(reason) || /^state_invest:[^:]+$/.test(reason));
-    if (incoming) inflows.set(reason, (inflows.get(reason) ?? 0) + transfer.amountCents);
-    if (outgoing) outflows.set(reason, (outflows.get(reason) ?? 0) + transfer.amountCents);
+    if (incoming) {
+      producedCents += t.amountCents;
+      groupBucket(inflows, reason, t.amountCents);
+    }
+    if (outgoing) {
+      consumedCents += t.amountCents;
+      groupBucket(outflows, reason, t.amountCents);
+    }
   }
-  const toDetails = (entries: Map<string, number>): ResourceFlowDetail[] =>
-    [...entries].map(([reason, cents]) => ({
-      label: reason.startsWith('tax:') ? 'Налог с активов'
-        : reason.startsWith('dividend:') ? 'Дивиденды государства'
-          : reason.startsWith('ruins_credits:') ? 'Добыча руин'
-            : reason.startsWith('rev:') ? 'Финансирование спроса активов'
-              : reason.startsWith('loss_call:') ? 'Покрытие убытков активов'
-                : 'Госинвестиции в активы',
-      amount: cents / 100,
-      note: reason,
-    })).filter((row) => row.amount > 0);
-  const producedCents = [...inflows.values()].reduce((sum, cents) => sum + cents, 0);
-  const consumedCents = [...outflows.values()].reduce((sum, cents) => sum + cents, 0);
-  const produced = producedCents / 100;
-  const consumed = consumedCents / 100;
+
+  const toDetails = (
+    bucket: Map<string, { cents: number; items: Map<string, number> }>,
+    tone: 'pos' | 'neg'
+  ): ResourceFlowDetail[] =>
+    [...bucket.entries()]
+      .map(([label, { cents, items }]) => ({
+        label,
+        amount: cents / 100,
+        subTitle: 'По активам',
+        subDetails: [...items.entries()]
+          .filter(([, itemCents]) => itemCents > 0)
+          .sort((a, b) => b[1] - a[1])
+          .map(([itemLabel, itemCents]) => ({
+            label: itemLabel,
+            amount: itemCents / 100,
+            tone,
+          })),
+      }))
+      .filter((row) => row.amount > 0)
+      .sort((a, b) => b.amount - a.amount);
+
   return {
-    produced,
-    consumed,
-    net: (producedCents - consumedCents) / 100,
-    sources: toDetails(inflows),
-    sinks: toDetails(outflows),
+    producedCents,
+    consumedCents,
+    sources: toDetails(inflows, 'pos'),
+    sinks: toDetails(outflows, 'neg'),
+  };
+}
+
+/**
+ * Exact read-only treasury flow forecast for the next turn.
+ * When full game state (cities + assets) is available, runs runCityPropertyTurn
+ * on a lightweight isolated clone of the faction's cities/assets/tiles so the
+ * forecast matches actual next-turn tax, dividend, revenue and loss-call flows.
+ * Falls back to aggregating lastTransferLedger when given a partial/ledger-only state.
+ */
+export function getTreasuryPropertyFlowForecast(
+  state: GameState,
+  faction: number,
+  logistics?: LogisticsSnapshot
+): TreasuryPropertyFlowForecast {
+  const prevLedger = summarizeTreasuryLedger(state.lastTransferLedger ?? [], faction, state);
+  const canSimulate =
+    Array.isArray(state.cities) &&
+    Array.isArray(state.assets) &&
+    Array.isArray(state.tiles) &&
+    state.cities.some((c) => c.owner === faction);
+
+  if (!canSimulate) {
+    return {
+      produced: prevLedger.producedCents / 100,
+      consumed: prevLedger.consumedCents / 100,
+      net: (prevLedger.producedCents - prevLedger.consumedCents) / 100,
+      sources: prevLedger.sources,
+      sinks: prevLedger.sinks,
+    };
+  }
+
+  const ownedCities = state.cities.filter((c) => c.owner === faction);
+  const ownedCityIds = new Set(ownedCities.map((c) => c.id));
+  const simCities = ownedCities.map((c) => ({
+    ...c,
+    publicStock: { raw: { ...c.publicStock.raw }, derived: { ...c.publicStock.derived } },
+    privateStock: { raw: { ...c.privateStock.raw }, derived: { ...c.privateStock.derived } },
+    privateEco: { ...c.privateEco },
+    policy: { ...c.policy },
+    marketPrices: c.marketPrices ? { ...c.marketPrices } : undefined,
+    marketPricesCents: c.marketPricesCents ? { ...c.marketPricesCents } : undefined,
+    marketPriceHistory: undefined,
+    marketStats: c.marketStats ? { ...c.marketStats } : undefined,
+    avgConsumption: c.avgConsumption ? { ...c.avgConsumption } : undefined,
+  }));
+  const simAssets = state.assets
+    .filter((a) => ownedCityIds.has(a.cityId) && a.units > 0)
+    .map((a) => ({
+      ...a,
+      equityCents: { ...a.equityCents },
+    }));
+
+  const simTiles = state.tiles.slice();
+  for (const a of simAssets) {
+    if (!a.hexId) continue;
+    const [xs, ys] = a.hexId.split(',');
+    const x = Number(xs);
+    const y = Number(ys);
+    if (!Number.isInteger(x) || !Number.isInteger(y)) continue;
+    const idx = y * state.width + x;
+    const tile = simTiles[idx];
+    if (!tile || tile !== state.tiles[idx]) continue;
+    simTiles[idx] = {
+      ...tile,
+      deposit: tile.deposit ? { ...tile.deposit } : tile.deposit,
+      ruins: tile.ruins ? { ...tile.ruins } : tile.ruins,
+    };
+  }
+
+  const simTreasuryCents = Array.isArray(state.treasuryCents)
+    ? state.treasuryCents.slice()
+    : state.stockpiles.map((s) => Math.round((s?.derived?.credits ?? 0) * 100));
+  const simStockpiles = state.stockpiles.map((s, idx) =>
+    idx === faction
+      ? { raw: { ...s.raw }, derived: { ...s.derived } }
+      : s
+  );
+
+  const simState = {
+    ...state,
+    cities: simCities,
+    assets: simAssets,
+    tiles: simTiles,
+    treasuryCents: simTreasuryCents,
+    stockpiles: simStockpiles,
+    lastTransferLedger: [],
+  } as GameState;
+
+  const forecastLedger: MoneyTransferRecord[] = [];
+  for (const city of simCities) {
+    runCityPropertyTurn(simState, city, {
+      logistics,
+      ledger: forecastLedger,
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+    });
+  }
+
+  const proj = summarizeTreasuryLedger(forecastLedger, faction, simState);
+  return {
+    produced: proj.producedCents / 100,
+    consumed: proj.consumedCents / 100,
+    net: (proj.producedCents - proj.consumedCents) / 100,
+    sources: proj.sources,
+    sinks: proj.sinks,
+    lastTurnLedgerNet: (prevLedger.producedCents - prevLedger.consumedCents) / 100,
   };
 }
 
@@ -586,6 +788,8 @@ export function computeCityPropertyPreview(
     if (!amt) continue;
     inputCostPerUnitCents += amt * getCityMarketPriceCents(city, k as PhysicalResourceKey);
   }
+  const energyCostPerUnitCents = Math.round(site.energyNeedPerUnit * ENERGY_TARIFF_PRICE * 100);
+  const lisCostPerUnitCents = Math.round(def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
   const wageRate =
     city.owner >= 0
       ? Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100))
@@ -601,7 +805,9 @@ export function computeCityPropertyPreview(
         expectedWagePerUnitCents -
         expectedUpkeepPerUnitCents -
         estTaxPerUnit -
-        inputCostPerUnitCents
+        inputCostPerUnitCents -
+        energyCostPerUnitCents -
+        lisCostPerUnitCents
     )
   );
   const paybackTurns = computeAssetPaybackTurns(
@@ -643,6 +849,15 @@ export interface CityTurnSummary {
   totalDividendsCents: number;
   totalLossInjectionsCents: number;
   totalInvestmentsCents: number;
+  totalInputSpendCents: number;
+  totalEnergyTariffCents: number;
+  totalLogisticsTariffCents: number;
+  citizenRetailCents: number;
+  incomeTaxCents: number;
+  subsidyCents: number;
+  villageTradeBuyCents: number;
+  villageTradeSellCents: number;
+  villageTradeVolume: number;
   salvagedCreditsCents: number;
   assetsClosed: number;
   assetsExpanded: number;
@@ -673,15 +888,84 @@ export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset):
   return 0;
 }
 
+/** Compute civilization tier from authoritative active urban assets (falling back to city.buildings if none). */
+function computeAssetCityCivTier(state: GameState, city: City): CivTier {
+  const urbanCounts = (sector: AssetSector) =>
+    (state.assets ?? [])
+      .filter((a) => a.cityId === city.id && a.units > 0 && a.sector === sector)
+      .reduce((s, a) => s + a.units / Math.max(1, SECTOR_DEFS[sector].starterUnits), 0);
+  const b = city.buildings;
+  const housing = Math.max(b.housing ?? 0, urbanCounts('housing'));
+  const hospital = Math.max(b.hospital ?? 0, urbanCounts('hospital'));
+  const security = Math.max(b.security_hq ?? 0, urbanCounts('security_hq'));
+  const ent = Math.max(b.entertainment_hub ?? 0, urbanCounts('entertainment_hub'));
+  const log = Math.max(b.city_logistics ?? 0, urbanCounts('city_logistics'));
+  const wh = Math.max(b.warehouse ?? 0, urbanCounts('warehouse'));
+  const ht = Math.max(b.hitech_fab ?? 0, urbanCounts('hitech_fab'));
+  const pg = Math.max(b.power_grid ?? 0, urbanCounts('power_grid'));
+  const total = housing + hospital + security + ent + log + wh + ht + pg;
+  const socialDistinct = (hospital >= 1 ? 1 : 0) + (security >= 1 ? 1 : 0) + (ent >= 1 ? 1 : 0);
+
+  const meets = (tier: CivTier, scale: number): boolean => {
+    if (tier === 3) return total >= 9 * scale && ht >= 1 && socialDistinct === 3;
+    if (tier === 2) return total >= 6 * scale && socialDistinct >= 2;
+    if (tier === 1) return total >= 4 * scale && socialDistinct >= 1;
+    return true;
+  };
+  let calc: CivTier = 0;
+  if (meets(3, 1)) calc = 3;
+  else if (meets(2, 1)) calc = 2;
+  else if (meets(1, 1)) calc = 1;
+
+  const prev = city.civTier ?? 0;
+  for (let tier = prev; tier > calc; tier = (tier - 1) as CivTier) {
+    if (meets(tier, 0.85)) return tier;
+  }
+  return calc;
+}
+
+/** Find villages connected to `city` using the shared road/distance rule. */
+function findConnectedVillagesForCity(
+  state: GameState,
+  city: City,
+  tradedVillageIds?: Set<string>
+): Village[] {
+  const result: Village[] = [];
+  for (const v of state.villages ?? []) {
+    if (tradedVillageIds?.has(v.id)) continue;
+    const tile = state.tiles[v.y * state.width + v.x];
+    const hasRoadNear =
+      hasAnyRoadEdge(state.roadEdges, v.x, v.y, state.width, state.height) ||
+      getNeighbors(v.x, v.y, state.width, state.height).some(([nx, ny]) =>
+        hasAnyRoadEdge(state.roadEdges, nx, ny, state.width, state.height)
+      );
+    const maxDist = hasRoadNear ? 14 : 9;
+    const dist = hexDistance(v.x, v.y, city.x, city.y, state.width);
+    if (dist > maxDist) continue;
+    // Prefer the closest city with matching owner when multiple cities are in range
+    const isBest = !state.cities.some((other) => {
+      if (other.id === city.id) return false;
+      const od = hexDistance(v.x, v.y, other.x, other.y, state.width);
+      if (od > maxDist) return false;
+      const cScore = (tile && tile.owner >= 0 && city.owner === tile.owner ? 0 : 1000) + dist;
+      const oScore = (tile && tile.owner >= 0 && other.owner === tile.owner ? 0 : 1000) + od;
+      return oScore < cScore || (oScore === cScore && (other.pop > city.pop || (other.pop === city.pop && other.id < city.id)));
+    });
+    if (isBest) result.push(v);
+  }
+  return result;
+}
+
 /**
  * Resolve one city's deterministic PropertyAsset economy turn:
- * 1) Snapshot opening stock & energy pool (zero coal<->energy cycle).
- * 2) Priority allocator for workers, energy, and opening inputs (proportional within same priority).
- * 3) Financial settlement via integer-cent transfer().
- * 4) Dividend split with deterministic largest-owner remainder (state -> privatePool -> citizens).
- * 5) Hard loss rule: owners inject deficit; if insufficient, units step down & equity scales proportionally.
- * 6) Payback-driven investment buffer & expansion (or opening a new hex via compareExpandVsOpen).
- * 7) Soft-step dynamic price update.
+ * 1) Snapshot opening stock & allocate workforce, energy, and opening physical inputs.
+ * 2) Produce goods into city warehouses (NO automatic credit creation — pay strictly on sale!).
+ * 3) Settle real buyers: citizen retail (food/water/heating/fuel), closed-loop village trade,
+ *    urban/defense services, and asset-to-asset inputs + energy/logistics tariffs.
+ * 4) Pay wages, upkeep, sales tax, income tax, policy subsidies, dividends, and hard loss downsizing.
+ * 5) Update QoL, civTier, demographics (births/deaths/starvation/overcrowding/pop), privateConfidence.
+ * 6) Run payback-driven investment scaled by privateConfidence.
+ * 7) Soft-step dynamic market prices & authoritative marketStats.
  */
 export function runCityPropertyTurn(
   state: GameState,
@@ -692,6 +976,8 @@ export function runCityPropertyTurn(
     allowAIExpansion?: boolean;
     /** If true, state treasury also invests in profitable assets (AI faction cities). */
     allowStateInvestment?: boolean;
+    /** Shared set so each village trades with at most one city per global pass. */
+    tradedVillageIds?: Set<string>;
   }
 ): CityTurnSummary {
   ensureStateMoneyCents(state);
@@ -701,6 +987,7 @@ export function runCityPropertyTurn(
   const ledger = options?.ledger;
   const riverSet = new Set(state.riverEdges);
   const moneyBefore = isNeutral ? sumCityMoneyCents(state, city.id) : sumAllMoneyCents(state);
+  let villageNetInflowCents = 0;
 
   const summary: CityTurnSummary = {
     cityId: city.id,
@@ -719,6 +1006,15 @@ export function runCityPropertyTurn(
     totalDividendsCents: 0,
     totalLossInjectionsCents: 0,
     totalInvestmentsCents: 0,
+    totalInputSpendCents: 0,
+    totalEnergyTariffCents: 0,
+    totalLogisticsTariffCents: 0,
+    citizenRetailCents: 0,
+    incomeTaxCents: 0,
+    subsidyCents: 0,
+    villageTradeBuyCents: 0,
+    villageTradeSellCents: 0,
+    villageTradeVolume: 0,
     salvagedCreditsCents: 0,
     assetsClosed: 0,
     assetsExpanded: 0,
@@ -735,11 +1031,15 @@ export function runCityPropertyTurn(
   };
 
   // --- STEP 1: Snapshot Opening Stock (strictly from end of previous turn!) ---
+  const openingPub: Partial<Record<PhysicalResourceKey, number>> = {};
+  const openingPriv: Partial<Record<PhysicalResourceKey, number>> = {};
   const openingStock: Partial<Record<PhysicalResourceKey, number>> = {};
   for (const key of PHYSICAL_RESOURCE_KEYS) {
-    openingStock[key] =
-      Math.max(0, getStockpilePhysicalValue(city.publicStock, key)) +
-      Math.max(0, getStockpilePhysicalValue(city.privateStock, key));
+    const pub = Math.max(0, getStockpilePhysicalValue(city.publicStock, key));
+    const priv = Math.max(0, getStockpilePhysicalValue(city.privateStock, key));
+    openingPub[key] = pub;
+    openingPriv[key] = priv;
+    openingStock[key] = pub + priv;
   }
   const availableInputs: Partial<Record<PhysicalResourceKey, number>> = { ...openingStock };
 
@@ -758,8 +1058,7 @@ export function runCityPropertyTurn(
     }
   }
 
-  // --- STEP 2: Explicit Priority Allocator (Workforce, Inputs, Energy) ---
-  // Group assets by priority 1..5
+  // --- STEP 2: Explicit Priority Allocator (Workforce, Energy, Opening Physical Inputs) ---
   const byPriority: Record<AssetPriority, PropertyAsset[]> = {
     1: [],
     2: [],
@@ -780,10 +1079,24 @@ export function runCityPropertyTurn(
   const assetSiteMult = new Map<string, number>();
   const assetLisEff = new Map<string, number>();
   const assetReserveRatio = new Map<string, number>();
+  const assetEnergyProd = new Map<string, number>();
+  const assetLisGen = new Map<string, number>();
+  const assetLisDemand = new Map<string, number>();
+  const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
+  const assetOutputQty = new Map<string, number>();
+  const assetRevenueCents = new Map<string, number>();
 
-  // 2a. Keep a workforce reserve for core extraction, processing and power generation.
-  // Priority 1-2 assets may use at most 75% while protected assets exist;
-  // protected assets share the remaining workforce proportionally.
+  const recordAssetInput = (assetId: string, rk: PhysicalResourceKey, amt: number) => {
+    if (amt <= 0) return;
+    let map = assetInputConsumed.get(assetId);
+    if (!map) {
+      map = {};
+      assetInputConsumed.set(assetId, map);
+    }
+    map[rk] = (map[rk] ?? 0) + amt;
+  };
+
+  // 2a. Workforce allocation with protected reserve for core extraction, processing, power
   const protectedAssets = cityAssets.filter((a) =>
     [3, 4].includes(SECTOR_DEFS[a.sector].priority) || SECTOR_DEFS[a.sector].energyProdPerUnit > 0
   );
@@ -814,8 +1127,6 @@ export function runCityPropertyTurn(
       used += alloc;
       fractions.push({ asset: a, fraction: exact - Math.floor(exact), need });
     }
-    // Distribute integer leftovers by largest fractional remainder so small
-    // workforce pools do not disappear through per-asset flooring.
     let leftovers = Math.max(0, Math.min(available, Math.floor(groupNeed)) - used);
     fractions.sort((a, b) => b.fraction - a.fraction || a.asset.id.localeCompare(b.asset.id));
     for (const item of fractions) {
@@ -840,7 +1151,7 @@ export function runCityPropertyTurn(
   }
   workersLeft -= allocateWorkerGroup(byPriority[5].filter((a) => !protectedAssetIds.has(a.id)), workersLeft);
 
-  // 2b. Compute site multipliers, logistics efficiency, and reserve ratios
+  // 2b. Site multipliers, logistics efficiency, and reserve ratios
   for (const a of cityAssets) {
     const tile = getTileByHexId(state, a.hexId);
     const site = evaluateAssetSite(state, city, a.sector, tile ?? null, riverSet, a.resource);
@@ -863,16 +1174,13 @@ export function runCityPropertyTurn(
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
 
-    // Check fuel inputs from opening stock
     let fuelRatio = 1;
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
       const rk = resKey as PhysicalResourceKey;
       const need = a.units * perUnit * laborRatio;
       const avail = availableInputs[rk] ?? 0;
-      if (need > 0) {
-        fuelRatio = Math.min(fuelRatio, avail / need);
-      }
+      if (need > 0) fuelRatio = Math.min(fuelRatio, avail / need);
     }
     fuelRatio = Math.max(0, Math.min(1, fuelRatio));
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
@@ -880,20 +1188,21 @@ export function runCityPropertyTurn(
       const rk = resKey as PhysicalResourceKey;
       const used = a.units * perUnit * laborRatio * fuelRatio;
       availableInputs[rk] = Math.max(0, (availableInputs[rk] ?? 0) - used);
+      recordAssetInput(a.id, rk, used);
       summary.consumed[rk] = (summary.consumed[rk] ?? 0) + used;
     }
     allocatedInputRatio.set(a.id, fuelRatio);
 
     let prod = def.energyProdPerUnit * a.units * laborRatio * fuelRatio;
     if (a.sector === 'power_grid' && city.powerGridOutput) {
-      // Randomized output per 10 units of Ancient Generator (8..20)
       prod = (city.powerGridOutput / 10) * a.units * laborRatio;
     }
+    assetEnergyProd.set(a.id, prod);
     energyPool += prod;
   }
   summary.energyProduced = Number(energyPool.toFixed(1));
 
-  // 2d. Reserve part of available energy for core extraction and processing (priorities 3-4).
+  // 2d. Allocate energy with protected reserve for core extraction & processing
   let energyLeft = energyPool;
   const coreEnergyAssets = [...byPriority[3], ...byPriority[4]];
   const allocateEnergyGroup = (group: PropertyAsset[], budget: number) => {
@@ -944,13 +1253,12 @@ export function runCityPropertyTurn(
     const used = allocateEnergyGroup(byPriority[5], energyLeft);
     energyLeft = Math.max(0, energyLeft - used);
   }
-  // Only labor and energy have protected reserves. Physical inputs remain strictly
-  // priority-ordered (1 -> 5), so priorities 3-4 cannot reserve stock from 1-2.
+
+  // 2e. Physical inputs for non-energy assets (strictly priority-ordered 1 -> 5 from opening stock)
   for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
     const group = byPriority[p];
     if (group.length === 0) continue;
 
-    // Inputs demand for non-energy assets in this priority tier (strictly proportional within tier)
     const inputAssets = group.filter((a) => SECTOR_DEFS[a.sector].energyProdPerUnit <= 0);
     const tierInputNeed: Partial<Record<PhysicalResourceKey, number>> = {};
     for (const a of inputAssets) {
@@ -998,34 +1306,72 @@ export function runCityPropertyTurn(
         const rk = resKey as PhysicalResourceKey;
         const used = scale * perUnit;
         availableInputs[rk] = Math.max(0, (availableInputs[rk] ?? 0) - used);
+        recordAssetInput(a.id, rk, used);
         summary.consumed[rk] = (summary.consumed[rk] ?? 0) + used;
       }
     }
 
-    // Track LIS stats
     for (const a of group) {
       const def = SECTOR_DEFS[a.sector];
-      summary.lisGenerated += a.units * def.lisGenPerUnit;
-      summary.lisUsed += a.units * def.lisDemandPerUnit;
+      const wNeed = neededWorkers.get(a.id) ?? 0;
+      const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+      const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+      const eNeed = neededEnergy.get(a.id) ?? 0;
+      const eAlloc = allocatedEnergy.get(a.id) ?? 0;
+      const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
+      const inRatio = allocatedInputRatio.get(a.id) ?? 1;
+      const lisGen = def.lisGenPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
+      const lisDem = def.lisDemandPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1);
+      if (lisGen > 0) assetLisGen.set(a.id, lisGen);
+      if (lisDem > 0) assetLisDemand.set(a.id, lisDem);
+      summary.lisGenerated += lisGen;
+      summary.lisUsed += lisDem;
     }
   }
   summary.energyRatio =
     summary.energyRequired > 0 ? Math.min(1, summary.energyProduced / summary.energyRequired) : 1;
 
-  // --- STEP 3, 4, 5: Asset Production, Financial Settlement, Dividends & Hard Loss Rule ---
-  const wageRateCentsPer1k = isNeutral
-    ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-    : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
-  const taxRatePct = isNeutral
-    ? 0
-    : Math.max(0, Math.min(40, Math.round(city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)));
+  // Deduct opening-stock inputs physically from city warehouses right away.
+  for (const key of PHYSICAL_RESOURCE_KEYS) {
+    const used = summary.consumed[key] ?? 0;
+    if (used <= 0) continue;
+    const openPub = openingPub[key] ?? 0;
+    const openPriv = openingPriv[key] ?? 0;
+    const total = openPub + openPriv;
+    if (total <= 0) continue;
+    const takeTotal = Math.min(used, total);
+    const takePub = isNeutral ? 0 : takeTotal * (openPub / total);
+    const takePriv = takeTotal - takePub;
+    if (takePub > 0) {
+      const before = getStockpilePhysicalValue(city.publicStock, key);
+      addStockpilePhysicalValue(city.publicStock, key, -takePub);
+      const actual = Math.max(0, before - getStockpilePhysicalValue(city.publicStock, key));
+      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + actual;
+    }
+    if (takePriv > 0) {
+      const before = getStockpilePhysicalValue(city.privateStock, key);
+      addStockpilePhysicalValue(city.privateStock, key, -takePriv);
+      const actual = Math.max(0, before - getStockpilePhysicalValue(city.privateStock, key));
+      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + actual;
+    }
+  }
 
+  // --- STEP 3: Physical Production into City Warehouses (ZERO automatic credit creation!) ---
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
   const stateRef = isNeutral ? null : { kind: 'state' as const, faction: city.owner };
 
-  // Snapshot total asset cash & keep track of closures
-  const closedAssetIds: string[] = [];
+  // Unsold current-turn output per resource per asset (pay-on-sale clearing!)
+  const unsoldOutputByRes: Partial<Record<PhysicalResourceKey, Map<string, number>>> = {};
+  const addUnsoldOutput = (rk: PhysicalResourceKey, assetId: string, qty: number) => {
+    if (qty <= 0) return;
+    let map = unsoldOutputByRes[rk];
+    if (!map) {
+      map = new Map<string, number>();
+      unsoldOutputByRes[rk] = map;
+    }
+    map.set(assetId, (map.get(assetId) ?? 0) + qty);
+  };
 
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
@@ -1039,9 +1385,7 @@ export function runCityPropertyTurn(
     const inRatio = allocatedInputRatio.get(a.id) ?? 1;
     const lisEff = assetLisEff.get(a.id) ?? 1;
     const siteMult = assetSiteMult.get(a.id) ?? 1;
-    const assetRef = { kind: 'asset' as const, assetId: a.id };
 
-    // Calculate physical output
     let output = 0;
     let outResource: PhysicalResourceKey | null = def.outputResource;
     if (a.sector === 'deep_extractor' && a.resource) {
@@ -1082,6 +1426,7 @@ export function runCityPropertyTurn(
           const split = distributeResourceToCityStocks(city, a.equityCents, rk, val, isNeutral);
           summary.publicProduced[rk] = (summary.publicProduced[rk] ?? 0) + split.publicAmount;
           summary.privateProduced[rk] = (summary.privateProduced[rk] ?? 0) + split.privateAmount;
+          addUnsoldOutput(rk, a.id, val);
         };
         addR('steel', steelOut);
         addR('fuel', fuelOut);
@@ -1119,99 +1464,487 @@ export function runCityPropertyTurn(
         const split = distributeResourceToCityStocks(city, a.equityCents, outResource, output, isNeutral);
         summary.publicProduced[outResource] = (summary.publicProduced[outResource] ?? 0) + split.publicAmount;
         summary.privateProduced[outResource] = (summary.privateProduced[outResource] ?? 0) + split.privateAmount;
+        addUnsoldOutput(outResource, a.id, output);
       }
     }
+    assetOutputQty.set(a.id, output);
+  }
 
-    // Revenue strictly via transfer() from real payers (NO money printing!)
-    let targetRevenueCents = 0;
-    if (outResource) {
-      const priceCents = getCityMarketPriceCents(city, outResource);
-      targetRevenueCents = Math.round(output * priceCents);
-    } else if (def.serviceTariffCentsPerUnit) {
-      const effUnits = a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
-      targetRevenueCents = Math.round(effUnits * def.serviceTariffCentsPerUnit);
-    } else if (a.sector === 'recycler') {
-      targetRevenueCents = Math.round(output * 250);
-    }
+  // Helper: settle a resource sale via PAY-ON-SALE.
+  // Pays current-turn producer assets proportionally up to their unsold output FIRST;
+  // any remainder drawn from pre-existing warehouse stock pays state/privatePool.
+  // When `deductPhysical` is true, also deducts purchased qty from city warehouses.
+  const creditAssetRev = (assetId: string, cents: number) => {
+    if (cents <= 0) return;
+    assetRevenueCents.set(assetId, (assetRevenueCents.get(assetId) ?? 0) + cents);
+  };
 
-    let revPaidCents = 0;
-    if (targetRevenueCents > 0) {
-      const shares = getOwnershipShares(a.equityCents);
-      // Vital retail / urban services are primarily paid by citizens, industry/defense by state (if any) & privatePool
-      if (def.priority === 1 || a.sector === 'entertainment_hub') {
-        const fromCitizens = transfer(state, citizensRef, assetRef, targetRevenueCents, `rev:${a.sector}:citizens`, {
+  const settleResourceSale = (params: {
+    buyer: WalletRef;
+    resource: PhysicalResourceKey;
+    qty: number;
+    unitPriceCents: number;
+    reasonPrefix: string;
+    deductPhysical: boolean;
+    maxBuyerSpendCents?: number;
+  }): { qtySettled: number; paidCents: number } => {
+    const { buyer, resource, unitPriceCents, reasonPrefix, deductPhysical } = params;
+    let qtyWanted = Math.max(0, params.qty);
+    if (qtyWanted <= 1e-6 || unitPriceCents <= 0) return { qtySettled: 0, paidCents: 0 };
+
+    const unsoldMap = unsoldOutputByRes[resource];
+    const totalUnsold = unsoldMap
+      ? Array.from(unsoldMap.values()).reduce((s, v) => s + v, 0)
+      : 0;
+    const stockPub = Math.max(0, getStockpilePhysicalValue(city.publicStock, resource));
+    const stockPriv = Math.max(0, getStockpilePhysicalValue(city.privateStock, resource));
+    const availPhysical = deductPhysical ? stockPub + stockPriv : Infinity;
+    qtyWanted = Math.min(qtyWanted, availPhysical);
+    if (qtyWanted <= 1e-6) return { qtySettled: 0, paidCents: 0 };
+
+    const buyerAvail = Math.max(0, getWalletBalanceCents(state, buyer));
+    const capCents = params.maxBuyerSpendCents !== undefined
+      ? Math.min(buyerAvail, Math.max(0, Math.trunc(params.maxBuyerSpendCents)))
+      : buyerAvail;
+    const maxQtyAffordable = capCents > 0 ? capCents / unitPriceCents : 0;
+    const qtySettled = Math.min(qtyWanted, maxQtyAffordable);
+    if (qtySettled <= 1e-6) return { qtySettled: 0, paidCents: 0 };
+
+    let totalPaid = 0;
+    const fromAssets = Math.min(qtySettled, totalUnsold);
+    if (fromAssets > 1e-6 && unsoldMap) {
+      const targetCents = Math.round(fromAssets * unitPriceCents);
+      let remCents = Math.min(targetCents, capCents);
+      const entries = Array.from(unsoldMap.entries()).filter(([, q]) => q > 1e-6);
+      for (let i = 0; i < entries.length; i++) {
+        const [assetId, assetUnsold] = entries[i];
+        const share = i === entries.length - 1
+          ? remCents
+          : Math.min(remCents, Math.round((targetCents * assetUnsold) / totalUnsold));
+        if (share <= 0) continue;
+        const paid = transfer(state, buyer, { kind: 'asset', assetId }, share, `${reasonPrefix}:${resource}`, {
           capToAvailable: true,
           ledger,
         });
-        revPaidCents += fromCitizens;
-        const rem = targetRevenueCents - fromCitizens;
-        if (rem > 0) {
-          revPaidCents += transfer(state, privatePoolRef, assetRef, rem, `rev:${a.sector}:pool`, {
+        remCents = Math.max(0, remCents - paid);
+        totalPaid += paid;
+        creditAssetRev(assetId, paid);
+        const soldFromThis = Math.min(assetUnsold, paid / unitPriceCents);
+        const nextUnsold = Math.max(0, assetUnsold - soldFromThis);
+        if (nextUnsold <= 1e-6) unsoldMap.delete(assetId);
+        else unsoldMap.set(assetId, nextUnsold);
+      }
+    }
+
+    const fromStock = Math.max(0, qtySettled - fromAssets);
+    if (fromStock > 1e-6) {
+      const remCents = Math.min(
+        Math.round(fromStock * unitPriceCents),
+        Math.max(0, capCents - totalPaid)
+      );
+      if (remCents > 0) {
+        const pubWeight = isNeutral ? 0 : Math.max(0, deductPhysical ? stockPub : openingPub[resource] ?? 0);
+        const privWeight = Math.max(0, deductPhysical ? stockPriv : openingPriv[resource] ?? 0);
+        const wSum = pubWeight + privWeight;
+        const pubCents = stateRef && wSum > 0 ? Math.round((remCents * pubWeight) / wSum) : 0;
+        const privCents = remCents - pubCents;
+        if (stateRef && pubCents > 0) {
+          totalPaid += transfer(state, buyer, stateRef, pubCents, `${reasonPrefix}_stock:${resource}:state`, {
             capToAvailable: true,
             ledger,
           });
         }
-      } else {
-        const stateShare = isNeutral ? 0 : Math.round(targetRevenueCents * Math.max(0.25, shares.state));
-        if (stateRef && stateShare > 0) {
-          revPaidCents += transfer(state, stateRef, assetRef, stateShare, `rev:${a.sector}:state`, {
+        if (privCents > 0) {
+          totalPaid += transfer(state, buyer, privatePoolRef, privCents, `${reasonPrefix}_stock:${resource}:pool`, {
             capToAvailable: true,
             ledger,
           });
-        }
-        const rem = targetRevenueCents - revPaidCents;
-        if (rem > 0) {
-          const fromPool = transfer(state, privatePoolRef, assetRef, rem, `rev:${a.sector}:pool`, {
-            capToAvailable: true,
-            ledger,
-          });
-          revPaidCents += fromPool;
-          const rem2 = rem - fromPool;
-          if (rem2 > 0) {
-            revPaidCents += transfer(state, citizensRef, assetRef, rem2, `rev:${a.sector}:citizens`, {
-              capToAvailable: true,
-              ledger,
-            });
-          }
         }
       }
     }
 
-    // Expenses due in integer cents
+    const actualQty = Math.min(qtySettled, totalPaid / unitPriceCents);
+    if (deductPhysical && actualQty > 1e-6) {
+      const totStock = stockPub + stockPriv;
+      const takePub = isNeutral || totStock <= 0 ? 0 : actualQty * (stockPub / totStock);
+      const takePriv = actualQty - takePub;
+      if (takePub > 0) {
+        const b = getStockpilePhysicalValue(city.publicStock, resource);
+        addStockpilePhysicalValue(city.publicStock, resource, -takePub);
+        summary.publicConsumed[resource] = (summary.publicConsumed[resource] ?? 0) + Math.max(0, b - getStockpilePhysicalValue(city.publicStock, resource));
+      }
+      if (takePriv > 0) {
+        const b = getStockpilePhysicalValue(city.privateStock, resource);
+        addStockpilePhysicalValue(city.privateStock, resource, -takePriv);
+        summary.privateConsumed[resource] = (summary.privateConsumed[resource] ?? 0) + Math.max(0, b - getStockpilePhysicalValue(city.privateStock, resource));
+      }
+      summary.consumed[resource] = (summary.consumed[resource] ?? 0) + actualQty;
+    }
+
+    return { qtySettled: actualQty, paidCents: totalPaid };
+  };
+
+  // --- STEP 3b: Phase A — Real Non-Asset Buyers (Citizens Retail, Village Trade, Urban/Defense Services) ---
+  const civTier = computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  const popK = city.pop / 1000;
+
+  const foodNeed = popK * 2.0;
+  const waterNeed = popK * 1.0;
+  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
+  const fuelNeed = popK * tMeta.fuelPer1k;
+
+  // Allow citizens to spend up to 70% of current cash on vital retail + services
+  const citizenRetailCap = Math.round(Math.max(0, getWalletBalanceCents(state, citizensRef)) * 0.75);
+  let citizenSpent = 0;
+  const buyCitizenGood = (rk: PhysicalResourceKey, qty: number) => {
+    if (qty <= 1e-6 || citizenSpent >= citizenRetailCap) return 0;
+    const res = settleResourceSale({
+      buyer: citizensRef,
+      resource: rk,
+      qty,
+      unitPriceCents: getCityMarketPriceCents(city, rk),
+      reasonPrefix: 'retail',
+      deductPhysical: true,
+      maxBuyerSpendCents: citizenRetailCap - citizenSpent,
+    });
+    citizenSpent += res.paidCents;
+    summary.citizenRetailCents += res.paidCents;
+    return res.qtySettled;
+  };
+
+  const foodDelivered = buyCitizenGood('food', foodNeed);
+  const waterDelivered = buyCitizenGood('water', waterNeed);
+  if (foodDelivered < foodNeed * 0.99) {
+    summary.deficits.food = (summary.deficits.food ?? 0) + (foodNeed - foodDelivered);
+  }
+  if (waterDelivered < waterNeed * 0.99) {
+    summary.deficits.water = (summary.deficits.water ?? 0) + (waterNeed - waterDelivered);
+  }
+
+  let remHeat = heatNeed;
+  if (civTier >= 1 && remHeat > 1e-4) {
+    const coalUsed = buyCitizenGood('coal', remHeat / 2.0);
+    remHeat = Math.max(0, remHeat - coalUsed * 2.0);
+  }
+  if (remHeat > 1e-4) {
+    const timberUsed = buyCitizenGood('timber', remHeat);
+    remHeat = Math.max(0, remHeat - timberUsed);
+  }
+  if (civTier >= 1 && remHeat > 1e-4) {
+    const coalFallback = buyCitizenGood('coal', remHeat / 2.0);
+    remHeat = Math.max(0, remHeat - coalFallback * 2.0);
+  }
+  const fuelDelivered = fuelNeed > 1e-4 ? buyCitizenGood('fuel', fuelNeed) : 0;
+
+  // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
+  const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
+  const villageTradeKeys: PhysicalResourceKey[] = ['food', 'water', 'fuel', 'steel'];
+  for (const village of connectedVillages) {
+    if (!Number.isInteger(village.creditsCents)) {
+      village.creditsCents = Math.max(5000, Math.round((village.pop ?? 5000) * 12));
+    }
+    options?.tradedVillageIds?.add(village.id);
+    const vRef: WalletRef = { kind: 'village', villageId: village.id };
+    const vPopK = village.pop / 1000;
+
+    // Village buys surplus essentials from city warehouses at VILLAGE_TRADE_PRICE_MULT
+    for (const rk of villageTradeKeys) {
+      const avail =
+        getStockpilePhysicalValue(city.publicStock, rk) +
+        getStockpilePhysicalValue(city.privateStock, rk);
+      const safetyReserve = rk === 'food' ? popK * 4 : rk === 'water' ? popK * 2 : rk === 'steel' ? 20 : 0;
+      const exportable = Math.max(0, avail - safetyReserve);
+      const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk as keyof typeof VILLAGE_DEMAND_PER_1K];
+      const buyQty = Math.min(exportable, demand);
+      if (buyQty <= 0.05) continue;
+      const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
+      const res = settleResourceSale({
+        buyer: vRef,
+        resource: rk,
+        qty: buyQty,
+        unitPriceCents,
+        reasonPrefix: `village_buy:${village.id}`,
+        deductPhysical: true,
+      });
+      if (res.paidCents > 0) {
+        summary.villageTradeBuyCents += res.paidCents;
+        summary.villageTradeVolume += res.qtySettled;
+        villageNetInflowCents += res.paidCents;
+      }
+    }
+
+    // Closed-loop two-way trade: village sells modest rural timber/food surplus back to city privatePool
+    const lowVillageCash = (village.creditsCents ?? 0) < Math.round(village.pop * 5);
+    const poolReserveCents = 5000;
+    const poolSpendable = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - poolReserveCents);
+    if (poolSpendable > 200) {
+      for (const rk of ['timber', 'food'] as PhysicalResourceKey[]) {
+        const cityStockNow =
+          getStockpilePhysicalValue(city.publicStock, rk) +
+          getStockpilePhysicalValue(city.privateStock, rk);
+        const avgC = Math.max(2, city.avgConsumption?.[rk] ?? 5);
+        if (!lowVillageCash && cityStockNow / avgC >= 10) continue;
+        const maxOffer = rk === 'timber' ? vPopK * 0.45 : vPopK * 0.35;
+        const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
+        const budgetNow = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - poolReserveCents);
+        const maxQty = Math.min(maxOffer, Math.floor((budgetNow / unitPriceCents) * 10) / 10);
+        if (maxQty <= 0.1) continue;
+        const costCents = Math.round(maxQty * unitPriceCents);
+        const paid = transfer(state, privatePoolRef, vRef, costCents, `village_sell:${village.id}:${rk}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        if (paid > 0) {
+          const actualQty = paid / unitPriceCents;
+          addStockpilePhysicalValue(city.privateStock, rk, actualQty);
+          summary.privateProduced[rk] = (summary.privateProduced[rk] ?? 0) + actualQty;
+          summary.produced[rk] = (summary.produced[rk] ?? 0) + actualQty;
+          summary.villageTradeSellCents += paid;
+          summary.villageTradeVolume += actualQty;
+          villageNetInflowCents -= paid;
+        }
+      }
+    }
+  }
+
+  // Urban & Defense Service Assets (paid by citizens / state / privatePool based on actual demand!)
+  const payServiceAsset = (a: PropertyAsset, targetCents: number, primary: 'citizens' | 'state' | 'pool') => {
+    if (targetCents <= 0) return;
+    const assetRef = { kind: 'asset' as const, assetId: a.id };
+    let paid = 0;
+    if (primary === 'citizens') {
+      const shareCit = Math.round(targetCents * (a.sector === 'housing' || a.sector === 'entertainment_hub' ? 1 : 0.45));
+      paid += transfer(state, citizensRef, assetRef, shareCit, `service:${a.sector}:citizens`, {
+        capToAvailable: true,
+        ledger,
+      });
+      const rem = targetCents - paid;
+      if (rem > 0 && stateRef && (a.sector === 'hospital' || a.sector === 'security_hq')) {
+        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+      const rem2 = targetCents - paid;
+      if (rem2 > 0) {
+        paid += transfer(state, privatePoolRef, assetRef, rem2, `service:${a.sector}:pool`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    } else if (primary === 'state') {
+      if (stateRef) {
+        paid += transfer(state, stateRef, assetRef, targetCents, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+      const rem = targetCents - paid;
+      if (rem > 0) {
+        paid += transfer(state, privatePoolRef, assetRef, rem, `service:${a.sector}:pool`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    } else {
+      paid += transfer(state, privatePoolRef, assetRef, targetCents, `service:${a.sector}:pool`, {
+        capToAvailable: true,
+        ledger,
+      });
+      const rem = targetCents - paid;
+      if (rem > 0 && stateRef) {
+        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+    }
+    creditAssetRev(a.id, paid);
+  };
+
+  for (const a of cityAssets) {
+    const def = SECTOR_DEFS[a.sector];
+    if (!def.serviceTariffCentsPerUnit || def.energyProdPerUnit > 0 || def.lisGenPerUnit > 0) continue;
+    const wNeed = neededWorkers.get(a.id) ?? 0;
+    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const eNeed = neededEnergy.get(a.id) ?? 0;
+    const eAlloc = allocatedEnergy.get(a.id) ?? 0;
+    const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
+    const effUnits = a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1);
+    const targetCents = Math.round(effUnits * def.serviceTariffCentsPerUnit);
+    if (a.sector === 'housing' || a.sector === 'entertainment_hub' || a.sector === 'hospital' || a.sector === 'security_hq') {
+      payServiceAsset(a, targetCents, 'citizens');
+    } else if (a.sector === 'outpost') {
+      payServiceAsset(a, targetCents, 'state');
+    } else {
+      // warehouse
+      payServiceAsset(a, targetCents, 'pool');
+    }
+  }
+
+  // --- STEP 3c: Phase B — Enterprises REALLY Pay for Physical Inputs, Energy & Logistics Tariffs ---
+  const energyPriceCents = Math.round(ENERGY_TARIFF_PRICE * 100);
+  const lisPriceCents = Math.round(LOGISTICS_TARIFF_PRICE * 100);
+  const energyProducers = Array.from(assetEnergyProd.entries()).filter(([, p]) => p > 1e-6);
+  const totalEnergyProdForSplit = energyProducers.reduce((s, [, p]) => s + p, 0);
+  const lisProducers = Array.from(assetLisGen.entries()).filter(([, g]) => g > 1e-6);
+  const totalLisGenForSplit = lisProducers.reduce((s, [, g]) => s + g, 0);
+  const totalLisUtilized = Math.min(totalLisGenForSplit, summary.lisUsed);
+  const lisUtilRatio = summary.lisUsed > 1e-6 ? Math.min(1, totalLisUtilized / summary.lisUsed) : 0;
+
+  const assetInputDueCents = new Map<string, number>();
+  const assetEnergyDueCents = new Map<string, number>();
+  const assetLisDueCents = new Map<string, number>();
+  const assetUncoveredLoss = new Map<string, boolean>();
+
+  const callOwnersForDeficit = (a: PropertyAsset, deficitCents: number): number => {
+    if (deficitCents <= 0) return 0;
+    const assetRef = { kind: 'asset' as const, assetId: a.id };
+    const callShares = splitProportionalCents(deficitCents, a.equityCents);
+    let injected = 0;
+    for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+      const ask = callShares[owner];
+      if (ask <= 0) continue;
+      const wRef = getOwnerWallet(city, owner);
+      if (!wRef) continue;
+      const paid = transfer(state, wRef, assetRef, ask, `loss_call:${a.id}:${owner}`, {
+        capToAvailable: true,
+        ledger,
+      });
+      if (paid > 0) {
+        a.equityCents[owner] += paid;
+        injected += paid;
+      }
+    }
+    summary.totalLossInjectionsCents += injected;
+    return injected;
+  };
+
+  for (const a of cityAssets) {
+    const assetRef = { kind: 'asset' as const, assetId: a.id };
+    const inputsUsed = assetInputConsumed.get(a.id);
+    let inDue = 0;
+    if (inputsUsed) {
+      for (const [rk, amt] of Object.entries(inputsUsed)) {
+        if (!amt || amt <= 0) continue;
+        inDue += Math.round(amt * getCityMarketPriceCents(city, rk as PhysicalResourceKey));
+      }
+    }
+    const eUsed = allocatedEnergy.get(a.id) ?? 0;
+    const eDue = eUsed > 1e-6 && totalEnergyProdForSplit > 1e-6 ? Math.round(eUsed * energyPriceCents) : 0;
+    const lisDem = (assetLisDemand.get(a.id) ?? 0) * lisUtilRatio;
+    const lDue = lisDem > 1e-6 && totalLisGenForSplit > 1e-6 ? Math.round(lisDem * lisPriceCents) : 0;
+
+    assetInputDueCents.set(a.id, inDue);
+    assetEnergyDueCents.set(a.id, eDue);
+    assetLisDueCents.set(a.id, lDue);
+
+    const b2bNeed = inDue + eDue + lDue;
+    const b2bShortfall = Math.max(0, b2bNeed - Math.max(0, a.cashCents));
+    if (b2bShortfall > 0) {
+      const injected = callOwnersForDeficit(a, b2bShortfall);
+      if (injected < b2bShortfall) {
+        assetUncoveredLoss.set(a.id, true);
+      }
+    }
+
+    // 1) Pay physical inputs (strictly via pay-on-sale clearing!)
+    if (inputsUsed) {
+      for (const [rk, amt] of Object.entries(inputsUsed)) {
+        if (!amt || amt <= 0) continue;
+        const res = settleResourceSale({
+          buyer: assetRef,
+          resource: rk as PhysicalResourceKey,
+          qty: amt,
+          unitPriceCents: getCityMarketPriceCents(city, rk as PhysicalResourceKey),
+          reasonPrefix: `input_buy:${a.sector}`,
+          deductPhysical: false, // already deducted from openingStock above
+        });
+        summary.totalInputSpendCents += res.paidCents;
+      }
+    }
+
+    // 2) Pay energy tariff strictly for energy ACTUALLY consumed
+    if (eDue > 0 && totalEnergyProdForSplit > 1e-6) {
+      let remE = Math.min(eDue, Math.max(0, a.cashCents));
+      for (let i = 0; i < energyProducers.length; i++) {
+        const [prodId, prodAmt] = energyProducers[i];
+        const share = i === energyProducers.length - 1
+          ? remE
+          : Math.min(remE, Math.round((eDue * prodAmt) / totalEnergyProdForSplit));
+        if (share <= 0) continue;
+        const paid = transfer(state, assetRef, { kind: 'asset', assetId: prodId }, share, `energy_tariff:${a.sector}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        remE = Math.max(0, remE - paid);
+        creditAssetRev(prodId, paid);
+        summary.totalEnergyTariffCents += paid;
+      }
+    }
+
+    // 3) Pay logistics tariff strictly for LIS ACTUALLY utilized
+    if (lDue > 0 && totalLisGenForSplit > 1e-6) {
+      let remL = Math.min(lDue, Math.max(0, a.cashCents));
+      for (let i = 0; i < lisProducers.length; i++) {
+        const [prodId, prodAmt] = lisProducers[i];
+        const share = i === lisProducers.length - 1
+          ? remL
+          : Math.min(remL, Math.round((lDue * prodAmt) / totalLisGenForSplit));
+        if (share <= 0) continue;
+        const paid = transfer(state, assetRef, { kind: 'asset', assetId: prodId }, share, `logistics_tariff:${a.sector}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        remL = Math.max(0, remL - paid);
+        creditAssetRev(prodId, paid);
+        summary.totalLogisticsTariffCents += paid;
+      }
+    }
+  }
+
+  // --- STEP 4 & 5: Wages, Upkeep, Sales Tax, Dividends & Hard Loss Rule ---
+  const wageRateCentsPer1k = isNeutral
+    ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
+    : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
+  const taxRatePct = isNeutral
+    ? 0
+    : Math.max(0, Math.min(40, Math.round(city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)));
+
+  let citizenGrossIncomeCents = 0;
+  let anyLossDownsized = false;
+  const closedAssetIds: string[] = [];
+
+  for (const a of cityAssets) {
+    const def = SECTOR_DEFS[a.sector];
+    const wNeed = neededWorkers.get(a.id) ?? 0;
+    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+    const eNeed = neededEnergy.get(a.id) ?? 0;
+    const eAlloc = allocatedEnergy.get(a.id) ?? 0;
+    const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
+    const inRatio = allocatedInputRatio.get(a.id) ?? 1;
+    const lisEff = assetLisEff.get(a.id) ?? 1;
+    const assetRef = { kind: 'asset' as const, assetId: a.id };
+    const revPaidCents = assetRevenueCents.get(a.id) ?? 0;
+
     const wagesDueCents = Math.round((wAlloc * wageRateCentsPer1k) / 1000);
     const upkeepDueCents = Math.round(a.units * def.upkeepCentsPerUnit);
     const taxDueCents = isNeutral ? 0 : Math.round((revPaidCents * taxRatePct) / 100);
     const totalDueCents = wagesDueCents + upkeepDueCents + taxDueCents;
 
-    // Step 5 (Loss rule integrated with strict conservation):
-    // If asset.cashCents < totalDueCents, compute owner capital call BEFORE paying so zero phantom money is ever created.
-    let deficitCents = Math.max(0, totalDueCents - Math.max(0, a.cashCents));
-    let lossInjectedCents = 0;
-    let lossDownsized = false;
+    const deficitCents = Math.max(0, totalDueCents - Math.max(0, a.cashCents));
+    let lossDownsized = Boolean(assetUncoveredLoss.get(a.id));
     if (deficitCents > 0) {
-      const callShares = splitProportionalCents(deficitCents, a.equityCents);
-      for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
-        const ask = callShares[owner];
-        if (ask <= 0) continue;
-        const wRef = getOwnerWallet(city, owner);
-        if (!wRef) continue;
-        const paid = transfer(state, wRef, assetRef, ask, `loss_call:${a.id}:${owner}`, {
-          capToAvailable: true,
-          ledger,
-        });
-        if (paid > 0) {
-          a.equityCents[owner] += paid;
-          lossInjectedCents += paid;
-        }
-      }
-      summary.totalLossInjectionsCents += lossInjectedCents;
-      if (lossInjectedCents < deficitCents) {
-        // Hard rule: owners could not cover the full loss -> step down units & proportionally reduce equity
+      const injected = callOwnersForDeficit(a, deficitCents);
+      if (injected < deficitCents) {
         lossDownsized = true;
       }
     }
 
-    // Pay wages -> citizens, upkeep -> citizens, taxes -> state (capped strictly by cashCents on hand)
     const wagesPaidCents = transfer(state, assetRef, citizensRef, wagesDueCents, `wages:${a.sector}`, {
       capToAvailable: true,
       ledger,
@@ -1227,9 +1960,16 @@ export function runCityPropertyTurn(
             ledger,
           })
         : 0;
+    citizenGrossIncomeCents += wagesPaidCents + upkeepPaidCents;
 
-    // Step 4: Profit / Dividend Distribution (surplus above working capital buffer)
-    const targetBufferCents = Math.max(100, (wagesDueCents + upkeepDueCents) * TARGET_WORKING_BUFFER_TURNS);
+    // Keep enough working capital for wages + upkeep + inputs + energy + logistics!
+    const operatingTurnCost =
+      wagesDueCents +
+      upkeepDueCents +
+      (assetInputDueCents.get(a.id) ?? 0) +
+      (assetEnergyDueCents.get(a.id) ?? 0) +
+      (assetLisDueCents.get(a.id) ?? 0);
+    const targetBufferCents = Math.max(200, operatingTurnCost * TARGET_WORKING_BUFFER_TURNS);
     const dividendPoolCents = Math.max(0, a.cashCents - targetBufferCents);
     let dividendPaidCents = 0;
     if (dividendPoolCents > 0) {
@@ -1239,29 +1979,29 @@ export function runCityPropertyTurn(
         if (shareCents <= 0) continue;
         const wRef = getOwnerWallet(city, owner);
         if (!wRef) {
-          // Neutral city can never pay state — route to privatePool deterministically
           dividendPaidCents += transfer(state, assetRef, privatePoolRef, shareCents, `dividend:${a.id}:pool`, {
             capToAvailable: true,
             ledger,
           });
         } else {
-          dividendPaidCents += transfer(state, assetRef, wRef, shareCents, `dividend:${a.id}:${owner}`, {
+          const paid = transfer(state, assetRef, wRef, shareCents, `dividend:${a.id}:${owner}`, {
             capToAvailable: true,
             ledger,
           });
+          dividendPaidCents += paid;
+          if (owner === 'citizens') citizenGrossIncomeCents += paid;
         }
       }
     }
 
-    // Execute loss downsize & proportional equity write-down if uncovered loss occurred
     if (lossDownsized) {
+      anyLossDownsized = true;
       const prevUnits = a.units;
       const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
       const nextUnits = Math.max(0, prevUnits - step);
       a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
       a.units = nextUnits;
       if (a.units === 0) {
-        // Liquidate any remaining cashCents & bufferCents to owners proportionally so zero money disappears
         const remCash = Math.max(0, a.cashCents);
         if (remCash > 0) {
           const liq = splitProportionalCents(remCash, a.equityCents);
@@ -1290,14 +2030,13 @@ export function runCityPropertyTurn(
       }
     }
 
-    // Record telemetry
     a.lastRevenueCents = revPaidCents;
     a.lastWagesCents = wagesPaidCents;
     a.lastUpkeepCents = upkeepPaidCents;
     a.lastTaxCents = taxPaidCents;
     a.lastDividendCents = dividendPaidCents;
     a.lastDividendPerUnitCents = a.units > 0 ? Math.floor(dividendPaidCents / a.units) : 0;
-    a.lastOutput = Number(output.toFixed(1));
+    a.lastOutput = Number((assetOutputQty.get(a.id) ?? 0).toFixed(1));
     a.lastWorkersAllocated = wAlloc;
     a.lastWorkersNeeded = wNeed;
     a.lastEnergyAllocated = Number(eAlloc.toFixed(1));
@@ -1315,38 +2054,146 @@ export function runCityPropertyTurn(
     summary.totalDividendsCents += dividendPaidCents;
   }
 
-  // Remove closed assets cleanly
   if (closedAssetIds.length > 0) {
     const closedSet = new Set(closedAssetIds);
     state.assets = state.assets.filter((a) => !closedSet.has(a.id));
   }
 
-  // Deduct consumed opening inputs strictly from city warehouses (proportional public/private)
-  for (const key of PHYSICAL_RESOURCE_KEYS) {
-    const used = summary.consumed[key] ?? 0;
-    if (used <= 0) continue;
-    const openPub = Math.max(0, getStockpilePhysicalValue(city.publicStock, key));
-    const openPriv = Math.max(0, getStockpilePhysicalValue(city.privateStock, key));
-    const total = openPub + openPriv;
-    if (total <= 0) continue;
-    const takeTotal = Math.min(used, total);
-    const takePub = isNeutral ? 0 : takeTotal * (openPub / total);
-    const takePriv = takeTotal - takePub;
-    if (takePub > 0) {
-      const before = getStockpilePhysicalValue(city.publicStock, key);
-      addStockpilePhysicalValue(city.publicStock, key, -takePub);
-      const actualTaken = Number((before - getStockpilePhysicalValue(city.publicStock, key)).toFixed(2));
-      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + actualTaken;
+  // --- STEP 5b: Income Tax & Policy Subsidies (connected to city.policy!) ---
+  if (!isNeutral && stateRef) {
+    const incomeTaxRate = Math.max(0, Math.min(40, city.policy?.incomeTaxRate ?? 0));
+    if (incomeTaxRate > 0 && citizenGrossIncomeCents > 0) {
+      const incomeTaxDueCents = Math.round((citizenGrossIncomeCents * incomeTaxRate) / 100);
+      summary.incomeTaxCents = transfer(state, citizensRef, stateRef, incomeTaxDueCents, 'income_tax', {
+        capToAvailable: true,
+        ledger,
+      });
     }
-    if (takePriv > 0) {
-      const before = getStockpilePhysicalValue(city.privateStock, key);
-      addStockpilePhysicalValue(city.privateStock, key, -takePriv);
-      const actualTaken = Number((before - getStockpilePhysicalValue(city.privateStock, key)).toFixed(2));
-      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + actualTaken;
+    const subsidyPerTurn = Math.max(0, city.policy?.subsidyPerTurn ?? 0);
+    if (subsidyPerTurn > 0) {
+      const subsidyDueCents = Math.round(subsidyPerTurn * 100);
+      summary.subsidyCents = transfer(state, stateRef, privatePoolRef, subsidyDueCents, 'policy_subsidy', {
+        capToAvailable: true,
+        ledger,
+      });
     }
   }
 
-  // --- STEP 6: Payback-Driven Investment Buffer & Expansion ---
+  // --- STEP 5c: Real QoL, civTier, Demographics & privateConfidence ---
+  const housingCap = getCityHousingPopCap(state, city.id);
+  const crowding = city.pop / Math.max(1000, housingCap);
+  const popScale = Math.max(4000, city.pop);
+  const foodAdequacy = foodNeed > 0 ? Math.min(1, foodDelivered / foodNeed) : 1;
+  const waterRatio = waterNeed > 0 ? Math.min(1, waterDelivered / waterNeed) : 1;
+  const heatingSat = heatNeed > 0 ? Math.min(1, (heatNeed - remHeat) / heatNeed) : 1;
+  const fuelSat = fuelNeed > 0 ? Math.min(1, fuelDelivered / fuelNeed) : 1;
+
+  const activeUnits = (sector: AssetSector) =>
+    state.assets
+      .filter((a) => a.cityId === city.id && a.units > 0 && !a.paused && a.sector === sector)
+      .reduce((s, a) => s + a.units / Math.max(1, SECTOR_DEFS[sector].starterUnits), 0);
+
+  const hospCount = activeUnits('hospital');
+  const secCount = activeUnits('security_hq');
+  const entCount = activeUnits('entertainment_hub');
+  const housingCount = activeUnits('housing');
+  const outpostCount = activeUnits('outpost');
+  const unitsInRegion = isNeutral
+    ? 0
+    : (state.units ?? []).filter(
+        (u) => u.owner === city.owner && hexDistance(u.x, u.y, city.x, city.y, state.width) <= 3
+      ).length;
+
+  const health = Math.round(
+    Math.max(
+      4,
+      Math.min(
+        100,
+        6 + ((hospCount * 7000) / popScale) * 46.5 + waterRatio * 4 + foodAdequacy * 3 - Math.max(0, crowding - 1) * 26
+      )
+    )
+  );
+  const safety = Math.round(
+    Math.max(
+      4,
+      Math.min(100, 6 + ((secCount * 7000) / popScale) * 46.5 + Math.min(16, outpostCount * 6 + unitsInRegion * 3))
+    )
+  );
+  const entertainment = Math.round(
+    Math.max(
+      4,
+      Math.min(100, 4 + ((entCount * 7500) / popScale) * 49.5 + Math.min(8, fromCents(city.privateEco.citizenCreditsCents) * 0.008))
+    )
+  );
+
+  const foodScore = Math.round(Math.max(0, Math.min(7, foodAdequacy * 7)));
+  const waterScore = Math.round(Math.max(0, Math.min(6, waterRatio * 6)));
+  const housingScore =
+    crowding <= 1
+      ? Math.round((housingCount > 0 ? 7 : 5) - Math.max(0, crowding - 0.85) * 8)
+      : Math.round(Math.max(0, 6 - (crowding - 1) * 22));
+  const fuelPoints = civTier >= 2 ? fuelSat * 2 : 0;
+  const supplyScore = Math.round(summary.energyRatio * 2.5 + heatingSat * 3.5 + fuelPoints);
+  const healthScore = Math.round((health / 100) * 24);
+  const safetyScore = Math.round((safety / 100) * 24);
+  const entertainmentScore = Math.round((entertainment / 100) * 24);
+  const squalorPenalty = civTier === 0 ? 16 : civTier === 1 ? 8 : civTier === 2 ? 3 : 0;
+  const qolBreakdown: QoLBreakdown = {
+    foodScore,
+    waterScore,
+    housingScore,
+    supplyScore,
+    healthScore,
+    safetyScore,
+    entertainmentScore,
+    squalorPenalty,
+  };
+  const rawQol =
+    foodScore + waterScore + housingScore + supplyScore + healthScore + safetyScore + entertainmentScore - squalorPenalty;
+  const qol = Math.max(5, Math.min(tMeta.qolCap, rawQol));
+
+  const birthRate = 0.0065 + (qol / 100) * 0.014;
+  const healthMitigation = (health / 100) * 0.003;
+  const baseDeathRate = Math.max(0.0022, 0.0045 + ((100 - qol) / 100) * 0.0045 - healthMitigation);
+  const overcrowdingDeathRate = crowding > 1 ? (crowding - 1) * 0.055 : 0;
+  const foodDeficitFlag = foodDelivered < foodNeed * 0.9;
+  const starvationDeathRate = (foodDeficitFlag ? 0.028 : 0) + (waterRatio < 0.7 ? 0.015 : 0);
+
+  const births = Math.round(city.pop * birthRate);
+  const overcrowdingDeaths = Math.round(city.pop * overcrowdingDeathRate);
+  const starvationDeaths = Math.round(city.pop * starvationDeathRate);
+  const deaths = Math.max(1, Math.round(city.pop * baseDeathRate) + overcrowdingDeaths + starvationDeaths);
+  city.civTier = civTier;
+  city.health = health;
+  city.safety = safety;
+  city.entertainment = entertainment;
+  city.qol = qol;
+  city.qolBreakdown = qolBreakdown;
+  city.demographics = {
+    births,
+    deaths,
+    overcrowdingDeaths,
+    starvationDeaths,
+    migrationIn: 0,
+    netChange: births - deaths,
+  };
+  city.pop = Math.max(500, city.pop + births - deaths);
+
+  // Update privateConfidence dynamically from policy, profitability, and subsidies
+  let confDelta = 0;
+  if (!anyLossDownsized && summary.totalDividendsCents > 0) confDelta += 2;
+  if (anyLossDownsized) confDelta -= 4;
+  if (!isNeutral) {
+    if (taxRatePct >= 20) confDelta -= 2;
+    else if (taxRatePct <= 5) confDelta += 1;
+    if (summary.subsidyCents > 0) confDelta += 2;
+  }
+  city.privateEco.privateConfidence = Math.max(
+    10,
+    Math.min(100, Math.round((city.privateEco.privateConfidence ?? 65) + confDelta))
+  );
+
+  // --- STEP 6: Payback-Driven Investment Buffer & Expansion (scaled by privateConfidence!) ---
   if (options?.allowAIExpansion !== false) {
     const investResult = runCityPaybackInvestment(state, city, {
       ledger,
@@ -1416,8 +2263,12 @@ export function runCityPropertyTurn(
   ).length;
 
   const moneyAfter = isNeutral ? sumCityMoneyCents(state, city.id) : sumAllMoneyCents(state);
-  // Salvaged ruins credits are explicitly tracked pre-existing treasure entering circulation.
-  summary.driftCents = moneyAfter - moneyBefore - summary.salvagedCreditsCents;
+  // Salvaged ruins credits and (for neutral single-city check) village counterparty transfers are tracked explicitly.
+  summary.driftCents =
+    moneyAfter -
+    moneyBefore -
+    summary.salvagedCreditsCents -
+    (isNeutral ? villageNetInflowCents : 0);
   return summary;
 }
 
@@ -1563,9 +2414,11 @@ function runCityPaybackInvestment(
     return { spentCents: 0, opened: false };
   };
 
-  // --- Private Pool investments ---
+  // --- Private Pool investments (willingness scaled by city.privateEco.privateConfidence) ---
+  const confidence = Math.max(0, Math.min(100, city.privateEco.privateConfidence ?? 65));
+  const confidenceShare = Math.min(0.6, 0.15 + (confidence / 100) * 0.45);
   const poolAvail = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - 5000);
-  const maxPoolSpendThisTurn = Math.floor(poolAvail * 0.45);
+  const maxPoolSpendThisTurn = Math.floor(poolAvail * confidenceShare);
   if (maxPoolSpendThisTurn >= 200) {
     let remainingBudget = maxPoolSpendThisTurn;
 
@@ -1907,6 +2760,7 @@ export function runFactionPropertyEconomyTurn(
   const ledger: MoneyTransferRecord[] = state.lastTransferLedger ?? (state.lastTransferLedger = []);
   const before = sumAllMoneyCents(state);
   const results: CityTurnSummary[] = [];
+  const tradedVillageIds = new Set<string>();
 
   for (const city of state.cities) {
     if (city.owner !== faction) continue;
@@ -1916,6 +2770,7 @@ export function runFactionPropertyEconomyTurn(
         ledger,
         allowAIExpansion: options?.allowAIExpansion ?? true,
         allowStateInvestment: options?.allowStateInvestment ?? false,
+        tradedVillageIds,
       })
     );
   }
@@ -1934,6 +2789,7 @@ export function runNeutralPropertyEconomyTurn(state: GameState): CityTurnSummary
   const ledger: MoneyTransferRecord[] = state.lastTransferLedger ?? (state.lastTransferLedger = []);
   const before = sumAllMoneyCents(state);
   const results: CityTurnSummary[] = [];
+  const tradedVillageIds = new Set<string>();
   for (const city of state.cities) {
     if (city.owner !== -1) continue;
     results.push(
@@ -1941,6 +2797,7 @@ export function runNeutralPropertyEconomyTurn(state: GameState): CityTurnSummary
         ledger,
         allowAIExpansion: true,
         allowStateInvestment: false,
+        tradedVillageIds,
       })
     );
   }
@@ -2017,8 +2874,19 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
     const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
     const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
-    // Seed a 2-turn working buffer so newly generated assets don't immediately hit a loss/downsize on turn 1.
-    return Math.max(200, (starterWages + starterUpkeep) * Math.max(2, TARGET_WORKING_BUFFER_TURNS));
+    let starterInputs = 0;
+    for (const [rk, amt] of Object.entries(def.inputsPerUnit)) {
+      if (!amt) continue;
+      starterInputs += Math.round(units * amt * getCityMarketPriceCents(city, rk as PhysicalResourceKey));
+    }
+    const starterEnergy = Math.round(units * def.energyNeedPerUnit * ENERGY_TARIFF_PRICE * 100);
+    const starterLis = Math.round(units * def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
+    // Seed a 2-turn working buffer covering wages, upkeep, inputs, energy, and logistics.
+    return Math.max(
+      300,
+      (starterWages + starterUpkeep + starterInputs + starterEnergy + starterLis) *
+        Math.max(2, TARGET_WORKING_BUFFER_TURNS)
+    );
   };
 
   for (const city of state.cities) {

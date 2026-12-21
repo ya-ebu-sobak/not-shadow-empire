@@ -592,12 +592,12 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
             openTip(e, {
               key: 'credits',
               title: 'Кредиты (казна государства)',
-              subtitle: `Наличные в казне: ${fmtDetail(stockpile.derived.credits)} Кр`,
-              summary: `Доходы: +${fmtDetail(economy.derivedProduced.credits)} · Расходы: −${fmtDetail(economy.derivedConsumed.credits)} (${fmtDelta(economy.derivedNet.credits)}/ход)`,
+              subtitle: `В казне: ${fmtDetail(stockpile.derived.credits)} Кр · Прогноз на след. ход`,
+              summary: `Ожидаемые доходы: +${fmtDetail(economy.derivedProduced.credits)} · Расходы: −${fmtDetail(economy.derivedConsumed.credits)} (${fmtDelta(economy.derivedNet.credits)}/ход)`,
               sections: flowSections(economy.derivedSources.credits, economy.derivedSinks.credits),
               unitSuffix: ' Кр',
               extraNote: `Жители: ${fmtDetail(economy.citizenCreditsTotal)} Кр · Инвест-пулы: ${fmtDetail(economy.regionalPoolTotal)} Кр`,
-              width: 332,
+              width: 344,
             })
           }
           onMouseLeave={() => handleTabLeave('credits')}

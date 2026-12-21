@@ -131,7 +131,8 @@ export type WalletRef =
   | { kind: 'privatePool'; cityId: string }
   | { kind: 'citizens'; cityId: string }
   | { kind: 'asset'; assetId: string }
-  | { kind: 'assetBuffer'; assetId: string };
+  | { kind: 'assetBuffer'; assetId: string }
+  | { kind: 'village'; villageId: string };
 
 function getCityById(state: GameState, cityId: string) {
   return state.cities.find((c) => c.id === cityId);
@@ -139,6 +140,10 @@ function getCityById(state: GameState, cityId: string) {
 
 function getAssetById(state: GameState, assetId: string): PropertyAsset | undefined {
   return state.assets.find((a) => a.id === assetId);
+}
+
+function getVillageById(state: GameState, villageId: string) {
+  return (state.villages ?? []).find((v) => v.id === villageId);
 }
 
 /** Ensure integer cent backing fields are initialized on faction treasury, city wallets, and assets. */
@@ -161,7 +166,7 @@ export function ensureStateMoneyCents(state: GameState): void {
       if (!Number.isInteger(tile.ruins.creditsCents)) {
         tile.ruins.creditsCents = Math.max(0, Math.round((tile.ruins.credits ?? 0) * CENTS_PER_CREDIT));
       }
-      tile.ruins.credits = fromCents(tile.ruins.creditsCents);
+      tile.ruins.credits = fromCents(tile.ruins.creditsCents ?? 0);
     }
   }
   for (const city of state.cities) {
@@ -191,6 +196,11 @@ export function ensureStateMoneyCents(state: GameState): void {
       privatePool: Math.max(0, Math.trunc(asset.equityCents?.privatePool ?? 0)),
       citizens: Math.max(0, Math.trunc(asset.equityCents?.citizens ?? 0)),
     };
+  }
+  for (const village of state.villages ?? []) {
+    if (!Number.isInteger(village.creditsCents)) {
+      village.creditsCents = Math.max(5000, Math.round((village.pop ?? 5000) * 12));
+    }
   }
 }
 
@@ -229,6 +239,10 @@ export function getWalletBalanceCents(state: GameState, ref: WalletRef): number 
     case 'assetBuffer': {
       const a = getAssetById(state, ref.assetId);
       return a ? Math.trunc(a.investmentBufferCents) : 0;
+    }
+    case 'village': {
+      const v = getVillageById(state, ref.villageId);
+      return v ? Math.trunc(v.creditsCents ?? 0) : 0;
     }
   }
 }
@@ -270,6 +284,12 @@ function addWalletBalanceCents(state: GameState, ref: WalletRef, deltaCents: num
       a.investmentBufferCents = Math.trunc(a.investmentBufferCents) + delta;
       return;
     }
+    case 'village': {
+      const v = getVillageById(state, ref.villageId);
+      if (!v) throw new Error(`Unknown village for wallet: ${ref.villageId}`);
+      v.creditsCents = Math.trunc(v.creditsCents ?? 0) + delta;
+      return;
+    }
   }
 }
 
@@ -285,6 +305,8 @@ export function walletRefKey(ref: WalletRef): string {
       return `asset:${ref.assetId}`;
     case 'assetBuffer':
       return `assetBuffer:${ref.assetId}`;
+    case 'village':
+      return `village:${ref.villageId}`;
   }
 }
 
@@ -381,6 +403,9 @@ export function sumAllMoneyCents(state: GameState): number {
   for (const asset of state.assets ?? []) {
     total += Math.trunc(asset.cashCents ?? 0);
     total += Math.trunc(asset.investmentBufferCents ?? 0);
+  }
+  for (const village of state.villages ?? []) {
+    total += Math.trunc(village.creditsCents ?? 0);
   }
   return total;
 }

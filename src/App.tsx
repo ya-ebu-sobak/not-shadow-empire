@@ -494,11 +494,11 @@ export default function App() {
     [state, viewerFaction, logistics]
   );
 
-  // Treasury forecast is based on exact integer-cent PropertyAsset transfers from
-  // the latest completed world turn, not the legacy float-based economy estimate.
+  // Treasury forecast simulates the next turn on an isolated clone using exact
+  // integer-cent PropertyAsset transfers so it matches actual upcoming flows.
   const treasuryForecast = useMemo(
-    () => getTreasuryPropertyFlowForecast(state, viewerFaction),
-    [state.lastTransferLedger, viewerFaction]
+    () => getTreasuryPropertyFlowForecast(state, viewerFaction, logistics),
+    [state, viewerFaction, logistics]
   );
 
   const economy = useMemo(() => ({
@@ -1232,10 +1232,6 @@ export default function App() {
           y={contextMenu.y}
           clientX={contextMenu.clientX}
           clientY={contextMenu.clientY}
-          viewerFaction={viewerFaction}
-          logistics={logistics}
-          economy={economy}
-          waterBonus={economy.waterRatio >= 1 ? 1.3 : 0.85}
           buildMaterial={buildMaterial}
           onChangeBuildMaterial={setBuildMaterial}
           onClose={() => setContextMenu(null)}

@@ -85,8 +85,8 @@ export function advanceNeutralCityArmies(
       city.privateEco.citizenCreditsCents = Math.trunc(city.privateEco.citizenCreditsCents ?? 0) + paid;
       city.privateEco.regionalPool = fromCents(city.privateEco.regionalPoolCents);
       city.privateEco.citizenCredits = fromCents(city.privateEco.citizenCreditsCents);
-      if (paid > 0 && onAudit) onAudit({ turn: state?.turn ?? 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
-      else if (paid > 0 && ledger) ledger.push({ turn: state?.turn ?? 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+      if (paid > 0 && onAudit) onAudit({ turn: 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+      else if (paid > 0 && ledger) ledger.push({ turn: 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
       return paid;
     };
 

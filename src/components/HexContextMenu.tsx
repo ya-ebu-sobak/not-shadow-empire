@@ -33,17 +33,15 @@ import { validateBuildRoad } from '../game/reducer';
 import type {
   BuildMaterial,
   CityBuildingType,
-  EconomyBreakdown,
   GameAction,
   GameState,
   HexBuildingType,
-  LogisticsSnapshot,
   RawResourceType,
   AssetSector,
   RoadTier,
 } from '../game/types';
 import { CostLabel, FlowLabel, RefundLabel } from './CostLabel';
-import { HexBuildingCard } from './HexBuildingCard';
+import { PropertyAssetsPanel } from './PropertyAssetsPanel';
 
 interface HexContextMenuProps {
   state: GameState;
@@ -51,10 +49,6 @@ interface HexContextMenuProps {
   y: number;
   clientX: number;
   clientY: number;
-  viewerFaction: number;
-  logistics: LogisticsSnapshot;
-  economy: EconomyBreakdown;
-  waterBonus?: number;
   buildMaterial: BuildMaterial;
   onChangeBuildMaterial: (m: BuildMaterial) => void;
   onClose: () => void;
@@ -98,10 +92,6 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   y,
   clientX,
   clientY,
-  viewerFaction,
-  logistics,
-  economy,
-  waterBonus = 1,
   buildMaterial,
   onChangeBuildMaterial,
   onClose,
@@ -146,32 +136,184 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     reason?: string;
     openCost?: ReturnType<typeof hexOpenTotalCostCents>;
     materials?: ReturnType<typeof checkAssetMaterialCost>;
+    creditsHaveCents: number;
+    steelHave: number;
+    timberHave: number;
   } => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
-    if (!sector) return { ok: false, reason: 'Неизвестный сектор актива' };
+    if (!sector) {
+      return { ok: false, reason: 'Неизвестный сектор актива', creditsHaveCents: 0, steelHave: 0, timberHave: 0 };
+    }
     const ownerCity =
       state.cities.find((c) => c.x === x && c.y === y && c.owner === faction) ??
       state.cities.find((c) => c.id === tile.regionCityId && c.owner === faction) ??
       state.cities.find((c) => c.owner === faction);
-    if (!ownerCity) return { ok: false, reason: 'Нет города-владельца' };
+    if (!ownerCity) {
+      return { ok: false, reason: 'Нет города-владельца', creditsHaveCents: 0, steelHave: 0, timberHave: 0 };
+    }
+    const wallet = getOwnerWallet(ownerCity, 'state');
+    const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
+    const steelHave = Math.trunc(ownerCity.publicStock.derived.steel ?? 0);
+    const timberHave = Math.trunc(ownerCity.publicStock.raw.timber ?? 0);
     if (state.assets.some((a) => a.hexId === hexKey(tile.x, tile.y) && a.sector === sector && a.units > 0)) {
-      return { ok: false, reason: 'Актив этого сектора уже открыт на гексе' };
+      return {
+        ok: false,
+        reason: 'Актив этого сектора уже открыт на гексе',
+        creditsHaveCents,
+        steelHave,
+        timberHave,
+      };
     }
     const site = evaluateAssetSite(state, ownerCity, sector, tile, undefined, resource);
-    if (!site.valid) return { ok: false, reason: site.reason ?? 'Неподходящий гекс' };
     const openCost = hexOpenTotalCostCents(sector, site.distFromCity);
-    const wallet = getOwnerWallet(ownerCity, 'state');
-    if (!wallet || getWalletBalanceCents(state, wallet) < openCost.totalCents) {
-      return { ok: false, reason: 'Недостаточно средств' };
-    }
     const materials = checkAssetMaterialCost(ownerCity, 'state', sector, openCost.starterUnits, true);
-    return { ok: materials.ok, reason: materials.reason, openCost, materials };
+    if (!site.valid) {
+      return {
+        ok: false,
+        reason: site.reason ?? 'Неподходящий гекс',
+        openCost,
+        materials,
+        creditsHaveCents,
+        steelHave,
+        timberHave,
+      };
+    }
+    const creditsOk = Boolean(wallet) && creditsHaveCents >= openCost.totalCents;
+    if (!creditsOk) {
+      return {
+        ok: false,
+        reason: `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(openCost.totalCents)})`,
+        openCost,
+        materials,
+        creditsHaveCents,
+        steelHave,
+        timberHave,
+      };
+    }
+    return {
+      ok: materials.ok,
+      reason: materials.reason,
+      openCost,
+      materials,
+      creditsHaveCents,
+      steelHave,
+      timberHave,
+    };
   };
   const openAssetForBuilding = (building: HexBuildingType, resource?: RawResourceType) => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
     if (!sector) return;
     onDispatch({ type: 'OPEN_HEX_ASSET', x, y, sector, resource });
     onClose();
+  };
+
+  const renderAssetCostLine = (
+    openCost: ReturnType<typeof hexOpenTotalCostCents> | undefined,
+    materials: ReturnType<typeof checkAssetMaterialCost> | undefined,
+    creditsHaveCents: number,
+    steelHave: number,
+    timberHave: number,
+    fallbackReason?: string
+  ) => {
+    if (!openCost) {
+      return (
+        <div className="text-[10px] text-[#8B98A8]">
+          {fallbackReason ?? 'Недоступно'}
+        </div>
+      );
+    }
+    const creditsOk = creditsHaveCents >= openCost.totalCents;
+    const steelCost = materials?.cost.steel ?? 0;
+    const timberCost = materials?.cost.timber ?? 0;
+    const steelOk = steelHave >= steelCost;
+    const timberOk = timberHave >= timberCost;
+    return (
+      <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-tabular">
+        <span className="text-[#8B98A8] shrink-0">Цена:</span>
+        <span
+          className={creditsOk ? 'text-[#E6EDF3]' : 'text-[#F87171] underline font-semibold'}
+          title={`Кредиты: ${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(openCost.totalCents)}`}
+        >
+          Кр −{formatCreditsFromCents(openCost.totalCents)}
+        </span>
+        <span
+          className={steelOk ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+          title={`Сталь: ${steelHave} / ${steelCost}`}
+        >
+          Ст −{steelCost}
+        </span>
+        <span
+          className={timberOk ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+          title={`Древесина: ${timberHave} / ${timberCost}`}
+        >
+          Др −{timberCost}
+        </span>
+      </div>
+    );
+  };
+
+  const renderAssetOpenButton = ({
+    label,
+    sector,
+    ok,
+    reason,
+    openCost,
+    materials,
+    creditsHaveCents,
+    steelHave,
+    timberHave,
+    highlight,
+    showRoadPlan,
+    onClick,
+  }: {
+    label: string;
+    sector: AssetSector;
+    ok: boolean;
+    reason?: string;
+    openCost?: ReturnType<typeof hexOpenTotalCostCents>;
+    materials?: ReturnType<typeof checkAssetMaterialCost>;
+    creditsHaveCents: number;
+    steelHave: number;
+    timberHave: number;
+    highlight?: boolean;
+    showRoadPlan?: boolean;
+    onClick: () => void;
+  }) => {
+    const def = SECTOR_DEFS[sector];
+    return (
+      <button
+        type="button"
+        disabled={!ok}
+        title={reason ?? 'Открыть экономический актив'}
+        onClick={onClick}
+        className={`w-full px-2.5 py-1.5 rounded border text-left space-y-1 transition-colors disabled:opacity-70 ${
+          highlight
+            ? 'border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:hover:bg-[#E08A3C]/10'
+            : 'border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:hover:border-[#2A3441]'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className={`text-[#E6EDF3] truncate ${highlight ? 'font-semibold' : 'font-medium'}`}>
+            {label}
+          </span>
+          <span className="inline-flex items-center gap-1 font-mono-tabular text-[10px] text-[#94A3B8] shrink-0">
+            <Users className="w-3 h-3 text-[#64748B]" />
+            {def.workersPerUnit} раб./ед.
+          </span>
+        </div>
+        <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
+        {renderAssetCostLine(openCost, materials, creditsHaveCents, steelHave, timberHave, reason)}
+        {!ok && reason && openCost && (
+          <div className="text-[10px] text-[#F59E0B]">{reason}</div>
+        )}
+        {showRoadPlan && autoRoadPlan.neededTiles.length > 0 && (
+          <div className="flex items-center gap-1 flex-wrap text-[10px] text-[#94A3B8]">
+            <span>Автодорога ({autoRoadPlan.neededTiles.length} гекс.):</span>
+            <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
+          </div>
+        )}
+      </button>
+    );
   };
 
   // Clamp popup inside viewport cleanly
@@ -219,6 +361,12 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       : { pathTiles: [], neededTiles: [], cost: {} };
 
   const showMaterialToggle = isOwned || Boolean(city && city.owner === faction);
+  const currentHexId = hexKey(tile.x, tile.y);
+  const hasHexAssets = (state.assets ?? []).some((a) => {
+    if (a.units <= 0) return false;
+    if (city) return a.cityId === city.id && a.hexId === null;
+    return a.hexId === currentHexId;
+  });
 
   return (
     <>
@@ -324,27 +472,18 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       )}
 
       <div className="p-2 overflow-y-auto space-y-2.5 text-xs">
-        {/* Existing Buildings on Hex (Production control, Upgrade, Nationalize/Merge in one card) */}
-        {isOwned && tile.buildings.length > 0 && (
-          <div className="rounded border border-[#2A3441] bg-[#141A21]/50 divide-y divide-[#2A3441] overflow-hidden">
-            {tile.buildings.map((b) => (
-              <HexBuildingCard
-                key={b.id}
-                state={state}
-                tile={tile}
-                building={b}
-                viewerFaction={viewerFaction}
-                canAct
-                logistics={logistics}
-                economy={economy}
-                waterBonus={waterBonus}
-                buildMaterial={buildMaterial}
-                onDispatch={onDispatch}
-                onAfterOneShot={onClose}
-                compact
-              />
-            ))}
-          </div>
+        {/* Existing Property Assets on Hex / City (counts, workforce, expand, buy/sell shares) */}
+        {(isOwned || Boolean(city && city.owner === faction)) && hasHexAssets && (
+          <PropertyAssetsPanel
+            state={state}
+            tile={tile}
+            city={city}
+            canAct
+            hideHeader
+            hideOpenList
+            compact
+            onDispatch={onDispatch}
+          />
         )}
 
         {/* Active Construction Projects on Hex */}
@@ -443,7 +582,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
         {/* Roads -> starts continuous drag mode (owned territory only) */}
         {(isOwned || Boolean(city && city.owner === faction)) && (
-          <div className={`space-y-1 ${isOwned && tile.buildings.length > 0 ? 'pt-1 border-t border-[#2A3441]' : ''}`}>
+          <div className={`space-y-1 ${hasHexAssets ? 'pt-1 border-t border-[#2A3441]' : ''}`}>
             <div className="px-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#E08A3C]">
               <Route className="w-3 h-3" />
               <span>Протянуть дорогу (трасса)</span>
@@ -699,19 +838,34 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     const hitechCost = hexOpenTotalCostCents(hitechSector, 0);
                     const hitechMaterials = checkAssetMaterialCost(city, 'state', hitechSector, hitechCost.starterUnits, true);
                     const hitechWallet = getOwnerWallet(city, 'state');
+                    const hitechCreditsHave = hitechWallet ? getWalletBalanceCents(state, hitechWallet) : 0;
+                    const hitechSteelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
+                    const hitechTimberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
                     const alreadyOpen = state.assets.some((a) => a.cityId === city.id && a.hexId === null && a.sector === hitechSector && a.units > 0);
-                    const hitechOk = hitechSite.valid && !alreadyOpen && Boolean(hitechWallet) && getWalletBalanceCents(state, hitechWallet!) >= hitechCost.totalCents && hitechMaterials.ok;
-                    const reason = alreadyOpen ? 'Актив уже открыт' : !hitechSite.valid ? hitechSite.reason : !hitechWallet || getWalletBalanceCents(state, hitechWallet) < hitechCost.totalCents ? 'Недостаточно средств' : hitechMaterials.reason;
-                    return (
-                      <button type="button" disabled={!hitechOk}
-                        title={reason ?? 'Открыть городской актив'}
-                        onClick={() => { onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector }); onClose(); }}
-                        className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left space-y-1">
-                        <div className="text-[#E6EDF3] font-medium truncate">{SECTOR_DEFS.hitech_fab.name} · актив</div>
-                        <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(hitechSector)}</div>
-                        <div className="text-[10px] text-[#EF4444]">Цена: Кр −{formatCreditsFromCents(hitechCost.totalCents)} Ст −{hitechMaterials.cost.steel} Др −{hitechMaterials.cost.timber}</div>
-                      </button>
-                    );
+                    const hitechOk = hitechSite.valid && !alreadyOpen && Boolean(hitechWallet) && hitechCreditsHave >= hitechCost.totalCents && hitechMaterials.ok;
+                    const reason = alreadyOpen
+                      ? 'Актив уже открыт'
+                      : !hitechSite.valid
+                        ? hitechSite.reason
+                        : !hitechWallet || hitechCreditsHave < hitechCost.totalCents
+                          ? `Недостаточно кредитов (${formatCreditsFromCents(hitechCreditsHave)} / ${formatCreditsFromCents(hitechCost.totalCents)})`
+                          : hitechMaterials.reason;
+                    return renderAssetOpenButton({
+                      label: `${SECTOR_DEFS.hitech_fab.name} · актив`,
+                      sector: hitechSector,
+                      ok: hitechOk,
+                      reason,
+                      openCost: hitechCost,
+                      materials: hitechMaterials,
+                      creditsHaveCents: hitechCreditsHave,
+                      steelHave: hitechSteelHave,
+                      timberHave: hitechTimberHave,
+                      highlight: true,
+                      onClick: () => {
+                        onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector: hitechSector });
+                        onClose();
+                      },
+                    });
                   })()}
                   <div className="pt-1 px-1 text-[11px] font-semibold text-[#8B98A8]">
                     Экономические объекты в городе
@@ -734,14 +888,18 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                             ))}
                           </div>
                         )}
-                        <button type="button" disabled={!status.ok}
-                          title={status.reason ?? 'Открыть экономический актив'}
-                          onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
-                          className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
-                          <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
-                          <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
-                        </button>
+                        {renderAssetOpenButton({
+                          label: HEX_BUILDING_DEFS[bType].name,
+                          sector,
+                          ok: status.ok,
+                          reason: status.reason,
+                          openCost: status.openCost,
+                          materials: status.materials,
+                          creditsHaveCents: status.creditsHaveCents,
+                          steelHave: status.steelHave,
+                          timberHave: status.timberHave,
+                          onClick: () => openAssetForBuilding(bType, isDeep ? deepResource : undefined),
+                        })}
                       </div>
                     );
                   })}
@@ -771,17 +929,20 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                         deepResource === rKey ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3]' : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8]'
                       }`}>{RAW_RESOURCE_META[rKey].symbol}</button>)}
                   </div>}
-                  <button type="button" disabled={!status.ok}
-                    title={status.reason ?? 'Открыть экономический актив'}
-                    onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
-                    className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-55 text-left">
-                    <span className="text-[#E6EDF3] font-semibold truncate">{HEX_BUILDING_DEFS[bType].name}</span>
-                    <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
-                    {autoRoadPlan.neededTiles.length > 0 && <div className="text-[10px] text-[#94A3B8]">
-                      Автодорога ({autoRoadPlan.neededTiles.length} гекс.): <CostLabel cost={autoRoadPlan.cost} stockpile={stockpile} compact />
-                    </div>}
-                  </button>
+                  {renderAssetOpenButton({
+                    label: HEX_BUILDING_DEFS[bType].name,
+                    sector,
+                    ok: status.ok,
+                    reason: status.reason,
+                    openCost: status.openCost,
+                    materials: status.materials,
+                    creditsHaveCents: status.creditsHaveCents,
+                    steelHave: status.steelHave,
+                    timberHave: status.timberHave,
+                    highlight: true,
+                    showRoadPlan: true,
+                    onClick: () => openAssetForBuilding(bType, isDeep ? deepResource : undefined),
+                  })}
                 </div>
               );
             })}
@@ -822,14 +983,18 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                           deepResource === rKey ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3]' : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8]'
                         }`}>{RAW_RESOURCE_META[rKey].symbol}</button>)}
                     </div>}
-                    <button type="button" disabled={!status.ok}
-                      title={status.reason ?? 'Открыть экономический актив'}
-                      onClick={() => openAssetForBuilding(bType, isDeep ? deepResource : undefined)}
-                      className="w-full px-2.5 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#E08A3C] disabled:opacity-55 text-left space-y-1">
-                      <div className="text-[#E6EDF3] font-medium truncate">{HEX_BUILDING_DEFS[bType].name}</div>
-                      <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-                          <div className="text-[10px] text-[#EF4444]">Цена: {status.openCost ? `Кр −${formatCreditsFromCents(status.openCost.totalCents)} Ст −${status.materials?.cost.steel ?? 0} Др −${status.materials?.cost.timber ?? 0}` : "—"}</div>
-                    </button>
+                    {renderAssetOpenButton({
+                      label: HEX_BUILDING_DEFS[bType].name,
+                      sector,
+                      ok: status.ok,
+                      reason: status.reason,
+                      openCost: status.openCost,
+                      materials: status.materials,
+                      creditsHaveCents: status.creditsHaveCents,
+                      steelHave: status.steelHave,
+                      timberHave: status.timberHave,
+                      onClick: () => openAssetForBuilding(bType, isDeep ? deepResource : undefined),
+                    })}
                   </div>
                 );
               })}

@@ -82,7 +82,13 @@ import {
   syncFactionStockpilesFromCities,
 } from './logistics';
 import {
+  captureCityWallets,
   captureFactionWallets,
+  createTurnAuditSink,
+  finalizeNeutralCityTurnAudit,
+  isDebugLogEnabled,
+  type MonetaryAuditSnapshot,
+  type NeutralArmyAuditEvent,
   type TurnAuditSink,
 } from './debugLog';
 import type {
@@ -121,7 +127,10 @@ import { advanceNeutralCityArmies } from './neutralArmies';
 import {
   ensureStateMoneyCents,
   fromCents,
+  getWalletBalanceCents,
   syncDisplayCreditsFromCents,
+  toCents,
+  transfer,
 } from './money';
 import {
   getCityHousingPopCap,
@@ -589,219 +598,6 @@ export function resolveUpgradeMaterial(
 }
 
 
-
-export interface NationalizeResolution {
-  mode: 'convert' | 'merge_upgrade' | 'merge_absorb';
-  partnerBuildingId?: string;
-  partnerLevel?: HexBuildingLevel;
-  targetLevel: HexBuildingLevel;
-  remMult: number;
-  material: BuildMaterial;
-  autoSwitched: boolean;
-  buildTurns: number;
-  buyoutCost: number;
-  upgradeCost: ResourceCost;
-  totalCost: ResourceCost;
-  procurementCredits: number;
-  affordable: boolean;
-  blockedReason?: string;
-}
-
-export function resolveNationalizeHex(
-  state: GameState,
-  tile: HexTile,
-  privBuilding: HexBuilding,
-  preferredMaterial: BuildMaterial = 'steel',
-  faction: number = state.currentFaction
-): NationalizeResolution {
-  const stockpile = state.stockpiles[faction];
-  const privStock = getPrivateStockpile(state, faction);
-  const autoProcure = isAutoProcureEnabled(state, faction);
-  const buyoutCost = Math.round(PRIVATE_POOL_BUILD_COST[privBuilding.type] * privBuilding.level * 1.15);
-
-  const pubPartner = tile.buildings.find(
-    (b) =>
-      b.id !== privBuilding.id &&
-      b.ownership === 'public' &&
-      b.type === privBuilding.type &&
-      (b.type !== 'deep_extractor' || b.resource === privBuilding.resource)
-  );
-
-  const pendingSameType = tile.buildingProjects.some(
-    (p) =>
-      p.buildingType === privBuilding.type &&
-      p.ownership !== 'private' &&
-      (p.kind === 'building' || (pubPartner && p.kind === 'upgrade' && p.targetBuildingId === pubPartner.id))
-  );
-
-  if (!pubPartner) {
-    if (pendingSameType) {
-      return {
-        mode: 'convert',
-        targetLevel: privBuilding.level,
-        remMult: 0,
-        material: preferredMaterial,
-        autoSwitched: false,
-        buildTurns: 0,
-        buyoutCost,
-        upgradeCost: {},
-        totalCost: { derived: { credits: buyoutCost } },
-        procurementCredits: 0,
-        affordable: false,
-        blockedReason: 'Идёт строительство гос. версии этой постройки',
-      };
-    }
-    return {
-      mode: 'convert',
-      targetLevel: privBuilding.level,
-      remMult: 0,
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: 0,
-      buyoutCost,
-      upgradeCost: {},
-      totalCost: { derived: { credits: buyoutCost } },
-      procurementCredits: 0,
-      affordable: stockpile.derived.credits >= buyoutCost,
-    };
-  }
-
-  if (pubPartner.demolishPending) {
-    return {
-      mode: pubPartner.level >= MAX_HEX_LEVEL ? 'merge_absorb' : 'merge_upgrade',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel: pubPartner.level,
-      remMult: 0,
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: 0,
-      buyoutCost,
-      upgradeCost: {},
-      totalCost: { derived: { credits: buyoutCost } },
-      procurementCredits: 0,
-      affordable: false,
-      blockedReason: 'Гос. постройка намечена под снос',
-    };
-  }
-
-  if (pendingSameType) {
-    const baseLv = Math.max(pubPartner.level, privBuilding.level) as HexBuildingLevel;
-    const tgtLv = Math.min(MAX_HEX_LEVEL, baseLv + 1) as HexBuildingLevel;
-    return {
-      mode: pubPartner.level >= MAX_HEX_LEVEL ? 'merge_absorb' : 'merge_upgrade',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel: tgtLv,
-      remMult: 0,
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: 0,
-      buyoutCost,
-      upgradeCost: {},
-      totalCost: { derived: { credits: buyoutCost } },
-      procurementCredits: 0,
-      affordable: false,
-      blockedReason: 'Гос. постройка уже модернизируется',
-    };
-  }
-
-  if (pubPartner.level >= MAX_HEX_LEVEL) {
-    return {
-      mode: 'merge_absorb',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel: MAX_HEX_LEVEL,
-      remMult: 0,
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: 0,
-      buyoutCost,
-      upgradeCost: {},
-      totalCost: { derived: { credits: buyoutCost } },
-      procurementCredits: 0,
-      affordable: stockpile.derived.credits >= buyoutCost,
-    };
-  }
-
-  const baseLevel = Math.max(pubPartner.level, privBuilding.level) as HexBuildingLevel;
-  const targetLevel = Math.min(MAX_HEX_LEVEL, baseLevel + 1) as HexUpgradeLevel;
-  const investedMult =
-    CUMULATIVE_HEX_LEVEL_MULT[pubPartner.level] + CUMULATIVE_HEX_LEVEL_MULT[privBuilding.level];
-  const remMult = Number(Math.max(0, CUMULATIVE_HEX_LEVEL_MULT[targetLevel] - investedMult).toFixed(2));
-
-  if (remMult <= 0) {
-    return {
-      mode: 'merge_absorb',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel,
-      remMult: 0,
-      material: preferredMaterial,
-      autoSwitched: false,
-      buildTurns: 0,
-      buyoutCost,
-      upgradeCost: {},
-      totalCost: { derived: { credits: buyoutCost } },
-      procurementCredits: 0,
-      affordable: stockpile.derived.credits >= buyoutCost,
-    };
-  }
-
-  const baseDef = HEX_BUILDING_DEFS[privBuilding.type];
-  const makeOpt = (mat: BuildMaterial) => {
-    const spec = getMaterialBuildSpec(baseDef, mat);
-    const upgradeCost = multiplyResourceCost(spec.cost, remMult);
-    const totalCost = addResourceCosts({ derived: { credits: buyoutCost } }, upgradeCost);
-    const proc = resolveCostWithProcurement(stockpile, privStock, totalCost, autoProcure);
-    return {
-      material: mat,
-      buildTurns: getHexUpgradeTurns(targetLevel, mat),
-      upgradeCost,
-      totalCost,
-      procurementCredits: proc.procurementCredits,
-      affordable: proc.affordable,
-    };
-  };
-
-  const pref = makeOpt(preferredMaterial);
-  if (pref.affordable) {
-    return {
-      mode: 'merge_upgrade',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel,
-      remMult,
-      buyoutCost,
-      ...pref,
-      autoSwitched: false,
-    };
-  }
-  const altMat: BuildMaterial = preferredMaterial === 'steel' ? 'timber' : 'steel';
-  const alt = makeOpt(altMat);
-  if (alt.affordable) {
-    return {
-      mode: 'merge_upgrade',
-      partnerBuildingId: pubPartner.id,
-      partnerLevel: pubPartner.level,
-      targetLevel,
-      remMult,
-      buyoutCost,
-      ...alt,
-      autoSwitched: true,
-    };
-  }
-  return {
-    mode: 'merge_upgrade',
-    partnerBuildingId: pubPartner.id,
-    partnerLevel: pubPartner.level,
-    targetLevel,
-    remMult,
-    buyoutCost,
-    ...pref,
-    autoSwitched: false,
-  };
-}
 
 export function getActiveCityBuildings(city: City, type: City['construction'] extends infer _ ? keyof City['buildings'] : never): number {
   const total = city.buildings[type] ?? 0;
@@ -3831,12 +3627,8 @@ export function computeFactionEconomy(
       remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
-    // Heating is a legacy read-only satisfaction estimate. PropertyAsset turns do
-    // not debit warehouse coal here, so do not publish phantom warehouse consumption.
-
-    // Heating delivery is a satisfaction estimate only; property warehouses are not debited here.
-    // Timber and fuel delivery are satisfaction estimates only; these paths do
-    // not debit warehouse stocks, so they must not create warehouse deficits.
+    // Heating, timber, and fuel delivery below are read-only satisfaction estimates;
+    // PropertyAsset turns handle actual warehouse debits, so do not create phantom deficits here.
 
     const pf = Math.min(availPrivFuel, fNeed);
     const sf = Math.min(availPubFuel, fNeed - pf);
@@ -5473,46 +5265,52 @@ function commitPrivateCost(
       }
     }
   }
-  if (res.buyCredits > 0) {
-    if (city.privateSectorOnly) {
-      // Neutral cities have no real treasury: return the virtual tariff payment
-      // to their own pool instead of sending credits into the discarded faction wallet.
-      city.privateEco.regionalPool = Number(
-        (city.privateEco.regionalPool + res.buyCredits).toFixed(1)
-      );
-    } else if (state.stockpiles[faction]) {
-      state.stockpiles[faction].derived.credits = Number(
-        (state.stockpiles[faction].derived.credits + res.buyCredits).toFixed(1)
-      );
-      city.privateEco.lastMaterialSpend = Number(
-        ((city.privateEco.lastMaterialSpend ?? 0) + res.buyCredits).toFixed(1)
-      );
-    }
+  ensureStateMoneyCents(state);
+  state.lastTransferLedger ??= [];
+  let actualBuyCredits = 0;
+  if (res.buyCredits > 0 && !city.privateSectorOnly && state.stockpiles[faction]) {
+    const paidCents = transfer(
+      state,
+      { kind: 'privatePool', cityId: city.id },
+      { kind: 'state', faction },
+      toCents(res.buyCredits),
+      'private_build_buy_materials',
+      { capToAvailable: true, ledger: state.lastTransferLedger }
+    );
+    actualBuyCredits = fromCents(paidCents);
+    city.privateEco.lastMaterialSpend = Number(
+      ((city.privateEco.lastMaterialSpend ?? 0) + actualBuyCredits).toFixed(2)
+    );
   }
-  city.privateEco.regionalPool = Math.max(
-    0,
-    Number((city.privateEco.regionalPool - res.totalPoolCost).toFixed(1))
-  );
-  city.privateEco.citizenCredits = Number(
-    (city.privateEco.citizenCredits + res.builderCredits).toFixed(1)
-  );
+  let actualBuilderCredits = 0;
+  if (res.builderCredits > 0) {
+    const paidCents = transfer(
+      state,
+      { kind: 'privatePool', cityId: city.id },
+      { kind: 'citizens', cityId: city.id },
+      toCents(res.builderCredits),
+      'private_build_wages',
+      { capToAvailable: true, ledger: state.lastTransferLedger }
+    );
+    actualBuilderCredits = fromCents(paidCents);
+  }
   if (auditSink) {
-    if (res.buyCredits > 0 && !city.privateSectorOnly) {
+    if (actualBuyCredits > 0 && !city.privateSectorOnly) {
       auditSink.recordLine({
         label: `${purpose}: покупка материалов у гос.`,
         from: 'privatePool',
         to: 'treasury',
-        amount: res.buyCredits,
+        amount: actualBuyCredits,
         stage: 'private_ai',
         note: city.name,
       });
     }
-    if (res.builderCredits > 0) {
+    if (actualBuilderCredits > 0) {
       auditSink.recordLine({
         label: `${purpose}: оплата строителей`,
         from: 'privatePool',
         to: 'citizens',
-        amount: res.builderCredits,
+        amount: actualBuilderCredits,
         stage: 'private_ai',
         note: city.name,
       });
@@ -6450,6 +6248,10 @@ export function applyEconomyTurn(
   let sumFoodDeficit = 0;
   let sumWagesCents = 0;
   let sumTaxCents = 0;
+  let sumIncomeTaxCents = 0;
+  let sumSubsidyCents = 0;
+  let sumVillageBuyCents = 0;
+  let sumVillageVol = 0;
   let sumHousingCap = 0;
   for (const s of assetSummaries) {
     sumEnergyProd += s.energyProduced;
@@ -6459,16 +6261,30 @@ export function applyEconomyTurn(
     sumFoodDeficit += s.deficits.food ?? 0;
     sumWagesCents += s.totalWagesCents;
     sumTaxCents += s.totalTaxCents;
+    sumIncomeTaxCents += s.incomeTaxCents;
+    sumSubsidyCents += s.subsidyCents;
+    sumVillageBuyCents += s.villageTradeBuyCents;
+    sumVillageVol += s.villageTradeVolume;
     sumHousingCap += getCityHousingPopCap(state, s.cityId);
   }
+  const totalPop = ownedCities.reduce((acc, c) => acc + c.pop, 0);
+  const weightedQol = totalPop > 0
+    ? ownedCities.reduce((acc, c) => acc + c.qol * c.pop, 0) / totalPop
+    : 0;
   eco.energyProduced = Number(sumEnergyProd.toFixed(1));
   eco.energyRequired = Number(sumEnergyReq.toFixed(1));
   eco.energyRatio = sumEnergyReq > 0 ? Math.min(1, sumEnergyProd / sumEnergyReq) : 1;
   eco.workforceAvailable = sumWorkersAvail;
   eco.workforceUsed = sumWorkersUsed;
   eco.housingCapTotal = sumHousingCap;
+  eco.populationTotal = totalPop;
+  eco.avgQol = Math.round(weightedQol);
   eco.privateWagesTotal = fromCents(sumWagesCents);
   eco.salesTaxTotal = fromCents(sumTaxCents);
+  eco.incomeTaxTotal = fromCents(sumIncomeTaxCents);
+  eco.subsidiesTotal = fromCents(sumSubsidyCents);
+  eco.villageTradeVolume = Number(sumVillageVol.toFixed(1));
+  eco.villageTradeCredits = fromCents(sumVillageBuyCents);
   eco.citizenCreditsTotal = fromCents(
     ownedCities.reduce((acc, c) => acc + Math.trunc(c.privateEco.citizenCreditsCents ?? 0), 0)
   );
@@ -6508,17 +6324,17 @@ export function applyEconomyTurn(
         privateProd: Number((citySummary?.privateProduced[key] ?? 0).toFixed(2)),
         privateCons: Number((citySummary?.privateConsumed[key] ?? 0).toFixed(2)),
         pressure: citySummary?.pressures[key] ?? prevStat?.pressure ?? 'balanced',
-        publicBought: 0,
-        publicSold: 0,
-        publicCredits: 0,
-        privateBought: 0,
-        privateSold: 0,
-        privateCredits: 0,
+        publicBought: prevStat?.publicBought ?? 0,
+        publicSold: prevStat?.publicSold ?? 0,
+        publicCredits: prevStat?.publicCredits ?? 0,
+        privateBought: prevStat?.privateBought ?? 0,
+        privateSold: prevStat?.privateSold ?? 0,
+        privateCredits: prevStat?.privateCredits ?? 0,
       };
     }
   }
-  // PropertyAsset economy does not emit legacy building-trade events; keep these counters at zero
-  // until the ownership simulation records its own explicit market transactions.
+  // Real trade counters (publicBought/Sold/Credits, privateBought/Sold/Credits) are reset
+  // at the start of beginActiveFactionTurn and preserved here.
 
   // Keep city demographics & QoL independent of legacy eco.regions; only reroll ancient generator output
   for (const c of ownedCities) {
@@ -6534,437 +6350,6 @@ export function applyEconomyTurn(
   }
   if ((state.lastMoneyDriftCents ?? 0) !== 0) {
     state.log.push(`Аудит денег: дрейф ${state.lastMoneyDriftCents} ц.!`);
-  }
-  state.log = state.log.slice(-10);
-  return eco;
-}
-
-/** Legacy block retained unreachable? No — cleanly removed in favor of PropertyAsset engine. */
-function _unusedLegacyApplyHelper(
-  state: GameState,
-  faction: number,
-  auditSink?: TurnAuditSink
-): EconomyBreakdown {
-  const ownedCities = state.cities.filter((c) => c.owner === faction);
-  for (const c of ownedCities) ensureCityStocks(c);
-  const logistics = computeFactionLogistics(state, faction);
-  let monAudit: MonetaryAuditSnapshot | null = null;
-  let turnMarketTrades: CityMarketTradeEvent[] = [];
-  const eco = computeFactionEconomy(
-    state,
-    faction,
-    logistics,
-    auditSink ? (m) => { monAudit = m; } : undefined,
-    (trades) => { turnMarketTrades = trades; }
-  );
-  // Reset per-turn market trade counters for owned cities before recording this turn's economy + orders trades
-  const ownedCityMap = new Map<string, City>();
-  for (const c of ownedCities) {
-    ensureCityMarketPrices(c);
-    ownedCityMap.set(c.id, c);
-    for (const key of PHYSICAL_RESOURCE_KEYS) {
-      const base = getResourceMarketPrice(getPhysicalResourceCategory(key), key);
-      const curP = c.marketPrices?.[key] ?? base;
-      c.marketStats![key] = {
-        price: curP,
-        prevPrice: c.marketStats?.[key]?.prevPrice ?? curP,
-        basePrice: base,
-        localProd: 0,
-        localCons: 0,
-        localStock: 0,
-        pressure: c.marketStats?.[key]?.pressure ?? 'balanced',
-        publicBought: 0,
-        publicSold: 0,
-        publicCredits: 0,
-        privateBought: 0,
-        privateSold: 0,
-        privateCredits: 0,
-      };
-    }
-  }
-  for (const tr of turnMarketTrades) {
-    const city = ownedCityMap.get(tr.cityId);
-    if (city) {
-      recordCityMarketTrade(city, tr.resource, tr.sector, tr.direction, tr.amount, tr.credits);
-    }
-  }
-  const sp = state.stockpiles[faction];
-  const riverSet = new Set(state.riverEdges);
-
-  // Deplete deposit reserves & finite ruins reserves based on delivered + buffered extraction
-  const regionMap = new Map(eco.regions.map((r) => [r.cityId, r]));
-  const fallbackRegion = eco.regions[0];
-  for (const t of state.tiles) {
-    if (t.owner !== faction || t.buildings.length === 0) continue;
-    const reg = (t.regionCityId ? regionMap.get(t.regionCityId) : undefined) ?? fallbackRegion;
-    for (const b of t.buildings) {
-      if (getHexBuildingRate(b) <= 0) continue;
-      const def = HEX_BUILDING_DEFS[b.type];
-      const wf = reg
-        ? b.ownership === 'private'
-          ? reg.privateWorkforceRatio
-          : reg.publicWorkforceRatio
-        : 1;
-
-      if (b.type === 'recycler' && t.ruins) {
-        const bEnergyRatio = b.ownership === 'private' ? eco.privEnergyRatio : eco.pubEnergyRatio;
-        const bLisRatio = b.ownership === 'private' ? eco.privLisRatio : eco.pubLisRatio;
-        const rec = computeRecyclerForecast(t, b, logistics, bEnergyRatio * bLisRatio, wf);
-        if (rec.total > 0) {
-          t.ruins.credits = Math.max(0, Number(((t.ruins.credits ?? 0) - rec.credits).toFixed(1)));
-          t.ruins.steel = Math.max(0, Number(((t.ruins.steel ?? 0) - rec.steel).toFixed(1)));
-          t.ruins.fuel = Math.max(0, Number(((t.ruins.fuel ?? 0) - rec.fuel).toFixed(1)));
-          t.ruins.rare = Math.max(0, Number(((t.ruins.rare ?? 0) - rec.rare).toFixed(1)));
-          t.ruins.water = Math.max(0, Number(((t.ruins.water ?? 0) - rec.water).toFixed(1)));
-          t.ruins.food = Math.max(0, Number(((t.ruins.food ?? 0) - rec.food).toFixed(1)));
-          t.ruins.hitech = Math.max(0, Number(((t.ruins.hitech ?? 0) - rec.hitech).toFixed(1)));
-        }
-      } else if (def.depositRequired && b.type !== 'deep_extractor' && t.deposit) {
-        if (b.type === 'water_pump' && getWaterPumpSource(state, t, riverSet, b.level) !== 'aquifer') {
-          continue;
-        }
-        const bEnergyRatio = b.ownership === 'private' ? eco.privEnergyRatio : eco.pubEnergyRatio;
-        const bLisRatio = b.ownership === 'private' ? eco.privLisRatio : eco.pubLisRatio;
-        const forecast = computeHexExtractionForecast(
-          t,
-          b,
-          state,
-          logistics,
-          bEnergyRatio * bLisRatio,
-          wf,
-          1,
-          riverSet
-        );
-        const curLocal = t.localStock?.[t.deposit.type] ?? 0;
-        const capBuf = Math.min(forecast.buffered, Math.max(0, 400 - curLocal));
-        t.deposit.reserves = Math.max(0, Math.round(t.deposit.reserves - forecast.delivered - capBuf));
-      }
-    }
-  }
-
-  const econWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
-  // Apply treasury credits delta first (before overflow 'sell' settles against regionalPool / citizenCredits)
-  const rawNextTreasury = Number((sp.derived.credits + eco.derivedNet.credits).toFixed(1));
-  if (auditSink && monAudit && rawNextTreasury < 0) {
-    (monAudit as MonetaryAuditSnapshot).treasuryClampLoss = Number(Math.abs(rawNextTreasury).toFixed(1));
-  }
-  sp.derived.credits = Math.max(0, rawNextTreasury);
-
-  // Update each Region's Citizen Credits, Regional Pool, CivTier, Social Stats, QoL, and Demographics
-  let totalCitizenSavings = 0;
-  for (const c of ownedCities) {
-    const reg = regionMap.get(c.id);
-    if (!reg) continue;
-
-    const grossCitizenIncome = reg.publicWagesCost + reg.privateWagesPaid + reg.privateDividends;
-
-    const citizenCashBeforeSavings = Number(
-      (
-        c.privateEco.citizenCredits +
-        grossCitizenIncome -
-        reg.incomeTaxCollected -
-        reg.citizenSpending
-      ).toFixed(1)
-    );
-    // Save a share of this turn's disposable income, not the accumulated cash balance.
-    const disposableIncome = Math.max(0, grossCitizenIncome - reg.incomeTaxCollected - reg.citizenSpending);
-    const citizenSavings = Number(
-      Math.min(disposableIncome * 0.2, Math.max(0, citizenCashBeforeSavings)).toFixed(1)
-    );
-    totalCitizenSavings += citizenSavings;
-    const rawNextCit = Number((citizenCashBeforeSavings - citizenSavings).toFixed(1));
-    const rawNextPool = Number((c.privateEco.regionalPool + reg.privatePoolSaveEst + citizenSavings).toFixed(1));
-    c.privateEco.citizenCredits = Math.max(0, rawNextCit);
-    c.privateEco.regionalPool = Math.max(0, rawNextPool);
-    if (auditSink && monAudit) {
-      const mSnap = monAudit as MonetaryAuditSnapshot;
-      const cm = mSnap.byCity.get(c.id);
-      if (cm) cm.citizenSavings = citizenSavings;
-      const cClamp = rawNextCit < 0 ? Number(Math.abs(rawNextCit).toFixed(1)) : 0;
-      const pClamp = rawNextPool < 0 ? Number(Math.abs(rawNextPool).toFixed(1)) : 0;
-      if (cClamp > 0 || pClamp > 0) {
-        if (cm) {
-          cm.citizenClampLoss = cClamp;
-          cm.poolClampLoss = pClamp;
-        }
-        mSnap.citizenClampLoss = Number((mSnap.citizenClampLoss + cClamp).toFixed(1));
-        mSnap.privatePoolClampLoss = Number((mSnap.privatePoolClampLoss + pClamp).toFixed(1));
-        mSnap.cityClamps.push({
-          cityId: c.id,
-          cityName: c.name,
-          poolClampLoss: pClamp,
-          citizenClampLoss: cClamp,
-          collectScale: cm?.collectScale ?? 1,
-        });
-      }
-    }
-    c.privateEco.lastWagesPaidPublic = reg.publicWagesCost;
-    c.privateEco.lastWagesPaidPrivate = reg.privateWagesPaid;
-    c.privateEco.lastIncomeTax = reg.incomeTaxCollected;
-    c.privateEco.lastSalesTax = reg.salesTaxCollected;
-    c.privateEco.lastPrivateRevenue = reg.privateRevenue;
-    c.privateEco.lastPrivateSavings = reg.privatePoolSaveEst;
-    c.privateEco.lastRetailRevenue = reg.privateRetailRevenue;
-    c.privateEco.lastStateSalesRevenue = reg.privateStateSalesRevenue;
-    c.privateEco.lastEnergyRevenue = reg.privateEnergyRevenue;
-    c.privateEco.lastLogisticsRevenue = reg.privateLogisticsRevenue;
-    c.privateEco.lastRuinsRevenue = reg.privateRuinsRevenue;
-    c.privateEco.lastVillageTradeRevenue = reg.privateVillageTradeRevenue;
-    c.privateEco.lastMaterialSpend = reg.privateMaterialSpend;
-    c.privateEco.publicWorkers = reg.publicWorkers;
-    c.privateEco.privateWorkers = reg.privateWorkers;
-    c.privateEco.publicJobsNeeded = reg.publicJobsNeeded;
-    c.privateEco.privateJobsNeeded = reg.privateJobsNeeded;
-    c.privateEco.availableWorkers = reg.availableWorkers;
-    c.privateEco.unemployed = reg.unemployed;
-    c.privateEco.openJobs = reg.openJobs;
-    c.privateEco.privateWage = reg.privateWage;
-    c.privateEco.privateBuildingsCount = reg.privateBuildingsCount;
-
-    const taxPenalty =
-      Math.max(0, c.policy.incomeTaxRate - 20) * 0.3 +
-      Math.max(0, c.policy.salesTaxRate - 15) * 0.25;
-    const secBoost = reg.safety >= 55 ? 1.2 : 0;
-    const subBoost = reg.subsidyCost > 0 ? 1.8 : 0;
-    c.privateEco.privateConfidence = Math.round(
-      Math.max(
-        15,
-        Math.min(95, c.privateEco.privateConfidence * 0.92 + (68 - taxPenalty) * 0.08 + subBoost + secBoost)
-      )
-    );
-
-    c.civTier = reg.civTier;
-    c.health = reg.health;
-    c.safety = reg.safety;
-    c.entertainment = reg.entertainment;
-    c.qol = reg.qol;
-    c.qolBreakdown = reg.qolBreakdown;
-
-    const prevPop = c.pop;
-    const nextPop = Math.max(200, prevPop + reg.birthsEst - reg.deathsEst);
-    c.pop = nextPop;
-    c.demographics = {
-      births: reg.birthsEst,
-      deaths: reg.deathsEst,
-      overcrowdingDeaths: reg.overcrowdingDeathsEst,
-      starvationDeaths: (eco.cityLogisticsFlows?.[c.id]?.deficits?.food ?? 0) > 0.25 ? Math.round(prevPop * 0.028) : 0,
-      migrationIn: 0,
-      netChange: nextPop - prevPop,
-    };
-
-    if (reg.overcrowded && reg.overcrowdingDeathsEst > 0) {
-      state.log.push(
-        `${c.name}: перенаселение (+${reg.overcrowdingDeathsEst} смерт.) — нужно жильё!`
-      );
-    }
-
-    c.powerGridOutput = rollAncientGeneratorOutput();
-  }
-
-  // Record exact three-wallet lines for the main economy pass
-  if (auditSink && monAudit) {
-    const mSnap = monAudit as MonetaryAuditSnapshot;
-    mSnap.citizenSavings = Number(totalCitizenSavings.toFixed(1));
-    auditSink.monetary = mSnap;
-    const rec = (label: string, from: 'treasury' | 'citizens' | 'privatePool' | 'external', to: 'treasury' | 'citizens' | 'privatePool' | 'external', amount: number) => {
-      if (amount > 0.005) auditSink.recordLine({ label, from, to, amount, stage: 'economy' });
-    };
-    rec('Зарплаты госсектора', 'treasury', 'citizens', mSnap.publicWages);
-    rec('Региональные субсидии', 'treasury', 'privatePool', mSnap.subsidies);
-    rec('Госзакупки у частников (B2G)', 'treasury', 'privatePool', mSnap.b2gCredits);
-    rec('Закупка частной электроэнергии', 'treasury', 'privatePool', mSnap.energyPayout);
-    rec('Закупка частной логистики', 'treasury', 'privatePool', mSnap.logisticsPayout);
-    rec('Подоходный налог', 'citizens', 'treasury', mSnap.incomeTax);
-    rec('Торговый налог (розница)', 'citizens', 'treasury', Math.max(0, mSnap.salesTax - mSnap.villageSalesTax));
-    rec('Торговый налог (деревни)', 'external', 'treasury', mSnap.villageSalesTax);
-    rec('Госрозница населению', 'citizens', 'treasury', mSnap.stateRetail);
-    rec('Частная розница населению', 'citizens', 'privatePool', mSnap.privateRetail);
-    rec('Частные зарплаты', 'privatePool', 'citizens', mSnap.privateWages);
-    rec('Дивиденды частного сектора', 'privatePool', 'citizens', mSnap.privateDividends);
-    rec('Сбережения граждан', 'citizens', 'privatePool', mSnap.citizenSavings);
-    rec('Продажа сырья частникам (B2P)', 'privatePool', 'treasury', mSnap.b2pCredits);
-    rec('Автопродажа ресурсов (B2P)', 'privatePool', 'treasury', mSnap.autoB2pCredits);
-    rec('Оплата госэнергии частниками', 'privatePool', 'treasury', mSnap.energyBillCredits);
-    rec('Оплата гослуг логистики частниками', 'privatePool', 'treasury', mSnap.logisticsBillCredits);
-    rec('Добыча руин (гос)', 'external', 'treasury', mSnap.ruinsStateCredits);
-    rec('Добыча руин (частн.)', 'external', 'privatePool', mSnap.ruinsPrivateCredits);
-    rec('Торговля с деревнями (нетто)', 'external', 'privatePool', mSnap.villageTradeNetCredits);
-    rec('Денежная эмиссия', 'external', 'treasury', mSnap.emissionCredits);
-  }
-  if (auditSink && econWalletsBefore) {
-    auditSink.recordStage('economy', econWalletsBefore, captureFactionWallets(state, faction));
-  }
-
-  // Apply per-city warehouse flows & tile buffers
-  const ovWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
-  const cityConsForOrders = new Map<
-    string,
-    { pub: Partial<Record<PhysicalResourceKey, number>>; priv: Partial<Record<PhysicalResourceKey, number>> }
-  >();
-  const cityDeficitsForOrders = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
-  let totalFoodDeficit = 0;
-  let totalOverflowBlocked = 0;
-
-  for (const c of ownedCities) {
-    const fl = eco.cityLogisticsFlows?.[c.id];
-    if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
-    const stats = c.logisticsStats;
-    stats.publicProd = {};
-    stats.publicCons = {};
-    stats.privateProd = {};
-    stats.privateCons = {};
-    stats.deficits = {};
-    stats.overflowBlocked = {};
-    stats.overflowSold = {};
-
-    const pubConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
-    const privConsMap: Partial<Record<PhysicalResourceKey, number>> = {};
-
-    if (fl) {
-      for (const h of fl.tileHauled) {
-        const tile = state.tiles[h.y * state.width + h.x];
-        if (tile?.localStock) {
-          tile.localStock[h.resource] = Math.max(
-            0,
-            Number(((tile.localStock[h.resource] ?? 0) - h.amount).toFixed(2))
-          );
-        }
-      }
-      for (const b of fl.tileBuffered) {
-        const tile = state.tiles[b.y * state.width + b.x];
-        if (tile) {
-          if (!tile.localStock) tile.localStock = {};
-          tile.localStock[b.resource] = Number(((tile.localStock[b.resource] ?? 0) + b.amount).toFixed(2));
-        }
-      }
-
-      for (const key of PHYSICAL_RESOURCE_KEYS) {
-        // Public sector net delta on this city's warehouse
-        const pProd = fl.pubProd[key] ?? 0;
-        const pCons = fl.pubCons[key] ?? 0;
-        stats.publicProd[key] = Number(pProd.toFixed(1));
-        stats.publicCons[key] = Number(((stats.publicCons[key] ?? 0) + pCons).toFixed(1));
-        pubConsMap[key] = stats.publicCons[key];
-
-        const pNet = pProd - pCons;
-        if (pNet < -0.01) {
-          addStockpilePhysicalValue(c.publicStock, key, pNet);
-        } else if (pNet > 0.01) {
-          const dep = addResourceToCityWarehouse(state, c, 'public', key, pNet, true);
-          if (dep.blocked > 0.05) {
-            stats.overflowBlocked[key] = Number(((stats.overflowBlocked[key] ?? 0) + dep.blocked).toFixed(1));
-            totalOverflowBlocked += dep.blocked;
-          }
-          if (dep.sold > 0.05) {
-            stats.overflowSold[key] = Number(((stats.overflowSold[key] ?? 0) + dep.sold).toFixed(1));
-          }
-          if (auditSink) {
-            auditSink.recordOverflow({
-              cityId: c.id,
-              sector: 'public',
-              resource: key,
-              blocked: dep.blocked,
-              sold: dep.sold,
-              revenue: dep.revenue,
-            });
-            if (dep.revenue > 0.01) {
-              auditSink.recordLine({
-                label: 'Распродажа переполнения госсклада',
-                from: 'privatePool',
-                to: 'treasury',
-                amount: dep.revenue,
-                stage: 'overflow',
-                note: c.name,
-              });
-            }
-          }
-        }
-
-        // Private sector net delta on this city's warehouse
-        const rProd = fl.privProd[key] ?? 0;
-        const rCons = fl.privCons[key] ?? 0;
-        stats.privateProd[key] = Number(rProd.toFixed(1));
-        stats.privateCons[key] = Number(rCons.toFixed(1));
-        privConsMap[key] = stats.privateCons[key];
-
-        const rNet = rProd - rCons;
-        if (rNet < -0.01) {
-          addStockpilePhysicalValue(c.privateStock, key, rNet);
-        } else if (rNet > 0.01) {
-          const dep = addResourceToCityWarehouse(state, c, 'private', key, rNet, true);
-          if (dep.blocked > 0.05) {
-            stats.overflowBlocked[key] = Number(((stats.overflowBlocked[key] ?? 0) + dep.blocked).toFixed(1));
-            totalOverflowBlocked += dep.blocked;
-          }
-          if (dep.sold > 0.05) {
-            stats.overflowSold[key] = Number(((stats.overflowSold[key] ?? 0) + dep.sold).toFixed(1));
-          }
-          if (auditSink) {
-            auditSink.recordOverflow({
-              cityId: c.id,
-              sector: 'private',
-              resource: key,
-              blocked: dep.blocked,
-              sold: dep.sold,
-              revenue: dep.revenue,
-            });
-            if (dep.revenue > 0.01) {
-              auditSink.recordLine({
-                label: 'Распродажа переполнения частного склада',
-                from: 'citizens',
-                to: 'privatePool',
-                amount: dep.revenue,
-                stage: 'overflow',
-                note: c.name,
-              });
-            }
-          }
-        }
-
-        const defVal = fl.deficits[key] ?? 0;
-        if (defVal > 0.05) {
-          stats.deficits[key] = Number(defVal.toFixed(1));
-          if (key === 'food') totalFoodDeficit += defVal;
-        }
-      }
-      cityDeficitsForOrders.set(c.id, fl.deficits);
-    }
-
-    cityConsForOrders.set(c.id, { pub: pubConsMap, priv: privConsMap });
-  }
-
-  const foodDeficit = totalFoodDeficit > 0.25;
-  applyReserveFoodStarvation(state, faction, foodDeficit);
-  if (auditSink && ovWalletsBefore) {
-    auditSink.recordStage('overflow', ovWalletsBefore, captureFactionWallets(state, faction));
-  }
-
-  const aiWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
-  runPrivateInvestmentAI(state, faction, eco, auditSink);
-  if (auditSink && aiWalletsBefore) {
-    auditSink.recordStage('private_ai', aiWalletsBefore, captureFactionWallets(state, faction));
-  }
-  const aoWalletsBefore = auditSink ? captureFactionWallets(state, faction) : null;
-  runAutomaticCityOrders(state, faction, cityConsForOrders, cityDeficitsForOrders);
-  if (auditSink && aoWalletsBefore) {
-    auditSink.recordStage('auto_orders', aoWalletsBefore, captureFactionWallets(state, faction));
-  }
-  syncFactionStockpilesFromCities(state, faction);
-  recalculateCityMarketPrices(state, faction);
-
-  if (foodDeficit) {
-    state.log.push(`Голод во фракции ${state.players[faction]?.name ?? faction + 1}!`);
-  }
-  if (totalOverflowBlocked > 1) {
-    state.log.push(`Переполнение складов: заблокировано ${Math.round(totalOverflowBlocked)} ед. ресурсов`);
-  }
-  if (eco.energyRatio < 0.85) {
-    state.log.push(`Дефицит энергии (${Math.round(eco.energyRatio * 100)}%)`);
-  }
-  if (eco.bottleneckHexes > 0 || eco.disconnectedBuildings > 0) {
-    state.log.push(
-      `Проблемы логистики: узких мест ${eco.bottleneckHexes}, без сети ${eco.disconnectedBuildings}`
-    );
   }
   state.log = state.log.slice(-10);
   return eco;
@@ -7531,22 +6916,74 @@ export function preSimulateNeutralCities(state: GameState, turns = 6): void {
 }
 
 export function advanceNeutralWorldTurn(state: GameState): void {
+  const debugActive = isDebugLogEnabled(state);
+  const neutralCities = debugActive ? state.cities.filter((c) => c.owner === -1) : [];
+  const beforeByCity = new Map(neutralCities.map((c) => [c.id, captureCityWallets(c, state)]));
+  const ledgerStartIdx = state.lastTransferLedger?.length ?? 0;
+
   runNeutralPropertyEconomyTurn(state);
+
+  const afterEcoByCity = new Map(neutralCities.map((c) => [c.id, captureCityWallets(c, state)]));
+  const armyAuditByCity = new Map<string, NeutralArmyAuditEvent>();
   state.lastTransferLedger ??= [];
-    advanceNeutralCityArmies(state.cities, (record) => {
-      state.lastTransferLedger!.push(record);
-    }, state);
+  advanceNeutralCityArmies(state.cities, (record) => {
+    state.lastTransferLedger!.push(record);
+    if (debugActive && record.from.startsWith('privatePool:')) {
+      const cityId = record.from.slice('privatePool:'.length);
+      let evt = armyAuditByCity.get(cityId);
+      if (!evt) {
+        evt = {
+          cityId,
+          artisanalAmmoCredits: 0,
+          wagesPaid: 0,
+          recruitCredits: 0,
+          foodUsed: 0,
+          ammoUsed: 0,
+          steelUsed: 0,
+          recruited: 0,
+          deserted: 0,
+        };
+        armyAuditByCity.set(cityId, evt);
+      }
+      const amt = fromCents(record.amountCents);
+      if (record.reason === 'militia_artisanal_ammo') evt.artisanalAmmoCredits += amt;
+      else if (record.reason === 'militia_wages') evt.wagesPaid += amt;
+      else if (record.reason === 'militia_recruit') evt.recruitCredits += amt;
+    }
+  }, state);
+
+  if (debugActive) {
+    const ledgerSlice = (state.lastTransferLedger ?? []).slice(ledgerStartIdx);
+    const sink = createTurnAuditSink();
+    for (const city of neutralCities) {
+      const before = beforeByCity.get(city.id);
+      const afterEco = afterEcoByCity.get(city.id);
+      if (!before || !afterEco) continue;
+      finalizeNeutralCityTurnAudit(
+        state,
+        city,
+        before,
+        afterEco,
+        sink,
+        null,
+        armyAuditByCity.get(city.id) ?? null,
+        ledgerSlice
+      );
+    }
+  }
+
   runMigration(state);
 }
 
 function migrationDestinationScore(
+  state: GameState,
   origin: City | null,
   destination: City,
   routeCost: number,
   sourceQol: number
 ): number {
   const openJobs = destination.privateEco.openJobs;
-  const housingCap = getCityPopCap(destination);
+  const housingCap = getCityHousingPopCap(state, destination.id);
   const hasRoom = destination.pop < housingCap;
   if (!hasRoom || (openJobs <= 0 && destination.qol < sourceQol + 8)) return -Infinity;
   const wage = Math.max(destination.policy.publicWage, destination.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
@@ -7596,7 +7033,7 @@ function runMigration(state: GameState): void {
       if (city.owner !== -1 && city.owner !== villageOwner) continue;
       const routeCost = routeCostForMigration([village.x, village.y], [city.x, city.y]);
       if (!Number.isFinite(routeCost)) continue;
-      const score = migrationDestinationScore(null, city, routeCost, village.qol);
+      const score = migrationDestinationScore(state, null, city, routeCost, village.qol);
       if (score > bestScore) {
         bestScore = score;
         bestCity = city;
@@ -7604,7 +7041,7 @@ function runMigration(state: GameState): void {
     }
 
     if (bestCity && bestScore > 0.35) {
-      const freeHousing = Math.max(0, getCityPopCap(bestCity) - bestCity.pop);
+      const freeHousing = Math.max(0, getCityHousingPopCap(state, bestCity.id) - bestCity.pop);
       const migrants = Math.min(
         350,
         village.pop - 500,
@@ -7636,7 +7073,7 @@ function runMigration(state: GameState): void {
       if (destination.owner !== -1 && destination.owner !== origin.owner) continue;
       const routeCost = routeCostForMigration([origin.x, origin.y], [destination.x, destination.y]);
       if (!Number.isFinite(routeCost)) continue;
-      const score = migrationDestinationScore(origin, destination, routeCost, origin.qol);
+      const score = migrationDestinationScore(state, origin, destination, routeCost, origin.qol);
       if (score > bestScore) {
         bestScore = score;
         bestCity = destination;
@@ -7645,7 +7082,7 @@ function runMigration(state: GameState): void {
     }
 
     if (!bestCity || bestScore < 0.75 || bestRouteCost > 16) continue;
-    const freeHousing = Math.max(0, getCityPopCap(bestCity) - bestCity.pop);
+    const freeHousing = Math.max(0, getCityHousingPopCap(state, bestCity.id) - bestCity.pop);
     const migrants = Math.min(
       180,
       freeHousing,
@@ -7729,32 +7166,43 @@ function advanceProjectMaterialsAndProgress(
 
       // Private project can buy shortfall from local city's public warehouse if regionalPool allows
       if (missing > 0.01 && sector === 'private') {
+        ensureStateMoneyCents(state);
         const pubAvail = getStockpilePhysicalValue(supplyCity.publicStock, r);
         const price = getCityPhysicalMarketPrice(supplyCity, r);
-        const maxAff = price > 0 ? Math.max(0, supplyCity.privateEco.regionalPool) / price : 0;
+        const poolCents = Math.max(0, getWalletBalanceCents(state, { kind: 'privatePool', cityId: supplyCity.id }));
+        const maxAff = price > 0 ? fromCents(poolCents) / price : 0;
         const buy = Math.min(pubAvail, missing, maxAff);
         if (buy > 0.01) {
-          const pay = Number((buy * price).toFixed(1));
-          addStockpilePhysicalValue(supplyCity.publicStock, r, -buy);
-          supplyCity.privateEco.regionalPool = Number((supplyCity.privateEco.regionalPool - pay).toFixed(1));
-          if (state.stockpiles[faction]) {
-            state.stockpiles[faction].derived.credits = Number(
-              (state.stockpiles[faction].derived.credits + pay).toFixed(1)
-            );
+          const payCents = Math.min(poolCents, toCents(buy * price));
+          const actualBuy = price > 0 ? Math.min(buy, Number((fromCents(payCents) / price).toFixed(2))) : buy;
+          if (actualBuy > 0.01 && payCents > 0) {
+            state.lastTransferLedger ??= [];
+            const paidCents = state.stockpiles[faction]
+              ? transfer(
+                  state,
+                  { kind: 'privatePool', cityId: supplyCity.id },
+                  { kind: 'state', faction },
+                  payCents,
+                  'private_project_buy_materials',
+                  { capToAvailable: true, ledger: state.lastTransferLedger }
+                )
+              : 0;
+            const paidCredits = fromCents(paidCents);
+            addStockpilePhysicalValue(supplyCity.publicStock, r, -actualBuy);
+            recordCityMarketTrade(supplyCity, r, 'public', 'sell', actualBuy, paidCredits);
+            recordCityMarketTrade(supplyCity, r, 'private', 'buy', actualBuy, paidCredits);
+            if (auditSink && paidCredits > 0) {
+              auditSink.recordLine({
+                label: 'Закупка материалов для частной стройки',
+                from: 'privatePool',
+                to: 'treasury',
+                amount: paidCredits,
+                stage: 'construction',
+                note: supplyCity.name,
+              });
+            }
+            resMap[r] = Number(((resMap[r] ?? 0) + actualBuy).toFixed(2));
           }
-          recordCityMarketTrade(supplyCity, r, 'public', 'sell', buy, pay);
-          recordCityMarketTrade(supplyCity, r, 'private', 'buy', buy, pay);
-          if (auditSink) {
-            auditSink.recordLine({
-              label: 'Закупка материалов для частной стройки',
-              from: 'privatePool',
-              to: 'treasury',
-              amount: pay,
-              stage: 'construction',
-              note: supplyCity.name,
-            });
-          }
-          resMap[r] = Number(((resMap[r] ?? 0) + buy).toFixed(2));
         }
       }
     }
@@ -7851,18 +7299,25 @@ export function advanceConstructionTurn(
     const regionCity = getRegionCity(t.regionCityId);
     for (const b of toDemolish) {
       const refund = getHalfResourceCost(getHexBuildingInvestedCost(b));
-      if (refund.derived?.credits) {
-        state.stockpiles[faction].derived.credits = Number(
-          (state.stockpiles[faction].derived.credits + refund.derived.credits).toFixed(1)
+      if (refund.derived?.credits && regionCity) {
+        ensureStateMoneyCents(state);
+        state.lastTransferLedger ??= [];
+        const refundedCents = transfer(
+          state,
+          { kind: 'citizens', cityId: regionCity.id },
+          { kind: 'state', faction },
+          toCents(refund.derived.credits),
+          'demolish_refund_wages',
+          { capToAvailable: true, ledger: state.lastTransferLedger }
         );
-        if (auditSink) {
+        if (auditSink && refundedCents > 0) {
           auditSink.recordLine({
             label: `Возврат 50% за снос: ${HEX_BUILDING_DEFS[b.type].name}`,
-            from: 'external',
+            from: 'citizens',
             to: 'treasury',
-            amount: refund.derived.credits,
+            amount: fromCents(refundedCents),
             stage: 'construction',
-            note: regionCity?.name,
+            note: regionCity.name,
           });
         }
       }
@@ -7893,15 +7348,22 @@ export function advanceConstructionTurn(
           const spentCost = arr && arr.length > 0 ? arr.pop()! : CITY_BUILDING_DEFS[cbKey].cost;
           const half = getHalfResourceCost(spentCost);
           if (half.derived?.credits) {
-            state.stockpiles[faction].derived.credits = Number(
-              (state.stockpiles[faction].derived.credits + half.derived.credits).toFixed(1)
+            ensureStateMoneyCents(state);
+            state.lastTransferLedger ??= [];
+            const refundedCents = transfer(
+              state,
+              { kind: 'citizens', cityId: c.id },
+              { kind: 'state', faction },
+              toCents(half.derived.credits),
+              'demolish_refund_wages',
+              { capToAvailable: true, ledger: state.lastTransferLedger }
             );
-            if (auditSink) {
+            if (auditSink && refundedCents > 0) {
               auditSink.recordLine({
                 label: `Возврат 50% за снос: ${CITY_BUILDING_DEFS[cbKey].name}`,
-                from: 'external',
+                from: 'citizens',
                 to: 'treasury',
-                amount: half.derived.credits,
+                amount: fromCents(refundedCents),
                 stage: 'construction',
                 note: c.name,
               });

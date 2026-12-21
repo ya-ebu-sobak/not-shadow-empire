@@ -1869,7 +1869,7 @@ export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
 
 export const ASSET_UNITS_PER_LEGACY_LV1 = 10;
 export const MAX_ASSET_UNITS = 1000;
-export const SCALE_DISCOUNT = 0.25;
+export const SCALE_GROWTH_RATE = 0.5;
 export const LOSS_DOWNSIZE_STEP = 10;
 export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
@@ -2050,7 +2050,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 110,
+    serviceTariffCentsPerUnit: 240,
     steelPer10Units: 60,
     iconKey: 'housing',
   },
@@ -2076,7 +2076,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 28,
-    serviceTariffCentsPerUnit: 185,
+    serviceTariffCentsPerUnit: 290,
     steelPer10Units: 30,
     iconKey: 'hospital',
   },
@@ -2102,7 +2102,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 24,
-    serviceTariffCentsPerUnit: 175,
+    serviceTariffCentsPerUnit: 250,
     steelPer10Units: 30,
     iconKey: 'security_hq',
   },
@@ -2130,7 +2130,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 10,
-    serviceTariffCentsPerUnit: 180,
+    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
     iconKey: 'power_grid',
   },
   wood_power: {
@@ -2153,9 +2153,9 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { timber: 0.9, water: 0.25 },
+    inputsPerUnit: { timber: 0.65, water: 0.15 },
     upkeepCentsPerUnit: 20,
-    serviceTariffCentsPerUnit: 320,
+    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
     steelPer10Units: 35,
     iconKey: 'wood_power',
   },
@@ -2181,7 +2181,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: { coal: 0.75, water: 0.3 },
     upkeepCentsPerUnit: 24,
-    serviceTariffCentsPerUnit: 460,
+    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 2.2),
     steelPer10Units: 55,
     iconKey: 'coal_power',
   },
@@ -2207,7 +2207,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: { uranium: 0.55, water: 1.1 },
     upkeepCentsPerUnit: 60,
-    serviceTariffCentsPerUnit: 980,
+    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 4.8),
     steelPer10Units: 120,
     iconKey: 'nuclear_plant',
   },
@@ -2233,7 +2233,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 12,
-    serviceTariffCentsPerUnit: 240,
+    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 0.95),
     steelPer10Units: 80,
     iconKey: 'solar_panel',
   },
@@ -2259,7 +2259,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 195,
+    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 8.5),
     steelPer10Units: 40,
     iconKey: 'city_logistics',
   },
@@ -2285,7 +2285,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: 170,
+    serviceTariffCentsPerUnit: 240,
     steelPer10Units: 25,
     iconKey: 'warehouse',
   },
@@ -2311,7 +2311,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: { fuel: 0.25 },
     upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 240,
+    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 9.5),
     steelPer10Units: 40,
     iconKey: 'truck_station',
   },
@@ -2337,7 +2337,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: 180,
+    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 4.0),
     steelPer10Units: 30,
     iconKey: 'depot',
   },
@@ -2518,7 +2518,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     baseUnitCostCents: 12000,
     distanceLogisticsFeeCentsPerHex: 9000,
     workersPerUnit: 220,
-    energyNeedPerUnit: 1.4,
+    energyNeedPerUnit: 1.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 1.2,
     lisGenPerUnit: 0,
@@ -2627,8 +2627,8 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisDemandPerUnit: 0.9,
     lisGenPerUnit: 0,
     outputResource: 'fuel',
-    outputPerUnit: 1.6,
-    inputsPerUnit: { food: 2.2 },
+    outputPerUnit: 2.0,
+    inputsPerUnit: { food: 1.5 },
     upkeepCentsPerUnit: 25,
     steelPer10Units: 40,
     iconKey: 'biofuel_plant',
@@ -2707,7 +2707,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 20,
-    serviceTariffCentsPerUnit: 160,
+    serviceTariffCentsPerUnit: 280,
     steelPer10Units: 25,
     iconKey: 'entertainment_hub',
   },
@@ -2733,7 +2733,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: 110,
+    serviceTariffCentsPerUnit: 170,
     steelPer10Units: 25,
     iconKey: 'outpost',
   },
@@ -2859,9 +2859,9 @@ export function computeNextCityResourcePriceCents(params: {
 }
 
 /**
- * U-curve marginal unit expansion cost in integer cents.
- * Falls by scaleDiscount (0.25) toward optimalUnits, then rises quadratically.
- * For depletable mines/oil, cost rises smoothly as reserves deplete.
+ * Strictly increasing marginal unit expansion cost in integer cents.
+ * Investments grow more expensive as an asset scales up, with quadratic congestion
+ * above optimalUnits. For depletable mines/oil, cost also rises as reserves deplete.
  */
 export function unitCostCents(
   sector: AssetSector,
@@ -2871,12 +2871,11 @@ export function unitCostCents(
   const def = SECTOR_DEFS[sector];
   const opt = Math.max(1, def.optimalUnits);
   const u = Math.max(0, Math.trunc(currentUnits));
-  const scaleFactor = 1 - SCALE_DISCOUNT * Math.min(1, u / opt);
-  const over = Math.max(0, (u - opt) / opt);
-  const congestFactor = 1 + over * over;
+  const r = u / opt;
+  const growthFactor = 1 + SCALE_GROWTH_RATE * r + 0.5 * r * r;
   const clampedReserve = Math.max(0, Math.min(1, reserveRatio));
   const depletionFactor = def.depletable ? 1 + (1 - clampedReserve) * DEPLETION_COST_MULT_AT_ZERO : 1;
-  return Math.max(1, Math.round(def.baseUnitCostCents * scaleFactor * congestFactor * depletionFactor));
+  return Math.max(1, Math.round(def.baseUnitCostCents * growthFactor * depletionFactor));
 }
 
 /** Exact total integer-cent cost to expand from `currentUnits` by `addUnits`. */

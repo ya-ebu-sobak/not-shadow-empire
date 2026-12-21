@@ -88,6 +88,11 @@ export function computeUnitReach(
 
     const fromTile = state.tiles[cy * state.width + cx];
     const fromIsStart = cKey === startKey;
+    // Allow a fresh unit (>= 1 AP, hasn't moved or attacked this turn) to step into
+    // an adjacent high-cost hex so it never gets permanently stuck in rough terrain.
+    // Once it moves/attacks or has < 1 AP left, strictly enforce terrain movement costs.
+    const allowForcedStep =
+      fromIsStart && !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
 
     for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
       const nKey = hexKey(nx, ny);
@@ -99,7 +104,7 @@ export function computeUnitReach(
 
       const stepCost = getStepCost(fromTile, toTile, state.roadEdges);
       const rem = mv - stepCost;
-      if (rem < -0.001 && !fromIsStart) continue;
+      if (rem < -0.001 && !allowForcedStep) continue;
       const clampedRem = Math.max(0, Number(rem.toFixed(2)));
       if ((best.get(nKey) ?? -1) < clampedRem) {
         best.set(nKey, clampedRem);

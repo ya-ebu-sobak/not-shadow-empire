@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Building2, Pause, Play, Plus, Trash2, TrendingUp } from 'lucide-react';
+import { Building2, Pause, Play, Plus, Trash2, TrendingUp, Users } from 'lucide-react';
 import {
   ASSET_SECTOR_LIST,
   MAX_ASSET_UNITS,
@@ -36,6 +36,9 @@ interface PropertyAssetsPanelProps {
   city: City | null;
   canAct: boolean;
   onDispatch: (action: GameAction) => void;
+  hideHeader?: boolean;
+  hideOpenList?: boolean;
+  compact?: boolean;
 }
 
 export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
@@ -44,6 +47,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   city,
   canAct,
   onDispatch,
+  hideHeader = false,
+  hideOpenList = false,
+  compact = false,
 }) => {
   const [showOpenList, setShowOpenList] = useState(false);
 
@@ -68,7 +74,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   );
 
   const candidateSectors = useMemo(() => {
-    if (!regionCity) return [];
+    if (hideOpenList || !regionCity) return [];
     const riverSet = new Set(state.riverEdges);
     const out: Array<{
       sector: AssetSector;
@@ -100,31 +106,34 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       });
     }
     return out;
-  }, [regionCity, city, tile, assets, state]);
+  }, [hideOpenList, regionCity, city, tile, assets, state]);
 
   if (!regionCity && assets.length === 0) return null;
+  if (hideOpenList && assets.length === 0) return null;
 
   const isNeutral = (regionCity?.owner ?? tile.owner) < 0;
   const driftCents = state.lastMoneyDriftCents ?? 0;
   const treasuryCents = !isNeutral && regionCity ? Math.trunc(state.treasuryCents?.[regionCity.owner] ?? 0) : 0;
 
   return (
-    <div className="rounded-lg border border-[#2A3441] bg-[#0F141B]/90 p-2.5 space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#CBD5E1]">
-          <Building2 className="w-3.5 h-3.5 text-[#38BDF8]" />
-          <span>{city ? 'Городские активы и доли' : 'Активы гекса'}</span>
-          <span className="text-[#64748B] font-normal">({assets.length})</span>
+    <div className={compact ? 'space-y-1.5' : 'rounded-lg border border-[#2A3441] bg-[#0F141B]/90 p-2.5 space-y-2'}>
+      {!hideHeader && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[#CBD5E1]">
+            <Building2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span>{city ? 'Городские активы и доли' : 'Активы гекса'}</span>
+            <span className="text-[#64748B] font-normal">({assets.length})</span>
+          </div>
+          <div
+            className={`text-[10px] font-mono ${driftCents === 0 ? 'text-[#22C55E]' : 'text-[#F87171]'}`}
+            title="Контроль сохранения денег за последний ход (в центах)"
+          >
+            Δ={driftCents}ц
+          </div>
         </div>
-        <div
-          className={`text-[10px] font-mono ${driftCents === 0 ? 'text-[#22C55E]' : 'text-[#F87171]'}`}
-          title="Контроль сохранения денег за последний ход (в центах)"
-        >
-          Δ={driftCents}ц
-        </div>
-      </div>
+      )}
 
-      {assets.length === 0 && (
+      {assets.length === 0 && !hideOpenList && (
         <div className="text-[11px] text-[#64748B] py-1">
           На этом гексе пока нет открытых активов.
         </div>
@@ -171,6 +180,8 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const citPct = Math.max(0, 100 - statePct - poolPct);
           const buyChunkCents = Math.min(asset.equityCents.privatePool, Math.max(1000, Math.round(totalEq * 0.1)));
           const sellChunkCents = Math.min(asset.equityCents.state, Math.max(1000, Math.round(totalEq * 0.1)));
+          const maxWorkers = asset.units * def.workersPerUnit;
+          const workingWorkers = asset.paused ? 0 : (asset.lastWorkersAllocated ?? 0);
 
           return (
             <div
@@ -219,6 +230,19 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   <TrendingUp className="w-2.5 h-2.5 text-[#38BDF8]" />
                   <span>Окуп: {asset.lastPaybackTurns ? `${asset.lastPaybackTurns}х` : '—'}</span>
                 </div>
+                <div
+                  className="flex items-center gap-1"
+                  title="Фактически занятые рабочие / максимум, необходимый для текущих активов"
+                >
+                  <Users className="w-2.5 h-2.5 text-[#94A3B8]" />
+                  <span>
+                    Раб:{' '}
+                    <span className={workingWorkers < maxWorkers && !asset.paused ? 'text-[#F59E0B]' : 'text-[#E2E8F0]'}>
+                      {workingWorkers} / {maxWorkers}
+                    </span>
+                  </span>
+                </div>
+                <div className="text-[#64748B]">{def.workersPerUnit} раб./ед.</div>
               </div>
 
               {comp && (
@@ -307,7 +331,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
         })}
       </div>
 
-      {canAct && !isNeutral && candidateSectors.length > 0 && (
+      {!hideOpenList && canAct && !isNeutral && candidateSectors.length > 0 && (
         <div className="pt-1 border-t border-[#1E293B]">
           <button
             type="button"
@@ -318,7 +342,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
             <span>{showOpenList ? 'Скрыть открытие актива' : 'Открыть новый актив'}</span>
           </button>
           {showOpenList && (
-            <div className="mt-1.5 space-y-1 max-h-48 overflow-y-auto pr-0.5">
+            <div className="mt-1.5 space-y-1 max-h-56 overflow-y-auto pr-0.5">
               {candidateSectors.map(({ sector, openCostCents, starterUnits, payback, matCheck, roadPlan }) => {
                 const def = SECTOR_DEFS[sector];
                 const openBreakdown = hexOpenTotalCostCents(
@@ -326,11 +350,15 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1
                 );
                 const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber);
-                const canAfford = treasuryCents >= openCostCents && matCheck.ok;
-                const reasonText =
-                  treasuryCents < openCostCents
-                    ? 'Недостаточно средств'
-                    : matCheck.reason ?? '';
+                const creditsOk = treasuryCents >= openCostCents;
+                const steelHave = Math.trunc(regionCity?.publicStock.derived.steel ?? 0);
+                const timberHave = Math.trunc(regionCity?.publicStock.raw.timber ?? 0);
+                const steelOk = steelHave >= matCheck.cost.steel;
+                const timberOk = timberHave >= matCheck.cost.timber;
+                const canAfford = creditsOk && matCheck.ok;
+                const reasonText = !creditsOk
+                  ? 'Недостаточно средств'
+                  : matCheck.reason ?? '';
                 return (
                   <button
                     key={sector}
@@ -340,23 +368,54 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       onDispatch({ type: 'OPEN_HEX_ASSET', x: tile.x, y: tile.y, sector });
                       setShowOpenList(false);
                     }}
-                    className="w-full text-left rounded border border-[#253040] bg-[#101720] hover:bg-[#182433] disabled:opacity-45 disabled:hover:bg-[#101720] px-2 py-1 flex items-center justify-between gap-2 text-[10px]"
-                    title={`${reasonText ? `${reasonText} ` : ''}Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}${matText ? ` + мат.: ${matText}` : ''}`}
+                    className="w-full text-left rounded border border-[#253040] bg-[#101720] hover:bg-[#182433] disabled:opacity-65 disabled:hover:bg-[#101720] px-2 py-1.5 flex flex-col items-stretch gap-1 text-[10px]"
+                    title={`${reasonText ? `${reasonText}. ` : ''}Открытие: ${formatCreditsFromCents(openBreakdown.setupCents)} + пакет ${starterUnits} ед.: ${formatCreditsFromCents(openBreakdown.starterPackCents)} + логистика: ${formatCreditsFromCents(openBreakdown.logisticsPenaltyCents)}${matText ? ` + мат.: ${matText}` : ''}`}
                   >
-                    <span className="text-[#E2E8F0] truncate">
-                      {def.name} ({starterUnits} ед.)
-                      <span className="block text-[9px] text-[#22C55E] font-mono whitespace-normal">{formatAssetSectorFlow(sector)}</span>
-                    </span>
-                    <span className="font-mono shrink-0 text-[#F87171]">
-                      {formatCreditsFromCents(openCostCents)} Кр
-                      {matText ? ` ${matText}` : ''}
-                      {payback ? ` ${payback}х` : ''}
-                    </span>
-                    {roadPlan.neededTiles.length > 0 && (
-                      <span className="col-span-2 inline-flex items-center gap-1 text-[10px] text-[#94A3B8]">
-                        Автодорога ({roadPlan.neededTiles.length} гекс.):
-                        <CostLabel cost={roadPlan.cost} stockpile={state.stockpiles[regionCity.owner]} compact />
+                    <div className="flex items-start justify-between gap-2 w-full">
+                      <span className="text-[#E2E8F0] font-medium leading-tight">
+                        {def.name}{' '}
+                        <span className="text-[#94A3B8] font-mono">({starterUnits} ед.)</span>
                       </span>
+                      <span className="font-mono shrink-0 text-right flex items-center gap-1.5 flex-wrap justify-end">
+                        <span
+                          className={creditsOk ? 'text-[#E2E8F0]' : 'text-[#F87171] underline font-semibold'}
+                          title={`Кредиты: ${formatCreditsFromCents(treasuryCents)} / ${formatCreditsFromCents(openCostCents)}`}
+                        >
+                          {formatCreditsFromCents(openCostCents)} Кр
+                        </span>
+                        {matCheck.cost.steel > 0 && (
+                          <span
+                            className={steelOk ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+                            title={`Сталь: ${steelHave} / ${matCheck.cost.steel}`}
+                          >
+                            {matCheck.cost.steel} Ст
+                          </span>
+                        )}
+                        {matCheck.cost.timber > 0 && (
+                          <span
+                            className={timberOk ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+                            title={`Древесина: ${timberHave} / ${matCheck.cost.timber}`}
+                          >
+                            {matCheck.cost.timber} Др
+                          </span>
+                        )}
+                        {payback && <span className="text-[#38BDF8]">{payback}х</span>}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 w-full">
+                      <span className="text-[9.5px] text-[#22C55E] font-mono leading-tight">
+                        {formatAssetSectorFlow(sector)}
+                      </span>
+                      <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] text-[#94A3B8] shrink-0">
+                        <Users className="w-2.5 h-2.5" />
+                        {def.workersPerUnit} раб./ед.
+                      </span>
+                    </div>
+                    {roadPlan.neededTiles.length > 0 && regionCity && (
+                      <div className="flex items-center gap-1 flex-wrap text-[10px] text-[#94A3B8] border-t border-[#1E293B] pt-1">
+                        <span>Автодорога ({roadPlan.neededTiles.length} гекс.):</span>
+                        <CostLabel cost={roadPlan.cost} stockpile={state.stockpiles[regionCity.owner]} compact />
+                      </div>
                     )}
                   </button>
                 );
