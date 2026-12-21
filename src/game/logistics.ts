@@ -2034,7 +2034,7 @@ export function runAutomaticCityOrders(
             if (!target.deliveredMaterials) target.deliveredMaterials = {};
             target.reservedMaterials[ord.resource] = Number(((target.reservedMaterials[ord.resource] ?? 0) + localAmount).toFixed(2));
             target.deliveredMaterials[ord.resource] = Number(((target.deliveredMaterials[ord.resource] ?? 0) + localAmount).toFixed(2));
-            if ('materialsTotal' in target) target.materialsDelivered = Math.min(target.materialsTotal, Number(Object.values(target.deliveredMaterials).reduce((sum, v) => sum + (v ?? 0), 0).toFixed(2)));
+            if ('materialsTotal' in target && target.materialsTotal !== undefined) target.materialsDelivered = Math.min(target.materialsTotal, Number(Object.values(target.deliveredMaterials).reduce((sum, v) => sum + (v ?? 0), 0).toFixed(2)));
             stillNeeded = Math.max(0, stillNeeded - localAmount);
             fulfilled += localAmount;
           }

@@ -35,6 +35,7 @@ import {
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   getPhysicalResourceCategory,
+  getPhysicalResourceName,
   getPhysicalResourceShort,
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
@@ -1196,6 +1197,136 @@ export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset):
     return Math.max(0, Math.min(1, tile.deposit.reserves / tile.deposit.maxReserves));
   }
   return 0;
+}
+
+export interface AssetOperationalIssue {
+  severity: 'blocked' | 'partial';
+  message: string;
+}
+
+/**
+ * Human-readable reasons why a property asset is stopped or operating below full capacity.
+ * Derived from last-turn telemetry and current city stockpiles/logistics.
+ */
+export function getAssetOperationalIssues(
+  state: GameState,
+  asset: PropertyAsset,
+  logistics?: LogisticsSnapshot
+): AssetOperationalIssue[] {
+  if (asset.paused) {
+    return [{ severity: 'blocked', message: 'Поставлено на паузу — производство остановлено' }];
+  }
+
+  const def = SECTOR_DEFS[asset.sector];
+  const city = state.cities.find((c) => c.id === asset.cityId) ?? null;
+  const tile = getTileByHexId(state, asset.hexId);
+  const issues: AssetOperationalIssue[] = [];
+
+  if (city && !def.isUrban && asset.sector !== 'power_grid') {
+    const site = evaluateAssetSite(state, city, asset.sector, tile ?? null, undefined, asset.resource);
+    if (!site.valid) {
+      issues.push({
+        severity: 'blocked',
+        message: site.reason ?? 'Участок больше не подходит для работы',
+      });
+    }
+  }
+
+  const workersNeeded = asset.lastWorkersNeeded ?? asset.units * def.workersPerUnit;
+  const workersAllocated =
+    asset.lastWorkersAllocated !== undefined ? asset.lastWorkersAllocated : workersNeeded;
+  if (workersNeeded > 0 && workersAllocated < workersNeeded - 0.5) {
+    const missing = Math.max(0, Math.round(workersNeeded - workersAllocated));
+    issues.push({
+      severity: workersAllocated <= 0 ? 'blocked' : 'partial',
+      message:
+        workersAllocated <= 0
+          ? `Не хватает рабочих: нет сотрудников (нужно ${Math.round(workersNeeded)})`
+          : `Не хватает рабочих: ${Math.round(workersAllocated)} / ${Math.round(workersNeeded)} (не хватает ${missing})`,
+    });
+  }
+
+  const energyNeeded = asset.lastEnergyNeeded ?? 0;
+  const energyAllocated =
+    asset.lastEnergyAllocated !== undefined ? asset.lastEnergyAllocated : energyNeeded;
+  if (energyNeeded > 0.05 && energyAllocated < energyNeeded - 0.05) {
+    issues.push({
+      severity: energyAllocated <= 0.05 ? 'blocked' : 'partial',
+      message: `Не хватает энергии: ${energyAllocated.toFixed(1)} / ${energyNeeded.toFixed(1)}`,
+    });
+  }
+
+  const laborRatio =
+    workersNeeded > 0 ? Math.max(0, Math.min(1, workersAllocated / workersNeeded)) : 1;
+  const energyRatio =
+    energyNeeded > 0 ? Math.max(0, Math.min(1, energyAllocated / energyNeeded)) : 1;
+  const inputRatio = asset.lastInputRatio ?? 1;
+  const inputEntries = Object.entries(def.inputsPerUnit).filter(
+    ([, perUnit]) => (perUnit ?? 0) > 0
+  ) as Array<[PhysicalResourceKey, number]>;
+  if (inputEntries.length > 0 && inputRatio < 0.99 && city) {
+    const scale = asset.units * laborRatio * energyRatio;
+    const missingInputs: string[] = [];
+    for (const [rk, perUnit] of inputEntries) {
+      const need = scale * perUnit;
+      if (need <= 1e-6) continue;
+      const have =
+        getStockpilePhysicalValue(city.publicStock, rk) +
+        getStockpilePhysicalValue(city.privateStock, rk);
+      if (have + 1e-6 < need) {
+        missingInputs.push(
+          `${getPhysicalResourceName(rk)} (на складе ${have.toFixed(1)}, нужно ${need.toFixed(1)})`
+        );
+      }
+    }
+    issues.push({
+      severity: inputRatio <= 0.01 ? 'blocked' : 'partial',
+      message:
+        missingInputs.length > 0
+          ? `Не хватает сырья: ${missingInputs.join(', ')}`
+          : `Не хватает сырья: обеспеченность ${Math.round(inputRatio * 100)}%`,
+    });
+  }
+
+  if (!def.isUrban && tile) {
+    const key = hexKey(tile.x, tile.y);
+    const info = logistics?.hexes[key];
+    const lisEff = asset.lastLisEff ?? 1;
+    if (info) {
+      const efficiency = Math.max(0, Math.min(1, info.efficiency));
+      if (!info.inSupply || info.supplyRouteCut || info.isBottleneck || efficiency < 0.99) {
+        const details: string[] = [];
+        if (!info.inSupply) details.push('гекс вне зоны снабжения');
+        else if (info.supplyRouteCut) details.push('маршрут снабжения перерезан');
+        if (info.isBottleneck) details.push('узел логистики перегружен');
+        issues.push({
+          severity: efficiency <= 0.2 || !info.inSupply ? 'blocked' : 'partial',
+          message: `Не хватает логистики: эффективность ${Math.round(efficiency * 100)}%${
+            details.length > 0 ? ` (${details.join('; ')})` : ''
+          }`,
+        });
+      }
+    } else if (lisEff < 0.99) {
+      issues.push({
+        severity: 'partial',
+        message: `Не хватает логистики: эффективность ${Math.round(lisEff * 100)}%`,
+      });
+    }
+  }
+
+  if (
+    issues.length === 0 &&
+    def.outputResource !== null &&
+    asset.lastOutput !== undefined &&
+    asset.lastOutput <= 0
+  ) {
+    issues.push({
+      severity: 'partial',
+      message: 'Выпуск 0: продукция не востребована или склад переполнен',
+    });
+  }
+
+  return issues;
 }
 
 /** Compute civilization tier from authoritative active urban assets (falling back to city.buildings if none). */

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Building2, Pause, Play, Plus, Trash2, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, Building2, Pause, Play, Plus, Trash2, TrendingUp, Users } from 'lucide-react';
 import {
   ASSET_SECTOR_LIST,
   MAX_ASSET_UNITS,
@@ -16,10 +16,19 @@ import {
   checkAssetMaterialCost,
   computeCityPropertyPreview,
   evaluateAssetSite,
+  getAssetOperationalIssues,
   getReserveRatioForAsset,
   formatAssetSectorFlow,
 } from '../game/propertyEconomy';
-import type { AssetSector, City, GameAction, GameState, HexTile, PropertyAsset } from '../game/types';
+import type {
+  AssetSector,
+  City,
+  GameAction,
+  GameState,
+  HexTile,
+  LogisticsSnapshot,
+  PropertyAsset,
+} from '../game/types';
 import { CostLabel } from './CostLabel';
 
 function formatMatCost(steel: number, timber: number): string {
@@ -44,6 +53,7 @@ interface PropertyAssetsPanelProps {
   tile: HexTile;
   city: City | null;
   canAct: boolean;
+  logistics?: LogisticsSnapshot;
   onDispatch: (action: GameAction) => void;
   hideHeader?: boolean;
   hideOpenList?: boolean;
@@ -55,6 +65,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   tile,
   city,
   canAct,
+  logistics,
   onDispatch,
   hideHeader = false,
   hideOpenList = false,
@@ -197,6 +208,8 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const sellChunkCents = Math.min(asset.equityCents.state, Math.max(1000, Math.round(totalEq * 0.1)));
           const maxWorkers = asset.units * def.workersPerUnit;
           const workingWorkers = asset.paused ? 0 : (asset.lastWorkersAllocated ?? 0);
+          const issues = getAssetOperationalIssues(state, asset, logistics);
+          const blocked = issues.some((issue) => issue.severity === 'blocked');
 
           return (
             <div
@@ -215,11 +228,44 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     {asset.units} / {capText}
                   </span>
                   {asset.paused && <span className="text-[10px] text-[#F59E0B]">ПАУЗА</span>}
+                  {issues.length > 0 && !asset.paused && (
+                    <span
+                      className={`text-[10px] ${blocked ? 'text-[#F87171]' : 'text-[#F59E0B]'}`}
+                    >
+                      {blocked ? 'НЕ РАБОТАЕТ' : 'ОГРАНИЧЕНО'}
+                    </span>
+                  )}
                   {asset.lastLossDownsize && (
                     <span className="text-[10px] text-[#F87171]">↓УБЫТ</span>
                   )}
                 </div>
               </div>
+
+              {issues.length > 0 && (
+                <div
+                  className={`rounded border px-2 py-1 text-[10px] leading-snug space-y-0.5 ${
+                    blocked
+                      ? 'border-[#EF4444]/50 bg-[#EF4444]/10 text-[#FCA5A5]'
+                      : 'border-[#F59E0B]/50 bg-[#F59E0B]/10 text-[#FCD34D]'
+                  }`}
+                >
+                  <div className="flex items-center gap-1 font-semibold">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>
+                      {asset.paused
+                        ? 'Постройка на паузе'
+                        : blocked
+                          ? 'Постройка не работает'
+                          : 'Работает с ограничениями'}
+                    </span>
+                  </div>
+                  <ul className="space-y-0.5">
+                    {issues.map((issue, idx) => (
+                      <li key={idx}>• {issue.message}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* Equity ownership bar (always derived from equityCents) */}
               <div className="space-y-0.5">

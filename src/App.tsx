@@ -1234,6 +1234,7 @@ export default function App() {
           y={contextMenu.y}
           clientX={contextMenu.clientX}
           clientY={contextMenu.clientY}
+          logistics={logistics}
           buildMaterial={buildMaterial}
           onChangeBuildMaterial={setBuildMaterial}
           onClose={() => setContextMenu(null)}

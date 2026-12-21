@@ -36,6 +36,7 @@ import type {
   GameAction,
   GameState,
   HexBuildingType,
+  LogisticsSnapshot,
   RawResourceType,
   AssetSector,
   RoadTier,
@@ -49,6 +50,7 @@ interface HexContextMenuProps {
   y: number;
   clientX: number;
   clientY: number;
+  logistics?: LogisticsSnapshot;
   buildMaterial: BuildMaterial;
   onChangeBuildMaterial: (m: BuildMaterial) => void;
   onClose: () => void;
@@ -92,6 +94,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   y,
   clientX,
   clientY,
+  logistics,
   buildMaterial,
   onChangeBuildMaterial,
   onClose,
@@ -515,6 +518,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             tile={tile}
             city={city}
             canAct
+            logistics={logistics}
             hideHeader
             hideOpenList
             compact

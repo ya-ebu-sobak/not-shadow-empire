@@ -1152,6 +1152,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               tile={tile}
               city={city ?? null}
               canAct={canAct && isOwnedByCurrent}
+              logistics={logistics}
               onDispatch={onDispatch}
             />
           </div>
