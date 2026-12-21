@@ -86,6 +86,14 @@ import type {
 } from './types';
 
 
+const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
+  'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
+]);
+
+export function isAssetOperatingLoss(revenueCents: number, operatingCostCents: number): boolean {
+  return revenueCents < operatingCostCents;
+}
+
 export interface TreasuryPropertyFlowForecast {
   produced: number;
   consumed: number;
@@ -879,6 +887,7 @@ export interface CityTurnSummary {
   villageTradeVolume: number;
   salvagedCreditsCents: number;
   assetsClosed: number;
+  anyLossDownsized: boolean;
   assetsExpanded: number;
   assetsOpened: number;
   driftCents: number;
@@ -1055,6 +1064,7 @@ export function runCityPropertyTurn(
     villageTradeVolume: 0,
     salvagedCreditsCents: 0,
     assetsClosed: 0,
+    anyLossDownsized: false,
     assetsExpanded: 0,
     assetsOpened: 0,
     driftCents: 0,
@@ -2035,6 +2045,24 @@ export function runCityPropertyTurn(
       if (injected < deficitCents) {
         lossDownsized = true;
       }
+
+      // A solvent owner could fully answer every loss_call forever, masking an
+      // asset that cannot cover its own operating costs. Require losses in two
+      // consecutive turns before shrinking it, so a one-off cash-flow dip is
+      // not enough to trigger downsizing.
+      const previousOperatingLoss =
+        isAssetOperatingLoss(a.lastRevenueCents ?? 0, a.lastOperatingCostCents ?? 0);
+      const currentOperatingCost =
+        wagesDueCents +
+        upkeepDueCents +
+        taxDueCents +
+        (assetInputDueCents.get(a.id) ?? 0) +
+        (assetEnergyDueCents.get(a.id) ?? 0) +
+        (assetLisDueCents.get(a.id) ?? 0);
+      const currentOperatingLoss = isAssetOperatingLoss(revPaidCents, currentOperatingCost);
+      if (previousOperatingLoss && currentOperatingLoss) {
+        lossDownsized = true;
+      }
     }
 
     const wagesPaidCents = transfer(state, assetRef, citizensRef, wagesDueCents, `wages:${a.sector}`, {
@@ -2086,13 +2114,22 @@ export function runCityPropertyTurn(
       }
     }
 
+    let didDownsize = false;
     if (lossDownsized) {
-      anyLossDownsized = true;
       const prevUnits = a.units;
-      const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
-      const nextUnits = Math.max(0, prevUnits - step);
-      a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
-      a.units = nextUnits;
+      // Preserve starter-scale core supply and essential city services.
+      const minUnits = PROTECTED_CORE_SECTORS.has(a.sector)
+        ? Math.min(prevUnits, SECTOR_DEFS[a.sector].starterUnits)
+        : 0;
+      const step = Math.min(Math.max(0, prevUnits - minUnits), LOSS_DOWNSIZE_STEP);
+      const nextUnits = Math.max(minUnits, prevUnits - step);
+      if (nextUnits < prevUnits) {
+        a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
+        a.units = nextUnits;
+        didDownsize = true;
+        anyLossDownsized = true;
+        summary.anyLossDownsized = true;
+      }
       if (a.units === 0) {
         const remCash = Math.max(0, a.cashCents);
         if (remCash > 0) {
@@ -2123,6 +2160,13 @@ export function runCityPropertyTurn(
     }
 
     a.lastRevenueCents = revPaidCents;
+    a.lastOperatingCostCents =
+      wagesDueCents +
+      upkeepDueCents +
+      taxDueCents +
+      (assetInputDueCents.get(a.id) ?? 0) +
+      (assetEnergyDueCents.get(a.id) ?? 0) +
+      (assetLisDueCents.get(a.id) ?? 0);
     a.lastWagesCents = wagesPaidCents;
     a.lastUpkeepCents = upkeepPaidCents;
     a.lastTaxCents = taxPaidCents;
@@ -2135,7 +2179,7 @@ export function runCityPropertyTurn(
     a.lastEnergyNeeded = Number(eNeed.toFixed(1));
     a.lastInputRatio = Number(inRatio.toFixed(2));
     a.lastLisEff = Number(lisEff.toFixed(2));
-    a.lastLossDownsize = lossDownsized;
+    a.lastLossDownsize = didDownsize;
     const nextUnitCost = unitCostCents(a.sector, a.units, getReserveRatioForAsset(state, a));
     a.lastPaybackTurns = computeAssetPaybackTurns(nextUnitCost, a.lastDividendPerUnitCents ?? 0);
 

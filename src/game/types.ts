@@ -135,6 +135,8 @@ export interface PropertyAsset {
   builtTurn: number;
   // Read-only last-turn telemetry (computed strictly during turn simulation)
   lastRevenueCents?: number;
+  /** Full accrued operating cost (wages, upkeep, tax, inputs, energy and logistics). */
+  lastOperatingCostCents?: number;
   lastWagesCents?: number;
   lastUpkeepCents?: number;
   lastTaxCents?: number;

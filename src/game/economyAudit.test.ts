@@ -10,7 +10,7 @@ import {
   unitCostCents,
 } from './constants';
 import { computeUnitReach } from './movement';
-import { computeProtectedReserve, getTreasuryPropertyFlowForecast, runCityPropertyTurn } from './propertyEconomy';
+import { computeProtectedReserve, getTreasuryPropertyFlowForecast, isAssetOperatingLoss, runCityPropertyTurn } from './propertyEconomy';
 import {
   buildLedgerFlowLines,
   buildStageDrifts,
@@ -937,3 +937,93 @@ test('regression #5: neutral city audit logs real resource flows, net, turnsCove
   assert.equal(entry.internalBalanceDrift, 0);
 });
 
+
+
+function prepareLossTestAsset(
+  state: ReturnType<typeof makeStartedTestState>,
+  sector: 'steel_mill' | 'housing',
+  units: number,
+  id: string
+) {
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  city.pop = 30000;
+  city.powerGridOutput = 0;
+  city.privateEco.regionalPoolCents = 5_000_000;
+  city.privateEco.citizenCreditsCents = 5_000_000;
+  state.treasuryCents[faction] = 5_000_000;
+  city.publicStock.raw.iron = 0;
+  city.publicStock.raw.coal = 0;
+  city.privateStock.raw.iron = 0;
+  city.privateStock.raw.coal = 0;
+  state.assets = [{
+    id,
+    cityId: city.id,
+    hexId: null,
+    sector,
+    units,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, privatePool: 500_000, citizens: 500_000 },
+  }];
+  return { city, asset: state.assets[0] };
+}
+
+test('fully funded loss_call on consecutive turns still downsizes an ordinary loss-making asset', () => {
+  const state = makeStartedTestState(712);
+  const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 30, 'loss-covered-mill');
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  const firstTurnLossCalls = (state.lastTransferLedger ?? []).filter(
+    (t) => t.reason.startsWith('loss_call:loss-covered-mill:')
+  );
+  assert.ok(firstTurnLossCalls.reduce((sum, t) => sum + t.amountCents, 0) > 0);
+  assert.equal(asset.lastLossDownsize, false, 'one observed loss turn must not downsize');
+
+  state.lastTransferLedger = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  const secondTurnLossCalls = (state.lastTransferLedger ?? []).filter(
+    (t) => t.reason.startsWith('loss_call:loss-covered-mill:')
+  );
+  assert.ok(secondTurnLossCalls.reduce((sum, t) => sum + t.amountCents, 0) > 0);
+  assert.ok(asset.units < 30, 'consecutive operating losses must reduce units even when loss_call is fully paid');
+  assert.equal(asset.lastLossDownsize, true);
+});
+
+test('protected core asset at starterUnits is not downsized and does not set anyLossDownsized', () => {
+  const state = makeStartedTestState(713);
+  const starterUnits = SECTOR_DEFS.housing.starterUnits;
+  const { city, asset } = prepareLossTestAsset(state, 'housing', starterUnits, 'protected-housing');
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  state.lastTransferLedger = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.ok(
+    (state.lastTransferLedger ?? []).some((t) => t.reason.startsWith('loss_call:protected-housing:')),
+    'the protected asset must have its operating deficit fully funded through loss_call'
+  );
+
+  assert.equal(asset.units, starterUnits);
+  assert.equal(asset.lastLossDownsize, false);
+  assert.equal(summary.anyLossDownsized, false);
+});
+
+test('operating loss includes input, energy and logistics costs beyond wages, upkeep and tax', () => {
+  const wages = 100;
+  const upkeep = 40;
+  const tax = 10;
+  const inputs = 80;
+  const energy = 50;
+  const logistics = 30;
+  const revenue = wages + upkeep + tax + 20;
+
+  assert.ok(revenue >= wages + upkeep + tax, 'the narrow wages/upkeep/tax check would call this profitable');
+  assert.equal(
+    isAssetOperatingLoss(revenue, wages + upkeep + tax + inputs + energy + logistics),
+    true,
+    'full accrued operating costs must classify the asset as loss-making'
+  );
+});
