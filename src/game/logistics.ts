@@ -1158,7 +1158,8 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       if (info?.loadRatio && info.loadRatio > worstRatio) worstRatio = info.loadRatio;
     }
     const turnProgress = worstRatio > 1.35 ? 0.5 : 1;
-    s.lastTurnProgress = turnProgress; = Math.max(0, Number((s.turnsRemaining - turnProgress).toFixed(2)));
+    s.lastTurnProgress = turnProgress;
+    s.turnsRemaining = Math.max(0, Number((s.turnsRemaining - turnProgress).toFixed(2)));
     const progressFrac =
       s.totalTurns > 0 ? Math.min(1, Math.max(0, 1 - s.turnsRemaining / s.totalTurns)) : 1;
     s.stepIndex = Math.min(
