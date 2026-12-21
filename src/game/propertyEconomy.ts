@@ -2076,7 +2076,7 @@ export function runCityPropertyTurn(
 
   // --- STEP 5b: Income Tax & Policy Subsidies (connected to city.policy!) ---
   if (!isNeutral && stateRef) {
-    const incomeTaxRate = Math.max(0, Math.min(40, city.policy?.incomeTaxRate ?? 0));
+    const incomeTaxRate = Math.max(0, Math.min(20, city.policy?.incomeTaxRate ?? 0));
     if (incomeTaxRate > 0 && citizenGrossIncomeCents > 0) {
       const incomeTaxDueCents = Math.round((citizenGrossIncomeCents * incomeTaxRate) / 100);
       summary.incomeTaxCents = transfer(state, citizensRef, stateRef, incomeTaxDueCents, 'income_tax', {
