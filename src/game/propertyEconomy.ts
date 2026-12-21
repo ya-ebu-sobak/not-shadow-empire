@@ -514,7 +514,7 @@ function queueAssetSteelOrder(
       prepaidCredits: owner === 'state' ? undefined : donor.priceCents / 100,
     });
     if (!shipment || shipment.amount + 1e-6 < donor.amount) {
-      for (const sent of createdShipments) {
+      for (const sent of (state.cargoShipments ?? []).filter((candidate) => candidate.targetProjectId === orderId)) {
         const source = state.cities.find((candidate) => candidate.id === sent.sourceCityId);
         if (source) addStockpilePhysicalValue(source.publicStock, 'steel', sent.amount);
       }
@@ -536,11 +536,11 @@ function queueAssetSteelOrder(
       'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
     if (procurementPaid > 0) transfer(state, { kind: 'state', faction: city.owner }, payer, procurementPaid,
       'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
-    for (const sent of createdShipments) {
-      const source = state.cities.find((candidate) => candidate.id === sent.sourceCityId);
-      if (source) addStockpilePhysicalValue(source.publicStock, 'steel', sent.amount);
-    }
-    state.cargoShipments = (state.cargoShipments ?? []).filter((sent) => sent.targetProjectId !== orderId);
+      for (const sent of (state.cargoShipments ?? []).filter((candidate) => candidate.targetProjectId === orderId)) {
+        const source = state.cities.find((candidate) => candidate.id === sent.sourceCityId);
+        if (source) addStockpilePhysicalValue(source.publicStock, 'steel', sent.amount);
+      }
+      state.cargoShipments = (state.cargoShipments ?? []).filter((sent) => sent.targetProjectId !== orderId);
     return { ok: false, reason: 'Не удалось провести оплату: заказ отменён без списания материалов' };
   }
 
@@ -576,7 +576,9 @@ export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, 
     // Timber was reserved with the order; derive it from the original asset cost.
     const timber = computeAssetMaterialCost(order.sector, order.units, order.kind === 'open').timber;
     if (timber > 0) addStockpilePhysicalValue(stock, 'timber', timber);
-    const payer = getOwnerWallet(city, order.owner);
+    const payer = order.owner === 'state'
+      ? { kind: 'state' as const, faction: order.faction }
+      : getOwnerWallet(city, order.owner);
     if (payer && order.paidCents > 0) {
       transfer(state, { kind: 'citizens', cityId: city.id }, payer, order.paidCents,
         'asset_order_refund', { capToAvailable: true, ledger: state.lastTransferLedger });
