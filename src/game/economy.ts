@@ -6752,6 +6752,14 @@ function bootstrapNeutralCityRegions(state: GameState): void {
     if (!cityTile.buildings.some((b) => b.type === 'truck_station')) {
       placePrivateBuilding(cityTile, 'truck_station', 'logi', false);
     }
+    // Truck stations require fuel and energy, so they can generate zero LIS
+    // during an opening-stock shortage. Add a depot as a fuel-free logistics
+    // baseline; it still observes the normal energy allocation rules.
+    if (!hasTypeInRegion('depot')) {
+      const depotTile = getFreeTiles()
+        .sort((a, b) => distToCity(a) - distToCity(b))[0];
+      if (depotTile) placePrivateBuilding(depotTile, 'depot', 'depot', true);
+    }
 
     // 2. Farms sized to cover the city's baseline food need.
     const foodNeed = (city.pop / 1000) * 2.0;
