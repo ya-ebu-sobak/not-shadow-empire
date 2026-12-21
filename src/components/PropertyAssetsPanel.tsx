@@ -30,10 +30,10 @@ function formatMatCost(steel: number, timber: number): string {
 }
 
 function AssetSectorFlow({ sector }: { sector: AssetSector }) {
-  const parts = formatAssetSectorFlow(sector).split(/(\\s{2,})/);
+  const parts = formatAssetSectorFlow(sector).split(/(\s{2,})/);
   return <>{parts.map((part, index) => <span key={index} className={
     /[0-9]/.test(part) && /[−-]/.test(part) ? 'text-[#F87171]'
-      : /[0-9]/.test(part) && /\\+/.test(part) ? 'text-[#22C55E]' : 'text-[#94A3B8]'
+      : /[0-9]/.test(part) && /\+/.test(part) ? 'text-[#22C55E]' : 'text-[#94A3B8]'
   }>{part}</span>)}</>;
 }
 
