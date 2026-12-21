@@ -39,7 +39,7 @@ import {
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
-import { findAutoRoadPlan, type AutoRoadPlan } from './logistics';
+import { dispatchCargoShipment, findAutoRoadPlan, findLogisticsRoute, refundAndCancelCargoShipment, type AutoRoadPlan } from './logistics';
 import {
   getNeighbors,
   hasAnyRoadEdge,
@@ -79,6 +79,7 @@ import type {
   OwnerKey,
   PhysicalResourceKey,
   PropertyAsset,
+  PendingPropertyAssetOrder,
   QoLBreakdown,
   RawResourceType,
   ResourceFlowDetail,
@@ -345,36 +346,88 @@ export function getOwnerMaterialStock(city: City, owner: OwnerKey): FactionStock
   return owner === 'state' ? city.publicStock : city.privateStock;
 }
 
+interface AssetSteelDonor {
+  city: City;
+  amount: number;
+  route: ReturnType<typeof findLogisticsRoute> & {};
+  unitPriceCents: number;
+}
+
+function findAssetSteelDonors(
+  state: GameState,
+  city: City,
+  owner: OwnerKey,
+  targetX: number,
+  targetY: number,
+  needed: number
+): AssetSteelDonor[] {
+  if (needed <= 0.01 || city.owner < 0) return [];
+  const faction = city.owner;
+  const candidates: AssetSteelDonor[] = [];
+  for (const donor of state.cities) {
+    if (donor.id === city.id || donor.owner !== faction) continue;
+    const route = findLogisticsRoute(state, [donor.x, donor.y], [targetX, targetY], faction);
+    if (!route) continue;
+    const stock = getStockpilePhysicalValue(donor.publicStock, 'steel');
+    const safetyBuffer = Math.max(5, (donor.avgConsumption?.steel ?? 0) * 2);
+    const free = Math.max(0, stock - safetyBuffer);
+    if (free <= 0.01) continue;
+    candidates.push({
+      city: donor,
+      amount: free,
+      route,
+      unitPriceCents: owner === 'state' ? 0 : getCityMarketPriceCents(donor, 'steel'),
+    });
+  }
+  candidates.sort((a, b) => a.route.turns - b.route.turns || b.amount - a.amount);
+  let remaining = needed;
+  return candidates.map((candidate) => {
+    const amount = Math.min(candidate.amount, remaining);
+    remaining = Math.max(0, remaining - amount);
+    return { ...candidate, amount };
+  }).filter((candidate) => candidate.amount > 0.01);
+}
+
 export function checkAssetMaterialCost(
   city: City,
   owner: OwnerKey,
   sector: AssetSector,
   units: number,
-  isOpening = false
-): { ok: boolean; cost: AssetMaterialCost; avail: AssetMaterialCost; reason?: string } {
+  isOpening = false,
+  state?: GameState,
+  targetX = city.x,
+  targetY = city.y
+): { ok: boolean; cost: AssetMaterialCost; avail: AssetMaterialCost; remoteSteel?: number; reason?: string } {
   const cost = computeAssetMaterialCost(sector, units, isOpening);
   const stock = getOwnerMaterialStock(city, owner);
-  const availSteel = Math.max(0, getStockpilePhysicalValue(stock, 'steel'));
+  const localSteel = Math.max(0, getStockpilePhysicalValue(stock, 'steel'));
   const availTimber = Math.max(0, getStockpilePhysicalValue(stock, 'timber'));
+  const donors = state && city.owner >= 0
+    ? findAssetSteelDonors(state, city, owner, targetX, targetY, Math.max(0, cost.steel - localSteel))
+    : [];
+  const remoteSteel = Number(donors.reduce((sum, donor) => sum + donor.amount, 0).toFixed(2));
+  const availSteel = localSteel + remoteSteel;
   const missing: string[] = [];
-  if (availSteel < cost.steel) {
+  if (availSteel + 1e-6 < cost.steel) {
     missing.push(`сталь ${Math.floor(availSteel)}/${cost.steel}`);
   }
-  if (availTimber < cost.timber) {
+  if (availTimber + 1e-6 < cost.timber) {
     missing.push(`дерево ${Math.floor(availTimber)}/${cost.timber}`);
   }
   if (missing.length > 0) {
     return {
       ok: false,
       cost,
-      avail: { steel: availSteel, timber: availTimber },
+      avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber },
+      remoteSteel,
       reason: `Недостаточно материалов: ${missing.join(', ')}`,
     };
   }
   return {
     ok: true,
     cost,
-    avail: { steel: availSteel, timber: availTimber },
+    avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber },
+    remoteSteel,
   };
 }
 
@@ -391,6 +444,219 @@ export function consumeAssetMaterialCost(
   if (check.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', -check.cost.steel);
   if (check.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -check.cost.timber);
   return { ok: true, cost: check.cost };
+}
+
+/** Starts a queued asset operation atomically: either every shipment and payment is created, or none is. */
+function queueAssetSteelOrder(
+  state: GameState,
+  city: City,
+  owner: OwnerKey,
+  params: {
+    kind: 'open' | 'expand';
+    sector: AssetSector;
+    units: number;
+    resource?: RawResourceType;
+    hexId: string | null;
+    x: number;
+    y: number;
+    hardCap: number | null;
+    costCents: number;
+    assetId?: string;
+  },
+  materialCost: AssetMaterialCost
+): { ok: boolean; reason?: string; waitingForDelivery?: boolean; materials?: AssetMaterialCost; costCents?: number; addedUnits?: number } {
+  const stock = getOwnerMaterialStock(city, owner);
+  const localSteel = Math.min(materialCost.steel, Math.max(0, getStockpilePhysicalValue(stock, 'steel')));
+  const missingSteel = Number((materialCost.steel - localSteel).toFixed(2));
+  const donors = findAssetSteelDonors(state, city, owner, params.x, params.y, missingSteel);
+  const donorTotal = Number(donors.reduce((sum, donor) => sum + donor.amount, 0).toFixed(2));
+  if (donorTotal + 1e-6 < missingSteel) {
+    return { ok: false, reason: `Недостаточно стали: доступно ${(localSteel + donorTotal).toFixed(1)}/${materialCost.steel}` };
+  }
+  if (state.pendingAssetOrders?.some((order) =>
+    order.cityId === city.id &&
+    (params.assetId ? order.assetId === params.assetId : order.kind === 'open' && order.hexId === params.hexId && order.sector === params.sector)
+  )) {
+    return { ok: false, reason: 'Для этого актива уже ожидается доставка стали' };
+  }
+
+  const payer = getOwnerWallet(city, owner);
+  if (!payer) return { ok: false, reason: 'Нет кошелька владельца' };
+  const allocations = donors.map((donor) => {
+    const amount = Number(Math.min(donor.amount, missingSteel).toFixed(2));
+    return { ...donor, amount, priceCents: owner === 'state' ? 0 : Math.round(amount * donor.unitPriceCents) };
+  }).filter((donor) => donor.amount > 0.01);
+  const allocated = Number(allocations.reduce((sum, donor) => sum + donor.amount, 0).toFixed(2));
+  if (allocated + 1e-6 < missingSteel) return { ok: false, reason: 'Недостаточно стали у городов-доноров' };
+  const procurementCents = allocations.reduce((sum, donor) => sum + donor.priceCents, 0);
+  if (getWalletBalanceCents(state, payer) < params.costCents + procurementCents) {
+    return { ok: false, reason: 'Недостаточно средств на строительство и закупку стали' };
+  }
+
+  // Dispatch first. No local stock or money is touched until every shipment is confirmed.
+  let orderSequence = Math.max(1, state.nextPendingAssetOrderId ?? 1);
+  let orderId = `asset-order-${state.turn}-${orderSequence}`;
+  const existingOrderIds = new Set((state.pendingAssetOrders ?? []).map((order) => order.id));
+  while (existingOrderIds.has(orderId)) {
+    orderSequence += 1;
+    orderId = `asset-order-${state.turn}-${orderSequence}`;
+  }
+  state.nextPendingAssetOrderId = orderSequence + 1;
+  for (const donor of allocations) {
+    const shipment = dispatchCargoShipment(state, {
+      faction: city.owner,
+      sector: owner === 'state' ? 'public' : 'private',
+      sourceSector: 'public',
+      purpose: 'construction',
+      sourceCity: donor.city,
+      targetCityId: city.id,
+      targetX: params.x,
+      targetY: params.y,
+      targetProjectId: orderId,
+      resource: 'steel',
+      amount: donor.amount,
+      routeInfo: donor.route,
+      unitPriceCredits: undefined,
+      prepaidCredits: undefined,
+    });
+    if (!shipment || shipment.amount + 1e-6 < donor.amount) {
+      for (const sent of (state.cargoShipments ?? []).filter((candidate) => candidate.targetProjectId === orderId)) {
+        const source = state.cities.find((candidate) => candidate.id === sent.sourceCityId);
+        if (source) addStockpilePhysicalValue(source.publicStock, 'steel', sent.amount);
+      }
+      state.cargoShipments = (state.cargoShipments ?? []).filter((sent) => sent.targetProjectId !== orderId);
+      return { ok: false, reason: 'Не удалось отправить весь объём стали: заказ отменён без списаний' };
+    }
+  }
+
+  // Both construction and procurement payments are deferred until delivery; no escrow can be spent meanwhile.
+
+  if (localSteel > 0) addStockpilePhysicalValue(stock, 'steel', -localSteel);
+  if (materialCost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -materialCost.timber);
+  const order: PendingPropertyAssetOrder = {
+    id: orderId, faction: city.owner, cityId: city.id, owner, kind: params.kind,
+    assetId: params.assetId, sector: params.sector, units: params.units, resource: params.resource,
+    hexId: params.hexId, x: params.x, y: params.y, hardCap: params.hardCap,
+    costCents: params.costCents, paidCents: 0, procurementCents, requiredSteel: materialCost.steel,
+    localSteel, deliveredSteel: 0, createdTurn: state.turn,
+    roadPlan: params.kind === 'open' && owner === 'state' && city.owner >= 0
+      ? (() => {
+          const plan = findAutoRoadPlan(state, params.x, params.y, city.owner, 'steel');
+          return {
+            pathTiles: plan.pathTiles.map((tile) => ({ x: tile.x, y: tile.y })),
+            neededTiles: plan.neededTiles.map((tile) => ({ x: tile.x, y: tile.y })),
+          };
+        })()
+      : undefined,
+  };
+  if (!state.pendingAssetOrders) state.pendingAssetOrders = [];
+  state.pendingAssetOrders.push(order);
+  return {
+    ok: true, waitingForDelivery: true, materials: materialCost,
+    costCents: 0, addedUnits: params.kind === 'expand' ? params.units : undefined,
+  };
+}
+
+/** Cancels the entire asset order, including sibling shipments, and releases all reservations. */
+export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, reason = 'Заказ отменён'): number {
+  const order = state.pendingAssetOrders?.find((candidate) => candidate.id === orderId);
+  if (!order) return 0;
+  // Never credit reserved materials to a city after it has changed hands.
+  const originalCity = state.cities.find((candidate) =>
+    candidate.id === order.cityId && candidate.owner === order.faction
+  );
+  const friendlyCity = originalCity ?? state.cities.find((candidate) => candidate.owner === order.faction);
+  const related = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId === orderId);
+  let returnedInTransit = 0;
+  for (const shipment of related) {
+    returnedInTransit += refundAndCancelCargoShipment(state, shipment, friendlyCity).returnedAmount;
+  }
+  state.cargoShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId !== orderId);
+  if (friendlyCity) {
+    const ownerStock = getOwnerMaterialStock(friendlyCity, order.owner);
+    if (order.localSteel > 0) addStockpilePhysicalValue(ownerStock, 'steel', order.localSteel);
+    // Steel delivered by public-sector donor shipments always returns to public stock.
+    if (order.deliveredSteel > 0) addStockpilePhysicalValue(friendlyCity.publicStock, 'steel', order.deliveredSteel);
+    const timber = computeAssetMaterialCost(order.sector, order.units, order.kind === 'open').timber;
+    if (timber > 0) addStockpilePhysicalValue(ownerStock, 'timber', timber);
+  }
+
+  if (originalCity && order.paidCents > 0) {
+    const payer = order.owner === 'state'
+      ? { kind: 'state' as const, faction: order.faction }
+      : getOwnerWallet(originalCity, order.owner);
+    if (payer) {
+      transfer(state, { kind: 'citizens', cityId: originalCity.id }, payer, order.paidCents,
+        'asset_order_refund', { capToAvailable: true, ledger: state.lastTransferLedger });
+    }
+  }
+  state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== orderId);
+  state.log.push(`${reason}: ${order.sector} (${order.cityId}); резервы материалов освобождены.`);
+  return Number(returnedInTransit.toFixed(2));
+}
+
+/** Completes queued PropertyAsset openings/expansions once all reserved steel has arrived. */
+export function completePendingAssetSteelOrders(state: GameState, faction: number): PendingPropertyAssetOrder[] {
+  const completed: PendingPropertyAssetOrder[] = [];
+  for (const order of [...(state.pendingAssetOrders ?? [])]) {
+    if (order.faction !== faction) continue;
+    const city = state.cities.find((candidate) => candidate.id === order.cityId && candidate.owner === faction);
+    const asset = order.kind === 'expand'
+      ? state.assets.find((candidate) => candidate.id === order.assetId && candidate.units > 0 && candidate.cityId === order.cityId)
+      : undefined;
+    const openingAlreadyExists = order.kind === 'open' && state.assets.some((candidate) =>
+      candidate.cityId === order.cityId && candidate.hexId === order.hexId && candidate.sector === order.sector && candidate.units > 0
+    );
+    if (!city || (order.kind === 'expand' && !asset) || openingAlreadyExists) {
+      cancelPendingAssetSteelOrder(state, order.id, 'Ожидающее строительство стало недействительным');
+      continue;
+    }
+    if (order.localSteel + order.deliveredSteel + 1e-6 < order.requiredSteel) continue;
+
+    const payer = order.owner === 'state'
+      ? { kind: 'state' as const, faction: order.faction }
+      : getOwnerWallet(city, order.owner);
+    if (!payer) {
+      cancelPendingAssetSteelOrder(state, order.id, 'Не найден кошелёк владельца');
+      continue;
+    }
+    const procurementCents = order.procurementCents ?? 0;
+    const procurementPaid = procurementCents > 0
+      ? transfer(state, payer, { kind: 'state', faction: order.faction }, procurementCents,
+          'asset_steel_procurement', { capToAvailable: true, ledger: state.lastTransferLedger })
+      : 0;
+    const paidCents = transfer(
+      state, payer, { kind: 'citizens', cityId: city.id }, order.costCents,
+      `${order.kind === 'open' ? 'open_asset' : 'expand_asset'}:${order.assetId ?? order.sector}`,
+      { capToAvailable: true, ledger: state.lastTransferLedger }
+    );
+    if (paidCents !== order.costCents || procurementPaid !== procurementCents) {
+      if (paidCents > 0) transfer(state, { kind: 'citizens', cityId: city.id }, payer, paidCents,
+        'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
+      if (procurementPaid > 0) transfer(state, { kind: 'state', faction: order.faction }, payer, procurementPaid,
+        'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
+      cancelPendingAssetSteelOrder(state, order.id, 'Не хватило средств к моменту доставки');
+      continue;
+    }
+    order.paidCents = paidCents;
+
+    if (order.kind === 'open') {
+      const equity = makeEmptyEquity();
+      equity[order.owner] = order.paidCents;
+      createPropertyAsset(state, {
+        cityId: city.id, hexId: order.hexId, sector: order.sector, units: order.units,
+        hardCap: order.hardCap, equityCents: equity, cashCents: 0, resource: order.resource,
+      });
+      state.log.push(`Сталь доставлена: открыт актив ${order.sector} в городе ${city.name}.`);
+    } else if (asset) {
+      asset.equityCents[order.owner] += order.paidCents;
+      asset.units += order.units;
+      state.log.push(`Сталь доставлена: актив ${asset.id} расширен на ${order.units} ед.`);
+    }
+    completed.push(order);
+    state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== order.id);
+  }
+  return completed;
 }
 
 function distributeResourceToCityStocks(
@@ -2843,13 +3109,18 @@ export function openHexAssetForOwner(
   sector: AssetSector,
   owner: OwnerKey,
   resource?: RawResourceType
-): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost; roadPlan?: AutoRoadPlan } {
+): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost; roadPlan?: AutoRoadPlan; waitingForDelivery?: boolean } {
   ensureStateMoneyCents(state);
   const def = SECTOR_DEFS[sector];
   if (owner === 'state' && city.owner < 0) {
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
+  if ((state.pendingAssetOrders ?? []).some((order) =>
+    order.cityId === city.id && order.kind === 'open' && order.hexId === hKey && order.sector === sector
+  )) {
+    return { ok: true, waitingForDelivery: true, reason: 'Открытие уже ожидает доставку стали' };
+  }
   if (state.assets.some((a) => (def.isUrban ? a.cityId === city.id && a.hexId === null : a.hexId === hKey) && a.sector === sector && a.units > 0)) {
     return { ok: false, reason: def.isUrban ? 'Городской актив этого сектора уже открыт' : 'Актив этого сектора уже открыт на гексе' };
   }
@@ -2864,9 +3135,22 @@ export function openHexAssetForOwner(
   if (avail < cost.totalCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
-  const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true);
+  const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true, state, tile.x, tile.y);
   if (!matCheck.ok) {
     return { ok: false, reason: matCheck.reason };
+  }
+  if ((matCheck.remoteSteel ?? 0) > 0.01) {
+    return queueAssetSteelOrder(state, city, owner, {
+      kind: 'open',
+      sector,
+      units: cost.starterUnits,
+      resource,
+      hexId: hKey,
+      x: tile.x,
+      y: tile.y,
+      hardCap: ev.hardCap,
+      costCents: cost.totalCents,
+    }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, cost.totalCents, `open_asset:${sector}`, {
@@ -2898,10 +3182,13 @@ export function expandAssetForOwner(
   assetId: string,
   addUnits: number,
   owner: OwnerKey
-): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost } {
+): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost; waitingForDelivery?: boolean } {
   ensureStateMoneyCents(state);
   const asset = state.assets.find((a) => a.id === assetId && a.units > 0);
   if (!asset) return { ok: false, reason: 'Актив не найден' };
+  if ((state.pendingAssetOrders ?? []).some((order) => order.assetId === assetId && order.kind === 'expand')) {
+    return { ok: true, waitingForDelivery: true, reason: 'Расширение уже ожидает доставку стали' };
+  }
   if (asset.sector === 'power_grid') return { ok: false, reason: 'Древний генератор нельзя улучшать или расширять' };
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (!city) return { ok: false, reason: 'Город не найден' };
@@ -2919,9 +3206,24 @@ export function expandAssetForOwner(
   if (getWalletBalanceCents(state, payer) < costCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
-  const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
+  const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false, state, assetX, assetY);
   if (!matCheck.ok) {
     return { ok: false, reason: matCheck.reason };
+  }
+  if ((matCheck.remoteSteel ?? 0) > 0.01) {
+    return queueAssetSteelOrder(state, city, owner, {
+      kind: 'expand',
+      sector: asset.sector,
+      units: actualAdd,
+      resource: asset.resource,
+      hexId: asset.hexId,
+      x: assetX,
+      y: assetY,
+      hardCap: asset.hardCap,
+      costCents,
+      assetId: asset.id,
+    }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {
