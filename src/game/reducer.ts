@@ -1753,7 +1753,14 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
     const pathTiles = order.roadPlan.pathTiles;
     for (const point of order.roadPlan.neededTiles) {
       const roadTile = next.tiles[point.y * next.width + point.x];
-      if (!roadTile || roadTile.roadProject) continue;
+      if (!roadTile) {
+        next.log.push(`Не удалось запустить автодорогу к активу: гекс (${point.x}, ${point.y}) отсутствует.`);
+        continue;
+      }
+      if (roadTile.roadProject) {
+        next.log.push(`Автодорога к активу частично пропущена: на гексе (${point.x}, ${point.y}) уже есть дорожный проект.`);
+        continue;
+      }
       const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
       const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
       const resolvedRoad = getRoadBuildSpec(1, 'steel');
@@ -1761,7 +1768,10 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
         next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
         roadTile.regionCityId ?? undefined, false
       );
-      if (!roadRes.ok) break;
+      if (!roadRes.ok) {
+        next.log.push(`Не удалось запустить автодорогу к активу: не хватает материалов на гексе (${point.x}, ${point.y}).`);
+        break;
+      }
       const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
       const roadRegionId = payBuilderWages(
         next, active, roadTile.x, roadTile.y, roadCredits,
@@ -3342,9 +3352,7 @@ function gameReducerCore(
       let refundedCredits = 0;
       let returnedAmount = 0;
       if (assetOrderId) {
-        const related = shipments.filter((shipment) => shipment.targetProjectId === assetOrderId);
-        returnedAmount = related.reduce((sum, shipment) => sum + shipment.amount, 0);
-        cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
+        returnedAmount = cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
       } else {
         const refund = refundAndCancelCargoShipment(next, target);
         refundedCredits = refund.refundedCredits;
