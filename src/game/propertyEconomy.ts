@@ -1937,13 +1937,28 @@ export function runCityPropertyTurn(
     const totalDueCents = wagesDueCents + upkeepDueCents + taxDueCents;
 
     const deficitCents = Math.max(0, totalDueCents - Math.max(0, a.cashCents));
-    let lossDownsized = Boolean(assetUncoveredLoss.get(a.id));
     if (deficitCents > 0) {
       const injected = callOwnersForDeficit(a, deficitCents);
       if (injected < deficitCents) {
-        lossDownsized = true;
+        assetUncoveredLoss.set(a.id, true);
       }
     }
+
+    // A fully funded loss call still means the enterprise cannot cover its own
+    // operating costs. Count those turns too, otherwise solvent owners can keep
+    // an unprofitable asset alive forever without ever triggering downsizing.
+    const hasOperatingShortfall =
+      Boolean(assetUncoveredLoss.get(a.id)) || deficitCents > 0;
+    a.consecutiveLossTurns = hasOperatingShortfall
+      ? (a.consecutiveLossTurns ?? 0) + 1
+      : 0;
+    // Protect the starter (level-1) footprint: losses may remove expansions,
+    // but never silently destroy the city's baseline asset.
+    const minimumUnits = Math.max(1, def.starterUnits);
+    let lossDownsized =
+      hasOperatingShortfall &&
+      a.consecutiveLossTurns >= 3 &&
+      a.units > minimumUnits;
 
     const wagesPaidCents = transfer(state, assetRef, citizensRef, wagesDueCents, `wages:${a.sector}`, {
       capToAvailable: true,
@@ -1998,7 +2013,7 @@ export function runCityPropertyTurn(
       anyLossDownsized = true;
       const prevUnits = a.units;
       const step = Math.min(prevUnits, LOSS_DOWNSIZE_STEP);
-      const nextUnits = Math.max(0, prevUnits - step);
+      const nextUnits = Math.max(minimumUnits, prevUnits - step);
       a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
       a.units = nextUnits;
       if (a.units === 0) {
@@ -2072,7 +2087,7 @@ export function runCityPropertyTurn(
     const subsidyPerTurn = Math.max(0, city.policy?.subsidyPerTurn ?? 0);
     if (subsidyPerTurn > 0) {
       const subsidyDueCents = Math.round(subsidyPerTurn * 100);
-      summary.subsidyCents = transfer(state, stateRef, privatePoolRef, subsidyDueCents, 'policy_subsidy', {
+      summary.subsidyCents = transfer(state, stateRef, citizensRef, subsidyDueCents, 'policy_subsidy', {
         capToAvailable: true,
         ledger,
       });
