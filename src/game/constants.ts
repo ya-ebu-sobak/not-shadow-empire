@@ -132,9 +132,8 @@ export const CITY_INFRA_BUILDINGS: CityBuildingType[] = [
   'warehouse',
 ];
 
-export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [
-  'power_grid',
-];
+// Existing generators still operate, but cannot be built through the UI.
+export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [];
 
 export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
   'farm',
@@ -670,7 +669,7 @@ export const ROAD_META: Record<
     baseDecay: 12,
     moveCost: 1,
     buildTurns: 1,
-    cost: { raw: { timber: 30 }, derived: { credits: 35 } },
+    cost: { derived: { credits: 35 } },
   },
   2: {
     name: 'Шоссе',
@@ -678,7 +677,7 @@ export const ROAD_META: Record<
     baseDecay: 5,
     moveCost: 0.5,
     buildTurns: 2,
-    cost: { derived: { steel: 60, fuel: 20, credits: 80 } },
+    cost: { derived: { credits: 80 } },
   },
   3: {
     name: 'Железная дорога',
@@ -686,7 +685,7 @@ export const ROAD_META: Record<
     baseDecay: 2,
     moveCost: 0.5,
     buildTurns: 3,
-    cost: { raw: { coal: 20 }, derived: { steel: 115, credits: 140 } },
+    cost: { derived: { credits: 140 } },
   },
 };
 
@@ -1389,13 +1388,9 @@ export function getHexUpgradeCost(
 
 export function getRoadBuildSpec(
   tier: RoadTier,
-  material: BuildMaterial = 'steel'
+  _material: BuildMaterial = 'steel'
 ): { cost: ResourceCost; buildTurns: number; material: BuildMaterial } {
-  if (tier === 1) {
-    return material === 'timber'
-      ? { cost: { raw: { timber: 30 }, derived: { credits: 35 } }, buildTurns: 1, material: 'timber' }
-      : { cost: { derived: { steel: 15, credits: 35 } }, buildTurns: 1, material: 'steel' };
-  }
+  // Roads and railways consume credits only; material selection is ignored.
   return { cost: ROAD_META[tier].cost, buildTurns: ROAD_META[tier].buildTurns, material: 'steel' };
 }
 

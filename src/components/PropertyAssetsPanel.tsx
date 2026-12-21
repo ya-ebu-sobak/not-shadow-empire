@@ -29,6 +29,15 @@ function formatMatCost(steel: number, timber: number): string {
   return parts.join(', ');
 }
 
+function AssetSectorFlow({ sector }: { sector: AssetSector }) {
+  const parts = formatAssetSectorFlow(sector).split(/(\s{2,})/);
+  return <>{parts.map((part, index) => <span key={index} className={
+    /[0-9]/.test(part) && /[−-]/.test(part) ? 'text-[#F87171]'
+      : /[0-9]/.test(part) && /\+/.test(part) ? 'text-[#22C55E]' : 'text-[#94A3B8]'
+  }>{part}</span>)}</>;
+}
+
+
 
 interface PropertyAssetsPanelProps {
   state: GameState;
@@ -101,7 +110,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       const ev = evaluateAssetSite(state, regionCity, sector, def.isUrban ? null : tile, riverSet);
       if (!ev.valid) continue;
       const preview = computeCityPropertyPreview(state, regionCity, sector, def.isUrban ? null : tile, null);
-      const matCheck = checkAssetMaterialCost(regionCity, 'state', sector, preview.openCost.starterUnits, true);
+      const matCheck = checkAssetMaterialCost(regionCity, 'state', sector, preview.openCost.starterUnits, true, state, tile.x, tile.y);
       out.push({
         sector,
         openCostCents: preview.openCost.totalCents,
@@ -157,10 +166,10 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio);
           const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio);
           const matCheck1 = regionCity
-            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false)
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false, state, tile.x, tile.y)
             : null;
           const matCheck10 = regionCity
-            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false)
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false, state, tile.x, tile.y)
             : null;
           const canExpand1 =
             asset.units < cap &&
@@ -252,9 +261,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 <div className="text-[#64748B]">{def.workersPerUnit} раб./ед.</div>
               </div>
 
-              <div className="text-[9.5px] text-[#22C55E] font-mono leading-tight">
-                {formatAssetSectorFlow(asset.sector)}
-              </div>
+              <div className="text-[9.5px] font-mono leading-tight"><AssetSectorFlow sector={asset.sector} /></div>
 
               {comp && (
                 <div className="text-[10px] text-[#94A3B8] flex justify-between font-mono border-t border-[#1E293B] pt-1">
@@ -414,9 +421,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 w-full">
-                      <span className="text-[9.5px] text-[#22C55E] font-mono leading-tight">
-                        {formatAssetSectorFlow(sector)}
-                      </span>
+                      <span className="text-[9.5px] font-mono leading-tight"><AssetSectorFlow sector={sector} /></span>
                       <span className="inline-flex items-center gap-0.5 font-mono text-[9.5px] text-[#94A3B8] shrink-0">
                         <Users className="w-2.5 h-2.5" />
                         {def.workersPerUnit} раб./ед.

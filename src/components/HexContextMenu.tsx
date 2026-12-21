@@ -166,7 +166,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     }
     const site = evaluateAssetSite(state, ownerCity, sector, tile, undefined, resource);
     const openCost = hexOpenTotalCostCents(sector, site.distFromCity);
-    const materials = checkAssetMaterialCost(ownerCity, 'state', sector, openCost.starterUnits, true);
+    const materials = checkAssetMaterialCost(ownerCity, 'state', sector, openCost.starterUnits, true, state, tile.x, tile.y);
     if (!site.valid) {
       return {
         ok: false,
@@ -836,7 +836,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                     const hitechSector: AssetSector = 'hitech_fab';
                     const hitechSite = evaluateAssetSite(state, city, hitechSector, null, riverSet);
                     const hitechCost = hexOpenTotalCostCents(hitechSector, 0);
-                    const hitechMaterials = checkAssetMaterialCost(city, 'state', hitechSector, hitechCost.starterUnits, true);
+                    const hitechMaterials = checkAssetMaterialCost(city, 'state', hitechSector, hitechCost.starterUnits, true, state, city.x, city.y);
                     const hitechWallet = getOwnerWallet(city, 'state');
                     const hitechCreditsHave = hitechWallet ? getWalletBalanceCents(state, hitechWallet) : 0;
                     const hitechSteelHave = Math.trunc(city.publicStock.derived.steel ?? 0);

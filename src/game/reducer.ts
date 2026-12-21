@@ -2529,6 +2529,7 @@ function gameReducerCore(
       return next;
     }
     case 'SET_CITY_BUILDING_RATE': {
+      if (action.building === 'power_grid') return state;
       const next = structuredClone(state);
       const city = next.cities.find((c) => c.id === action.cityId);
       if (!city || city.owner !== next.currentFaction) return state;

@@ -1348,7 +1348,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 <Route className="w-3.5 h-3.5 text-[#E08A3C]" />
                 <span>Протянуть дорогу</span>
               </div>
-              {renderMaterialSelector(true)}
               <div className="grid grid-cols-1 gap-1.5">
                 {([1, 2, 3] as RoadTier[]).map((tier) => {
                   const check = validateBuildRoad(
