@@ -138,6 +138,7 @@ import {
   expandAssetForOwner,
   openHexAssetForOwner,
   tradeAssetEquity,
+  completePendingAssetSteelOrders,
 } from './propertyEconomy';
 import type {
   BuildMaterial,
@@ -1744,6 +1745,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   }
 
   advanceCargoShipments(next, active);
+  completePendingAssetSteelOrders(next, active);
   const supLogi = computeFactionLogistics(next, active);
   processTrainingAndReturns(next, active);
   autoReinforceUnits(next, active, supLogi);
@@ -3324,6 +3326,12 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       }
+      if (res.waitingForDelivery) {
+        syncFactionStockpilesFromCities(next, next.currentFaction);
+        next.log.push(`Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       const roadPlan = res.roadPlan;
@@ -3389,6 +3397,12 @@ function gameReducerCore(
       const res = expandAssetForOwner(next, action.assetId, action.units, 'state');
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось расширить актив');
+        next.log = next.log.slice(-10);
+        return next;
+      }
+      if (res.waitingForDelivery) {
+        syncFactionStockpilesFromCities(next, next.currentFaction);
+        next.log.push(`Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
         next.log = next.log.slice(-10);
         return next;
       }
