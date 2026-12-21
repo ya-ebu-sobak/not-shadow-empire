@@ -3223,15 +3223,23 @@ export function expandAssetForOwner(
       assetId: asset.id,
     }, matCheck.cost);
   }
+  const materialResult = consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  if (!materialResult.ok) return { ok: false, reason: materialResult.reason ?? 'Не удалось зарезервировать материалы' };
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {
     capToAvailable: true,
     ledger: state.lastTransferLedger,
   });
-  consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  if (paid !== costCents) {
+    if (paid > 0) transfer(state, citizensRef, payer, paid, 'expand_asset_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
+    const stock = getOwnerMaterialStock(city, owner);
+    if (materialResult.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', materialResult.cost.steel);
+    if (materialResult.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', materialResult.cost.timber);
+    return { ok: false, reason: 'Не удалось полностью оплатить расширение; операция отменена' };
+  }
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
-  return { ok: true, costCents: paid, addedUnits: actualAdd, materials: matCheck.cost };
+  return { ok: true, costCents: paid, addedUnits: actualAdd, materials: materialResult.cost };
 }
 
 /** Buy equity shares of an asset from privatePool -> state (book value transfer, zero money destroyed). */
