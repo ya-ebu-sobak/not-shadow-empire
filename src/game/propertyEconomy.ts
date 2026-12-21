@@ -550,6 +550,15 @@ function queueAssetSteelOrder(
     hexId: params.hexId, x: params.x, y: params.y, hardCap: params.hardCap,
     costCents: params.costCents, paidCents, requiredSteel: materialCost.steel,
     localSteel, deliveredSteel: 0, createdTurn: state.turn,
+    roadPlan: params.kind === 'open' && owner === 'state' && city.owner >= 0
+      ? (() => {
+          const plan = findAutoRoadPlan(state, params.x, params.y, city.owner, 'steel');
+          return {
+            pathTiles: plan.pathTiles.map((tile) => ({ x: tile.x, y: tile.y })),
+            neededTiles: plan.neededTiles.map((tile) => ({ x: tile.x, y: tile.y })),
+          };
+        })()
+      : undefined,
   };
   if (!state.pendingAssetOrders) state.pendingAssetOrders = [];
   state.pendingAssetOrders.push(order);
@@ -588,7 +597,8 @@ export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, 
 }
 
 /** Completes queued PropertyAsset openings/expansions once all reserved steel has arrived. */
-export function completePendingAssetSteelOrders(state: GameState, faction: number): void {
+export function completePendingAssetSteelOrders(state: GameState, faction: number): PendingPropertyAssetOrder[] {
+  const completed: PendingPropertyAssetOrder[] = [];
   for (const order of [...(state.pendingAssetOrders ?? [])]) {
     if (order.faction !== faction) continue;
     const city = state.cities.find((candidate) => candidate.id === order.cityId && candidate.owner === faction);
@@ -617,8 +627,10 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
       asset.units += order.units;
       state.log.push(`Сталь доставлена: актив ${asset.id} расширен на ${order.units} ед.`);
     }
+    completed.push(order);
     state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== order.id);
   }
+  return completed;
 }
 
 function distributeResourceToCityStocks(
