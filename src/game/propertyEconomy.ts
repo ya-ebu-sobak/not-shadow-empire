@@ -1800,6 +1800,7 @@ export function runCityPropertyTurn(
   const assetEnergyDueCents = new Map<string, number>();
   const assetLisDueCents = new Map<string, number>();
   const assetUncoveredLoss = new Map<string, boolean>();
+  const assetOperatingShortfall = new Set<string>();
 
   const callOwnersForDeficit = (a: PropertyAsset, deficitCents: number): number => {
     if (deficitCents <= 0) return 0;
@@ -1846,6 +1847,7 @@ export function runCityPropertyTurn(
     const b2bNeed = inDue + eDue + lDue;
     const b2bShortfall = Math.max(0, b2bNeed - Math.max(0, a.cashCents));
     if (b2bShortfall > 0) {
+      assetOperatingShortfall.add(a.id);
       const injected = callOwnersForDeficit(a, b2bShortfall);
       if (injected < b2bShortfall) {
         assetUncoveredLoss.set(a.id, true);
@@ -1948,7 +1950,7 @@ export function runCityPropertyTurn(
     // operating costs. Count those turns too, otherwise solvent owners can keep
     // an unprofitable asset alive forever without ever triggering downsizing.
     const hasOperatingShortfall =
-      Boolean(assetUncoveredLoss.get(a.id)) || deficitCents > 0;
+      assetOperatingShortfall.has(a.id) || Boolean(assetUncoveredLoss.get(a.id)) || deficitCents > 0;
     a.consecutiveLossTurns = hasOperatingShortfall
       ? (a.consecutiveLossTurns ?? 0) + 1
       : 0;
