@@ -1108,6 +1108,14 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       continue;
     }
 
+    if (s.stalled) {
+      s.stalledTurns = (s.stalledTurns ?? 0) + 1;
+      if (s.stalledTurns >= 10) {
+        refundAndCancelCargoShipment(state, s);
+        continue;
+      }
+    }
+
     // Check if remaining route is still passable
     const curPos = s.route[Math.max(0, Math.min(s.stepIndex, s.route.length - 1))] ?? [
       s.targetX,
@@ -1140,12 +1148,6 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       }
     }
 
-    if (s.stalled) {
-      s.stalledTurns = (s.stalledTurns ?? 0) + 1;
-      if (s.stalledTurns >= 10) { refundAndCancelCargoShipment(state, s); continue; }
-      remaining.push(s);
-      continue;
-    }
     s.stalledTurns = 0;
     s.stallReason = undefined;
 
