@@ -1148,6 +1148,7 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
       }
     }
 
+    s.stalled = false;
     s.stalledTurns = 0;
     s.stallReason = undefined;
 
