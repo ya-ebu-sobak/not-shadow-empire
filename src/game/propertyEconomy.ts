@@ -561,18 +561,17 @@ function queueAssetSteelOrder(
 export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, reason = 'Заказ отменён'): number {
   const order = state.pendingAssetOrders?.find((candidate) => candidate.id === orderId);
   if (!order) return 0;
-  const related = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId === orderId);
-  let returnedInTransit = 0;
-  for (const shipment of related) {
-    returnedInTransit += refundAndCancelCargoShipment(state, shipment).returnedAmount;
-  }
-  state.cargoShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId !== orderId);
-
   // Never credit reserved materials to a city after it has changed hands.
   const originalCity = state.cities.find((candidate) =>
     candidate.id === order.cityId && candidate.owner === order.faction
   );
   const friendlyCity = originalCity ?? state.cities.find((candidate) => candidate.owner === order.faction);
+  const related = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId === orderId);
+  let returnedInTransit = 0;
+  for (const shipment of related) {
+    returnedInTransit += refundAndCancelCargoShipment(state, shipment, friendlyCity).returnedAmount;
+  }
+  state.cargoShipments = (state.cargoShipments ?? []).filter((shipment) => shipment.targetProjectId !== orderId);
   if (friendlyCity) {
     const ownerStock = getOwnerMaterialStock(friendlyCity, order.owner);
     if (order.localSteel > 0) addStockpilePhysicalValue(ownerStock, 'steel', order.localSteel);
