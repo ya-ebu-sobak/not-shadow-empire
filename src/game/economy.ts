@@ -6243,6 +6243,12 @@ export function applyEconomyTurn(
   // Override aggregate totals with authoritative PropertyAsset results so UI shows real simulation numbers
   let sumEnergyProd = 0;
   let sumEnergyReq = 0;
+  let sumPubEnergyProd = 0;
+  let sumPrivEnergyProd = 0;
+  let sumPubEnergyReq = 0;
+  let sumPrivEnergyReq = 0;
+  let sumPubEnergyAlloc = 0;
+  let sumPrivEnergyAlloc = 0;
   let sumWorkersAvail = 0;
   let sumWorkersUsed = 0;
   let sumFoodDeficit = 0;
@@ -6256,6 +6262,12 @@ export function applyEconomyTurn(
   for (const s of assetSummaries) {
     sumEnergyProd += s.energyProduced;
     sumEnergyReq += s.energyRequired;
+    sumPubEnergyProd += s.pubEnergyProduced;
+    sumPrivEnergyProd += s.privEnergyProduced;
+    sumPubEnergyReq += s.pubEnergyRequired;
+    sumPrivEnergyReq += s.privEnergyRequired;
+    sumPubEnergyAlloc += s.pubEnergyAllocated;
+    sumPrivEnergyAlloc += s.privEnergyAllocated;
     sumWorkersAvail += s.workersAvailable;
     sumWorkersUsed += s.workersAllocated;
     sumFoodDeficit += s.deficits.food ?? 0;
@@ -6274,8 +6286,20 @@ export function applyEconomyTurn(
   eco.energyProduced = Number(sumEnergyProd.toFixed(1));
   eco.energyRequired = Number(sumEnergyReq.toFixed(1));
   eco.energyRatio = sumEnergyReq > 0 ? Math.min(1, sumEnergyProd / sumEnergyReq) : 1;
+  eco.pubEnergyProduced = Math.round(sumPubEnergyProd);
+  eco.privEnergyProduced = Math.round(sumPrivEnergyProd);
+  eco.pubEnergyRequired = Math.round(sumPubEnergyReq);
+  eco.privEnergyRequired = Math.round(sumPrivEnergyReq);
+  eco.pubEnergyRatio = Number(
+    (sumPubEnergyReq > 0 ? Math.min(1, sumPubEnergyAlloc / sumPubEnergyReq) : 1).toFixed(2)
+  );
+  eco.privEnergyRatio = Number(
+    (sumPrivEnergyReq > 0 ? Math.min(1, sumPrivEnergyAlloc / sumPrivEnergyReq) : 1).toFixed(2)
+  );
   eco.workforceAvailable = sumWorkersAvail;
   eco.workforceUsed = sumWorkersUsed;
+  eco.publicWorkforceUsed = assetSummaries.reduce((acc, s) => acc + s.publicWorkers, 0);
+  eco.privateWorkforceUsed = assetSummaries.reduce((acc, s) => acc + s.privateWorkers, 0);
   eco.housingCapTotal = sumHousingCap;
   eco.populationTotal = totalPop;
   eco.avgQol = Math.round(weightedQol);
@@ -6330,6 +6354,18 @@ export function applyEconomyTurn(
         privateBought: prevStat?.privateBought ?? 0,
         privateSold: prevStat?.privateSold ?? 0,
         privateCredits: prevStat?.privateCredits ?? 0,
+      };
+    }
+    if (citySummary) {
+      if (!eco.cityLogisticsFlows) eco.cityLogisticsFlows = {};
+      eco.cityLogisticsFlows[c.id] = {
+        pubProd: { ...citySummary.publicProduced },
+        privProd: { ...citySummary.privateProduced },
+        pubCons: { ...citySummary.publicConsumed },
+        privCons: { ...citySummary.privateConsumed },
+        deficits: { ...citySummary.deficits },
+        tileBuffered: eco.cityLogisticsFlows[c.id]?.tileBuffered ?? [],
+        tileHauled: eco.cityLogisticsFlows[c.id]?.tileHauled ?? [],
       };
     }
   }
@@ -6921,7 +6957,8 @@ export function advanceNeutralWorldTurn(state: GameState): void {
   const beforeByCity = new Map(neutralCities.map((c) => [c.id, captureCityWallets(c, state)]));
   const ledgerStartIdx = state.lastTransferLedger?.length ?? 0;
 
-  runNeutralPropertyEconomyTurn(state);
+  const neutralSummaries = runNeutralPropertyEconomyTurn(state);
+  const summaryByCity = new Map(neutralSummaries.map((s) => [s.cityId, s]));
 
   const afterEcoByCity = new Map(neutralCities.map((c) => [c.id, captureCityWallets(c, state)]));
   const armyAuditByCity = new Map<string, NeutralArmyAuditEvent>();
@@ -6967,7 +7004,8 @@ export function advanceNeutralWorldTurn(state: GameState): void {
         sink,
         null,
         armyAuditByCity.get(city.id) ?? null,
-        ledgerSlice
+        ledgerSlice,
+        summaryByCity.get(city.id) ?? null
       );
     }
   }

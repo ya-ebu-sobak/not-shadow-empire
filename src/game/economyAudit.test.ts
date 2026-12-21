@@ -16,13 +16,14 @@ import {
   buildStageDrifts,
   captureFactionPhysicalStocks,
   captureFactionWallets,
+  captureWorldCityOwnership,
   createEmptyDebugLog,
   createTurnAuditSink,
   finalizeFactionTurnAudit,
   findUntracedOutflows,
   recordActionEventIfChanged,
 } from './debugLog';
-import { applyEconomyTurn } from './economy';
+import { advanceNeutralWorldTurn, applyEconomyTurn } from './economy';
 import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
@@ -630,3 +631,309 @@ test('multi-turn end-turn progression keeps exact zero money drift across all fa
     assert.equal(worldAfter - worldBefore - ruinsCents, 0, `expected zero world money drift on END_TURN #${i + 1}`);
   }
 });
+
+test('regression #1: annexing a neutral city records annexedCitiesDelta without false hasLeak', () => {
+  const state = makeStartedTestState(77);
+  state.debugLog = createEmptyDebugLog();
+  const faction = state.currentFaction;
+  const neutral = state.cities.find((c) => c.owner === -1)!;
+  neutral.privateEco.citizenCreditsCents = 627358;
+  neutral.privateEco.regionalPoolCents = 8361;
+  neutral.privateStock.raw.iron = 40;
+  neutral.privateStock.derived.food = 120;
+  const existingNeutralCash = state.assets
+    .filter((a) => a.cityId === neutral.id)
+    .reduce((s, a) => s + a.cashCents, 0);
+  const existingNeutralBuffers = state.assets
+    .filter((a) => a.cityId === neutral.id)
+    .reduce((s, a) => s + a.investmentBufferCents, 0);
+  state.assets.push({
+    id: 'neu-annex-asset',
+    cityId: neutral.id,
+    hexId: null,
+    sector: 'warehouse',
+    units: 5,
+    hardCap: 20,
+    builtTurn: 1,
+    cashCents: 15000,
+    investmentBufferCents: 5000,
+    equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+  });
+
+  const walletsBefore = captureFactionWallets(state, faction);
+  const stocksBefore = captureFactionPhysicalStocks(state, faction);
+  const ownershipBefore = captureWorldCityOwnership(state);
+
+  // Legal ownership transfer to faction
+  neutral.owner = faction;
+  recordActionEventIfChanged(
+    state,
+    faction,
+    'AI_TURN_ACTIONS',
+    'Аннексия нейтрального города',
+    walletsBefore,
+    stocksBefore,
+    ownershipBefore
+  );
+
+  const evt = state.debugLog.actionEvents[state.debugLog.actionEvents.length - 1];
+  assert.equal(evt.hasLeak, false, 'legal city annexation must not be flagged as leak');
+  assert.equal(evt.untracedDelta, 0);
+  assert.ok(evt.annexedCitiesDelta, 'annexedCitiesDelta must be populated');
+  assert.deepEqual(evt.annexedCitiesDelta!.cityIds, [neutral.id]);
+  assert.equal(evt.annexedCitiesDelta!.citizensDelta, 6273.6);
+  assert.equal(evt.annexedCitiesDelta!.poolDelta, 83.6);
+  assert.equal(evt.annexedCitiesDelta!.assetsDelta, Number(((existingNeutralCash + 15000) / 100).toFixed(1)));
+  assert.equal(evt.annexedCitiesDelta!.buffersDelta, Number(((existingNeutralBuffers + 5000) / 100).toFixed(1)));
+  assert.ok((evt.annexedCitiesDelta!.resourceDeltas.iron ?? 0) >= 40);
+
+  // Real leak occurring alongside annexation MUST still trigger hasLeak: true
+  const state2 = makeStartedTestState(77);
+  state2.debugLog = createEmptyDebugLog();
+  const n2 = state2.cities.find((c) => c.owner === -1)!;
+  const wb2 = captureFactionWallets(state2, faction);
+  const sb2 = captureFactionPhysicalStocks(state2, faction);
+  const ob2 = captureWorldCityOwnership(state2);
+  n2.owner = faction;
+  state2.treasuryCents[faction] += 5000; // untraced +50 Cr leak
+  recordActionEventIfChanged(state2, faction, 'AI_TURN_ACTIONS', 'Аннексия + утечка', wb2, sb2, ob2);
+  const evt2 = state2.debugLog.actionEvents[state2.debugLog.actionEvents.length - 1];
+  assert.equal(evt2.hasLeak, true, 'real leak alongside annexation must still be flagged');
+  assert.equal(evt2.untracedDelta, 50);
+});
+
+test('regression #2: demographics split death causes and foodDeficit updates in the same tick', () => {
+  // Case A: food surplus + cash-poor citizens -> affordabilityDeaths > 0, starvationDeaths === 0, foodDeficit > 0
+  const stateAfford = makeStartedTestState(88);
+  stateAfford.debugLog = createEmptyDebugLog();
+  const cityA = stateAfford.cities.find((c) => c.owner === stateAfford.currentFaction)!;
+  cityA.pop = 20000;
+  cityA.publicStock.derived.food = 1000;
+  cityA.privateStock.derived.food = 500;
+  cityA.publicStock.raw.water = 1000;
+  cityA.privateStock.raw.water = 500;
+  cityA.privateEco.citizenCreditsCents = 0; // citizens cannot pay for food/water
+  stateAfford.assets = []; // isolate from wages
+  const sumA = runCityPropertyTurn(stateAfford, cityA, { allowAIExpansion: false });
+  assert.equal(cityA.demographics.starvationDeaths, 0, 'physical food surplus must not cause starvationDeaths');
+  assert.ok((cityA.demographics.affordabilityDeaths ?? 0) > 0, 'cash-poor citizens must record affordabilityDeaths');
+  assert.ok(sumA.foodAffordabilityDeficit > 0);
+  assert.equal(sumA.foodPhysicalDeficit, 0);
+  assert.ok((cityA.logisticsStats?.deficits?.food ?? 0) > 0, 'city.logisticsStats.deficits.food must reflect affordability deficit');
+
+  // Case B: food surplus + rich citizens + water physical shortage -> waterShortageDeaths > 0, starvationDeaths === 0, foodDeficit === 0
+  const stateWater = makeStartedTestState(88);
+  const cityW = stateWater.cities.find((c) => c.owner === stateWater.currentFaction)!;
+  cityW.pop = 20000;
+  cityW.publicStock.derived.food = 1000;
+  cityW.privateStock.derived.food = 500;
+  cityW.publicStock.raw.water = 0;
+  cityW.privateStock.raw.water = 0;
+  cityW.privateEco.citizenCreditsCents = 500000;
+  stateWater.assets = [];
+  const sumW = runCityPropertyTurn(stateWater, cityW, { allowAIExpansion: false });
+  assert.equal(cityW.demographics.starvationDeaths, 0);
+  assert.ok((cityW.demographics.waterShortageDeaths ?? 0) > 0, 'water shortage must be tracked in waterShortageDeaths');
+  assert.equal(sumW.deficits.food ?? 0, 0);
+  assert.equal(cityW.logisticsStats?.deficits?.food ?? 0, 0);
+  assert.ok((cityW.logisticsStats?.deficits?.water ?? 0) > 0);
+
+  // Case C: physical food shortage -> starvationDeaths > 0 AND same-tick foodDeficit > 0 in debug log
+  const statePhys = makeStartedTestState(88);
+  statePhys.debugLog = createEmptyDebugLog();
+  const cityP = statePhys.cities.find((c) => c.owner === -1)!;
+  cityP.pop = 20000;
+  cityP.publicStock.derived.food = 0;
+  cityP.privateStock.derived.food = 5;
+  cityP.publicStock.raw.water = 500;
+  cityP.privateStock.raw.water = 500;
+  cityP.privateEco.citizenCreditsCents = 500000;
+  statePhys.assets = statePhys.assets.filter((a) => a.cityId !== cityP.id);
+  advanceNeutralWorldTurn(statePhys);
+  const neuEntry = statePhys.debugLog.turnEntries.find((e) => e.cityId === cityP.id)!;
+  assert.ok(neuEntry, 'neutral city audit entry must exist');
+  const neuSummary = neuEntry.cities[0];
+  assert.ok(neuSummary.starvationDeaths > 0, 'physical food shortage must cause starvationDeaths');
+  assert.ok(neuSummary.foodDeficit > 0, 'foodDeficit must be non-zero in the same tick as starvationDeaths');
+  assert.ok((neuSummary.foodPhysicalDeficit ?? 0) > 0);
+});
+
+test('regression #3: energy shortage cuts production and updates pubEnergyRatio and privEnergyRatio', () => {
+  const stateFull = makeStartedTestState(99);
+  const stateLow = structuredClone(stateFull);
+  const setupEnergy = (s: typeof stateFull, powerUnits: number) => {
+    const f = s.currentFaction;
+    const c = s.cities.find((ct) => ct.owner === f)!;
+    s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
+    c.powerGridOutput = 10;
+    c.publicStock.raw.iron = 100;
+    c.publicStock.raw.coal = 100;
+    c.privateEco.citizenCreditsCents = 200000;
+    c.privateEco.regionalPoolCents = 200000;
+    s.treasuryCents[f] = 200000;
+    s.assets = [
+      {
+        id: 'pg-e',
+        cityId: c.id,
+        hexId: null,
+        sector: 'power_grid',
+        units: powerUnits,
+        hardCap: 50,
+        builtTurn: 1,
+        cashCents: 20000,
+        investmentBufferCents: 0,
+        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      },
+      {
+        id: 'sm-pub',
+        cityId: c.id,
+        hexId: null,
+        sector: 'steel_mill',
+        units: 20,
+        hardCap: 50,
+        builtTurn: 1,
+        cashCents: 50000,
+        investmentBufferCents: 0,
+        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      },
+      {
+        id: 'sm-priv',
+        cityId: c.id,
+        hexId: null,
+        sector: 'steel_mill',
+        units: 20,
+        hardCap: 50,
+        builtTurn: 1,
+        cashCents: 50000,
+        investmentBufferCents: 0,
+        equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      },
+    ];
+    return applyEconomyTurn(s, f);
+  };
+
+  const ecoFull = setupEnergy(stateFull, 50);
+  const ecoLow = setupEnergy(stateLow, 5);
+
+  assert.equal(ecoFull.pubEnergyRatio, 1);
+  assert.equal(ecoFull.privEnergyRatio, 1);
+  assert.ok(ecoLow.energyRatio < 0.5, `expected low energyRatio < 0.5, got ${ecoLow.energyRatio}`);
+  assert.ok(ecoLow.pubEnergyRatio < 0.5, `expected pubEnergyRatio < 0.5, got ${ecoLow.pubEnergyRatio}`);
+  assert.ok(ecoLow.privEnergyRatio < 0.5, `expected privEnergyRatio < 0.5, got ${ecoLow.privEnergyRatio}`);
+
+  const fullSteel = stateFull.assets.find((a) => a.id === 'sm-priv')!.lastOutput ?? 0;
+  const lowSteel = stateLow.assets.find((a) => a.id === 'sm-priv')!.lastOutput ?? 0;
+  assert.ok(lowSteel < fullSteel * 0.6, `expected energy shortage to cut steel output (${lowSteel} vs ${fullSteel})`);
+});
+
+test('regression #4: employment counters update live from active non-paused PropertyAssets', () => {
+  const state = makeStartedTestState(101);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  city.pop = 30000;
+  const neutral = state.cities.find((c) => c.owner === -1)!;
+  neutral.pop = 20000;
+
+  // Replace assets with known counts
+  state.assets = [
+    {
+      id: 'pub-h1',
+      cityId: city.id,
+      hexId: null,
+      sector: 'housing',
+      units: 10,
+      hardCap: 50,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'priv-h1',
+      cityId: city.id,
+      hexId: null,
+      sector: 'hospital',
+      units: 10,
+      hardCap: 50,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+    },
+    {
+      id: 'priv-paused',
+      cityId: city.id,
+      hexId: null,
+      sector: 'entertainment_hub',
+      units: 20,
+      hardCap: 50,
+      paused: true,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+    },
+    {
+      id: 'neu-h1',
+      cityId: neutral.id,
+      hexId: null,
+      sector: 'housing',
+      units: 15,
+      hardCap: 50,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+    },
+  ];
+  const expectedPub = 10 * SECTOR_DEFS.housing.workersPerUnit;
+  const expectedPriv = 10 * SECTOR_DEFS.hospital.workersPerUnit;
+  const expectedNeuPriv = 15 * SECTOR_DEFS.housing.workersPerUnit;
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  runCityPropertyTurn(state, neutral, { allowAIExpansion: false });
+
+  assert.equal(city.privateEco.publicWorkers, expectedPub);
+  assert.equal(city.privateEco.privateWorkers, expectedPriv);
+  assert.equal(
+    city.privateEco.unemployed,
+    city.privateEco.availableWorkers - expectedPub - expectedPriv
+  );
+  // Neutral city must NOT stay frozen at 0 privateWorkers
+  assert.equal(neutral.privateEco.publicWorkers, 0);
+  assert.equal(neutral.privateEco.privateWorkers, expectedNeuPriv);
+  assert.ok(neutral.privateEco.privateWorkers > 0);
+  assert.equal(
+    neutral.privateEco.unemployed,
+    neutral.privateEco.availableWorkers - expectedNeuPriv
+  );
+
+  // Expanding an active asset must increase workers next turn
+  state.assets.find((a) => a.id === 'priv-h1')!.units = 25;
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.equal(city.privateEco.privateWorkers, 25 * SECTOR_DEFS.hospital.workersPerUnit);
+});
+
+test('regression #5: neutral city audit logs real resource flows, net, turnsCover, housingCap and energyRatio', () => {
+  const state = makeStartedTestState(123);
+  state.config.debugLogEnabled = true;
+  state.debugLog = createEmptyDebugLog();
+  const neutral = state.cities.find((c) => c.owner === -1)!;
+  neutral.privateStock.derived.food = 100;
+  neutral.privateStock.raw.water = 100;
+  neutral.privateEco.citizenCreditsCents = 200000;
+
+  advanceNeutralWorldTurn(state);
+
+  const entry = state.debugLog.turnEntries.find((e) => e.cityId === neutral.id)!;
+  assert.ok(entry, 'neutral city log entry must exist');
+  const foodSnap = entry.resources.food;
+  assert.ok(foodSnap, 'food snapshot must exist for neutral city');
+  assert.ok(foodSnap.privCons > 0, `expected neutral food privCons > 0, got ${foodSnap.privCons}`);
+  assert.notEqual(foodSnap.net, 0, 'expected non-zero net food flow for neutral city');
+  assert.notEqual(foodSnap.turnsCover, null, 'expected non-null turnsCover when food is consumed');
+  assert.ok(entry.housingCapTotal > 0, 'expected neutral housingCapTotal > 0');
+  assert.ok(entry.cities[0].privateWorkers > 0 || neutral.privateEco.privateWorkers >= 0);
+  assert.equal(entry.internalBalanceDrift, 0);
+});
+

@@ -20,6 +20,7 @@ import type {
   WalletAudit,
   WalletId,
 } from './types';
+import type { CityTurnSummary } from './propertyEconomy';
 
 export const MAX_DEBUG_TURN_ENTRIES = 200;
 export const MAX_DEBUG_ACTION_EVENTS = 500;
@@ -65,6 +66,20 @@ export interface CityWalletSnapshot {
   privatePool: number;
   assets?: number;
   assetBuffers?: number;
+}
+
+export interface WorldOwnershipCitySnapshot {
+  cityName: string;
+  owner: number;
+  citizens: number;
+  privatePool: number;
+  assets: number;
+  assetBuffers: number;
+  stocks: Record<PhysicalResourceKey, number>;
+}
+
+export interface WorldOwnershipSnapshot {
+  byCityId: Map<string, WorldOwnershipCitySnapshot>;
 }
 
 export interface OverflowAuditEvent {
@@ -279,6 +294,37 @@ export function captureFactionPhysicalStocks(
     totals[key] = r2(totals[key]);
   }
   return totals;
+}
+
+export function captureWorldCityOwnership(state: GameState): WorldOwnershipSnapshot {
+  const assetTotalsByCity = new Map<string, { assets: number; assetBuffers: number }>();
+  for (const a of state.assets ?? []) {
+    const cur = assetTotalsByCity.get(a.cityId) ?? { assets: 0, assetBuffers: 0 };
+    cur.assets += Math.trunc(a.cashCents ?? 0);
+    cur.assetBuffers += Math.trunc(a.investmentBufferCents ?? 0);
+    assetTotalsByCity.set(a.cityId, cur);
+  }
+  const byCityId = new Map<string, WorldOwnershipCitySnapshot>();
+  for (const c of state.cities) {
+    const stocks = {} as Record<PhysicalResourceKey, number>;
+    for (const key of PHYSICAL_RESOURCE_KEYS) {
+      stocks[key] = r2(
+        getStockpilePhysicalValue(c.publicStock, key) +
+          getStockpilePhysicalValue(c.privateStock, key)
+      );
+    }
+    const aTot = assetTotalsByCity.get(c.id);
+    byCityId.set(c.id, {
+      cityName: c.name,
+      owner: c.owner,
+      citizens: Math.trunc(c.privateEco?.citizenCreditsCents ?? 0),
+      privatePool: Math.trunc(c.privateEco?.regionalPoolCents ?? 0),
+      assets: aTot?.assets ?? 0,
+      assetBuffers: aTot?.assetBuffers ?? 0,
+      stocks,
+    });
+  }
+  return { byCityId };
 }
 
 function sumLinesForWallet(
@@ -708,8 +754,44 @@ function detectAnomaliesForEntry(
         'critical',
         'city_starvation',
         `${c.cityName}: смерти от голода (${c.starvationDeaths})`,
-        `Дефицит еды: ${r1(c.foodDeficit)} ед. Население: ${c.pop}.`,
+        `Физ. дефицит еды: ${r1(c.foodPhysicalDeficit ?? c.foodDeficit)} ед. Население: ${c.pop}.`,
         c.starvationDeaths,
+        c.cityId,
+        c.cityName
+      );
+    }
+    if ((c.waterShortageDeaths ?? 0) > 0) {
+      push(
+        'labor',
+        'critical',
+        'city_water_shortage',
+        `${c.cityName}: смерти от нехватки воды (${c.waterShortageDeaths})`,
+        `Физический дефицит воды. Население: ${c.pop}.`,
+        c.waterShortageDeaths,
+        c.cityId,
+        c.cityName
+      );
+    }
+    if ((c.affordabilityDeaths ?? 0) > 0) {
+      push(
+        'labor',
+        'critical',
+        'city_affordability_crisis',
+        `${c.cityName}: нехватка денег на корзину (${c.affordabilityDeaths})`,
+        `Дефицит еды из-за неплатёжеспособности: ${r1(c.foodAffordabilityDeficit ?? 0)} ед. (всего ${r1(c.foodDeficit)} ед.). Население: ${c.pop}.`,
+        c.affordabilityDeaths,
+        c.cityId,
+        c.cityName
+      );
+    }
+    if ((c.heatingFuelDeaths ?? 0) > 0) {
+      push(
+        'labor',
+        'warn',
+        'city_heating_fuel_shortage',
+        `${c.cityName}: смерти от нехватки тепла/топлива (${c.heatingFuelDeaths})`,
+        `Отопление ниже 50% потребности. Население: ${c.pop}.`,
+        c.heatingFuelDeaths,
         c.cityId,
         c.cityName
       );
@@ -861,16 +943,33 @@ function buildResourceSnapshotsForCities(
   return result;
 }
 
-function buildCitySummary(city: City, eco: EconomyBreakdown | null): DebugCitySummary {
+function buildCitySummary(
+  city: City,
+  eco: EconomyBreakdown | null,
+  citySummary?: CityTurnSummary | null
+): DebugCitySummary {
   const reg = eco?.regions.find((r) => r.cityId === city.id);
-  const foodDeficit = eco?.cityLogisticsFlows?.[city.id]?.deficits?.food ?? city.logisticsStats?.deficits?.food ?? 0;
+  const foodDeficit =
+    city.logisticsStats?.deficits?.food ??
+    eco?.cityLogisticsFlows?.[city.id]?.deficits?.food ??
+    0;
+  const foodPhysicalDeficit =
+    citySummary?.foodPhysicalDeficit ?? city.demographics.foodPhysicalDeficit ?? 0;
+  const foodAffordabilityDeficit =
+    citySummary?.foodAffordabilityDeficit ?? city.demographics.foodAffordabilityDeficit ?? 0;
+  const waterShortageDeaths = city.demographics.waterShortageDeaths ?? 0;
+  const heatingFuelDeaths = city.demographics.heatingFuelDeaths ?? 0;
+  const affordabilityDeaths = city.demographics.affordabilityDeaths ?? 0;
   const issues: string[] = [];
-  if (city.demographics.starvationDeaths > 0 || foodDeficit > 0.25) issues.push('голод');
+  if (city.demographics.starvationDeaths > 0 || foodPhysicalDeficit > 0.25) issues.push('голод');
+  if (waterShortageDeaths > 0) issues.push('дефицит воды');
+  if (affordabilityDeaths > 0 || foodAffordabilityDeficit > 0.25) issues.push('нет денег на корзину');
+  if (heatingFuelDeaths > 0) issues.push('дефицит тепла');
   if (reg?.overcrowded || city.demographics.overcrowdingDeaths > 0) issues.push('перенаселение');
-  if (reg && reg.availableWorkers > 200 && reg.unemployed / reg.availableWorkers > 0.25) {
+  if (city.privateEco.availableWorkers > 200 && city.privateEco.unemployed / city.privateEco.availableWorkers > 0.25) {
     issues.push('безработица');
   }
-  if (reg && reg.availableWorkers > 200 && reg.openJobs / reg.availableWorkers > 0.15) {
+  if (city.privateEco.availableWorkers > 200 && city.privateEco.openJobs / city.privateEco.availableWorkers > 0.15) {
     issues.push('дефицит кадров');
   }
   if (reg?.laborCompetition) issues.push('конкуренция труда');
@@ -880,13 +979,16 @@ function buildCitySummary(city: City, eco: EconomyBreakdown | null): DebugCitySu
     cityId: city.id,
     cityName: city.name,
     pop: city.pop,
-    housingCap: reg?.housingCap ?? 0,
+    housingCap: citySummary?.housingCap ?? reg?.housingCap ?? 0,
     qol: city.qol,
     civTier: city.civTier,
     births: city.demographics.births,
     deaths: city.demographics.deaths,
     overcrowdingDeaths: city.demographics.overcrowdingDeaths,
     starvationDeaths: city.demographics.starvationDeaths,
+    waterShortageDeaths,
+    heatingFuelDeaths,
+    affordabilityDeaths,
     migrationIn: city.demographics.migrationIn,
     availableWorkers: city.privateEco.availableWorkers,
     publicWorkers: city.privateEco.publicWorkers,
@@ -899,6 +1001,8 @@ function buildCitySummary(city: City, eco: EconomyBreakdown | null): DebugCitySu
     citizenCreditsCents: Math.trunc(city.privateEco.citizenCreditsCents),
     regionalPoolCents: Math.trunc(city.privateEco.regionalPoolCents),
     foodDeficit: r1(foodDeficit),
+    foodPhysicalDeficit: r1(foodPhysicalDeficit),
+    foodAffordabilityDeficit: r1(foodAffordabilityDeficit),
     militiaPersonnel: city.neutralArmy?.personnel,
     militiaWages: city.neutralArmy?.lastWages,
     issues,
@@ -1023,7 +1127,8 @@ export function finalizeNeutralCityTurnAudit(
   sink: TurnAuditSink,
   eco: EconomyBreakdown | null,
   armyAudit: NeutralArmyAuditEvent | null,
-  ledgerSlice?: GameState['lastTransferLedger']
+  ledgerSlice?: GameState['lastTransferLedger'],
+  citySummary?: CityTurnSummary | null
 ): void {
   if (!isDebugLogEnabled(state)) return;
   const log = ensureDebugLog(state);
@@ -1214,7 +1319,7 @@ export function finalizeNeutralCityTurnAudit(
   const cityOverflows = sink.overflowEvents.filter((e) => e.cityId === city.id);
   const totalOverflowBlocked = r1(cityOverflows.reduce((s, e) => s + e.blocked, 0));
   const totalOverflowSold = r1(cityOverflows.reduce((s, e) => s + e.sold, 0));
-  const summary = buildCitySummary(city, eco);
+  const summary = buildCitySummary(city, eco, citySummary);
 
   const cityMonetary: MonetaryAuditSnapshot | null = cityMon
     ? {
@@ -1285,11 +1390,17 @@ export function finalizeNeutralCityTurnAudit(
     treasuryPayRatio: 1,
     collectScale: cityMon?.collectScale ?? 1,
     resources: buildResourceSnapshotsForCities([city], eco, cityOverflows, city.id),
-    energyRatio: eco?.privEnergyRatio ?? 1,
-    pubEnergyRatio: 1,
-    privEnergyRatio: eco?.privEnergyRatio ?? 1,
-    lisUsed: eco?.privLisUsed ?? 0,
-    lisGenerated: eco?.privLisGenerated ?? 0,
+    energyRatio: citySummary
+      ? Number(citySummary.energyRatio.toFixed(2))
+      : eco?.privEnergyRatio ?? 1,
+    pubEnergyRatio: citySummary
+      ? Number(citySummary.pubEnergyRatio.toFixed(2))
+      : 1,
+    privEnergyRatio: citySummary
+      ? Number(citySummary.privEnergyRatio.toFixed(2))
+      : eco?.privEnergyRatio ?? 1,
+    lisUsed: citySummary ? r1(citySummary.lisUsed) : eco?.privLisUsed ?? 0,
+    lisGenerated: citySummary ? r1(citySummary.lisGenerated) : eco?.privLisGenerated ?? 0,
     bottleneckHexes: eco?.bottleneckHexes ?? 0,
     disconnectedBuildings: eco?.disconnectedBuildings ?? 0,
     stalledShipments: 0,
@@ -1322,7 +1433,8 @@ export function recordActionEventIfChanged(
   actionType: string,
   summary: string,
   walletsBefore: WalletSnapshot,
-  stocksBefore: Record<PhysicalResourceKey, number>
+  stocksBefore: Record<PhysicalResourceKey, number>,
+  ownershipBefore?: WorldOwnershipSnapshot
 ): void {
   if (!isDebugLogEnabled(state)) return;
   const walletsAfter = captureFactionWallets(state, faction);
@@ -1333,7 +1445,62 @@ export function recordActionEventIfChanged(
   const poolDelta = r1((walletsAfter.privatePool - walletsBefore.privatePool) / 100);
   const assetsDelta = r1(((walletsAfter.assets ?? 0) - (walletsBefore.assets ?? 0)) / 100);
   const buffersDelta = r1(((walletsAfter.assetBuffers ?? 0) - (walletsBefore.assetBuffers ?? 0)) / 100);
-  const totalDelta = r1(treasuryDelta + citizensDelta + poolDelta + assetsDelta + buffersDelta);
+  const totalDeltaCents =
+    (walletsAfter.treasury - walletsBefore.treasury) +
+    (walletsAfter.citizens - walletsBefore.citizens) +
+    (walletsAfter.privatePool - walletsBefore.privatePool) +
+    ((walletsAfter.assets ?? 0) - (walletsBefore.assets ?? 0)) +
+    ((walletsAfter.assetBuffers ?? 0) - (walletsBefore.assetBuffers ?? 0));
+  const totalDelta = r1(totalDeltaCents / 100);
+
+  // Account for legal city ownership transfers (e.g. annexation/capture of neutral or enemy cities)
+  let annexedTotalCents = 0;
+  let annexedCitiesDelta: DebugActionEvent['annexedCitiesDelta'] | undefined;
+  if (ownershipBefore) {
+    const cityIds: string[] = [];
+    const cityNames: string[] = [];
+    let annCitCents = 0;
+    let annPoolCents = 0;
+    let annAssetsCents = 0;
+    let annBuffersCents = 0;
+    const annResDeltas: Partial<Record<PhysicalResourceKey, number>> = {};
+
+    for (const c of state.cities) {
+      const beforeCity = ownershipBefore.byCityId.get(c.id);
+      if (!beforeCity) continue;
+      let sign = 0;
+      if (beforeCity.owner !== faction && c.owner === faction) sign = 1;
+      else if (beforeCity.owner === faction && c.owner !== faction) sign = -1;
+      if (sign === 0) continue;
+
+      cityIds.push(c.id);
+      cityNames.push(c.name);
+      annCitCents += sign * beforeCity.citizens;
+      annPoolCents += sign * beforeCity.privatePool;
+      annAssetsCents += sign * beforeCity.assets;
+      annBuffersCents += sign * beforeCity.assetBuffers;
+      for (const key of PHYSICAL_RESOURCE_KEYS) {
+        const val = sign * (beforeCity.stocks[key] ?? 0);
+        if (Math.abs(val) > 0.01) {
+          annResDeltas[key] = r2((annResDeltas[key] ?? 0) + val);
+        }
+      }
+    }
+
+    if (cityIds.length > 0) {
+      annexedTotalCents = annCitCents + annPoolCents + annAssetsCents + annBuffersCents;
+      annexedCitiesDelta = {
+        cityIds,
+        cityNames,
+        citizensDelta: r1(annCitCents / 100),
+        poolDelta: r1(annPoolCents / 100),
+        assetsDelta: r1(annAssetsCents / 100),
+        buffersDelta: r1(annBuffersCents / 100),
+        totalDelta: r1(annexedTotalCents / 100),
+        resourceDeltas: annResDeltas,
+      };
+    }
+  }
 
   const resourceDeltas: Partial<Record<PhysicalResourceKey, number>> = {};
   let hasResourceChange = false;
@@ -1352,11 +1519,12 @@ export function recordActionEventIfChanged(
     Math.abs(assetsDelta) > 0.01 ||
     Math.abs(buffersDelta) > 0.01;
 
-  if (!hasMoneyChange && !hasResourceChange) return;
+  if (!hasMoneyChange && !hasResourceChange && !annexedCitiesDelta) return;
 
   const log = ensureDebugLog(state);
   const player = state.players[faction];
-  const hasLeak = hasMoneyChange && Math.abs(totalDelta) > 0.25;
+  const untracedDelta = r1((totalDeltaCents - annexedTotalCents) / 100);
+  const hasLeak = hasMoneyChange && Math.abs(untracedDelta) > 0.25;
   const event: DebugActionEvent = {
     id: log.nextEventId++,
     turn: state.turn,
@@ -1370,7 +1538,8 @@ export function recordActionEventIfChanged(
     poolDelta,
     totalDelta,
     resourceDeltas,
-    untracedDelta: totalDelta,
+    ...(annexedCitiesDelta ? { annexedCitiesDelta } : {}),
+    untracedDelta,
     hasLeak,
   };
 

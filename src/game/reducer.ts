@@ -101,6 +101,7 @@ import { advanceNeutralCityArmyAI } from './neutralArmyAI';
 import {
   captureFactionPhysicalStocks,
   captureFactionWallets,
+  captureWorldCityOwnership,
   createEmptyDebugLog,
   createTurnAuditSink,
   finalizeFactionTurnAudit,
@@ -2124,6 +2125,7 @@ export function gameReducer(
   const faction = state.currentFaction;
   const walletsBefore = captureFactionWallets(state, faction);
   const stocksBefore = captureFactionPhysicalStocks(state, faction);
+  const ownershipBefore = captureWorldCityOwnership(state);
   const next = gameReducerCore(state, action, godMode);
   if (next === state) return state;
   recordActionEventIfChanged(
@@ -2132,7 +2134,8 @@ export function gameReducer(
     action.type,
     describeEconomicAction(action),
     walletsBefore,
-    stocksBefore
+    stocksBefore,
+    ownershipBefore
   );
   return next;
 }
@@ -3498,6 +3501,7 @@ function gameReducerCore(
           if (isDebugLogEnabled(next)) {
             const aiWalletsBefore = captureFactionWallets(next, aiFaction);
             const aiStocksBefore = captureFactionPhysicalStocks(next, aiFaction);
+            const aiOwnershipBefore = captureWorldCityOwnership(next);
             runBasicAI(next, aiFaction);
             recordActionEventIfChanged(
               next,
@@ -3505,7 +3509,8 @@ function gameReducerCore(
               'AI_TURN_ACTIONS',
               'Действия ИИ за ход (стройки/найм)',
               aiWalletsBefore,
-              aiStocksBefore
+              aiStocksBefore,
+              aiOwnershipBefore
             );
           } else {
             runBasicAI(next, aiFaction);

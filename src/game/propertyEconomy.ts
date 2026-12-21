@@ -837,9 +837,28 @@ export interface CityTurnSummary {
   energyProduced: number;
   energyRequired: number;
   energyRatio: number;
+  pubEnergyProduced: number;
+  privEnergyProduced: number;
+  pubEnergyRequired: number;
+  privEnergyRequired: number;
+  pubEnergyAllocated: number;
+  privEnergyAllocated: number;
+  pubEnergyRatio: number;
+  privEnergyRatio: number;
   workersAvailable: number;
   workersAllocated: number;
   workersNeeded: number;
+  publicWorkers: number;
+  privateWorkers: number;
+  publicJobsNeeded: number;
+  privateJobsNeeded: number;
+  unemployed: number;
+  openJobs: number;
+  housingCap: number;
+  foodPhysicalDeficit: number;
+  foodAffordabilityDeficit: number;
+  waterPhysicalDeficit: number;
+  waterAffordabilityDeficit: number;
   lisGenerated: number;
   lisUsed: number;
   totalRevenueCents: number;
@@ -994,9 +1013,28 @@ export function runCityPropertyTurn(
     energyProduced: 0,
     energyRequired: 0,
     energyRatio: 1,
+    pubEnergyProduced: 0,
+    privEnergyProduced: 0,
+    pubEnergyRequired: 0,
+    privEnergyRequired: 0,
+    pubEnergyAllocated: 0,
+    privEnergyAllocated: 0,
+    pubEnergyRatio: 1,
+    privEnergyRatio: 1,
     workersAvailable: Math.round(city.pop * WORKFORCE_PARTICIPATION),
     workersAllocated: 0,
     workersNeeded: 0,
+    publicWorkers: 0,
+    privateWorkers: 0,
+    publicJobsNeeded: 0,
+    privateJobsNeeded: 0,
+    unemployed: 0,
+    openJobs: 0,
+    housingCap: 0,
+    foodPhysicalDeficit: 0,
+    foodAffordabilityDeficit: 0,
+    waterPhysicalDeficit: 0,
+    waterAffordabilityDeficit: 0,
     lisGenerated: 0,
     lisUsed: 0,
     totalRevenueCents: 0,
@@ -1331,6 +1369,40 @@ export function runCityPropertyTurn(
   summary.energyRatio =
     summary.energyRequired > 0 ? Math.min(1, summary.energyProduced / summary.energyRequired) : 1;
 
+  // Compute authoritative public vs private energy breakdown & effective ratios
+  let pubEnergyProd = 0;
+  let privEnergyProd = 0;
+  let pubEnergyReq = 0;
+  let privEnergyReq = 0;
+  let pubEnergyAlloc = 0;
+  let privEnergyAlloc = 0;
+  for (const a of cityAssets) {
+    const eqTot = totalEquityCents(a.equityCents);
+    const stateFrac = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
+    const privFrac = 1 - stateFrac;
+    const eProd = assetEnergyProd.get(a.id) ?? 0;
+    const eNeed = neededEnergy.get(a.id) ?? 0;
+    const eAlloc = allocatedEnergy.get(a.id) ?? 0;
+    if (eProd > 0) {
+      pubEnergyProd += eProd * stateFrac;
+      privEnergyProd += eProd * privFrac;
+    }
+    if (eNeed > 0) {
+      pubEnergyReq += eNeed * stateFrac;
+      privEnergyReq += eNeed * privFrac;
+      pubEnergyAlloc += eAlloc * stateFrac;
+      privEnergyAlloc += eAlloc * privFrac;
+    }
+  }
+  summary.pubEnergyProduced = Number(pubEnergyProd.toFixed(1));
+  summary.privEnergyProduced = Number(privEnergyProd.toFixed(1));
+  summary.pubEnergyRequired = Number(pubEnergyReq.toFixed(1));
+  summary.privEnergyRequired = Number(privEnergyReq.toFixed(1));
+  summary.pubEnergyAllocated = Number(pubEnergyAlloc.toFixed(1));
+  summary.privEnergyAllocated = Number(privEnergyAlloc.toFixed(1));
+  summary.pubEnergyRatio = pubEnergyReq > 0 ? Math.min(1, pubEnergyAlloc / pubEnergyReq) : 1;
+  summary.privEnergyRatio = privEnergyReq > 0 ? Math.min(1, privEnergyAlloc / privEnergyReq) : 1;
+
   // Deduct opening-stock inputs physically from city warehouses right away.
   for (const key of PHYSICAL_RESOURCE_KEYS) {
     const used = summary.consumed[key] ?? 0;
@@ -1615,14 +1687,31 @@ export function runCityPropertyTurn(
     return res.qtySettled;
   };
 
+  const foodAvailBefore =
+    getStockpilePhysicalValue(city.publicStock, 'food') +
+    getStockpilePhysicalValue(city.privateStock, 'food');
   const foodDelivered = buyCitizenGood('food', foodNeed);
+  const foodTotalShortfall = Math.max(0, foodNeed - foodDelivered);
+  const foodPhysicalShortfall = Math.max(0, foodNeed - Math.min(foodNeed, foodAvailBefore));
+  const foodAffordabilityShortfall = Math.max(0, foodTotalShortfall - foodPhysicalShortfall);
+  if (foodTotalShortfall > foodNeed * 0.01) {
+    summary.deficits.food = (summary.deficits.food ?? 0) + foodTotalShortfall;
+  }
+  summary.foodPhysicalDeficit = foodPhysicalShortfall > foodNeed * 0.01 ? foodPhysicalShortfall : 0;
+  summary.foodAffordabilityDeficit = foodAffordabilityShortfall > foodNeed * 0.01 ? foodAffordabilityShortfall : 0;
+
+  const waterAvailBefore =
+    getStockpilePhysicalValue(city.publicStock, 'water') +
+    getStockpilePhysicalValue(city.privateStock, 'water');
   const waterDelivered = buyCitizenGood('water', waterNeed);
-  if (foodDelivered < foodNeed * 0.99) {
-    summary.deficits.food = (summary.deficits.food ?? 0) + (foodNeed - foodDelivered);
+  const waterTotalShortfall = Math.max(0, waterNeed - waterDelivered);
+  const waterPhysicalShortfall = Math.max(0, waterNeed - Math.min(waterNeed, waterAvailBefore));
+  const waterAffordabilityShortfall = Math.max(0, waterTotalShortfall - waterPhysicalShortfall);
+  if (waterTotalShortfall > waterNeed * 0.01) {
+    summary.deficits.water = (summary.deficits.water ?? 0) + waterTotalShortfall;
   }
-  if (waterDelivered < waterNeed * 0.99) {
-    summary.deficits.water = (summary.deficits.water ?? 0) + (waterNeed - waterDelivered);
-  }
+  summary.waterPhysicalDeficit = waterPhysicalShortfall > waterNeed * 0.01 ? waterPhysicalShortfall : 0;
+  summary.waterAffordabilityDeficit = waterAffordabilityShortfall > waterNeed * 0.01 ? waterAffordabilityShortfall : 0;
 
   let remHeat = heatNeed;
   if (civTier >= 1 && remHeat > 1e-4) {
@@ -1638,6 +1727,9 @@ export function runCityPropertyTurn(
     remHeat = Math.max(0, remHeat - coalFallback * 2.0);
   }
   const fuelDelivered = fuelNeed > 1e-4 ? buyCitizenGood('fuel', fuelNeed) : 0;
+  if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
+    summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (fuelNeed - fuelDelivered);
+  }
 
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
   const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
@@ -2156,13 +2248,39 @@ export function runCityPropertyTurn(
   const healthMitigation = (health / 100) * 0.003;
   const baseDeathRate = Math.max(0.0022, 0.0045 + ((100 - qol) / 100) * 0.0045 - healthMitigation);
   const overcrowdingDeathRate = crowding > 1 ? (crowding - 1) * 0.055 : 0;
-  const foodDeficitFlag = foodDelivered < foodNeed * 0.9;
-  const starvationDeathRate = (foodDeficitFlag ? 0.028 : 0) + (waterRatio < 0.7 ? 0.015 : 0);
+
+  // Separate mortality causes by real physical vs affordability deficits
+  let starvationDeathRate = 0;
+  let waterShortageDeathRate = 0;
+  let affordabilityDeathRate = 0;
+  if (foodNeed > 0 && foodTotalShortfall > foodNeed * 0.1) {
+    const physFrac = foodTotalShortfall > 0 ? Math.min(1, foodPhysicalShortfall / foodTotalShortfall) : 0;
+    starvationDeathRate += 0.028 * physFrac;
+    affordabilityDeathRate += 0.028 * (1 - physFrac);
+  }
+  if (waterNeed > 0 && waterTotalShortfall > waterNeed * 0.3) {
+    const physFrac = waterTotalShortfall > 0 ? Math.min(1, waterPhysicalShortfall / waterTotalShortfall) : 0;
+    waterShortageDeathRate += 0.015 * physFrac;
+    affordabilityDeathRate += 0.015 * (1 - physFrac);
+  }
+  const heatingFuelDeathRate = heatNeed > 0 && heatingSat < 0.5 ? 0.005 : 0;
 
   const births = Math.round(city.pop * birthRate);
   const overcrowdingDeaths = Math.round(city.pop * overcrowdingDeathRate);
   const starvationDeaths = Math.round(city.pop * starvationDeathRate);
-  const deaths = Math.max(1, Math.round(city.pop * baseDeathRate) + overcrowdingDeaths + starvationDeaths);
+  const waterShortageDeaths = Math.round(city.pop * waterShortageDeathRate);
+  const heatingFuelDeaths = Math.round(city.pop * heatingFuelDeathRate);
+  const affordabilityDeaths = Math.round(city.pop * affordabilityDeathRate);
+  const deaths = Math.max(
+    1,
+    Math.round(city.pop * baseDeathRate) +
+      overcrowdingDeaths +
+      starvationDeaths +
+      waterShortageDeaths +
+      heatingFuelDeaths +
+      affordabilityDeaths
+  );
+  summary.housingCap = housingCap;
   city.civTier = civTier;
   city.health = health;
   city.safety = safety;
@@ -2174,6 +2292,11 @@ export function runCityPropertyTurn(
     deaths,
     overcrowdingDeaths,
     starvationDeaths,
+    waterShortageDeaths,
+    heatingFuelDeaths,
+    affordabilityDeaths,
+    foodPhysicalDeficit: Number(summary.foodPhysicalDeficit.toFixed(2)),
+    foodAffordabilityDeficit: Number(summary.foodAffordabilityDeficit.toFixed(2)),
     migrationIn: 0,
     netChange: births - deaths,
   };
@@ -2253,6 +2376,79 @@ export function runCityPropertyTurn(
     if (!city.avgConsumption) city.avgConsumption = {};
     city.avgConsumption[key] = Number((avgCons * 0.7 + localCons * 0.3).toFixed(1));
   }
+
+  // Sync employment counters directly from active, non-paused PropertyAssets of this city
+  let sumPubWorkers = 0;
+  let sumPrivWorkers = 0;
+  let sumPubJobsNeed = 0;
+  let sumPrivJobsNeed = 0;
+  for (const a of cityAssets) {
+    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+    const wNeed = neededWorkers.get(a.id) ?? 0;
+    const eqTot = totalEquityCents(a.equityCents);
+    const stateFrac = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
+    const pubW = Math.round(wAlloc * stateFrac);
+    const privW = wAlloc - pubW;
+    const pubN = Math.round(wNeed * stateFrac);
+    const privN = wNeed - pubN;
+    sumPubWorkers += pubW;
+    sumPrivWorkers += privW;
+    sumPubJobsNeed += pubN;
+    sumPrivJobsNeed += privN;
+  }
+  const totalAllocatedWorkers = sumPubWorkers + sumPrivWorkers;
+  const totalNeededWorkers = sumPubJobsNeed + sumPrivJobsNeed;
+  summary.publicWorkers = sumPubWorkers;
+  summary.privateWorkers = sumPrivWorkers;
+  summary.publicJobsNeeded = sumPubJobsNeed;
+  summary.privateJobsNeeded = sumPrivJobsNeed;
+  summary.unemployed = Math.max(0, summary.workersAvailable - totalAllocatedWorkers);
+  summary.openJobs = Math.max(0, totalNeededWorkers - totalAllocatedWorkers);
+
+  city.privateEco.availableWorkers = summary.workersAvailable;
+  city.privateEco.publicWorkers = summary.publicWorkers;
+  city.privateEco.privateWorkers = summary.privateWorkers;
+  city.privateEco.publicJobsNeeded = summary.publicJobsNeeded;
+  city.privateEco.privateJobsNeeded = summary.privateJobsNeeded;
+  city.privateEco.unemployed = summary.unemployed;
+  city.privateEco.openJobs = summary.openJobs;
+
+  // Sync authoritative resource flows & deficits into city.logisticsStats for both factions and neutrals
+  const roundMap = (src: Partial<Record<PhysicalResourceKey, number>>) => {
+    const out: Partial<Record<PhysicalResourceKey, number>> = {};
+    for (const [k, v] of Object.entries(src)) {
+      if (v && Math.abs(v) > 1e-6) {
+        out[k as PhysicalResourceKey] = Number(v.toFixed(2));
+      }
+    }
+    return out;
+  };
+  if (!city.logisticsStats) {
+    city.logisticsStats = {
+      publicUsed: 0,
+      publicCap: 0,
+      privateUsed: 0,
+      privateCap: 0,
+      publicProd: {},
+      publicCons: {},
+      privateProd: {},
+      privateCons: {},
+      imports: {},
+      exports: {},
+      inTransitIn: {},
+      inTransitOut: {},
+      deficits: {},
+      unfulfilledOrders: {},
+      overflowBlocked: {},
+      overflowSold: {},
+      orders: [],
+    };
+  }
+  city.logisticsStats.publicProd = roundMap(summary.publicProduced);
+  city.logisticsStats.publicCons = roundMap(summary.publicConsumed);
+  city.logisticsStats.privateProd = roundMap(summary.privateProduced);
+  city.logisticsStats.privateCons = roundMap(summary.privateConsumed);
+  city.logisticsStats.deficits = roundMap(summary.deficits);
 
   // Sync display floats on city.privateEco strictly from integer cents
   syncDisplayCreditsFromCents(state);

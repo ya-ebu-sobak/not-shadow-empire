@@ -272,6 +272,11 @@ export interface CityDemographics {
   deaths: number;
   overcrowdingDeaths: number;
   starvationDeaths: number;
+  waterShortageDeaths?: number;
+  heatingFuelDeaths?: number;
+  affordabilityDeaths?: number;
+  foodPhysicalDeficit?: number;
+  foodAffordabilityDeficit?: number;
   migrationIn: number;
   netChange: number;
 }
@@ -1075,6 +1080,9 @@ export interface DebugCitySummary {
   deaths: number;
   overcrowdingDeaths: number;
   starvationDeaths: number;
+  waterShortageDeaths?: number;
+  heatingFuelDeaths?: number;
+  affordabilityDeaths?: number;
   migrationIn: number;
   availableWorkers: number;
   publicWorkers: number;
@@ -1087,6 +1095,8 @@ export interface DebugCitySummary {
   citizenCreditsCents: number;
   regionalPoolCents: number;
   foodDeficit: number;
+  foodPhysicalDeficit?: number;
+  foodAffordabilityDeficit?: number;
   militiaPersonnel?: number;
   militiaWages?: number;
   issues: string[];
@@ -1150,6 +1160,16 @@ export interface DebugActionEvent {
   poolDelta: number;
   totalDelta: number;
   resourceDeltas: Partial<Record<PhysicalResourceKey, number>>;
+  annexedCitiesDelta?: {
+    cityIds: string[];
+    cityNames: string[];
+    citizensDelta: number;
+    poolDelta: number;
+    assetsDelta: number;
+    buffersDelta: number;
+    totalDelta: number;
+    resourceDeltas: Partial<Record<PhysicalResourceKey, number>>;
+  };
   untracedDelta: number;
   hasLeak: boolean;
 }
