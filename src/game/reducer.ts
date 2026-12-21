@@ -139,6 +139,7 @@ import {
   openHexAssetForOwner,
   tradeAssetEquity,
   completePendingAssetSteelOrders,
+  cancelPendingAssetSteelOrder,
 } from './propertyEconomy';
 import type {
   BuildMaterial,
@@ -3302,8 +3303,25 @@ function gameReducerCore(
       const idx = shipments.findIndex((s) => s.id === action.shipmentId && s.faction === faction);
       if (idx < 0) return state;
       const target = shipments[idx];
-      const { refundedCredits, returnedAmount } = refundAndCancelCargoShipment(next, target);
-      next.cargoShipments = shipments.filter((_, i) => i !== idx);
+      const assetOrderId = target.purpose === 'construction' && target.targetProjectId?.startsWith('asset-order-')
+        ? target.targetProjectId
+        : undefined;
+      let refundedCredits = 0;
+      let returnedAmount = 0;
+      if (assetOrderId) {
+        const related = shipments.filter((shipment) => shipment.targetProjectId === assetOrderId);
+        for (const shipment of related) {
+          const refund = refundAndCancelCargoShipment(next, shipment);
+          refundedCredits += refund.refundedCredits;
+          returnedAmount += refund.returnedAmount;
+        }
+        cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
+      } else {
+        const refund = refundAndCancelCargoShipment(next, target);
+        refundedCredits = refund.refundedCredits;
+        returnedAmount = refund.returnedAmount;
+        next.cargoShipments = shipments.filter((_, i) => i !== idx);
+      }
       syncFactionStockpilesFromCities(next, faction);
       const refundNote = refundedCredits > 0.01 ? `, возврат ${refundedCredits.toFixed(1)} Кр` : '';
       next.log.push(
@@ -3328,7 +3346,7 @@ function gameReducerCore(
       }
       if (res.waitingForDelivery) {
         syncFactionStockpilesFromCities(next, next.currentFaction);
-        next.log.push(`Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
+        next.log.push(res.reason ?? `Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
         next.log = next.log.slice(-10);
         return next;
       }
@@ -3402,7 +3420,7 @@ function gameReducerCore(
       }
       if (res.waitingForDelivery) {
         syncFactionStockpilesFromCities(next, next.currentFaction);
-        next.log.push(`Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
+        next.log.push(res.reason ?? `Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
         next.log = next.log.slice(-10);
         return next;
       }
