@@ -2045,8 +2045,7 @@ export function runCityPropertyTurn(
       // consecutive turns before shrinking it, so a one-off cash-flow dip is
       // not enough to trigger downsizing.
       const previousOperatingLoss =
-        revPaidCents >= 0 &&
-        revPaidCents < (a.lastOperatingCostCents ?? 0);
+        (a.lastRevenueCents ?? 0) < (a.lastOperatingCostCents ?? 0);
       const currentOperatingCost =
         wagesDueCents +
         upkeepDueCents +
