@@ -86,6 +86,10 @@ import type {
 } from './types';
 
 
+const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
+  'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
+]);
+
 export interface TreasuryPropertyFlowForecast {
   produced: number;
   consumed: number;
@@ -2041,8 +2045,8 @@ export function runCityPropertyTurn(
       // consecutive turns before shrinking it, so a one-off cash-flow dip is
       // not enough to trigger downsizing.
       const previousOperatingLoss =
-        (a.lastRevenueCents ?? 0) <
-        (a.lastWagesCents ?? 0) + (a.lastUpkeepCents ?? 0) + (a.lastTaxCents ?? 0);
+        revPaidCents >= 0 &&
+        revPaidCents < (a.lastOperatingCostCents ?? 0);
       const currentOperatingCost =
         wagesDueCents +
         upkeepDueCents +
@@ -2105,16 +2109,11 @@ export function runCityPropertyTurn(
       }
     }
 
+    let didDownsize = false;
     if (lossDownsized) {
-      anyLossDownsized = true;
       const prevUnits = a.units;
-      // Preserve the starter-scale core supply and essential city services.
-      // These assets may be loss-making during a temporary shortage, but
-      // deleting their final operating capacity would deepen the city crisis.
-      const protectedCoreSectors = new Set<AssetSector>([
-        'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
-      ]);
-      const minUnits = protectedCoreSectors.has(a.sector)
+      // Preserve starter-scale core supply and essential city services.
+      const minUnits = PROTECTED_CORE_SECTORS.has(a.sector)
         ? Math.min(prevUnits, SECTOR_DEFS[a.sector].starterUnits)
         : 0;
       const step = Math.min(Math.max(0, prevUnits - minUnits), LOSS_DOWNSIZE_STEP);
@@ -2122,6 +2121,8 @@ export function runCityPropertyTurn(
       if (nextUnits < prevUnits) {
         a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
         a.units = nextUnits;
+        didDownsize = true;
+        anyLossDownsized = true;
       }
       if (a.units === 0) {
         const remCash = Math.max(0, a.cashCents);
@@ -2153,6 +2154,13 @@ export function runCityPropertyTurn(
     }
 
     a.lastRevenueCents = revPaidCents;
+    a.lastOperatingCostCents =
+      wagesDueCents +
+      upkeepDueCents +
+      taxDueCents +
+      (assetInputDueCents.get(a.id) ?? 0) +
+      (assetEnergyDueCents.get(a.id) ?? 0) +
+      (assetLisDueCents.get(a.id) ?? 0);
     a.lastWagesCents = wagesPaidCents;
     a.lastUpkeepCents = upkeepPaidCents;
     a.lastTaxCents = taxPaidCents;
@@ -2165,7 +2173,7 @@ export function runCityPropertyTurn(
     a.lastEnergyNeeded = Number(eNeed.toFixed(1));
     a.lastInputRatio = Number(inRatio.toFixed(2));
     a.lastLisEff = Number(lisEff.toFixed(2));
-    a.lastLossDownsize = lossDownsized;
+    a.lastLossDownsize = didDownsize;
     const nextUnitCost = unitCostCents(a.sector, a.units, getReserveRatioForAsset(state, a));
     a.lastPaybackTurns = computeAssetPaybackTurns(nextUnitCost, a.lastDividendPerUnitCents ?? 0);
 
