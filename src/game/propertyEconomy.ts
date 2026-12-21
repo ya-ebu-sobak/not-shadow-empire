@@ -64,7 +64,6 @@ import {
   totalEquityCents,
   transfer,
   type WalletRef,
-  toCents,
 } from './money';
 import type {
   AssetPriority,
@@ -463,7 +462,6 @@ function queueAssetSteelOrder(
     hardCap: number | null;
     costCents: number;
     assetId?: string;
-    isOpening: boolean;
   },
   materialCost: AssetMaterialCost
 ): { ok: boolean; reason?: string; waitingForDelivery?: boolean; materials?: AssetMaterialCost; costCents?: number; addedUnits?: number } {
@@ -3107,7 +3105,6 @@ export function openHexAssetForOwner(
       y: tile.y,
       hardCap: ev.hardCap,
       costCents: cost.totalCents,
-      isOpening: true,
     }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
@@ -3180,7 +3177,6 @@ export function expandAssetForOwner(
       hardCap: asset.hardCap,
       costCents,
       assetId: asset.id,
-      isOpening: false,
     }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
