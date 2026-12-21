@@ -2066,10 +2066,6 @@ export function runCityPropertyTurn(
     const coalFallback = buyEssentialGood('coal', remHeat / 2.0);
     remHeat = Math.max(0, remHeat - coalFallback * 2.0);
   }
-  if (remHeat > 1e-4) {
-    const fuelForHeat = buyEssentialGood('fuel', remHeat / 2.5);
-    remHeat = Math.max(0, remHeat - fuelForHeat * 2.5);
-  }
   const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed) : 0;
   if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (fuelNeed - fuelDelivered);
