@@ -148,6 +148,8 @@ export interface PropertyAsset {
   lastInputRatio?: number;
   lastLisEff?: number;
   lastLossDownsize?: boolean;
+  /** Consecutive turns with operating cash shortfalls, including fully funded loss calls. */
+  consecutiveLossTurns?: number;
   lastPaybackTurns?: number | null;
 }
 
