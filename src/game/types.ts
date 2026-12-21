@@ -391,6 +391,28 @@ export interface CargoShipment {
   prepaidCredits?: number;
 }
 
+export interface PendingPropertyAssetOrder {
+  id: string;
+  faction: number;
+  cityId: string;
+  owner: OwnerKey;
+  kind: 'open' | 'expand';
+  assetId?: string;
+  sector: AssetSector;
+  units: number;
+  resource?: RawResourceType;
+  hexId: string | null;
+  x: number;
+  y: number;
+  hardCap: number | null;
+  costCents: number;
+  paidCents: number;
+  requiredSteel: number;
+  localSteel: number;
+  deliveredSteel: number;
+  createdTurn: number;
+}
+
 export type MarketPricePressure = 'deficit' | 'surplus' | 'balanced';
 
 export interface CityMarketResourceStats {
@@ -984,6 +1006,7 @@ export interface GameState {
   lastMoneyDriftCents?: number;
   cargoShipments?: CargoShipment[];
   nextShipmentId?: number;
+  pendingAssetOrders?: PendingPropertyAssetOrder[];
   autoProcurePrivate: boolean[];
   autoProcureEnergy?: boolean[];
   autoProcureLogistics?: boolean[];
