@@ -90,6 +90,10 @@ const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
   'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
 ]);
 
+export function isAssetOperatingLoss(revenueCents: number, operatingCostCents: number): boolean {
+  return revenueCents < operatingCostCents;
+}
+
 export interface TreasuryPropertyFlowForecast {
   produced: number;
   consumed: number;
@@ -2045,7 +2049,7 @@ export function runCityPropertyTurn(
       // consecutive turns before shrinking it, so a one-off cash-flow dip is
       // not enough to trigger downsizing.
       const previousOperatingLoss =
-        (a.lastRevenueCents ?? 0) < (a.lastOperatingCostCents ?? 0);
+        isAssetOperatingLoss(a.lastRevenueCents ?? 0, a.lastOperatingCostCents ?? 0);
       const currentOperatingCost =
         wagesDueCents +
         upkeepDueCents +
@@ -2053,7 +2057,7 @@ export function runCityPropertyTurn(
         (assetInputDueCents.get(a.id) ?? 0) +
         (assetEnergyDueCents.get(a.id) ?? 0) +
         (assetLisDueCents.get(a.id) ?? 0);
-      const currentOperatingLoss = revPaidCents < currentOperatingCost;
+      const currentOperatingLoss = isAssetOperatingLoss(revPaidCents, currentOperatingCost);
       if (previousOperatingLoss && currentOperatingLoss) {
         lossDownsized = true;
       }
