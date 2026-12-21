@@ -509,8 +509,8 @@ function queueAssetSteelOrder(
       resource: 'steel',
       amount: donor.amount,
       routeInfo: donor.route,
-      unitPriceCredits: owner === 'state' ? undefined : donor.unitPriceCents / 100,
-      prepaidCredits: owner === 'state' ? undefined : donor.priceCents / 100,
+      unitPriceCredits: undefined,
+      prepaidCredits: undefined,
     });
     if (!shipment || shipment.amount + 1e-6 < donor.amount) {
       for (const sent of (state.cargoShipments ?? []).filter((candidate) => candidate.targetProjectId === orderId)) {
@@ -522,21 +522,7 @@ function queueAssetSteelOrder(
     }
   }
 
-  // Construction capital is charged only on completion, so it cannot be spent while steel is in transit.
-  const procurementPaid = owner === 'state' ? 0 : transfer(
-    state, payer, { kind: 'state', faction: city.owner }, procurementCents,
-    'asset_steel_procurement', { capToAvailable: true, ledger: state.lastTransferLedger }
-  );
-  if (procurementPaid !== procurementCents) {
-    if (procurementPaid > 0) transfer(state, { kind: 'state', faction: city.owner }, payer, procurementPaid,
-      'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
-    for (const sent of (state.cargoShipments ?? []).filter((candidate) => candidate.targetProjectId === orderId)) {
-      const source = state.cities.find((candidate) => candidate.id === sent.sourceCityId);
-      if (source) addStockpilePhysicalValue(source.publicStock, 'steel', sent.amount);
-    }
-    state.cargoShipments = (state.cargoShipments ?? []).filter((sent) => sent.targetProjectId !== orderId);
-    return { ok: false, reason: 'Не удалось оплатить сталь: заказ отменён без списания материалов' };
-  }
+  // Both construction and procurement payments are deferred until delivery; no escrow can be spent meanwhile.
 
   if (localSteel > 0) addStockpilePhysicalValue(stock, 'steel', -localSteel);
   if (materialCost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -materialCost.timber);
@@ -544,7 +530,7 @@ function queueAssetSteelOrder(
     id: orderId, faction: city.owner, cityId: city.id, owner, kind: params.kind,
     assetId: params.assetId, sector: params.sector, units: params.units, resource: params.resource,
     hexId: params.hexId, x: params.x, y: params.y, hardCap: params.hardCap,
-    costCents: params.costCents, paidCents: 0, requiredSteel: materialCost.steel,
+    costCents: params.costCents, paidCents: 0, procurementCents, requiredSteel: materialCost.steel,
     localSteel, deliveredSteel: 0, createdTurn: state.turn,
     roadPlan: params.kind === 'open' && owner === 'state' && city.owner >= 0
       ? (() => {
@@ -617,13 +603,20 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
       cancelPendingAssetSteelOrder(state, order.id, 'Не найден кошелёк владельца');
       continue;
     }
+    const procurementCents = order.procurementCents ?? 0;
+    const procurementPaid = procurementCents > 0
+      ? transfer(state, payer, { kind: 'state', faction: order.faction }, procurementCents,
+          'asset_steel_procurement', { capToAvailable: true, ledger: state.lastTransferLedger })
+      : 0;
     const paidCents = transfer(
       state, payer, { kind: 'citizens', cityId: city.id }, order.costCents,
       `${order.kind === 'open' ? 'open_asset' : 'expand_asset'}:${order.assetId ?? order.sector}`,
       { capToAvailable: true, ledger: state.lastTransferLedger }
     );
-    if (paidCents !== order.costCents) {
+    if (paidCents !== order.costCents || procurementPaid !== procurementCents) {
       if (paidCents > 0) transfer(state, { kind: 'citizens', cityId: city.id }, payer, paidCents,
+        'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
+      if (procurementPaid > 0) transfer(state, { kind: 'state', faction: order.faction }, payer, procurementPaid,
         'asset_order_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
       cancelPendingAssetSteelOrder(state, order.id, 'Не хватило средств к моменту доставки');
       continue;
