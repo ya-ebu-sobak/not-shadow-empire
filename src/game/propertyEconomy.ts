@@ -1461,7 +1461,7 @@ export function runCityPropertyTurn(
         const timberInStock =
           getStockpilePhysicalValue(city.publicStock, 'timber') +
           getStockpilePhysicalValue(city.privateStock, 'timber');
-        const timberStockTarget = Math.max(40, (city.pop / 1000) * 2);
+        const timberStockTarget = Math.max(40, heatNeed * 2);
         output = Math.min(output, Math.max(0, timberStockTarget - timberInStock));
       }
       if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
