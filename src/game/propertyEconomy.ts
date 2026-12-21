@@ -3064,7 +3064,7 @@ export function openHexAssetForOwner(
   sector: AssetSector,
   owner: OwnerKey,
   resource?: RawResourceType
-): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost; roadPlan?: AutoRoadPlan } {
+): { ok: boolean; reason?: string; asset?: PropertyAsset; materials?: AssetMaterialCost; roadPlan?: AutoRoadPlan; waitingForDelivery?: boolean } {
   ensureStateMoneyCents(state);
   const def = SECTOR_DEFS[sector];
   if (owner === 'state' && city.owner < 0) {
@@ -3085,9 +3085,23 @@ export function openHexAssetForOwner(
   if (avail < cost.totalCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
-  const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true);
+  const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true, state, tile.x, tile.y);
   if (!matCheck.ok) {
     return { ok: false, reason: matCheck.reason };
+  }
+  if ((matCheck.remoteSteel ?? 0) > 0.01) {
+    return queueAssetSteelOrder(state, city, owner, {
+      kind: 'open',
+      sector,
+      units: cost.starterUnits,
+      resource,
+      hexId: hKey,
+      x: tile.x,
+      y: tile.y,
+      hardCap: ev.hardCap,
+      costCents: cost.totalCents,
+      isOpening: true,
+    }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, cost.totalCents, `open_asset:${sector}`, {
@@ -3119,7 +3133,7 @@ export function expandAssetForOwner(
   assetId: string,
   addUnits: number,
   owner: OwnerKey
-): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost } {
+): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost; waitingForDelivery?: boolean } {
   ensureStateMoneyCents(state);
   const asset = state.assets.find((a) => a.id === assetId && a.units > 0);
   if (!asset) return { ok: false, reason: 'Актив не найден' };
@@ -3139,9 +3153,25 @@ export function expandAssetForOwner(
   if (getWalletBalanceCents(state, payer) < costCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
-  const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
+  const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false, state, assetX, assetY);
   if (!matCheck.ok) {
     return { ok: false, reason: matCheck.reason };
+  }
+  if ((matCheck.remoteSteel ?? 0) > 0.01) {
+    return queueAssetSteelOrder(state, city, owner, {
+      kind: 'expand',
+      sector: asset.sector,
+      units: actualAdd,
+      resource: asset.resource,
+      hexId: asset.hexId,
+      x: assetX,
+      y: assetY,
+      hardCap: asset.hardCap,
+      costCents,
+      assetId: asset.id,
+      isOpening: false,
+    }, matCheck.cost);
   }
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {
