@@ -1732,6 +1732,29 @@ export function runCityPropertyTurn(
     map.set(assetId, (map.get(assetId) ?? 0) + qty);
   };
 
+  // Neutral cities have no faction-level export market. Keep their warehouses at a
+  // modest local reserve instead of letting unsold private output grow forever.
+  const capNeutralOutput = (resource: PhysicalResourceKey, requested: number): number => {
+    if (!isNeutral || requested <= 0) return requested;
+    const current = getStockpilePhysicalValue(city.publicStock, resource) + getStockpilePhysicalValue(city.privateStock, resource);
+    const targets: Partial<Record<PhysicalResourceKey, number>> = {
+      food: Math.max(100, foodNeed * 10),
+      water: Math.max(100, waterNeed * 10),
+      coal: Math.max(100, (civTier >= 1 ? heatNeed / 2 : 0) * 10),
+      timber: Math.max(100, heatNeed * 10),
+      fuel: Math.max(100, (heatNeed / 2.5 + fuelNeed) * 10),
+      oil: 150,
+      iron: 150,
+      steel: 150,
+      rare: 100,
+      uranium: 75,
+      hitech: 50,
+      ammo: 100,
+    };
+    const target = targets[resource] ?? Math.max(100, popK * 5);
+    return Math.min(requested, Math.max(0, target - current));
+  };
+
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
     const tile = getTileByHexId(state, a.hexId);
@@ -1814,6 +1837,7 @@ export function runCityPropertyTurn(
       }
     } else if (outResource) {
       output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
+      if (isNeutral) output = capNeutralOutput(outResource, output);
       if (outResource === 'timber') {
         // Keep a modest local reserve without filling warehouses with unsold wood.
         const timberInStock =
