@@ -3310,11 +3310,7 @@ function gameReducerCore(
       let returnedAmount = 0;
       if (assetOrderId) {
         const related = shipments.filter((shipment) => shipment.targetProjectId === assetOrderId);
-        for (const shipment of related) {
-          const refund = refundAndCancelCargoShipment(next, shipment);
-          refundedCredits += refund.refundedCredits;
-          returnedAmount += refund.returnedAmount;
-        }
+        returnedAmount = related.reduce((sum, shipment) => sum + shipment.amount, 0);
         cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
       } else {
         const refund = refundAndCancelCargoShipment(next, target);
