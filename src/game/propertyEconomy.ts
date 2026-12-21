@@ -436,10 +436,17 @@ export function consumeAssetMaterialCost(
   owner: OwnerKey,
   sector: AssetSector,
   units: number,
-  isOpening = false
+  isOpening = false,
+  state?: GameState,
+  targetX = city.x,
+  targetY = city.y
 ): { ok: boolean; cost: AssetMaterialCost; reason?: string } {
-  const check = checkAssetMaterialCost(city, owner, sector, units, isOpening);
+  const check = checkAssetMaterialCost(city, owner, sector, units, isOpening, state, targetX, targetY);
   if (!check.ok) return { ok: false, cost: check.cost, reason: check.reason };
+  // Remote steel must arrive through the logistics order; never deduct it as if it were local.
+  if ((check.remoteSteel ?? 0) > 0.01) {
+    return { ok: false, cost: check.cost, reason: 'Сталь из другого города ещё не доставлена' };
+  }
   const stock = getOwnerMaterialStock(city, owner);
   if (check.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', -check.cost.steel);
   if (check.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -check.cost.timber);
@@ -1742,7 +1749,7 @@ export function runCityPropertyTurn(
       water: Math.max(100, waterNeed * 10),
       coal: Math.max(100, (civTier >= 1 ? heatNeed / 2 : 0) * 10),
       timber: Math.max(100, heatNeed * 10),
-      fuel: Math.max(100, (heatNeed / 2.5 + fuelNeed) * 10),
+      fuel: Math.max(100, fuelNeed * 10),
       oil: 150,
       iron: 150,
       steel: 150,
@@ -3279,7 +3286,7 @@ export function expandAssetForOwner(
       assetId: asset.id,
     }, matCheck.cost);
   }
-  const materialResult = consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false);
+  const materialResult = consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false, state, assetX, assetY);
   if (!materialResult.ok) return { ok: false, reason: materialResult.reason ?? 'Не удалось зарезервировать материалы' };
   const citizensRef = { kind: 'citizens' as const, cityId: city.id };
   const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {

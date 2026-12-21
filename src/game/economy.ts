@@ -3585,21 +3585,13 @@ export function computeFactionEconomy(
       remHeat = Math.max(0, remHeat - (pc2 + sc2) * 2.0);
     }
 
-    // Liquid fuel can cover residual heating demand after coal and timber.
-    // The remainder is reserved for the separate civilian transport demand.
-    const fuelHeatNeed = remHeat / 2.5;
-    const privFuelForHeat = Math.min(availPrivFuel, fuelHeatNeed);
-    availPrivFuel -= privFuelForHeat;
-    const pubFuelForHeat = Math.min(availPubFuel, fuelHeatNeed - privFuelForHeat);
-    availPubFuel -= pubFuelForHeat;
-    remHeat = Math.max(0, remHeat - (privFuelForHeat + pubFuelForHeat) * 2.5);
-
+    // Liquid fuel is reserved for the separate civilian transport demand.
     const pf = Math.min(availPrivFuel, fNeed);
     const sf = Math.min(availPubFuel, fNeed - pf);
 
     civHeatCoalConsumed += privCoalUsed + pubCoalUsed;
     civHeatTimberConsumed += pt + st;
-    civFuelConsumed += privFuelForHeat + pubFuelForHeat + pf + sf;
+    civFuelConsumed += pf + sf;
 
     heatingSatByCity.set(c.id, heatNeed > 0 ? Math.min(1, (heatNeed - remHeat) / heatNeed) : 1);
     fuelSatByCity.set(c.id, fNeed > 0 ? Math.min(1, (pf + sf) / fNeed) : 1);
@@ -3609,8 +3601,8 @@ export function computeFactionEconomy(
       pubCoal: pubCoalUsed,
       privTimber: pt,
       pubTimber: st,
-      privFuel: privFuelForHeat + pf,
-      pubFuel: pubFuelForHeat + sf,
+      privFuel: pf,
+      pubFuel: sf,
     });
   }
 
