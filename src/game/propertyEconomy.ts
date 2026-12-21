@@ -1455,6 +1455,15 @@ export function runCityPropertyTurn(
       }
     } else if (outResource) {
       output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
+      if (outResource === 'timber') {
+        // Keep a small local reserve, but stop running sawmills merely to fill
+        // warehouses with wood that the city cannot consume or sell.
+        const timberInStock =
+          getStockpilePhysicalValue(city.publicStock, 'timber') +
+          getStockpilePhysicalValue(city.privateStock, 'timber');
+        const timberStockTarget = Math.max(40, (city.pop / 1000) * 2);
+        output = Math.min(output, Math.max(0, timberStockTarget - timberInStock));
+      }
       if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
         output = Math.min(tile.deposit.reserves, output);
         tile.deposit.reserves = Math.max(0, Math.round(tile.deposit.reserves - output));
