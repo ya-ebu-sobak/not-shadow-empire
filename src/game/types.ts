@@ -411,6 +411,10 @@ export interface PendingPropertyAssetOrder {
   localSteel: number;
   deliveredSteel: number;
   createdTurn: number;
+  roadPlan?: {
+    pathTiles: { x: number; y: number }[];
+    neededTiles: { x: number; y: number }[];
+  };
 }
 
 export type MarketPricePressure = 'deficit' | 'surplus' | 'balanced';
