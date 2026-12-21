@@ -415,9 +415,6 @@ export function refundAndCancelCargoShipment(
     state.cities.find((c) => c.id === shipment.targetCityId && c.owner === shipment.faction);
   const targetCity = state.cities.find((c) => c.id === shipment.targetCityId);
   const srcSector = shipment.sourceSector ?? shipment.sector;
-  const assetOrder = shipment.targetProjectId?.startsWith('asset-order-')
-    ? state.pendingAssetOrders?.find((order) => order.id === shipment.targetProjectId)
-    : undefined;
 
   let returnedAmount = 0;
   if (sourceCity) {
@@ -461,24 +458,6 @@ export function refundAndCancelCargoShipment(
         { kind: 'state', faction: shipment.faction },
         toCents(prepaid),
         'shipment_refund_b2g',
-        { capToAvailable: true, ledger: state.lastTransferLedger }
-      );
-      refundedCredits = fromCents(paidCents);
-    } else if (
-      shipment.purpose === 'construction' &&
-      shipment.targetProjectId?.startsWith('asset-order-') &&
-      shipment.sector === 'private' &&
-      srcSector === 'public' &&
-      targetCity
-    ) {
-      const refundWallet = assetOrder ? getOwnerWallet(targetCity, assetOrder.owner) : { kind: 'privatePool' as const, cityId: targetCity.id };
-      if (!refundWallet) return { refundedCredits, returnedAmount };
-      const paidCents = transfer(
-        state,
-        { kind: 'state', faction: shipment.faction },
-        refundWallet,
-        toCents(prepaid),
-        'asset_steel_procurement_refund',
         { capToAvailable: true, ledger: state.lastTransferLedger }
       );
       refundedCredits = fromCents(paidCents);
