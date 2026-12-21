@@ -602,6 +602,7 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
         cashCents: 0,
         resource: order.resource,
       });
+      state.log.push(`Сталь доставлена: открыт актив ${order.sector} в городе ${city.name}.`);
     } else {
       const asset = state.assets.find((candidate) => candidate.id === order.assetId && candidate.units > 0);
       if (!asset) {
@@ -610,6 +611,7 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
       }
       asset.equityCents[order.owner] += order.paidCents;
       asset.units += order.units;
+      state.log.push(`Сталь доставлена: актив ${asset.id} расширен на ${order.units} ед.`);
     }
   }
   state.pendingAssetOrders = keep;
@@ -3071,6 +3073,11 @@ export function openHexAssetForOwner(
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
+  if ((state.pendingAssetOrders ?? []).some((order) =>
+    order.cityId === city.id && order.kind === 'open' && order.hexId === hKey && order.sector === sector
+  )) {
+    return { ok: true, waitingForDelivery: true, reason: 'Открытие уже ожидает доставку стали' };
+  }
   if (state.assets.some((a) => (def.isUrban ? a.cityId === city.id && a.hexId === null : a.hexId === hKey) && a.sector === sector && a.units > 0)) {
     return { ok: false, reason: def.isUrban ? 'Городской актив этого сектора уже открыт' : 'Актив этого сектора уже открыт на гексе' };
   }
@@ -3137,6 +3144,9 @@ export function expandAssetForOwner(
   ensureStateMoneyCents(state);
   const asset = state.assets.find((a) => a.id === assetId && a.units > 0);
   if (!asset) return { ok: false, reason: 'Актив не найден' };
+  if ((state.pendingAssetOrders ?? []).some((order) => order.assetId === assetId && order.kind === 'expand')) {
+    return { ok: true, waitingForDelivery: true, reason: 'Расширение уже ожидает доставку стали' };
+  }
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (!city) return { ok: false, reason: 'Город не найден' };
   if (owner === 'state' && city.owner < 0) {
