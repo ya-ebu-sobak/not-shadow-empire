@@ -461,6 +461,22 @@ export function refundAndCancelCargoShipment(
         { capToAvailable: true, ledger: state.lastTransferLedger }
       );
       refundedCredits = fromCents(paidCents);
+    } else if (
+      shipment.purpose === 'construction' &&
+      shipment.targetProjectId?.startsWith('asset-order-') &&
+      shipment.sector === 'private' &&
+      srcSector === 'public' &&
+      targetCity
+    ) {
+      const paidCents = transfer(
+        state,
+        { kind: 'state', faction: shipment.faction },
+        { kind: 'privatePool', cityId: targetCity.id },
+        toCents(prepaid),
+        'asset_steel_procurement_refund',
+        { capToAvailable: true, ledger: state.lastTransferLedger }
+      );
+      refundedCredits = fromCents(paidCents);
     }
   }
 
@@ -1171,8 +1187,15 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
 
     if (s.purpose === 'construction' && s.targetProjectId) {
       let deliveredToProject = false;
+      const assetOrder = (state.pendingAssetOrders ?? []).find(
+        (order) => order.id === s.targetProjectId && order.faction === faction
+      );
+      if (assetOrder && s.resource === 'steel') {
+        assetOrder.deliveredSteel = Number((assetOrder.deliveredSteel + s.amount).toFixed(2));
+        deliveredToProject = true;
+      }
       const tTile = state.tiles[s.targetY * state.width + s.targetX];
-      if (tTile) {
+      if (!deliveredToProject && tTile) {
         const hp =
           tTile.buildingProjects.find((p) => p.id === s.targetProjectId) ??
           (tTile.roadProject?.id === s.targetProjectId ? tTile.roadProject : undefined);
