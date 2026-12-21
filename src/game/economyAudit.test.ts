@@ -131,6 +131,23 @@ test('treasury forecast uses exact property ledger inflows and outflows only', (
   assert.equal(forecast.net, 2.34);
 });
 
+test('regional subsidy transfers treasury funds directly to citizens', () => {
+  const state = makeStartedTestState();
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.treasuryCents[faction] = 100000;
+  city.policy.subsidyPerTurn = 100;
+  const ledger: MoneyTransferRecord[] = [];
+
+  runCityPropertyTurn(state, city, { ledger });
+
+  const subsidy = ledger.find((entry) => entry.reason === 'policy_subsidy');
+  assert.ok(subsidy, 'expected a policy subsidy transfer');
+  assert.equal(subsidy.from, `state:${faction}`);
+  assert.equal(subsidy.to, `citizens:${city.id}`);
+  assert.equal(subsidy.amountCents, 10000);
+});
+
 test('asset expansion unit cost strictly increases as asset count grows', () => {
   const c0 = unitCostCents('farm', 0);
   const c60 = unitCostCents('farm', 60);
