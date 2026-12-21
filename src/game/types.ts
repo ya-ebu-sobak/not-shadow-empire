@@ -387,6 +387,8 @@ export interface CargoShipment {
   priority: OrderPriority;
   stalled: boolean;
   stallReason?: string;
+  stalledTurns?: number;
+  lastTurnProgress?: number;
   unitPriceCredits?: number;
   prepaidCredits?: number;
 }
@@ -1135,6 +1137,9 @@ export interface DebugTurnLogEntry {
   bottleneckHexes: number;
   disconnectedBuildings: number;
   stalledShipments: number;
+  unfulfilledOrders: number;
+  stalledProjects: number;
+  congestedShipments: number;
   totalOverflowBlocked: number;
   totalOverflowSold: number;
   populationTotal: number;
