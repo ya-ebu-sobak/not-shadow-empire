@@ -887,6 +887,7 @@ export interface CityTurnSummary {
   villageTradeVolume: number;
   salvagedCreditsCents: number;
   assetsClosed: number;
+  anyLossDownsized: boolean;
   assetsExpanded: number;
   assetsOpened: number;
   driftCents: number;
@@ -1063,6 +1064,7 @@ export function runCityPropertyTurn(
     villageTradeVolume: 0,
     salvagedCreditsCents: 0,
     assetsClosed: 0,
+    anyLossDownsized: false,
     assetsExpanded: 0,
     assetsOpened: 0,
     driftCents: 0,
@@ -2126,6 +2128,7 @@ export function runCityPropertyTurn(
         a.units = nextUnits;
         didDownsize = true;
         anyLossDownsized = true;
+        summary.anyLossDownsized = true;
       }
       if (a.units === 0) {
         const remCash = Math.max(0, a.cashCents);
