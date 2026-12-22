@@ -1924,6 +1924,7 @@ export interface SectorDef {
   iconKey: HexBuildingType | CityBuildingType;
 }
 
+
 /** Multiplier applied to recycler water output without accelerating ruin depletion. */
 export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
 /** Multiplier applied to recycler steel output without slowing ruin depletion. */
@@ -1931,7 +1932,7 @@ export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
 /** Multiplier applied to steel (and construction materials) when opening a new asset from scratch. */
-export const ASSET_OPEN_STEEL_MULT = 25;
+export const ASSET_OPEN_STEEL_MULT = 20;
 /** Target safety margin for pre-turn-1 full-chain starting economy balancing (+5%). */
 export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 /** Hard iteration cap for the pre-turn-1 starting economy convergence loop. */
@@ -1963,7 +1964,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.4,
     inputsPerUnit: { water: 0.4 },
     upkeepCentsPerUnit: 18,
-    steelPer10Units: 25,
+    steelPer10Units: 100,
     iconKey: 'farm',
   },
   water: {
@@ -1990,7 +1991,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 4.0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 16,
-    steelPer10Units: 20,
+    steelPer10Units: 80,
     iconKey: 'water_pump',
   },
   glacier_water: {
@@ -2016,7 +2017,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.8,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 20,
-    steelPer10Units: 25,
+    steelPer10Units: 100,
     iconKey: 'glacier_water_pump',
   },
   wind_water: {
@@ -2041,7 +2042,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.5,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 14,
-    steelPer10Units: 20,
+    steelPer10Units: 80,
     iconKey: 'wind_catcher',
   },
   housing: {
@@ -2067,7 +2068,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 240,
-    steelPer10Units: 60,
+    steelPer10Units: 240,
     iconKey: 'housing',
   },
   hospital: {
@@ -2093,7 +2094,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 28,
     serviceTariffCentsPerUnit: 290,
-    steelPer10Units: 30,
+    steelPer10Units: 120,
     iconKey: 'hospital',
   },
   security_hq: {
@@ -2119,7 +2120,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 24,
     serviceTariffCentsPerUnit: 250,
-    steelPer10Units: 30,
+    steelPer10Units: 120,
     iconKey: 'security_hq',
   },
 
@@ -2147,7 +2148,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 300,
-    steelPer10Units: 45,
+    steelPer10Units: 180,
     iconKey: 'coal_power',
   },
 
@@ -2200,7 +2201,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: { timber: 0.65, water: 0.15 },
     upkeepCentsPerUnit: 20,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
-    steelPer10Units: 35,
+    steelPer10Units: 140,
     iconKey: 'wood_power',
   },
   coal_power: {
@@ -2226,7 +2227,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: { coal: 0.75, water: 0.3 },
     upkeepCentsPerUnit: 24,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 2.2),
-    steelPer10Units: 55,
+    steelPer10Units: 220,
     iconKey: 'coal_power',
   },
   nuclear_plant: {
@@ -2252,7 +2253,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: { uranium: 0.55, water: 1.1 },
     upkeepCentsPerUnit: 60,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 4.8),
-    steelPer10Units: 120,
+    steelPer10Units: 480,
     iconKey: 'nuclear_plant',
   },
   solar_panel: {
@@ -2278,7 +2279,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 12,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 0.95),
-    steelPer10Units: 80,
+    steelPer10Units: 320,
     iconKey: 'solar_panel',
   },
   city_logistics: {
@@ -2304,7 +2305,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 8.5),
-    steelPer10Units: 40,
+    steelPer10Units: 160,
     iconKey: 'city_logistics',
   },
   warehouse: {
@@ -2330,7 +2331,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
     serviceTariffCentsPerUnit: 240,
-    steelPer10Units: 25,
+    steelPer10Units: 100,
     iconKey: 'warehouse',
   },
   truck_station: {
@@ -2356,7 +2357,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: { fuel: 0.025 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 9.5),
-    steelPer10Units: 40,
+    steelPer10Units: 160,
     iconKey: 'truck_station',
   },
   depot: {
@@ -2382,7 +2383,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 4.0),
-    steelPer10Units: 30,
+    steelPer10Units: 120,
     iconKey: 'depot',
   },
 
@@ -2410,7 +2411,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.6,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 15,
-    steelPer10Units: 15,
+    steelPer10Units: 60,
     iconKey: 'sawmill',
   },
   iron: {
@@ -2437,7 +2438,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.8,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 24,
-    steelPer10Units: 30,
+    steelPer10Units: 120,
     iconKey: 'iron_mine',
   },
   coal: {
@@ -2464,7 +2465,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.4,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
-    steelPer10Units: 30,
+    steelPer10Units: 120,
     iconKey: 'coal_mine',
   },
   oil: {
@@ -2491,7 +2492,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.1,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 30,
-    steelPer10Units: 45,
+    steelPer10Units: 180,
     iconKey: 'oil_derrick',
   },
   rare: {
@@ -2518,7 +2519,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.0,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 38,
-    steelPer10Units: 60,
+    steelPer10Units: 240,
     iconKey: 'rare_mine',
   },
   uranium: {
@@ -2545,7 +2546,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 1.5,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 45,
-    steelPer10Units: 80,
+    steelPer10Units: 320,
     iconKey: 'uranium_mine',
   },
   deep_extractor: {
@@ -2570,7 +2571,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.4,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 90,
-    steelPer10Units: 200,
+    steelPer10Units: 800,
     iconKey: 'deep_extractor',
   },
   recycler: {
@@ -2599,7 +2600,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 14,
     serviceTariffCentsPerUnit: 300,
-    steelPer10Units: 20,
+    steelPer10Units: 40,
     iconKey: 'recycler',
   },
 
@@ -2626,7 +2627,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.8,
     inputsPerUnit: { iron: 1.4, coal: 0.65 },
     upkeepCentsPerUnit: 32,
-    steelPer10Units: 40,
+    steelPer10Units: 160,
     iconKey: 'steel_mill',
   },
   refinery: {
@@ -2651,7 +2652,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 3.0,
     inputsPerUnit: { oil: 1.5, water: 0.35 },
     upkeepCentsPerUnit: 35,
-    steelPer10Units: 60,
+    steelPer10Units: 240,
     iconKey: 'refinery',
   },
   biofuel_plant: {
@@ -2676,7 +2677,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.0,
     inputsPerUnit: { food: 1.5 },
     upkeepCentsPerUnit: 25,
-    steelPer10Units: 40,
+    steelPer10Units: 160,
     iconKey: 'biofuel_plant',
   },
   ammo_plant: {
@@ -2701,7 +2702,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 1.6,
     inputsPerUnit: { steel: 0.75 },
     upkeepCentsPerUnit: 26,
-    steelPer10Units: 45,
+    steelPer10Units: 180,
     iconKey: 'ammo_plant',
   },
   hitech_fab: {
@@ -2726,7 +2727,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 1.7,
     inputsPerUnit: { rare: 1.1, oil: 0.7 },
     upkeepCentsPerUnit: 40,
-    steelPer10Units: 70,
+    steelPer10Units: 280,
     iconKey: 'hitech_fab',
   },
 
@@ -2754,7 +2755,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 20,
     serviceTariffCentsPerUnit: 280,
-    steelPer10Units: 25,
+    steelPer10Units: 100,
     iconKey: 'entertainment_hub',
   },
   outpost: {
@@ -2780,7 +2781,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 18,
     serviceTariffCentsPerUnit: 170,
-    steelPer10Units: 25,
+    steelPer10Units: 100,
     iconKey: 'outpost',
   },
 };
