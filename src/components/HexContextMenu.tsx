@@ -27,6 +27,7 @@ import {
   getSectorUiCategory,
   hexOpenTotalCostCents,
   sortSectorsForUi,
+  unitCostCents,
   type BuildingUiCategory,
 } from '../game/constants';
 import {
@@ -41,7 +42,7 @@ import {
 } from '../game/economy';
 import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
-import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow } from '../game/propertyEconomy';
+import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getReserveRatioForAsset } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { validateBuildRoad } from '../game/reducer';
 import type {
@@ -473,109 +474,146 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
   const renderCityBuildingRow = (cbKey: CityBuildingType) => {
     if (!city) return null;
-    const cb = CITY_BUILDING_DEFS[cbKey];
-    const count = city.buildings[cbKey];
-    const pendingDemolish = Math.min(count, city.pendingDemolishes?.[cbKey] ?? 0);
-    const resolved = resolveBuildingMaterial(
-      stockpile,
-      cb,
-      defaultMaterial,
-      {},
-      privStock,
-      autoProcure
+    if (cbKey === 'power_grid') return null;
+    const sector = cbKey as AssetSector;
+    const def = SECTOR_DEFS[sector];
+    if (!def) return null;
+    const existing = state.assets.find(
+      (a) => a.cityId === city.id && a.hexId === null && a.sector === sector && a.units > 0
     );
-    const creditsOk = stockpile.derived.credits >= (resolved.totalCost.derived?.credits ?? 0);
-    const locked = Boolean(city.construction) || !creditsOk;
-    const cityPreview = getCityBuildingPreview(cbKey);
-    const demolishRefund = getCityBuildingDemolishRefund(city, cbKey, 0);
-    return (
-      <div key={cbKey} className="rounded border border-[#2A3441] bg-[#141A21] overflow-hidden">
-        <button
-          type="button"
-          disabled={locked}
-          title={cb.description}
-          onClick={() => {
-            onBuildCity?.(city.id, cbKey, resolved.material);
-            onClose();
-          }}
-          className="w-full px-2.5 py-1.5 hover:bg-[#1B242E] disabled:opacity-55 text-left transition-colors space-y-1"
-        >
-          <div className="flex items-center justify-between gap-2 whitespace-nowrap">
-            <span className="text-[#E6EDF3] font-medium truncate">
-              {cb.name}{' '}
-              <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
-                ({count}) · {resolved.buildTurns} х.
+    const wallet = getOwnerWallet(city, 'state');
+    const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
+    const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
+    const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
+
+    if (existing) {
+      const reserveRatio = getReserveRatioForAsset(state, existing);
+      const nextCostCents = unitCostCents(sector, existing.units, reserveRatio);
+      const materials = checkAssetMaterialCost(
+        city,
+        'state',
+        sector,
+        1,
+        false,
+        state,
+        city.x,
+        city.y,
+        existing.units,
+        reserveRatio
+      );
+      const creditsOk = Boolean(wallet) && creditsHaveCents >= nextCostCents;
+      const ok = creditsOk && materials.ok;
+      const reason = !creditsOk
+        ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)})`
+        : materials.reason;
+      const steelCost = materials.cost.steel ?? 0;
+      const timberCost = materials.cost.timber ?? 0;
+      return (
+        <div key={cbKey} className="rounded border border-[#2A3441] bg-[#141A21] overflow-hidden">
+          <button
+            type="button"
+            disabled={!ok}
+            title={reason ?? `Расширить «${def.name}» на +1 ед.`}
+            onClick={() => {
+              if (!ok) {
+                setActionError(reason ?? `Не удалось расширить «${def.name}»`);
+                return;
+              }
+              setActionError(null);
+              onDispatch({ type: 'EXPAND_ASSET', assetId: existing.id, units: 1 });
+              onClose();
+            }}
+            className="w-full px-2.5 py-1.5 hover:bg-[#1B242E] disabled:opacity-55 text-left transition-colors space-y-1"
+          >
+            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+              <span className="text-[#E6EDF3] font-medium truncate">
+                {def.name}{' '}
+                <span className="font-mono-tabular text-[11px] text-[#38BDF8] font-normal">
+                  ({existing.units} ед.) · +1 ед.
+                </span>
               </span>
-            </span>
-            <span className="inline-flex items-center gap-1 font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
-              <Users className="w-3 h-3 text-[#64748B]" />
-              {cityPreview.workers} раб.
-            </span>
-          </div>
-          <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-            <FlowLabel flows={cityPreview.flows} compact />
-          </div>
-          <div className="flex items-center gap-2 whitespace-nowrap overflow-hidden">
-            <span className="w-8 shrink-0 text-[10px] text-[#EF4444]">Цена</span>
-            <CostLabel cost={resolved.totalCost} stockpile={stockpile} compact />
-            {resolved.procurementCredits > 0 ? (
-              <span className="font-mono-tabular text-[10px] text-[#FACC15] shrink-0">
-                рынок +{resolved.procurementCredits} Кр
+              <span className="inline-flex items-center gap-1 font-mono-tabular text-[10.5px] text-[#8B98A8] shrink-0">
+                <Users className="w-3 h-3 text-[#64748B]" />
+                {def.workersPerUnit} раб./ед.
               </span>
-            ) : !resolved.affordable && creditsOk ? (
-              <span className="text-[10px] text-[#F59E0B] shrink-0">под заказ</span>
-            ) : null}
-          </div>
-        </button>
-        {count > 0 && (
-          <div className="px-2.5 py-1 border-t border-[#2A3441]/70 bg-[#10151B] space-y-1 text-[10.5px]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[#8B98A8]">Построено: {count} шт.</span>
-              <button
-                type="button"
-                disabled={pendingDemolish >= count}
-                onClick={() =>
-                  onDispatch({
-                    type: 'DEMOLISH_CITY_BUILDING',
-                    cityId: city.id,
-                    building: cbKey,
-                  })
-                }
-                title="Снести 1 здание на следующий ход (возврат 50% ресурсов)"
-                className="px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#EF4444] disabled:opacity-35 text-[#EF4444] flex items-center gap-1"
-              >
-                <Trash2 className="w-3 h-3" />
-                <span>Снос 50%</span>
-              </button>
             </div>
-            {pendingDemolish > 0 && (
-              <div className="p-1.5 rounded border border-[#EF4444]/50 bg-[#EF4444]/10 space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[#FCA5A5] font-medium">
-                    Под снос на след. ход: {pendingDemolish} шт.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onDispatch({
-                        type: 'CANCEL_DEMOLISH_CITY_BUILDING',
-                        cityId: city.id,
-                        building: cbKey,
-                      })
-                    }
-                    className="px-1.5 py-0.5 rounded border border-[#EF4444]/50 bg-[#141A21] hover:border-[#E6EDF3] text-[#E6EDF3]"
-                  >
-                    Отменить
-                  </button>
-                </div>
-                <div className="flex items-center gap-1 flex-wrap">
-                  <span className="text-[#8B98A8]">Вернётся:</span>
-                  <RefundLabel cost={demolishRefund} compact />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+            <div className="text-[10px] text-[#22C55E]">
+              {formatAssetSectorFlow(sector)}
+              {sector === 'housing' ? ' · Жильё +2 500/ед.' : ''}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-tabular">
+              <span className="text-[#8B98A8] shrink-0">Цена (+1):</span>
+              <span
+                className={creditsOk ? 'text-[#E6EDF3]' : 'text-[#F87171] underline font-semibold'}
+                title={`Кредиты: ${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)}`}
+              >
+                Кр −{formatCreditsFromCents(nextCostCents)}
+              </span>
+              {steelCost > 0 && (
+                <span
+                  className={steelHave >= steelCost ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+                  title={`Сталь: ${steelHave} / ${steelCost}`}
+                >
+                  Ст −{steelCost}
+                </span>
+              )}
+              {timberCost > 0 && (
+                <span
+                  className={timberHave >= timberCost ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'}
+                  title={`Древесина: ${timberHave} / ${timberCost}`}
+                >
+                  Др −{timberCost}
+                </span>
+              )}
+            </div>
+            {!ok && reason && <div className="text-[10px] text-[#F59E0B]">{reason}</div>}
+          </button>
+        </div>
+      );
+    }
+
+    const site = evaluateAssetSite(state, city, sector, null, riverSet);
+    const openCost = hexOpenTotalCostCents(sector, 0);
+    const materials = checkAssetMaterialCost(
+      city,
+      'state',
+      sector,
+      openCost.starterUnits,
+      true,
+      state,
+      city.x,
+      city.y
+    );
+    const creditsOk = Boolean(wallet) && creditsHaveCents >= openCost.totalCents;
+    const ok = site.valid && creditsOk && materials.ok;
+    const reason = !site.valid
+      ? site.reason
+      : !creditsOk
+        ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(openCost.totalCents)})`
+        : materials.reason;
+    return (
+      <div key={cbKey}>
+        {renderAssetOpenButton({
+          label: `${def.name} · открыть (${openCost.starterUnits} ед.)${sector === 'housing' ? ' · +2.5к/ед.' : ''}`,
+          sector,
+          ok,
+          reason,
+          openCost,
+          materials,
+          creditsHaveCents,
+          steelHave,
+          timberHave,
+          onClick: () => {
+            if (!ok) {
+              pendingOpenRef.current = false;
+              setActionError(reason ?? `Не удалось открыть актив: ${def.name}`);
+              return;
+            }
+            setActionError(null);
+            pendingOpenRef.current = true;
+            onDispatch({ type: 'OPEN_HEX_ASSET', x: city.x, y: city.y, sector });
+          },
+        })}
       </div>
     );
   };

@@ -46,7 +46,12 @@ import {
   reclaimTerritory,
   syncFactionStockpilesFromCities,
 } from './game/logistics';
-import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
+import {
+  computeUnitMoveArrow,
+  computeUnitQueueArrow,
+  findUnitPathFrom,
+  type UnitMoveArrow,
+} from './game/movement';
 import { computeResourceFlowBreakdowns, getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
@@ -415,9 +420,22 @@ export default function App() {
     });
   }, [state.units]);
 
+  const [shiftHeld, setShiftHeld] = useState(false);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(true);
       if (e.key === 'Escape') {
+        const hadOverlay = Boolean(
+          roadTool ||
+            contextMenu ||
+            economyOpen ||
+            economyLogOpen ||
+            reservesOpen ||
+            designOpen ||
+            artisanalAmmoOpen ||
+            battleReportOpen
+        );
         setRoadTool(null);
         setContextMenu(null);
         setEconomyOpen(false);
@@ -426,6 +444,7 @@ export default function App() {
         setDesignOpen(false);
         setArtisanalAmmoOpen(false);
         setBattleReportOpen(false);
+        if (!hadOverlay) setSelectedUnitIds([]);
         return;
       }
       if ((e.code === 'Space' || e.key === ' ') && !e.repeat) {
@@ -454,9 +473,19 @@ export default function App() {
         }
       }
     };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(false);
+    };
+    const onBlur = () => setShiftHeld(false);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [state.phase, state.winner, economyOpen, economyLogOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [state.phase, state.winner, roadTool, contextMenu, economyOpen, economyLogOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
 
   const dispatch = (action: GameAction) => {
     if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
@@ -591,16 +620,44 @@ export default function App() {
   }, [state, selectedOwnUnits, canAct, visible, detectionMap]);
 
   const moveArrows = useMemo<UnitMoveArrow[]>(() => {
-    if (!canAct || selectedOwnUnits.length === 0 || !hoveredHex) return [];
-    const [hx, hy] = hoveredHex;
     const arrows: UnitMoveArrow[] = [];
-    for (const u of selectedOwnUnits) {
-      if (u.carriedBy !== null) continue;
-      const arrow = computeUnitMoveArrow(state, u, hx, hy, detectionMap);
-      if (arrow) arrows.push(arrow);
+    const previewedQueuedIds = new Set<number>();
+    const selectedSet = new Set(selectedOwnUnits.map((u) => u.id));
+
+    if (canAct && selectedOwnUnits.length > 0 && hoveredHex) {
+      const [hx, hy] = hoveredHex;
+      for (const u of selectedOwnUnits) {
+        if (u.carriedBy !== null) continue;
+        if (shiftHeld && u.moveQueue && u.moveQueue.length > 0) {
+          const last = u.moveQueue[u.moveQueue.length - 1];
+          const extra = findUnitPathFrom(state, u, last[0], last[1], hx, hy, detectionMap, true);
+          const arrow = computeUnitQueueArrow(state, u, u.moveQueue, extra);
+          if (arrow) {
+            arrows.push(arrow);
+            previewedQueuedIds.add(u.id);
+          }
+          continue;
+        }
+        const arrow = computeUnitMoveArrow(state, u, hx, hy, detectionMap);
+        if (arrow) arrows.push(arrow);
+      }
+    }
+
+    // Always display persistent queued move orders for ALL own units
+    for (const u of state.units) {
+      if (u.owner !== viewerFaction || u.carriedBy !== null) continue;
+      if (!u.moveQueue || u.moveQueue.length === 0) continue;
+      if (previewedQueuedIds.has(u.id)) continue;
+      // If user is actively hovering a non-Shift replacement path for this selected unit,
+      // keep the queued arrow underneath so it stays visible while planning.
+      const arrow = computeUnitQueueArrow(state, u, u.moveQueue);
+      if (arrow) {
+        if (selectedSet.has(u.id)) arrows.unshift(arrow);
+        else arrows.unshift(arrow);
+      }
     }
     return arrows;
-  }, [state, canAct, selectedOwnUnits, detectionMap, hoveredHex?.[0], hoveredHex?.[1]]);
+  }, [state, canAct, viewerFaction, selectedOwnUnits, detectionMap, shiftHeld, hoveredHex?.[0], hoveredHex?.[1]]);
 
   const hoveredCombat = useMemo(() => {
     if (
@@ -760,7 +817,7 @@ export default function App() {
   };
 
   // RMB: Move/Attack selected unit(s) OR open context build menu on empty hex (or cancel roadTool)
-  const handleHexRightClick = (x: number, y: number, clientX: number, clientY: number) => {
+  const handleHexRightClick = (x: number, y: number, clientX: number, clientY: number, shiftKey = false) => {
     if (state.phase !== 'play') return;
 
     if (roadTool) {
@@ -794,26 +851,30 @@ export default function App() {
         setContextMenu(null);
         return;
       }
-      if (selectedOwnUnits.length === 1 && reachable?.has(k)) {
-        const rem = reachable.get(k) ?? 0;
-        dispatch({ type: 'MOVE_UNIT', unitId: selectedOwnUnits[0].id, x, y, remainingMv: rem });
-        setSelectedHex([x, y]);
-        setContextMenu(null);
-        return;
-      }
-      if (selectedOwnUnits.length > 1) {
-        const tile = state.tiles[y * state.width + x];
-        if (tile && tile.terrain !== 0 && tile.terrain !== 6 && selectedOwnUnits.some((u) => u.mv > 0)) {
+      const tile = state.tiles[y * state.width + x];
+      if (tile && tile.terrain !== 0 && tile.terrain !== 6) {
+        if (selectedOwnUnits.length === 1) {
+          const rem = reachable?.get(k);
+          dispatch({
+            type: 'MOVE_UNIT',
+            unitId: selectedOwnUnits[0].id,
+            x,
+            y,
+            remainingMv: rem,
+            append: shiftKey,
+          });
+        } else {
           dispatch({
             type: 'GROUP_MOVE',
             unitIds: selectedOwnUnits.map((u) => u.id),
             x,
             y,
+            append: shiftKey,
           });
-          setSelectedHex([x, y]);
-          setContextMenu(null);
-          return;
         }
+        setSelectedHex([x, y]);
+        setContextMenu(null);
+        return;
       }
     }
 

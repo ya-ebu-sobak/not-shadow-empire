@@ -4,7 +4,7 @@ import { getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexKey } from './hexMath';
 import type { GameState, HexTile, RoadTier, Unit, UnitModel } from './types';
 
-function getStepCost(
+export function getUnitStepCost(
   fromTile: HexTile,
   toTile: HexTile,
   roadEdges?: Record<string, RoadTier>
@@ -16,7 +16,7 @@ function getStepCost(
   return stepCost;
 }
 
-function isTilePassableForUnit(
+export function isTilePassableForUnit(
   unit: Unit,
   model: UnitModel,
   tile: HexTile
@@ -102,7 +102,7 @@ export function computeUnitReach(
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const stepCost = getStepCost(fromTile, toTile, state.roadEdges);
+      const stepCost = getUnitStepCost(fromTile, toTile, state.roadEdges);
       const rem = mv - stepCost;
       if (rem < -0.001 && !allowForcedStep) continue;
       const clampedRem = Math.max(0, Number(rem.toFixed(2)));
@@ -123,20 +123,27 @@ export function computeUnitReach(
 }
 
 /**
- * Finds a legal path of hexes from the unit's current hex to the target hex.
- * The path respects terrain, unit blocking (units cannot be jumped over) and
- * allows ending on a friendly-occupied hex. AP/fuel limits are intentionally
- * not applied here so the same path can be used for hover arrows beyond AP.
+ * Finds a legal path of hexes from an arbitrary start hex to the target hex.
+ * When `ignoreHiddenEnemies` is true (default for player planning), undetected
+ * enemy units are NOT treated as obstacles so routing never leaks fog-of-war
+ * intel and players can still walk into ambushes.
  */
-export function findUnitPath(
+export function findUnitPathFrom(
   state: GameState,
   unit: Unit,
+  startX: number,
+  startY: number,
   targetX: number,
   targetY: number,
-  detectionMap?: Map<number, DetectionInfo>
+  detectionMap?: Map<number, DetectionInfo>,
+  ignoreHiddenEnemies = true
 ): [number, number][] | null {
   if (unit.carriedBy !== null) return null;
   if (
+    startX < 0 ||
+    startY < 0 ||
+    startX >= state.width ||
+    startY >= state.height ||
     targetX < 0 ||
     targetY < 0 ||
     targetX >= state.width ||
@@ -145,8 +152,6 @@ export function findUnitPath(
     return null;
   }
 
-  const startX = unit.x;
-  const startY = unit.y;
   const startKey = hexKey(startX, startY);
   const targetKey = hexKey(targetX, targetY);
   if (startKey === targetKey) return [[startX, startY]];
@@ -176,14 +181,13 @@ export function findUnitPath(
       if (nKey === startKey) continue;
       if (detectedEnemy.has(nKey)) continue;
       if (raiderCityBlocks?.has(nKey)) continue;
-      const occupied = friendly.has(nKey) || enemy.has(nKey);
-      // Occupied hexes can only be entered as the final destination (friendly stack
-      // or hidden enemy ambush), never traversed on the way to another hex.
+      const blockedByEnemy = ignoreHiddenEnemies ? false : enemy.has(nKey);
+      const occupied = friendly.has(nKey) || blockedByEnemy;
       if (occupied && nKey !== targetKey) continue;
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const nextCost = cost + getStepCost(fromTile, toTile, state.roadEdges);
+      const nextCost = cost + getUnitStepCost(fromTile, toTile, state.roadEdges);
       if (nextCost < (dist.get(nKey) ?? Infinity) - 1e-9) {
         dist.set(nKey, nextCost);
         prev.set(nKey, [cx, cy]);
@@ -205,11 +209,38 @@ export function findUnitPath(
   return path;
 }
 
+/**
+ * Finds a legal path of hexes from the unit's current hex to the target hex.
+ * The path respects terrain, friendly blocking (units cannot be jumped over) and
+ * detected enemies, while allowing ambushes on hidden enemies and multi-turn planning.
+ */
+export function findUnitPath(
+  state: GameState,
+  unit: Unit,
+  targetX: number,
+  targetY: number,
+  detectionMap?: Map<number, DetectionInfo>,
+  ignoreHiddenEnemies = true
+): [number, number][] | null {
+  return findUnitPathFrom(
+    state,
+    unit,
+    unit.x,
+    unit.y,
+    targetX,
+    targetY,
+    detectionMap,
+    ignoreHiddenEnemies
+  );
+}
+
 export interface UnitMoveArrow {
   unitId: number;
   path: [number, number][];
   /** Whether each path segment (path[i] -> path[i+1]) is within reach. */
   segmentReachable: boolean[];
+  /** True for a unit's persistent saved order queue (always rendered). */
+  isQueued?: boolean;
 }
 
 export function computeUnitMoveArrow(
@@ -220,7 +251,7 @@ export function computeUnitMoveArrow(
   detectionMap?: Map<number, DetectionInfo>
 ): UnitMoveArrow | null {
   if (unit.carriedBy !== null) return null;
-  const path = findUnitPath(state, unit, targetX, targetY, detectionMap);
+  const path = findUnitPath(state, unit, targetX, targetY, detectionMap, true);
   if (!path || path.length < 2) return null;
   const reach = computeUnitReach(state, unit, detectionMap);
   const segmentReachable: boolean[] = [];
@@ -228,4 +259,53 @@ export function computeUnitMoveArrow(
     segmentReachable.push(reach.has(hexKey(path[i][0], path[i][1])));
   }
   return { unitId: unit.id, path, segmentReachable };
+}
+
+export function computeUnitQueueArrow(
+  state: GameState,
+  unit: Unit,
+  queue: [number, number][],
+  extraSegment?: [number, number][] | null
+): UnitMoveArrow | null {
+  if (unit.carriedBy !== null) return null;
+  const combined: [number, number][] = [[unit.x, unit.y], ...queue];
+  if (extraSegment && extraSegment.length > 1) {
+    for (let i = 1; i < extraSegment.length; i++) {
+      combined.push(extraSegment[i]);
+    }
+  }
+  if (combined.length < 2) return null;
+  const model = getUnitModel(state, unit);
+  const hasFuel = model.fuelPerMove <= 0 || unit.fuel > 0.01;
+  let remMv = hasFuel ? unit.mv : 0;
+  let stillReachable = hasFuel && remMv > 0.001;
+  const segmentReachable: boolean[] = [];
+  for (let i = 1; i < combined.length; i++) {
+    const [fx, fy] = combined[i - 1];
+    const [tx, ty] = combined[i];
+    const fromTile = state.tiles[fy * state.width + fx];
+    const toTile = state.tiles[ty * state.width + tx];
+    if (!fromTile || !toTile || !isTilePassableForUnit(unit, model, toTile)) {
+      stillReachable = false;
+      segmentReachable.push(false);
+      continue;
+    }
+    const cost = getUnitStepCost(fromTile, toTile, state.roadEdges);
+    const forced =
+      i === 1 && !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
+    if (stillReachable && (remMv - cost >= -0.001 || forced)) {
+      remMv = Math.max(0, Number((remMv - cost).toFixed(2)));
+      segmentReachable.push(true);
+      if (remMv <= 0.001) stillReachable = false;
+    } else {
+      stillReachable = false;
+      segmentReachable.push(false);
+    }
+  }
+  return {
+    unitId: unit.id,
+    path: combined,
+    segmentReachable,
+    isQueued: true,
+  };
 }

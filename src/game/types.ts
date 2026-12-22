@@ -268,7 +268,7 @@ export interface HexTile {
 }
 
 export interface RegionPolicy {
-  publicWage: number; // Integer credits per 1,000 public workers per turn (default 10)
+  publicWage: number; // Integer credits per 1,000 public workers per turn (default 30)
   incomeTaxRate: number; // % (0 .. 20)
   salesTaxRate: number; // % (0 .. 25)
   subsidyPerTurn: number; // Credits injected per turn from state treasury into citizens
@@ -614,6 +614,8 @@ export interface Unit {
   patrolTarget?: [number, number] | null;
   /** Last walked hex path (including start and destination) for canvas move animation. */
   lastMovePath?: [number, number][] | null;
+  /** Persistent multi-turn movement queue (ordered hexes to visit, excluding current hex). */
+  moveQueue?: [number, number][] | null;
 }
 
 export interface ReservePool {
@@ -1310,9 +1312,10 @@ export type GameAction =
   | { type: 'MERGE_UNITS'; fromId: number; toId: number }
   | { type: 'ATTACH_UNIT'; unitId: number; hqId: number }
   | { type: 'DETACH_UNIT'; unitId: number }
-  | { type: 'MOVE_UNIT'; unitId: number; x: number; y: number; remainingMv: number }
+  | { type: 'MOVE_UNIT'; unitId: number; x: number; y: number; remainingMv?: number; append?: boolean }
   | { type: 'ATTACK_UNIT'; attackerId: number; defenderId: number }
-  | { type: 'GROUP_MOVE'; unitIds: number[]; x: number; y: number }
+  | { type: 'GROUP_MOVE'; unitIds: number[]; x: number; y: number; append?: boolean }
+  | { type: 'CLEAR_UNIT_ORDER'; unitId: number }
   | { type: 'GROUP_ATTACK'; unitIds: number[]; defenderId: number }
   | { type: 'CLEAR_BATTLE_REPORT' }
   | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }

@@ -125,6 +125,9 @@ import {
 import {
   computeUnitReach,
   findUnitPath,
+  findUnitPathFrom,
+  getUnitStepCost,
+  isTilePassableForUnit,
 } from './movement';
 import {
   ensureStateMoneyCents,
@@ -1193,7 +1196,7 @@ function moveUnitStepToTile(
 
   // Record the walked path for smooth canvas animation before positions change.
   const detMapForPath = computeDetection(next, unit.owner);
-  const movePath = findUnitPath(next, unit, targetX, targetY, detMapForPath);
+  const movePath = findUnitPath(next, unit, targetX, targetY, detMapForPath, true);
 
   // Ambush check: is there an enemy unit on target hex?
   const hiddenEnemy = next.units.find(
@@ -1791,6 +1794,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
     finalizeFactionTurnAudit(next, active, turnWalletsBefore, auditSink, eco, ledgerSlice);
   }
 
+  const queuedUnits: number[] = [];
   for (const u of next.units) {
     if (u.owner !== active) continue;
     const model = getUnitModel(next, u);
@@ -1798,7 +1802,138 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
     u.attacked = false;
     u.movedThisTurn = false;
     u.disembarkedThisTurn = false;
+    if (u.carriedBy === null && u.moveQueue && u.moveQueue.length > 0) {
+      queuedUnits.push(u.id);
+    }
   }
+  for (const uid of queuedUnits) {
+    const u = next.units.find((unit) => unit.id === uid);
+    if (u && u.owner === active && u.carriedBy === null && u.moveQueue && u.moveQueue.length > 0) {
+      advanceUnitMoveQueue(next, u);
+    }
+  }
+}
+
+function advanceUnitMoveQueue(next: GameState, unit: Unit): boolean {
+  let movedAny = false;
+  const walkedPath: [number, number][] = [[unit.x, unit.y]];
+  let guard = 0;
+
+  while (unit.moveQueue && unit.moveQueue.length > 0 && unit.carriedBy === null && guard++ < 64) {
+    const model = getUnitModel(next, unit);
+    if (model.fuelPerMove > 0 && unit.fuel <= 0.01) break;
+    if (unit.mv <= 0.001) break;
+
+    const [nx, ny] = unit.moveQueue[0];
+    if (nx === unit.x && ny === unit.y) {
+      unit.moveQueue.shift();
+      continue;
+    }
+
+    const fromTile = next.tiles[unit.y * next.width + unit.x];
+    const toTile = next.tiles[ny * next.width + nx];
+    if (!fromTile || !toTile || !isTilePassableForUnit(unit, model, toTile)) {
+      unit.moveQueue = null;
+      break;
+    }
+
+    // If queue got out of sync (not adjacent), recompute path to the next waypoint.
+    if (hexDistance(unit.x, unit.y, nx, ny, next.width) !== 1) {
+      const detMap = computeDetection(next, unit.owner);
+      const repath = findUnitPath(next, unit, nx, ny, detMap, true);
+      if (!repath || repath.length < 2) {
+        unit.moveQueue = null;
+        break;
+      }
+      unit.moveQueue = [...repath.slice(1), ...unit.moveQueue.slice(1)];
+      continue;
+    }
+
+    // Check if an enemy occupies the next planned hex:
+    // - If unit ACTUALLY SEES the enemy (detection >= 1): stop and clear order!
+    // - If enemy is HIDDEN (detection < 1): proceed and walk into an ambush!
+    const detMap = computeDetection(next, unit.owner);
+    const enemyOnHex = next.units.find(
+      (other) =>
+        other.owner !== unit.owner &&
+        other.carriedBy === null &&
+        other.x === nx &&
+        other.y === ny
+    );
+    if (enemyOnHex && (detMap.get(enemyOnHex.id)?.level ?? 0) >= 1) {
+      unit.moveQueue = null;
+      next.log.push(`${model.name}: остановка — обнаружен враг (${nx}, ${ny})`);
+      next.log = next.log.slice(-10);
+      break;
+    }
+
+    const isFinalHex = unit.moveQueue.length === 1;
+    const friendlyOnHex = next.units.some(
+      (other) =>
+        other.id !== unit.id &&
+        other.owner === unit.owner &&
+        other.carriedBy === null &&
+        other.x === nx &&
+        other.y === ny
+    );
+    if (friendlyOnHex && !isFinalHex) {
+      // Wait behind friendly unit until the hex clears
+      break;
+    }
+
+    const stepCost = getUnitStepCost(fromTile, toTile, next.roadEdges);
+    const rem = unit.mv - stepCost;
+    const allowForcedStep = !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
+    if (rem < -0.001 && !allowForcedStep) {
+      // Out of AP for this step — keep the remaining moveQueue for next turn!
+      break;
+    }
+
+    const clampedRem = Math.max(0, Number(rem.toFixed(2)));
+    const survived = moveUnitStepToTile(next, unit, nx, ny, clampedRem);
+    if (!survived) {
+      unit.moveQueue = null;
+      movedAny = true;
+      break;
+    }
+    movedAny = true;
+    walkedPath.push([unit.x, unit.y]);
+    unit.moveQueue.shift();
+
+    // If we stepped into a hidden enemy ambush, stop marching regardless of outcome.
+    if (enemyOnHex) {
+      unit.moveQueue = null;
+      break;
+    }
+
+    // Re-check detection from the new hex: if the next planned hex now reveals an enemy, stop immediately.
+    if (unit.moveQueue.length > 0) {
+      const [peekX, peekY] = unit.moveQueue[0];
+      const nextDetMap = computeDetection(next, unit.owner);
+      const nextEnemy = next.units.find(
+        (other) =>
+          other.owner !== unit.owner &&
+          other.carriedBy === null &&
+          other.x === peekX &&
+          other.y === peekY &&
+          (nextDetMap.get(other.id)?.level ?? 0) >= 1
+      );
+      if (nextEnemy) {
+        unit.moveQueue = null;
+        next.log.push(`${model.name}: остановка — обнаружен враг (${peekX}, ${peekY})`);
+        next.log = next.log.slice(-10);
+        break;
+      }
+    }
+  }
+
+  if (unit.moveQueue && unit.moveQueue.length === 0) {
+    unit.moveQueue = null;
+  }
+  if (walkedPath.length >= 2) {
+    unit.lastMovePath = walkedPath;
+  }
+  return movedAny;
 }
 
 function runBasicAI(state: GameState, faction: number): void {
@@ -2923,17 +3058,47 @@ function gameReducerCore(
       const next = structuredClone(state);
       const unit = next.units.find((u) => u.id === action.unitId);
       if (!unit || unit.owner !== next.currentFaction || unit.carriedBy !== null) return state;
-      const model = getUnitModel(next, unit);
-      if (model.fuelPerMove > 0 && unit.fuel <= 0.01) return state;
+      const targetTile = next.tiles[action.y * next.width + action.x];
+      if (!targetTile) return state;
       const detMap = computeDetection(next, unit.owner);
-      const reach = computeUnitReach(next, unit, detMap);
-      const targetKey = hexKey(action.x, action.y);
-      if (!reach.has(targetKey)) return state;
-      const maxRem = reach.get(targetKey)!;
-      const rem = Number.isFinite(action.remainingMv)
-        ? Math.max(0, Math.min(action.remainingMv, maxRem))
-        : maxRem;
-      moveUnitStepToTile(next, unit, action.x, action.y, rem);
+
+      const useAppend = Boolean(action.append && unit.moveQueue && unit.moveQueue.length > 0);
+      const startPt: [number, number] = useAppend
+        ? unit.moveQueue![unit.moveQueue!.length - 1]
+        : [unit.x, unit.y];
+      if (startPt[0] === action.x && startPt[1] === action.y) {
+        if (!useAppend && unit.moveQueue && unit.moveQueue.length > 0) {
+          unit.moveQueue = null;
+          return next;
+        }
+        return state;
+      }
+
+      const path = findUnitPathFrom(
+        next,
+        unit,
+        startPt[0],
+        startPt[1],
+        action.x,
+        action.y,
+        detMap,
+        true
+      );
+      if (!path || path.length < 2) return state;
+
+      if (useAppend) {
+        unit.moveQueue = [...unit.moveQueue!, ...path.slice(1)];
+      } else {
+        unit.moveQueue = path.slice(1);
+      }
+      advanceUnitMoveQueue(next, unit);
+      return next;
+    }
+    case 'CLEAR_UNIT_ORDER': {
+      const next = structuredClone(state);
+      const unit = next.units.find((u) => u.id === action.unitId);
+      if (!unit || unit.owner !== next.currentFaction || !unit.moveQueue) return state;
+      unit.moveQueue = null;
       return next;
     }
     case 'ATTACK_UNIT': {
@@ -2957,6 +3122,7 @@ function gameReducerCore(
       const detMap = computeDetection(next, atk.owner);
       if ((detMap.get(def.id)?.level ?? 0) < 1) return state;
 
+      atk.moveQueue = null;
       applyResolvedBattle(next, atk.id, def.id, false);
       reclaimTerritory(next);
       return next;
@@ -2967,11 +3133,7 @@ function gameReducerCore(
       const uniqueIds = Array.from(new Set(action.unitIds));
       const candidates = uniqueIds
         .map((id) => next.units.find((u) => u.id === id))
-        .filter((u): u is Unit => {
-          if (!u || u.owner !== faction || u.carriedBy !== null || u.mv <= 0) return false;
-          const m = getUnitModel(next, u);
-          return m.fuelPerMove <= 0 || u.fuel > 0.01;
-        })
+        .filter((u): u is Unit => Boolean(u && u.owner === faction && u.carriedBy === null))
         .sort(
           (a, b) =>
             hexDistance(a.x, a.y, action.x, action.y, next.width) - hexDistance(b.x, b.y, action.x, action.y, next.width)
@@ -2979,38 +3141,34 @@ function gameReducerCore(
       if (candidates.length === 0) return state;
 
       const detMap = computeDetection(next, faction);
-      const targetKey = hexKey(action.x, action.y);
-      let movedAny = false;
+      let changedAny = false;
 
       for (const orig of candidates) {
         const unit = next.units.find((u) => u.id === orig.id);
-        if (!unit || unit.carriedBy !== null || unit.mv <= 0) continue;
-        const reach = computeUnitReach(next, unit, detMap);
-        if (reach.size === 0) continue;
-
-        let chosen: [number, number, number] | null = null;
-        if (reach.has(targetKey)) {
-          chosen = [action.x, action.y, reach.get(targetKey)!];
-        } else {
-          const curDist = hexDistance(unit.x, unit.y, action.x, action.y, next.width);
-          let bestDist = curDist;
-          let bestRem = -1;
-          for (const [k, rem] of reach.entries()) {
-            const [rx, ry] = k.split(',').map(Number);
-            const d = hexDistance(rx, ry, action.x, action.y, next.width);
-            if (d < bestDist || (d === bestDist && d < curDist && rem > bestRem)) {
-              bestDist = d;
-              bestRem = rem;
-              chosen = [rx, ry, rem];
-            }
-          }
-        }
-        if (chosen) {
-          moveUnitStepToTile(next, unit, chosen[0], chosen[1], chosen[2]);
-          movedAny = true;
-        }
+        if (!unit || unit.carriedBy !== null) continue;
+        const useAppend = Boolean(action.append && unit.moveQueue && unit.moveQueue.length > 0);
+        const startPt: [number, number] = useAppend
+          ? unit.moveQueue![unit.moveQueue!.length - 1]
+          : [unit.x, unit.y];
+        if (startPt[0] === action.x && startPt[1] === action.y) continue;
+        const path = findUnitPathFrom(
+          next,
+          unit,
+          startPt[0],
+          startPt[1],
+          action.x,
+          action.y,
+          detMap,
+          true
+        );
+        if (!path || path.length < 2) continue;
+        unit.moveQueue = useAppend
+          ? [...unit.moveQueue!, ...path.slice(1)]
+          : path.slice(1);
+        advanceUnitMoveQueue(next, unit);
+        changedAny = true;
       }
-      return movedAny ? next : state;
+      return changedAny ? next : state;
     }
     case 'GROUP_ATTACK': {
       const next = structuredClone(state);

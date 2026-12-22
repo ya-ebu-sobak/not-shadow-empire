@@ -856,9 +856,9 @@ export function getCitySectorUnits(state: GameState, cityId: string, sector: Ass
 }
 
 export function getCityHousingPopCap(state: GameState, cityId: string): number {
-  // 10 units ≈ 1 legacy housing complex (+50,000 cap); base city capacity is 50,000.
+  // 1 housing asset unit = +2,500 capacity; base city capacity is 50,000.
   const housingUnits = getCitySectorUnits(state, cityId, 'housing');
-  return Math.round(50000 + housingUnits * 5000);
+  return Math.round(50000 + housingUnits * 2500);
 }
 
 export function getCityStorageCapBonus(state: GameState, cityId: string): number {
@@ -1185,7 +1185,7 @@ export function computeCityPropertyPreview(
   const lisCostPerUnitCents = Math.round(def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
   const wageRate =
     city.owner >= 0
-      ? Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100))
+      ? Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100))
       : DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS;
   const expectedWagePerUnitCents = Math.round((def.workersPerUnit * wageRate) / 1000);
   const expectedUpkeepPerUnitCents = def.upkeepCentsPerUnit;
@@ -3209,7 +3209,7 @@ export function runCityPropertyTurn(
   // --- STEP 4 & 5: Wages, Upkeep, Sales Tax, Dividends & Hard Loss Rule ---
   const wageRateCentsPer1k = isNeutral
     ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-    : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
+    : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100));
   const taxRatePct = isNeutral
     ? 0
     : Math.max(0, Math.min(40, Math.round(city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)));
@@ -4630,7 +4630,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
     const wageRate =
       city.owner < 0
         ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 10) * 100));
+        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100));
     const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
     const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
     let starterInputs = 0;
@@ -4959,7 +4959,7 @@ export function balanceCityStartingEconomy(
     const wageRate =
       c.owner < 0
         ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((c.policy?.publicWage ?? 10) * 100));
+        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((c.policy?.publicWage ?? 30) * 100));
     const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
     const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
     let starterInputs = 0;
@@ -5198,9 +5198,7 @@ export function balanceCityStartingEconomy(
           }
         }
       }
-      if (remLis > 1e-4 && cityTile && openAsset('city_logistics', cityTile, remLis, isNeutral)) {
-        stepChanged = true;
-      }
+      // Do not auto-spawn starting urban city_logistics infrastructure; only scale existing logistics assets.
     }
 
     // --- Priority 2: Heating (after energy/water/food/logistics secure workforce) ---

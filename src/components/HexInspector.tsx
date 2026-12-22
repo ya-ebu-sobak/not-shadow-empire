@@ -87,7 +87,6 @@ import {
   formatPop,
   getActiveCityBuildings,
   getCityBuildingPreview,
-  getCityPopCap,
   getHexBuildingPreview,
   getPrivateStockpile,
   getVillageTradePartnerMap,
@@ -128,6 +127,7 @@ import {
   getMarketPressureInfo,
   getPriceDeltaInfo,
 } from './PriceSparkline';
+import { getCityHousingPopCap } from '../game/propertyEconomy';
 import { PropertyAssetsPanel } from './PropertyAssetsPanel';
 import type {
   BuildMaterial,
@@ -1533,7 +1533,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
           {/* City & Regional Capital Panel */}
           {city && (() => {
-            const cap = getCityPopCap(city);
+            const cap = getCityHousingPopCap(state, city.id);
             const overcrowded = city.pop > cap;
             const d = city.demographics;
             const qb = regSnap?.qolBreakdown ?? city.qolBreakdown;

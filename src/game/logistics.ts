@@ -58,6 +58,7 @@ const ROAD_CAP: Record<RoadTier, number> = {
 };
 
 const OFFROAD_ENTRY_CAP = 44;
+const MAX_OFFROAD_LOGISTICS_STEPS = 2;
 
 export function getCityPublicCapacity(state: Pick<GameState, 'tiles'>, city: City): number {
   const activeWarehouse =
@@ -643,28 +644,36 @@ export function computeFactionLogistics(
     const startIdx = hub.y * width + hub.x;
     const distMap = new Float64Array(width * height);
     const hopMap = new Int16Array(width * height).fill(999);
+    const offroadMap = new Int16Array(width * height).fill(999);
     distMap[startIdx] = hub.power;
     hopMap[startIdx] = 0;
+    offroadMap[startIdx] = 0;
 
-    const queue: [number, number, number][] = [[hub.x, hub.y, hub.power]];
+    const queue: [number, number, number, number][] = [[hub.x, hub.y, hub.power, 0]];
     while (queue.length > 0) {
       queue.sort((a, b) => b[2] - a[2]);
-      const [cx, cy, flow] = queue.shift()!;
+      const [cx, cy, flow, offSteps] = queue.shift()!;
       const cIdx = cy * width + cx;
-      if (flow < distMap[cIdx] - 0.001) continue;
+      if (flow < distMap[cIdx] - 0.001 && offSteps >= offroadMap[cIdx]) continue;
 
       const fromTile = tiles[cIdx];
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
+        const linkTier = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny);
+        const nextOffroad = linkTier >= 1 ? 0 : offSteps + 1;
+        if (nextOffroad > MAX_OFFROAD_LOGISTICS_STEPS) continue;
         const nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
         if (nextFlow <= 1) continue;
-        if (nextFlow > distMap[nIdx]) {
-          distMap[nIdx] = nextFlow;
-          hopMap[nIdx] = hopMap[cIdx] + 1;
-          queue.push([nx, ny, nextFlow]);
-          if (nextFlow > bestSingleStrength[nIdx]) {
+        const betterFlow = nextFlow > distMap[nIdx];
+        const betterOffroad = nextOffroad < offroadMap[nIdx] && nextFlow >= distMap[nIdx] - 0.001;
+        if (betterFlow || betterOffroad) {
+          if (betterFlow) distMap[nIdx] = nextFlow;
+          if (nextOffroad < offroadMap[nIdx]) offroadMap[nIdx] = nextOffroad;
+          if (hopMap[cIdx] + 1 < hopMap[nIdx]) hopMap[nIdx] = hopMap[cIdx] + 1;
+          queue.push([nx, ny, nextFlow, nextOffroad]);
+          if (betterFlow && nextFlow > bestSingleStrength[nIdx]) {
             bestSingleStrength[nIdx] = nextFlow;
             bestParent[nIdx] = cIdx;
           }
@@ -726,22 +735,27 @@ export function computeFactionLogistics(
     storageDelivery[capIdx] = capPower;
     connectedToCapital.add(hexKey(capital.x, capital.y));
     const relayedHubs = new Set<number>([capIdx]);
-    const sq: [number, number, number][] = [[capital.x, capital.y, capPower]];
+    const storageOffroad = new Int16Array(width * height).fill(999);
+    storageOffroad[capIdx] = 0;
+    const sq: [number, number, number, number][] = [[capital.x, capital.y, capPower, 0]];
 
     while (sq.length > 0) {
       sq.sort((a, b) => b[2] - a[2]);
-      const [cx, cy, flow] = sq.shift()!;
+      const [cx, cy, flow, offSteps] = sq.shift()!;
       const cIdx = cy * width + cx;
-      if (flow < storageDelivery[cIdx] - 0.001) continue;
+      if (flow < storageDelivery[cIdx] - 0.001 && offSteps >= storageOffroad[cIdx]) continue;
 
       const fromTile = tiles[cIdx];
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
-        connectedToCapital.add(hexKey(nx, ny));
+        const linkTier = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny);
+        const nextOffroad = linkTier >= 1 ? 0 : offSteps + 1;
+        if (nextOffroad > MAX_OFFROAD_LOGISTICS_STEPS) continue;
         let nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
         if (nextFlow <= 1) continue;
+        connectedToCapital.add(hexKey(nx, ny));
 
         if (!relayedHubs.has(nIdx) && toTile.owner === faction) {
           const nCity = cityAt.get(hexKey(nx, ny));
@@ -773,9 +787,12 @@ export function computeFactionLogistics(
           }
         }
 
-        if (nextFlow > storageDelivery[nIdx]) {
-          storageDelivery[nIdx] = nextFlow;
-          sq.push([nx, ny, nextFlow]);
+        const betterFlow = nextFlow > storageDelivery[nIdx];
+        const betterOffroad = nextOffroad < storageOffroad[nIdx] && nextFlow >= storageDelivery[nIdx] - 0.001;
+        if (betterFlow || betterOffroad) {
+          if (betterFlow) storageDelivery[nIdx] = nextFlow;
+          if (nextOffroad < storageOffroad[nIdx]) storageOffroad[nIdx] = nextOffroad;
+          sq.push([nx, ny, nextFlow, nextOffroad]);
         }
       }
     }

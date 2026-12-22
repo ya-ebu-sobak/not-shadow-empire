@@ -62,11 +62,11 @@ function makeInitialCity(
 ): City {
   // Keep a 15% housing reserve so cities can grow before needing construction.
   const housing = Math.max(0, Math.ceil((pop * 1.15 - 50000) / 50000));
-  const hospital = Math.max(1, Math.ceil(pop / 40000));
-  const security_hq = Math.max(1, Math.ceil(pop / 50000));
-  const entertainment_hub = Math.max(1, Math.ceil(pop / 50000));
-  const warehouse = Math.max(1, Math.ceil(pop / 35000));
-  const city_logistics = 1;
+  const hospital = 0;
+  const security_hq = 0;
+  const entertainment_hub = 0;
+  const warehouse = 0;
+  const city_logistics = 0;
   const cityEnergyNeed =
     housing * 6 + hospital * 2 + security_hq + entertainment_hub * 2 + city_logistics * 2 + warehouse;
   // Each ancient generator can produce as little as 8 energy; size the fleet for a 20% reserve.
@@ -84,7 +84,7 @@ function makeInitialCity(
   // Keep neutral starting stocks close to the old per-city scale despite larger populations.
   const neutralStockScale = (pop / 15000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
-  const publicJobs = isCapital ? 1450 : 0; // city_logistics (450) + starter recycler (500) + starter truck_station (500)
+  const publicJobs = isCapital ? 1000 : 0; // starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : neutralJobs;
   const startingCitizenCredits = isCapital
     ? Math.max(1, Math.round(650 * (pop / 15000)))
@@ -133,7 +133,7 @@ function makeInitialCity(
       netChange: 0,
     },
     policy: {
-      publicWage: 10,
+      publicWage: 30,
       incomeTaxRate: isCapital ? 15 : 0,
       salesTaxRate: isCapital ? 10 : 0,
       subsidyPerTurn: 0,

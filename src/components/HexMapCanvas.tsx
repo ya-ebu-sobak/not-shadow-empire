@@ -75,7 +75,7 @@ interface HexMapCanvasProps {
   focusHex?: { x: number; y: number; seq: number } | null;
   onHexClick: (x: number, y: number, shiftKey?: boolean) => void;
   onBoxSelect?: (unitIds: number[], append: boolean) => void;
-  onHexRightClick?: (x: number, y: number, clientX: number, clientY: number) => void;
+  onHexRightClick?: (x: number, y: number, clientX: number, clientY: number, shiftKey?: boolean) => void;
   onHexHover?: (hex: [number, number] | null) => void;
   onAttachUnit?: (unitId: number, hqId: number) => void;
 }
@@ -1388,15 +1388,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.stroke();
 
           // Colored shaft segments (reachable white / too far red)
-          ctx.lineWidth = 3.5;
+          ctx.lineWidth = arrow.isQueued ? 3 : 3.5;
           for (let i = 1; i < shaftPts.length; i++) {
             const reachable = arrow.segmentReachable[i - 1] !== false;
             ctx.strokeStyle = reachable ? '#FFFFFF' : '#EF4444';
+            if (arrow.isQueued && !reachable) {
+              ctx.setLineDash([7, 5]);
+            } else {
+              ctx.setLineDash([]);
+            }
             ctx.beginPath();
             ctx.moveTo(shaftPts[i - 1][0] + shiftX, shaftPts[i - 1][1]);
             ctx.lineTo(shaftPts[i][0] + shiftX, shaftPts[i][1]);
             ctx.stroke();
           }
+          ctx.setLineDash([]);
 
           // Arrowhead at the hovered target hex center
           const tipX = last[0] + shiftX;
@@ -2129,7 +2135,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             const picked = pickHex(e.clientX - rect.left, e.clientY - rect.top);
             if (!picked) return;
             if (d.button === 2 && onHexRightClick) {
-              onHexRightClick(picked[0], picked[1], e.clientX, e.clientY);
+              onHexRightClick(picked[0], picked[1], e.clientX, e.clientY, e.shiftKey);
             } else if (d.button === 0) {
               onHexClick(picked[0], picked[1], e.shiftKey);
             }

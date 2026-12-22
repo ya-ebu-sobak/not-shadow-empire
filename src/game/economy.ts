@@ -568,7 +568,7 @@ export function getActiveCityBuildings(city: City, type: City['construction'] ex
 }
 
 export function getCityPopCap(city: City): number {
-  return Math.round(50000 + getActiveCityBuildings(city, 'housing') * 50000);
+  return Math.round(50000 + getActiveCityBuildings(city, 'housing') * 25000);
 }
 
 export function formatPop(n: number): string {
@@ -1611,9 +1611,10 @@ function computeRegionSocialStats(
   regionTiles: HexTile[],
   unitsInRegion: number,
   localWaterRatio: number,
-  foodAdequacy: number
+  foodAdequacy: number,
+  housingCapOverride?: number
 ): { health: number; safety: number; entertainment: number } {
-  const cap = getCityPopCap(city);
+  const cap = housingCapOverride ?? getCityPopCap(city);
   const crowding = city.pop / Math.max(1000, cap);
   const popScale = Math.max(4000, city.pop);
   const activeHosp = getActiveCityBuildings(city, 'hospital');
@@ -1677,9 +1678,10 @@ function computeCityQoL(
   fuelSatisfied: number,
   health: number,
   safety: number,
-  entertainment: number
+  entertainment: number,
+  housingCapOverride?: number
 ): { qol: number; breakdown: QoLBreakdown } {
-  const cap = getCityPopCap(city);
+  const cap = housingCapOverride ?? getCityPopCap(city);
   const crowding = city.pop / Math.max(1000, cap);
   const activeHousing = getActiveCityBuildings(city, 'housing');
 
@@ -1734,9 +1736,10 @@ function computeDemographicsForecast(
   qol: number,
   health: number,
   foodDeficit: boolean,
-  localWaterRatio: number
+  localWaterRatio: number,
+  housingCapOverride?: number
 ): { births: number; deaths: number; overcrowdingDeaths: number; starvationDeaths: number } {
-  const cap = getCityPopCap(city);
+  const cap = housingCapOverride ?? getCityPopCap(city);
   const crowding = city.pop / Math.max(1000, cap);
   const birthRate = 0.0065 + (qol / 100) * 0.014;
   const healthMitigation = (health / 100) * 0.003;
@@ -2187,7 +2190,7 @@ export function computeFactionEconomy(
 
   for (const c of ownedCities) {
     populationTotal += c.pop;
-    housingCapTotal += getCityPopCap(c);
+    housingCapTotal += getCityHousingPopCap(state, c.id);
     const regTiles = tilesByRegion.get(c.id) ?? [];
 
     let estPrivateOutputValue = 0;
@@ -3892,12 +3895,14 @@ export function computeFactionEconomy(
     const localWaterRatio = localWaterRatioByCity.get(c.id) ?? 1.0;
     const localFoodAdequacy = foodAdequacyByCity.get(c.id) ?? 1.0;
     const unitsInRegion = ownedUnits.filter((u) => hexDistance(u.x, u.y, c.x, c.y, state.width) <= 3).length;
+    const housingCap = getCityHousingPopCap(state, c.id);
     const { health, safety, entertainment } = computeRegionSocialStats(
       c,
       regTiles,
       unitsInRegion,
       localWaterRatio,
-      localFoodAdequacy
+      localFoodAdequacy,
+      housingCap
     );
     const heatingNeed = heatingNeedByCity.get(c.id) ?? 0;
     const heatingSatisfied = heatingSatByCity.get(c.id) ?? 1;
@@ -3914,11 +3919,11 @@ export function computeFactionEconomy(
       fuelSatisfied,
       health,
       safety,
-      entertainment
+      entertainment,
+      housingCap
     );
     const localFoodDeficit = (getCityFlow(c.id).deficits.food ?? 0) > 0.25;
-    const demo = computeDemographicsForecast(c, qol, health, localFoodDeficit, localWaterRatio);
-    const housingCap = getCityPopCap(c);
+    const demo = computeDemographicsForecast(c, qol, health, localFoodDeficit, localWaterRatio, housingCap);
     qolWeightedSum += qol * c.pop;
     regionSocialMap.set(c.id, {
       civTier,
@@ -5299,11 +5304,25 @@ function queuePrivateRoad(
 ): boolean {
   const { width, height, tiles } = state;
   ensureCityStocks(city);
+  ensureStateMoneyCents(state);
   const privStock = city.privateStock;
   const stateStock = city.publicStock;
-  if (city.privateEco.regionalPool < 40) return false;
+  const poolCents = getWalletBalanceCents(state, { kind: 'privatePool', cityId: city.id });
+  if (poolCents < 3500) return false;
+  const poolCredits = fromCents(poolCents);
 
   const cityHexes = new Set(state.cities.filter((c) => c.owner === faction).map((c) => hexKey(c.x, c.y)));
+  const privateAssetHexes = new Set<string>();
+  for (const a of state.assets ?? []) {
+    if (
+      a.units > 0 &&
+      a.hexId !== null &&
+      a.cityId === city.id &&
+      (a.equityCents.privatePool > 0 || a.equityCents.citizens > 0)
+    ) {
+      privateAssetHexes.add(a.hexId);
+    }
+  }
   const sources = tiles.filter(
     (t) =>
       t.owner === faction &&
@@ -5311,16 +5330,19 @@ function queuePrivateRoad(
   );
   if (sources.length === 0) return false;
 
-  const targets = tiles.filter(
-    (t) =>
+  const targets = tiles.filter((t) => {
+    const k = hexKey(t.x, t.y);
+    return (
       t.owner === faction &&
-      t.regionCityId === city.id &&
-      !cityHexes.has(hexKey(t.x, t.y)) &&
+      (t.regionCityId === city.id || privateAssetHexes.has(k)) &&
+      !cityHexes.has(k) &&
       !hasAnyRoadEdge(state.roadEdges, t.x, t.y, width, height) &&
       !t.roadProject?.roadConnectTo?.length &&
-      (t.buildings.some((b) => b.ownership === 'private') ||
+      (privateAssetHexes.has(k) ||
+        t.buildings.some((b) => b.ownership === 'private') ||
         t.buildingProjects.some((p) => p.ownership === 'private'))
-  );
+    );
+  });
 
   const nearest = (t: HexTile) =>
     sources.reduce((b, s) => (hexDistance(s.x, s.y, t.x, t.y, width) < hexDistance(b.x, b.y, t.x, t.y, width) ? s : b));
@@ -5335,6 +5357,7 @@ function queuePrivateRoad(
         b.roadProject?.roadConnectTo?.some(([px, py]) => px === a.x && py === a.y)
     );
 
+  let queuedAny = false;
   for (const target of targets) {
     const src = nearest(target);
     const path = findRoadPath(tiles, width, height, [src.x, src.y], [target.x, target.y], 1, faction, state.roadEdges);
@@ -5348,11 +5371,12 @@ function queuePrivateRoad(
       const t = pathTiles[i];
       if (getRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, t.x, t.y) >= 1) continue;
       if (hasPlannedEdge(prevT, t)) continue;
-      if (t.roadProject && (!t.roadProject.fundedByPool || (t.roadProject.targetRoad ?? 0) < 1)) break;
+      if (t.roadProject && (!t.roadProject.fundedByPool || (t.roadProject.targetRoad ?? 0) < 1)) continue;
 
+      const curPoolCredits = fromCents(getWalletBalanceCents(state, { kind: 'privatePool', cityId: city.id }));
       const steelSpec = getRoadBuildSpec(1, 'steel');
       let res = checkPrivateCost(
-        city.privateEco.regionalPool,
+        curPoolCredits,
         privStock,
         stateStock,
         steelSpec.cost,
@@ -5363,7 +5387,7 @@ function queuePrivateRoad(
       if (!res.affordable) {
         const timberSpec = getRoadBuildSpec(1, 'timber');
         res = checkPrivateCost(
-          city.privateEco.regionalPool,
+          curPoolCredits,
           privStock,
           stateStock,
           timberSpec.cost,
@@ -5413,10 +5437,11 @@ function queuePrivateRoad(
     }
     if (queued > 0) {
       city.privateEco.lastPrivateProjectNote = `Частная дорога к (${target.x}, ${target.y})`;
-      return true;
+      queuedAny = true;
     }
+    if (getWalletBalanceCents(state, { kind: 'privatePool', cityId: city.id }) < 3500) break;
   }
-  return false;
+  return queuedAny;
 }
 
 function runPrivateInvestmentAI(
@@ -5461,7 +5486,7 @@ function runPrivateInvestmentAI(
     // Defer cosmetic/secondary city projects until local food and water needs are addressed.
     if (!c.construction && !(c.privateSectorOnly && (foodDeficitNow || waterDeficitNow))) {
       let desiredCityBuild: keyof typeof CITY_BUILDING_DEFS | null = null;
-      if (c.pop > getCityPopCap(c) * 0.88 || regSnap.qolBreakdown.housingScore < 6) {
+      if (c.pop > getCityHousingPopCap(state, c.id) * 0.88 || regSnap.qolBreakdown.housingScore < 6) {
         desiredCityBuild = 'housing';
       } else if (regSnap.health < 45) {
         desiredCityBuild = 'hospital';
@@ -6196,6 +6221,11 @@ export function applyEconomyTurn(
     allowAIExpansion: true,
     allowStateInvestment: Boolean(state.players[faction]?.isAI),
   });
+
+  // Ensure private sector actively connects its hex PropertyAssets to the road network.
+  for (const c of ownedCities) {
+    queuePrivateRoad(state, faction, c, auditSink);
+  }
 
   // Compute read-only breakdown snapshot synced from the authoritative integer-cent balances & PropertyAsset results
   // This legacy calculation is retained only as a read-only UI breakdown.

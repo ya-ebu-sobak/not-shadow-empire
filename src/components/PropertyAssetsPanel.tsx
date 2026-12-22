@@ -658,48 +658,50 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     >
                       {asset.units} / {capText}
                     </span>
-                    <div className="flex items-center gap-1">
-                      <span
-                        className="inline-flex"
-                        onMouseEnter={(e) =>
-                          openExpandTip(e, asset, 1, nextCost1, matText1, reason1)
-                        }
-                        onMouseLeave={() => setExpandTip(null)}
-                      >
-                        <button
-                          type="button"
-                          disabled={isNeutral || !canExpand1}
-                          onClick={() =>
-                            onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: 1 })
+                    {asset.sector !== 'power_grid' && (
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="inline-flex"
+                          onMouseEnter={(e) =>
+                            openExpandTip(e, asset, 1, nextCost1, matText1, reason1)
                           }
-                          className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
+                          onMouseLeave={() => setExpandTip(null)}
                         >
-                          +1 ({formatCreditsFromCents(nextCost1)}
-                          {matText1 ? ` ${matText1}` : ''})
-                        </button>
-                      </span>
-                      <span
-                        className="inline-flex"
-                        onMouseEnter={(e) =>
-                          add10 > 0
-                            ? openExpandTip(e, asset, add10, nextCost10, matText10, reason10)
-                            : setExpandTip(null)
-                        }
-                        onMouseLeave={() => setExpandTip(null)}
-                      >
-                        <button
-                          type="button"
-                          disabled={isNeutral || !canExpand10}
-                          onClick={() =>
-                            onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: add10 })
+                          <button
+                            type="button"
+                            disabled={isNeutral || !canExpand1}
+                            onClick={() =>
+                              onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: 1 })
+                            }
+                            className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
+                          >
+                            +1 ({formatCreditsFromCents(nextCost1)}
+                            {matText1 ? ` ${matText1}` : ''})
+                          </button>
+                        </span>
+                        <span
+                          className="inline-flex"
+                          onMouseEnter={(e) =>
+                            add10 > 0
+                              ? openExpandTip(e, asset, add10, nextCost10, matText10, reason10)
+                              : setExpandTip(null)
                           }
-                          className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
+                          onMouseLeave={() => setExpandTip(null)}
                         >
-                          +{add10} ({formatCreditsFromCents(nextCost10)}
-                          {matText10 ? ` ${matText10}` : ''})
-                        </button>
-                      </span>
-                    </div>
+                          <button
+                            type="button"
+                            disabled={isNeutral || !canExpand10}
+                            onClick={() =>
+                              onDispatch({ type: 'EXPAND_ASSET', assetId: asset.id, units: add10 })
+                            }
+                            className="px-1.5 py-0.5 rounded bg-[#1E3A5F] hover:bg-[#2563EB] disabled:opacity-40 text-[10px] text-[#E2E8F0] font-mono"
+                          >
+                            +{add10} ({formatCreditsFromCents(nextCost10)}
+                            {matText10 ? ` ${matText10}` : ''})
+                          </button>
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-1">
                     {!isNeutral && buyChunkCents > 0 && (
