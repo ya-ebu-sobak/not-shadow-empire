@@ -444,6 +444,20 @@ export interface CityMarketResourceStats {
   privateCredits: number;
 }
 
+export interface ResourceBreakdownItem {
+  label: string;
+  detail?: string;
+  amount: number;
+  tone: 'pos' | 'neg';
+}
+
+export interface CityResourceFlowBreakdowns {
+  publicSources: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>;
+  publicSinks: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>;
+  privateSources: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>;
+  privateSinks: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>;
+}
+
 export interface NeutralCityArmy {
   personnel: number;
   targetPersonnel: number;
@@ -496,6 +510,8 @@ export interface City {
   marketPricesCents?: Partial<Record<PhysicalResourceKey, number>>;
   marketPriceHistory?: Partial<Record<PhysicalResourceKey, number[]>>;
   marketStats?: Partial<Record<PhysicalResourceKey, CityMarketResourceStats>>;
+  /** Authoritative per-source/per-sink breakdown recorded during runCityPropertyTurn. */
+  lastResourceFlowBreakdowns?: CityResourceFlowBreakdowns;
   powerGridOutput?: number; // Randomized energy output per 10 units of Ancient Generator for current turn (8..20)
   pausedBuildings?: Partial<Record<CityBuildingType, number>>;
   buildingRates?: Partial<Record<CityBuildingType, number>>;

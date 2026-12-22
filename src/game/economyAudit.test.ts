@@ -6,13 +6,25 @@ import {
   ENERGY_TARIFF_PRICE,
   LOGISTICS_TARIFF_PRICE,
   PHYSICAL_RESOURCE_KEYS,
+  RECYCLER_WATER_OUTPUT_MULT,
   SECTOR_DEFS,
+  STARTING_BALANCE_BUFFER_MULT,
+  STARTING_BALANCE_MAX_ITERATIONS,
+  STARTING_BALANCE_STOCK_TURNS,
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   unitCostCents,
 } from './constants';
 import { computeUnitReach } from './movement';
-import { computeProtectedReserve, getTreasuryPropertyFlowForecast, isAssetOperatingLoss, openHexAssetForOwner, runCityPropertyTurn } from './propertyEconomy';
+import {
+  balanceCityStartingEconomy,
+  computeCityFullDemandBalance,
+  computeProtectedReserve,
+  getTreasuryPropertyFlowForecast,
+  isAssetOperatingLoss,
+  openHexAssetForOwner,
+  runCityPropertyTurn,
+} from './propertyEconomy';
 import {
   buildLedgerFlowLines,
   buildStageDrifts,
@@ -29,6 +41,7 @@ import { advanceNeutralWorldTurn, applyEconomyTurn, createStarterStockpile } fro
 import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
+import { hexDistance } from './hexMath';
 import type { AssetSector, City, MoneyTransferRecord } from './types';
 
 function makeStartedTestState(seed = 42) {
@@ -1107,7 +1120,14 @@ test('starting stockpiles and generated cities have no initial coal', () => {
   const state = makeStartedTestState(731);
   for (const city of state.cities) {
     assert.equal(city.publicStock.raw.coal, 0, `${city.id} public coal must start at 0`);
-    assert.equal(city.privateStock.raw.coal, 0, `${city.id} private coal must start at 0`);
+    if (city.owner >= 0) {
+      assert.equal(city.privateStock.raw.coal, 0, `${city.id} private coal must start at 0`);
+    } else if (city.privateStock.raw.coal > 0) {
+      const hasCoalMine = (state.assets ?? []).some(
+        (a) => a.cityId === city.id && a.sector === 'coal' && a.units > 0
+      );
+      assert.equal(hasCoalMine, true, `${city.id} may hold pre-sim coal only if it owns a coal mine`);
+    }
   }
 });
 
@@ -1288,4 +1308,309 @@ test('heating_plant can only be opened on the city tile and opening conserves mo
   assert.equal(opened.asset!.hexId, null);
   assert.equal(opened.asset!.cityId, city.id);
   assert.equal(sumAllMoneyCents(state), worldBefore);
+});
+
+test('capitals no longer receive a guaranteed starter sawmill', () => {
+  for (const seed of [42, 101, 333, 731, 999]) {
+    const state = makeStartedTestState(seed);
+    for (const city of state.cities.filter((c) => c.isCapital)) {
+      const sawmills = state.tiles.filter(
+        (t) => t.regionCityId === city.id && t.buildings.some((b) => b.type === 'sawmill')
+      );
+      assert.equal(sawmills.length, 0, `seed ${seed} ${city.id} must not spawn a starter sawmill`);
+    }
+  }
+});
+
+test('recycler produces 45x water output without accelerating ruin depletion or altering fuel extraction', () => {
+  const state = makeStartedTestState(745);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const tile = state.tiles[city.y * state.width + city.x];
+  state.villages = [];
+  city.pop = 10000;
+  city.publicStock.raw.water = 0;
+  city.privateStock.raw.water = 0;
+  city.publicStock.derived.fuel = 0;
+  city.privateStock.derived.fuel = 0;
+  city.privateEco.citizenCreditsCents = 1_000_000;
+  city.privateEco.regionalPoolCents = 1_000_000;
+  state.treasuryCents[faction] = 1_000_000;
+  city.powerGridOutput = 20;
+  tile.ruins = {
+    steel: 0,
+    fuel: 30,
+    rare: 0,
+    water: 30,
+    food: 0,
+    hitech: 0,
+    credits: 0,
+    creditsCents: 0,
+    maxTotal: 60,
+  };
+  state.assets = [
+    {
+      id: 'rec-w-pg',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 20,
+      hardCap: 40,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'rec-w-test',
+      cityId: city.id,
+      hexId: `${tile.x},${tile.y}`,
+      sector: 'recycler',
+      units: 10,
+      hardCap: 20,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  // Output capacity = 10 * 3.0 = 30 out of 60 remaining ruins -> frac = 0.5
+  // Water depleted = 30 * 0.5 = 15, water produced = 15 * 45 = 675
+  // Fuel depleted = 30 * 0.5 = 15, fuel produced = 15 (unchanged!)
+  assert.ok(Math.abs(tile.ruins.water - 15) < 0.05, `expected ruin water depleted to 15, got ${tile.ruins.water}`);
+  assert.ok(Math.abs(tile.ruins.fuel - 15) < 0.05, `expected ruin fuel depleted to 15, got ${tile.ruins.fuel}`);
+  assert.equal(RECYCLER_WATER_OUTPUT_MULT, 45);
+  assert.ok(
+    Math.abs((summary.produced.water ?? 0) - 15 * RECYCLER_WATER_OUTPUT_MULT) < 0.5,
+    `expected ${RECYCLER_WATER_OUTPUT_MULT}x water output (${15 * RECYCLER_WATER_OUTPUT_MULT}), got ${summary.produced.water}`
+  );
+  assert.ok(Math.abs((summary.produced.fuel ?? 0) - 15) < 0.05, `expected unchanged fuel output 15, got ${summary.produced.fuel}`);
+  assert.equal(summary.driftCents, 0);
+});
+
+test('recycler heats on all civ tiers only while ruins have fuel, conserves money, and heating never uses oil or liquid fuel', () => {
+  const setupRecyclerHeat = (ruinFuel: number) => {
+    const state = makeStartedTestState(746);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    const tile = state.tiles[city.y * state.width + city.x];
+    state.villages = [];
+    city.pop = 12000;
+    city.powerGridOutput = 20;
+    city.buildings = {
+      housing: 2,
+      hospital: 1,
+      security_hq: 1,
+      entertainment_hub: 1,
+      city_logistics: 1,
+      warehouse: 1,
+      hitech_fab: 0,
+      power_grid: 2,
+    };
+    city.privateEco.citizenCreditsCents = 5_000_000;
+    city.privateEco.regionalPoolCents = 5_000_000;
+    state.treasuryCents[faction] = 5_000_000;
+    city.publicStock.raw.coal = 100;
+    city.publicStock.raw.timber = 100;
+    city.publicStock.raw.oil = 100;
+    city.publicStock.derived.fuel = 0; // isolate heating from tier-2 citizen fuel demand
+    city.publicStock.raw.water = 200;
+    city.publicStock.derived.food = 200;
+    city.privateStock.raw.coal = 0;
+    city.privateStock.raw.timber = 0;
+    city.privateStock.raw.oil = 0;
+    city.privateStock.derived.fuel = 0;
+    tile.ruins = {
+      steel: 100,
+      fuel: ruinFuel,
+      rare: 0,
+      water: 0,
+      food: 0,
+      hitech: 0,
+      credits: 0,
+      creditsCents: 0,
+      maxTotal: 100 + ruinFuel,
+    };
+    state.assets = [
+      {
+        id: 'rh-pg',
+        cityId: city.id,
+        hexId: null,
+        sector: 'power_grid',
+        units: 20,
+        hardCap: 40,
+        builtTurn: 1,
+        cashCents: 20000,
+        investmentBufferCents: 0,
+        equityCents: { state: 500, privatePool: 500, citizens: 0 },
+      },
+      {
+        id: 'rh-rec',
+        cityId: city.id,
+        hexId: `${tile.x},${tile.y}`,
+        sector: 'recycler',
+        units: 40,
+        hardCap: 60,
+        builtTurn: 1,
+        cashCents: 50000,
+        investmentBufferCents: 0,
+        equityCents: { state: 500, privatePool: 500, citizens: 0 },
+      },
+    ];
+    syncDisplayCreditsFromCents(state);
+    return { state, city };
+  };
+
+  // With fuel in ruins: recycler heats tier 2 city BEFORE burning coal/timber.
+  const withFuel = setupRecyclerHeat(50);
+  const ledgerWithFuel: MoneyTransferRecord[] = [];
+  const sumWithFuel = runCityPropertyTurn(withFuel.state, withFuel.city, {
+    ledger: ledgerWithFuel,
+    allowAIExpansion: false,
+  });
+  assert.equal(sumWithFuel.driftCents, 0);
+  assert.ok((withFuel.city.lastHeatingFromPlant ?? 0) > 0, 'recycler with ruin fuel must supply heat on tier 2');
+  assert.equal(withFuel.city.lastHeatingSatisfied, 1);
+  assert.equal(withFuel.city.publicStock.raw.coal, 100, 'recycler heat must run before burning coal');
+  assert.equal(withFuel.city.publicStock.raw.timber, 100, 'recycler heat must run before burning timber');
+  assert.equal(withFuel.city.publicStock.raw.oil, 100, 'heating must never burn oil');
+  assert.ok(
+    ledgerWithFuel.some((t) => t.reason === 'service:recycler:citizens'),
+    'citizens must pay recycler only for delivered heat'
+  );
+
+  // Without fuel in ruins: recycler produces NO heat; fallback burns ONLY coal/timber, never oil.
+  const noFuel = setupRecyclerHeat(0);
+  const ledgerNoFuel: MoneyTransferRecord[] = [];
+  const sumNoFuel = runCityPropertyTurn(noFuel.state, noFuel.city, {
+    ledger: ledgerNoFuel,
+    allowAIExpansion: false,
+  });
+  assert.equal(sumNoFuel.driftCents, 0);
+  assert.equal(noFuel.city.lastHeatingFromPlant, 0, 'recycler without ruin fuel must stop heating');
+  assert.ok(noFuel.city.publicStock.raw.coal < 100, 'fallback heating must burn coal');
+  assert.equal(noFuel.city.publicStock.raw.oil, 100, 'fallback heating must never burn oil');
+  assert.ok(
+    !ledgerNoFuel.some((t) => t.reason === 'service:recycler:citizens'),
+    'recycler must not charge for heat when ruin fuel is empty'
+  );
+});
+
+test('balanceCityStartingEconomy stops within iteration cap, respects workforce budget, and covers full chains on capitals', () => {
+  // Check poor city with zero deposits and tight workforce
+  const poor = makeStartedTestState(747);
+  const poorCity = poor.cities.find((c) => c.owner === poor.currentFaction)!;
+  poorCity.pop = 8000;
+  for (const t of poor.tiles) {
+    if (t.regionCityId === poorCity.id) {
+      t.deposit = null;
+      t.terrain = 3; // barren wasteland/hills, no forest
+    }
+  }
+  poor.assets = poor.assets.filter((a) => a.cityId !== poorCity.id);
+  const poorRes = balanceCityStartingEconomy(poor, poorCity);
+  assert.ok(
+    poorRes.iterations <= STARTING_BALANCE_MAX_ITERATIONS,
+    `balancer exceeded max iterations (${poorRes.iterations})`
+  );
+  assert.ok(
+    poorRes.finalBalance.workersUsed <= poorRes.finalBalance.availableWorkers,
+    `workforce exceeded (${poorRes.finalBalance.workersUsed} > ${poorRes.finalBalance.availableWorkers})`
+  );
+
+  // Check generated capitals across seeds meet full-chain balance targets
+  for (const seed of [42, 333, 731]) {
+    const state = makeStartedTestState(seed);
+    for (const cap of state.cities.filter((c) => c.isCapital)) {
+      const bal = computeCityFullDemandBalance(state, cap);
+      assert.ok(
+        bal.workersUsed <= bal.availableWorkers,
+        `seed ${seed} ${cap.id}: workers ${bal.workersUsed} > ${bal.availableWorkers}`
+      );
+      assert.ok(
+        (bal.supply.water ?? 0) >= (bal.demand.water ?? 0) * 1.0,
+        `seed ${seed} ${cap.id}: water supply ${bal.supply.water} < demand ${bal.demand.water}`
+      );
+      assert.ok(
+        (bal.supply.food ?? 0) >= (bal.demand.food ?? 0) * STARTING_BALANCE_BUFFER_MULT,
+        `seed ${seed} ${cap.id}: food supply ${bal.supply.food} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.food ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
+      );
+      assert.ok(
+        (bal.supply.energy ?? 0) >= (bal.demand.energy ?? 0) * STARTING_BALANCE_BUFFER_MULT,
+        `seed ${seed} ${cap.id}: energy supply ${bal.supply.energy} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.energy ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
+      );
+      assert.ok(
+        (bal.supply.logistics ?? 0) >= (bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT,
+        `seed ${seed} ${cap.id}: logistics supply ${bal.supply.logistics} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
+      );
+      const totalFoodStock = (cap.publicStock.derived.food ?? 0) + (cap.privateStock.derived.food ?? 0);
+      assert.ok(
+        totalFoodStock >= (bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS,
+        `seed ${seed} ${cap.id}: total food stock ${totalFoodStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
+      );
+      const totalWaterStock = (cap.publicStock.raw.water ?? 0) + (cap.privateStock.raw.water ?? 0);
+      assert.ok(
+        totalWaterStock >= (bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS * 0.99,
+        `seed ${seed} ${cap.id}: total water stock ${totalWaterStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
+      );
+    }
+  }
+});
+
+test('starting borders match preview (radius 1), all starter units spawn in capital, no state assets spawn outside radius 1, and neutrals keep wide regions', () => {
+  for (const seed of [42, 101, 333, 731]) {
+    const setup = gameReducer(createSetupState(), {
+      type: 'UPDATE_CONFIG',
+      patch: { seed, debugLogEnabled: true },
+    });
+    const previewOwners = setup.tiles.map((t) => t.owner);
+    const state = startGameState(setup);
+
+    // Every tile ownership must match setup preview identically
+    for (let i = 0; i < state.tiles.length; i++) {
+      assert.equal(
+        state.tiles[i].owner,
+        previewOwners[i],
+        `seed ${seed} tile (${state.tiles[i].x},${state.tiles[i].y}) owner mismatch: preview ${previewOwners[i]} vs game ${state.tiles[i].owner}`
+      );
+    }
+
+    // All faction units start inside their capital, and faction territory/assets stay within radius 1
+    for (const cap of state.cities.filter((c) => c.isCapital)) {
+      const factionUnits = state.units.filter((u) => u.owner === cap.owner);
+      assert.ok(factionUnits.length > 0, `seed ${seed} ${cap.id}: expected starter units`);
+      for (const u of factionUnits) {
+        assert.equal(u.x, cap.x, `seed ${seed} unit ${u.id} must spawn at capital x`);
+        assert.equal(u.y, cap.y, `seed ${seed} unit ${u.id} must spawn at capital y`);
+      }
+
+      for (const t of state.tiles) {
+        if (t.owner === cap.owner) {
+          assert.ok(
+            hexDistance(cap.x, cap.y, t.x, t.y, state.width) <= 1,
+            `seed ${seed} ${cap.id}: owned tile (${t.x},${t.y}) exceeds radius 1`
+          );
+        }
+      }
+
+      for (const a of state.assets.filter((asset) => asset.cityId === cap.id && asset.hexId !== null)) {
+        const [ax, ay] = a.hexId!.split(',').map(Number);
+        assert.ok(
+          hexDistance(cap.x, cap.y, ax, ay, state.width) <= 1,
+          `seed ${seed} ${cap.id}: starter asset ${a.sector} at (${ax},${ay}) exceeds radius 1`
+        );
+      }
+    }
+
+    // Neutral cities keep wide regional control (> 7 hexes when space permits)
+    const neutrals = state.cities.filter((c) => c.owner === -1);
+    assert.ok(neutrals.length > 0, `seed ${seed}: expected neutral cities`);
+    assert.ok(
+      neutrals.some((n) => state.tiles.filter((t) => t.regionCityId === n.id).length > 7),
+      `seed ${seed}: neutral cities must retain wide regional control`
+    );
+  }
 });

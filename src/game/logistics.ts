@@ -1398,7 +1398,7 @@ export function reclaimTerritory(state: GameState): void {
     if (c.owner < 0) continue;
     const cityTile = tiles[c.y * width + c.x];
     cityTile.owner = c.owner;
-    const rad = c.isCapital ? 2 : 1;
+    const rad = 1;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         if (hexDistance(c.x, c.y, x, y, width) <= rad) {

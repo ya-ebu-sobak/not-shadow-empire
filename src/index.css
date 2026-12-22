@@ -75,7 +75,7 @@
 
 .sticky-ring-charging {
   stroke: rgba(230, 237, 243, 0.34);
-  animation: sticky-ring-draw 500ms linear forwards;
+  animation: sticky-ring-draw 250ms linear forwards;
 }
 
 .sticky-ring-ready {

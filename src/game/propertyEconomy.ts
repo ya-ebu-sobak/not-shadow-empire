@@ -16,8 +16,12 @@ import {
   PAYBACK_MAX_TURNS,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
+  RECYCLER_WATER_OUTPUT_MULT,
   RICHNESS_MULT,
   SECTOR_DEFS,
+  STARTING_BALANCE_BUFFER_MULT,
+  STARTING_BALANCE_MAX_ITERATIONS,
+  STARTING_BALANCE_STOCK_TURNS,
   VILLAGE_DEMAND_PER_1K,
   VILLAGE_TRADE_PRICE_MULT,
   TARGET_WORKING_BUFFER_TURNS,
@@ -72,6 +76,7 @@ import type {
   AssetPriority,
   AssetSector,
   City,
+  CityResourceFlowBreakdowns,
   CivTier,
   EquityMap,
   FactionStockpile,
@@ -85,6 +90,7 @@ import type {
   PendingPropertyAssetOrder,
   QoLBreakdown,
   RawResourceType,
+  ResourceBreakdownItem,
   ResourceFlowDetail,
   Village,
 } from './types';
@@ -724,6 +730,7 @@ export function formatAssetSectorFlow(sector: AssetSector): string {
   const expenses: string[] = [];
   const amount = (value: number) => value.toFixed(2).replace(/\.?0+$/, '');
   if (def.outputResource && def.outputPerUnit > 0) income.push(`${getPhysicalResourceShort(def.outputResource)} +${amount(def.outputPerUnit)}/ход`);
+  else if (sector === 'recycler' && def.outputPerUnit > 0) income.push(`Из руин +${amount(def.outputPerUnit)}/ход (H₂O ×${RECYCLER_WATER_OUTPUT_MULT})`);
   else if (def.outputPerUnit > 0) income.push(`Из руин +${amount(def.outputPerUnit)}/ход`);
   if ((def.heatOutputPerUnit ?? 0) > 0) income.push(`Тепло +${amount(def.heatOutputPerUnit ?? 0)}/ход`);
   for (const [resource, value] of Object.entries(def.inputsPerUnit)) {
@@ -1491,6 +1498,34 @@ export function runCityPropertyTurn(
     pressures: {},
   };
 
+  const flowBreakdowns: CityResourceFlowBreakdowns = {
+    publicSources: {},
+    publicSinks: {},
+    privateSources: {},
+    privateSinks: {},
+  };
+  const recordFlow = (
+    bucket: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>,
+    rk: PhysicalResourceKey,
+    label: string,
+    detail: string | undefined,
+    amount: number,
+    tone: 'pos' | 'neg'
+  ) => {
+    if (amount <= 1e-6) return;
+    let list = bucket[rk];
+    if (!list) {
+      list = [];
+      bucket[rk] = list;
+    }
+    const existing = list.find((item) => item.label === label && item.detail === detail && item.tone === tone);
+    if (existing) {
+      existing.amount += amount;
+    } else {
+      list.push({ label, detail, amount, tone });
+    }
+  };
+
   // --- STEP 1: Snapshot Opening Stock (strictly from end of previous turn!) ---
   const openingPub: Partial<Record<PhysicalResourceKey, number>> = {};
   const openingPriv: Partial<Record<PhysicalResourceKey, number>> = {};
@@ -1829,6 +1864,7 @@ export function runCityPropertyTurn(
   summary.privEnergyRatio = privEnergyReq > 0 ? Math.min(1, privEnergyAlloc / privEnergyReq) : 1;
 
   // Deduct opening-stock inputs physically from city warehouses right away.
+  const assetById = new Map<string, PropertyAsset>(cityAssets.map((a) => [a.id, a]));
   for (const key of PHYSICAL_RESOURCE_KEYS) {
     const used = summary.consumed[key] ?? 0;
     if (used <= 0) continue;
@@ -1839,17 +1875,37 @@ export function runCityPropertyTurn(
     const takeTotal = Math.min(used, total);
     const takePub = isNeutral ? 0 : takeTotal * (openPub / total);
     const takePriv = takeTotal - takePub;
+    let actualPub = 0;
+    let actualPriv = 0;
     if (takePub > 0) {
       const before = getStockpilePhysicalValue(city.publicStock, key);
       addStockpilePhysicalValue(city.publicStock, key, -takePub);
-      const actual = Math.max(0, before - getStockpilePhysicalValue(city.publicStock, key));
-      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + actual;
+      actualPub = Math.max(0, before - getStockpilePhysicalValue(city.publicStock, key));
+      summary.publicConsumed[key] = (summary.publicConsumed[key] ?? 0) + actualPub;
     }
     if (takePriv > 0) {
       const before = getStockpilePhysicalValue(city.privateStock, key);
       addStockpilePhysicalValue(city.privateStock, key, -takePriv);
-      const actual = Math.max(0, before - getStockpilePhysicalValue(city.privateStock, key));
-      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + actual;
+      actualPriv = Math.max(0, before - getStockpilePhysicalValue(city.privateStock, key));
+      summary.privateConsumed[key] = (summary.privateConsumed[key] ?? 0) + actualPriv;
+    }
+    if (actualPub > 1e-6 || actualPriv > 1e-6) {
+      const pubScale = actualPub / used;
+      const privScale = actualPriv / used;
+      for (const [assetId, inputMap] of assetInputConsumed.entries()) {
+        const amt = inputMap[key] ?? 0;
+        if (amt <= 1e-6) continue;
+        const a = assetById.get(assetId);
+        if (!a) continue;
+        const def = SECTOR_DEFS[a.sector];
+        const detail = `${city.name} · ${a.units} ед.`;
+        if (pubScale > 1e-6) {
+          recordFlow(flowBreakdowns.publicSinks, key, def.name, detail, amt * pubScale, 'neg');
+        }
+        if (privScale > 1e-6) {
+          recordFlow(flowBreakdowns.privateSinks, key, def.name, detail, amt * privScale, 'neg');
+        }
+      }
     }
   }
 
@@ -1927,6 +1983,12 @@ export function runCityPropertyTurn(
       const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
       if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
     } else if (a.sector === 'recycler' && tile?.ruins) {
+      // Recycler produces heat like a heating plant on all civ tiers only while ruins retain fuel.
+      // Fuel extraction and depletion rates remain unchanged.
+      if ((tile.ruins.fuel ?? 0) > 0) {
+        const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
+        if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
+      }
       const rem = getRuinsRemaining(tile);
       const rawOut = def.outputPerUnit * a.units * laborRatio * enRatio * lisEff;
       output = Math.min(rem, rawOut);
@@ -1935,7 +1997,8 @@ export function runCityPropertyTurn(
         const steelOut = (tile.ruins.steel ?? 0) * frac;
         const fuelOut = (tile.ruins.fuel ?? 0) * frac;
         const rareOut = (tile.ruins.rare ?? 0) * frac;
-        const waterOut = (tile.ruins.water ?? 0) * frac;
+        const waterDepleted = (tile.ruins.water ?? 0) * frac;
+        const waterOut = waterDepleted * RECYCLER_WATER_OUTPUT_MULT;
         const foodOut = (tile.ruins.food ?? 0) * frac;
         const htOut = (tile.ruins.hitech ?? 0) * frac;
         const prevCreditsCents = Math.max(
@@ -1949,17 +2012,25 @@ export function runCityPropertyTurn(
         tile.ruins.steel = Math.max(0, (tile.ruins.steel ?? 0) - steelOut);
         tile.ruins.fuel = Math.max(0, (tile.ruins.fuel ?? 0) - fuelOut);
         tile.ruins.rare = Math.max(0, (tile.ruins.rare ?? 0) - rareOut);
-        tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterOut);
+        tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterDepleted);
         tile.ruins.food = Math.max(0, (tile.ruins.food ?? 0) - foodOut);
         tile.ruins.hitech = Math.max(0, (tile.ruins.hitech ?? 0) - htOut);
         tile.ruins.creditsCents = prevCreditsCents - credOutCents;
         tile.ruins.credits = fromCents(tile.ruins.creditsCents);
+        const prodPct = Math.round(laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * lisEff * 100);
+        const recDetail = `${city.name} · ${a.units} ед.${prodPct < 100 ? ` · КПД ${prodPct}%` : ''}`;
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
           const split = distributeResourceToCityStocks(city, a.equityCents, rk, val, isNeutral);
           summary.publicProduced[rk] = (summary.publicProduced[rk] ?? 0) + split.publicAmount;
           summary.privateProduced[rk] = (summary.privateProduced[rk] ?? 0) + split.privateAmount;
+          if (split.publicAmount > 1e-6) {
+            recordFlow(flowBreakdowns.publicSources, rk, def.name, recDetail, split.publicAmount, 'pos');
+          }
+          if (split.privateAmount > 1e-6) {
+            recordFlow(flowBreakdowns.privateSources, rk, def.name, recDetail, split.privateAmount, 'pos');
+          }
           addUnsoldOutput(rk, a.id, val);
         };
         addR('steel', steelOut);
@@ -2007,6 +2078,14 @@ export function runCityPropertyTurn(
         const split = distributeResourceToCityStocks(city, a.equityCents, outResource, output, isNeutral);
         summary.publicProduced[outResource] = (summary.publicProduced[outResource] ?? 0) + split.publicAmount;
         summary.privateProduced[outResource] = (summary.privateProduced[outResource] ?? 0) + split.privateAmount;
+        const prodPct = Math.round(laborRatio * enRatio * inRatio * lisEff * 100);
+        const prodDetail = `${city.name} · ${a.units} ед.${prodPct < 100 ? ` · КПД ${prodPct}%` : ''}`;
+        if (split.publicAmount > 1e-6) {
+          recordFlow(flowBreakdowns.publicSources, outResource, def.name, prodDetail, split.publicAmount, 'pos');
+        }
+        if (split.privateAmount > 1e-6) {
+          recordFlow(flowBreakdowns.privateSources, outResource, def.name, prodDetail, split.privateAmount, 'pos');
+        }
         addUnsoldOutput(outResource, a.id, output);
       }
     }
@@ -2030,8 +2109,10 @@ export function runCityPropertyTurn(
     reasonPrefix: string;
     deductPhysical: boolean;
     maxBuyerSpendCents?: number;
+    breakdownLabel?: string;
+    breakdownDetail?: string;
   }): { qtySettled: number; paidCents: number } => {
-    const { buyer, resource, unitPriceCents, reasonPrefix, deductPhysical } = params;
+    const { buyer, resource, unitPriceCents, reasonPrefix, deductPhysical, breakdownLabel, breakdownDetail } = params;
     let qtyWanted = Math.max(0, params.qty);
     if (qtyWanted <= 1e-6 || unitPriceCents <= 0) return { qtySettled: 0, paidCents: 0 };
 
@@ -2111,15 +2192,28 @@ export function runCityPropertyTurn(
       const totStock = stockPub + stockPriv;
       const takePub = isNeutral || totStock <= 0 ? 0 : actualQty * (stockPub / totStock);
       const takePriv = actualQty - takePub;
+      let actualTakePub = 0;
+      let actualTakePriv = 0;
       if (takePub > 0) {
         const b = getStockpilePhysicalValue(city.publicStock, resource);
         addStockpilePhysicalValue(city.publicStock, resource, -takePub);
-        summary.publicConsumed[resource] = (summary.publicConsumed[resource] ?? 0) + Math.max(0, b - getStockpilePhysicalValue(city.publicStock, resource));
+        actualTakePub = Math.max(0, b - getStockpilePhysicalValue(city.publicStock, resource));
+        summary.publicConsumed[resource] = (summary.publicConsumed[resource] ?? 0) + actualTakePub;
       }
       if (takePriv > 0) {
         const b = getStockpilePhysicalValue(city.privateStock, resource);
         addStockpilePhysicalValue(city.privateStock, resource, -takePriv);
-        summary.privateConsumed[resource] = (summary.privateConsumed[resource] ?? 0) + Math.max(0, b - getStockpilePhysicalValue(city.privateStock, resource));
+        actualTakePriv = Math.max(0, b - getStockpilePhysicalValue(city.privateStock, resource));
+        summary.privateConsumed[resource] = (summary.privateConsumed[resource] ?? 0) + actualTakePriv;
+      }
+      if (breakdownLabel) {
+        const det = breakdownDetail ?? city.name;
+        if (actualTakePub > 1e-6) {
+          recordFlow(flowBreakdowns.publicSinks, resource, breakdownLabel, det, actualTakePub, 'neg');
+        }
+        if (actualTakePriv > 1e-6) {
+          recordFlow(flowBreakdowns.privateSinks, resource, breakdownLabel, det, actualTakePriv, 'neg');
+        }
       }
       summary.consumed[resource] = (summary.consumed[resource] ?? 0) + actualQty;
     }
@@ -2128,10 +2222,10 @@ export function runCityPropertyTurn(
   };
 
   // --- STEP 3b: Phase A — Real Non-Asset Buyers (Citizens Retail, Village Trade, Urban/Defense Services) ---
-  // Allow citizens to spend up to 70% of current cash on vital retail + services
+  // Allow citizens to spend up to 75% of current cash on vital retail + services
   const citizenRetailCap = Math.round(Math.max(0, getWalletBalanceCents(state, citizensRef)) * 0.75);
   let citizenSpent = 0;
-  const buyCitizenGood = (rk: PhysicalResourceKey, qty: number) => {
+  const buyCitizenGood = (rk: PhysicalResourceKey, qty: number, label: string) => {
     if (qty <= 1e-6 || citizenSpent >= citizenRetailCap) return 0;
     const res = settleResourceSale({
       buyer: citizensRef,
@@ -2141,6 +2235,8 @@ export function runCityPropertyTurn(
       reasonPrefix: 'retail',
       deductPhysical: true,
       maxBuyerSpendCents: citizenRetailCap - citizenSpent,
+      breakdownLabel: label,
+      breakdownDetail: city.name,
     });
     citizenSpent += res.paidCents;
     summary.citizenRetailCents += res.paidCents;
@@ -2150,9 +2246,9 @@ export function runCityPropertyTurn(
   // Essential public supply prevents a city with an empty citizen wallet from
   // leaving usable state warehouses untouched. Private stock is purchased by
   // the treasury at market price; no credits are created.
-  const buyEssentialGood = (rk: PhysicalResourceKey, qty: number) => {
+  const buyEssentialGood = (rk: PhysicalResourceKey, qty: number, citizenLabel: string, stateLabel: string) => {
     if (qty <= 1e-6) return 0;
-    let delivered = buyCitizenGood(rk, qty);
+    let delivered = buyCitizenGood(rk, qty, citizenLabel);
     let remaining = Math.max(0, qty - delivered);
     if (remaining <= 1e-6 || isNeutral || !stateRef) return delivered;
 
@@ -2162,6 +2258,7 @@ export function runCityPropertyTurn(
       addStockpilePhysicalValue(city.publicStock, rk, -publicRation);
       summary.publicConsumed[rk] = (summary.publicConsumed[rk] ?? 0) + publicRation;
       summary.consumed[rk] = (summary.consumed[rk] ?? 0) + publicRation;
+      recordFlow(flowBreakdowns.publicSinks, rk, stateLabel, city.name, publicRation, 'neg');
       delivered += publicRation;
       remaining -= publicRation;
     }
@@ -2173,6 +2270,8 @@ export function runCityPropertyTurn(
         unitPriceCents: getCityMarketPriceCents(city, rk),
         reasonPrefix: 'state_essential_supply',
         deductPhysical: true,
+        breakdownLabel: stateLabel,
+        breakdownDetail: city.name,
       });
       delivered += statePurchase.qtySettled;
     }
@@ -2182,7 +2281,7 @@ export function runCityPropertyTurn(
   const foodAvailBefore =
     getStockpilePhysicalValue(city.publicStock, 'food') +
     getStockpilePhysicalValue(city.privateStock, 'food');
-  const foodDelivered = buyEssentialGood('food', foodNeed);
+  const foodDelivered = buyEssentialGood('food', foodNeed, 'Жители (еда)', 'Госснабжение жителей (еда)');
   const foodTotalShortfall = Math.max(0, foodNeed - foodDelivered);
   const foodPhysicalShortfall = Math.max(0, foodNeed - Math.min(foodNeed, foodAvailBefore));
   const foodAffordabilityShortfall = Math.max(0, foodTotalShortfall - foodPhysicalShortfall);
@@ -2195,7 +2294,7 @@ export function runCityPropertyTurn(
   const waterAvailBefore =
     getStockpilePhysicalValue(city.publicStock, 'water') +
     getStockpilePhysicalValue(city.privateStock, 'water');
-  const waterDelivered = buyEssentialGood('water', waterNeed);
+  const waterDelivered = buyEssentialGood('water', waterNeed, 'Жители (вода)', 'Госснабжение жителей (вода)');
   const waterTotalShortfall = Math.max(0, waterNeed - waterDelivered);
   const waterPhysicalShortfall = Math.max(0, waterNeed - Math.min(waterNeed, waterAvailBefore));
   const waterAffordabilityShortfall = Math.max(0, waterTotalShortfall - waterPhysicalShortfall);
@@ -2213,7 +2312,10 @@ export function runCityPropertyTurn(
     if (primary === 'citizens') {
       const shareCit = Math.round(
         targetCents *
-          (a.sector === 'housing' || a.sector === 'entertainment_hub' || a.sector === 'heating_plant'
+          (a.sector === 'housing' ||
+          a.sector === 'entertainment_hub' ||
+          a.sector === 'heating_plant' ||
+          a.sector === 'recycler'
             ? 1
             : 0.45)
       );
@@ -2266,11 +2368,14 @@ export function runCityPropertyTurn(
   };
 
   let remHeat = heatNeed;
+  const heatRecyclers = cityAssets
+    .filter((a) => a.sector === 'recycler' && (assetHeatCapacity.get(a.id) ?? 0) > 1e-6)
+    .sort((x, y) => x.id.localeCompare(y.id));
   const heatingPlants = cityAssets
     .filter((a) => a.sector === 'heating_plant' && (assetHeatCapacity.get(a.id) ?? 0) > 1e-6)
     .sort((x, y) => x.id.localeCompare(y.id));
-  const supplyHeatFromPlants = () => {
-    for (const a of heatingPlants) {
+  const supplyHeatFromAssets = (assets: PropertyAsset[]) => {
+    for (const a of assets) {
       if (remHeat <= 1e-4) break;
       const cap = assetHeatCapacity.get(a.id) ?? 0;
       if (cap <= 1e-6) continue;
@@ -2283,33 +2388,38 @@ export function runCityPropertyTurn(
       const targetCents = heatOut > 0 ? Math.round((delivered * tariffPerUnit) / heatOut) : 0;
       payServiceAsset(a, targetCents, 'citizens');
       assetHeatSupplied.set(a.id, (assetHeatSupplied.get(a.id) ?? 0) + delivered);
-      assetOutputQty.set(a.id, (assetOutputQty.get(a.id) ?? 0) + delivered);
+      if (a.sector === 'heating_plant') {
+        assetOutputQty.set(a.id, (assetOutputQty.get(a.id) ?? 0) + delivered);
+      }
     }
   };
   const supplyHeatFromCoalTimber = () => {
+    // Heating uses strictly coal and timber (never oil or liquid fuel).
     if (civTier >= 1 && remHeat > 1e-4) {
-      const coalUsed = buyEssentialGood('coal', remHeat / 2.0);
+      const coalUsed = buyEssentialGood('coal', remHeat / 2.0, 'Отопление города (уголь)', 'Госснабжение: отопление (уголь)');
       remHeat = Math.max(0, remHeat - coalUsed * 2.0);
     }
     if (remHeat > 1e-4) {
-      const timberUsed = buyEssentialGood('timber', remHeat);
+      const timberUsed = buyEssentialGood('timber', remHeat, 'Отопление города (древесина)', 'Госснабжение: отопление (древесина)');
       remHeat = Math.max(0, remHeat - timberUsed);
     }
     if (civTier >= 1 && remHeat > 1e-4) {
-      const coalFallback = buyEssentialGood('coal', remHeat / 2.0);
+      const coalFallback = buyEssentialGood('coal', remHeat / 2.0, 'Отопление города (уголь)', 'Госснабжение: отопление (уголь)');
       remHeat = Math.max(0, remHeat - coalFallback * 2.0);
     }
   };
+  // Recyclers with remaining ruin fuel supply heat first on ALL civ tiers.
+  supplyHeatFromAssets(heatRecyclers);
   // Tier 3+ cities prioritize district heating; otherwise coal/timber go first
   // (including tiers 1-2 where wood and coal remain the primary heating fuels).
   if (civTier >= 3) {
-    supplyHeatFromPlants();
+    supplyHeatFromAssets(heatingPlants);
     supplyHeatFromCoalTimber();
   } else {
     supplyHeatFromCoalTimber();
-    supplyHeatFromPlants();
+    supplyHeatFromAssets(heatingPlants);
   }
-  const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed) : 0;
+  const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed, 'Жители (топливо)', 'Госснабжение жителей (топливо)') : 0;
   if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (fuelNeed - fuelDelivered);
   }
@@ -2343,6 +2453,8 @@ export function runCityPropertyTurn(
         unitPriceCents,
         reasonPrefix: `village_buy:${village.id}`,
         deductPhysical: true,
+        breakdownLabel: `Торговля с деревней (${village.name})`,
+        breakdownDetail: city.name,
       });
       if (res.paidCents > 0) {
         summary.villageTradeBuyCents += res.paidCents;
@@ -2377,6 +2489,7 @@ export function runCityPropertyTurn(
           addStockpilePhysicalValue(city.privateStock, rk, actualQty);
           summary.privateProduced[rk] = (summary.privateProduced[rk] ?? 0) + actualQty;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + actualQty;
+          recordFlow(flowBreakdowns.privateSources, rk, `Закупка у деревни (${village.name})`, city.name, actualQty, 'pos');
           summary.villageTradeSellCents += paid;
           summary.villageTradeVolume += actualQty;
           villageNetInflowCents -= paid;
@@ -2388,7 +2501,7 @@ export function runCityPropertyTurn(
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
     if (!def.serviceTariffCentsPerUnit || def.energyProdPerUnit > 0 || def.lisGenPerUnit > 0) continue;
-    if (a.sector === 'heating_plant') continue; // paid separately for heat actually delivered
+    if (a.sector === 'heating_plant' || a.sector === 'recycler') continue; // paid separately for heat actually delivered
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
@@ -2882,7 +2995,7 @@ export function runCityPropertyTurn(
     netChange: births - deaths,
   };
   city.pop = Math.max(500, city.pop + births - deaths);
-  const plantHeatSuppliedTotal = heatingPlants.reduce(
+  const plantHeatSuppliedTotal = [...heatingPlants, ...heatRecyclers].reduce(
     (sum, a) => sum + (assetHeatSupplied.get(a.id) ?? 0),
     0
   );
@@ -2965,6 +3078,22 @@ export function runCityPropertyTurn(
     if (!city.avgConsumption) city.avgConsumption = {};
     city.avgConsumption[key] = Number((avgCons * 0.7 + localCons * 0.3).toFixed(1));
   }
+
+  const sortBreakdownBucket = (bucket: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>) => {
+    for (const rk of Object.keys(bucket) as PhysicalResourceKey[]) {
+      const list = bucket[rk];
+      if (!list) continue;
+      bucket[rk] = list
+        .filter((item) => item.amount > 0.005)
+        .map((item) => ({ ...item, amount: Number(item.amount.toFixed(2)) }))
+        .sort((a, b) => b.amount - a.amount);
+    }
+  };
+  sortBreakdownBucket(flowBreakdowns.publicSources);
+  sortBreakdownBucket(flowBreakdowns.publicSinks);
+  sortBreakdownBucket(flowBreakdowns.privateSources);
+  sortBreakdownBucket(flowBreakdowns.privateSinks);
+  city.lastResourceFlowBreakdowns = flowBreakdowns;
 
   // Sync employment counters directly from active, non-paused PropertyAssets of this city
   let sumPubWorkers = 0;
@@ -3900,6 +4029,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
 
     // Seed hex assets belonging to this city's region
     for (const tile of state.tiles) {
+      if (tile.owner !== city.owner) continue;
       if (tile.regionCityId !== city.id && !(tile.x === city.x && tile.y === city.y)) continue;
       for (const b of tile.buildings ?? []) {
         const sector = hexBuildingToSector[b.type];
@@ -3933,7 +4063,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       }
     }
 
-    // Bootstrap critical starter sectors for player and AI capitals (not just neutrals)
+    // Bootstrap baseline extractors and fuel logistics for capitals before balancing.
     if (!isNeutral && city.isCapital) {
       const cityAssetsNow = () => state.assets.filter((a) => a.cityId === city.id && a.units > 0);
       const hasSectorNow = (s: AssetSector) => cityAssetsNow().some((a) => a.sector === s);
@@ -3974,7 +4104,6 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       };
 
       const cityTile = state.tiles[city.y * state.width + city.x];
-      const cityOnRiver = tileHasRiver(riverSet, city.x, city.y, state.width, state.height);
 
       // Ensure truck_station exists on the capital hex and starter fuel covers its operation.
       if (cityTile && !hasSectorNow('truck_station')) {
@@ -3988,86 +4117,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         );
       }
 
-      // 1. Water extractor if the capital is not on a river.
-      if (
-        !cityOnRiver &&
-        !hasSectorNow('water') &&
-        !hasSectorNow('glacier_water') &&
-        !hasSectorNow('wind_water')
-      ) {
-        const waterNeed = (city.pop / 1000) * 1.0 * 1.25;
-        const glacier = findCandidateHexForSector(state, city, 'glacier_water');
-        const pump = findCandidateHexForSector(state, city, 'water');
-        if (glacier) {
-          const ev = evaluateAssetSite(state, city, 'glacier_water', glacier.tile, riverSet);
-          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
-          seedCapitalAsset('glacier_water', glacier.tile, u, true);
-        } else if (pump) {
-          const ev = evaluateAssetSite(state, city, 'water', pump.tile, riverSet);
-          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
-          seedCapitalAsset('water', pump.tile, u, true);
-        } else if (cityTile) {
-          const ev = evaluateAssetSite(state, city, 'wind_water', cityTile, riverSet);
-          const u = ev.outputPerUnit > 0 ? Math.ceil(waterNeed / ev.outputPerUnit) : undefined;
-          seedCapitalAsset('wind_water', cityTile, u, true);
-        }
-      }
-
-      // 2. Ensure food production has a healthy buffer (at least 1.35x baseline need, not bare minimum).
-      const foodNeed = (city.pop / 1000) * 2.0 * 1.35;
-      const calcFoodProd = () =>
-        cityAssetsNow()
-          .filter((a) => a.sector === 'farm')
-          .reduce((sum, a) => {
-            const t = getTileByHexId(state, a.hexId);
-            const ev = evaluateAssetSite(state, city, 'farm', t ?? null, riverSet);
-            return sum + a.units * ev.outputPerUnit;
-          }, 0);
-
-      let estFood = calcFoodProd();
-      let guard = 0;
-      while (estFood < foodNeed && guard++ < 4) {
-        const existingFarm = cityAssetsNow().find(
-          (a) => a.sector === 'farm' && a.units < (a.hardCap ?? MAX_ASSET_UNITS)
-        );
-        if (existingFarm) {
-          const t = getTileByHexId(state, existingFarm.hexId);
-          const ev = evaluateAssetSite(state, city, 'farm', t ?? null, riverSet);
-          const deficit = foodNeed - estFood;
-          const addU = ev.outputPerUnit > 0 ? Math.max(5, Math.ceil(deficit / ev.outputPerUnit)) : 5;
-          const cap = existingFarm.hardCap ?? MAX_ASSET_UNITS;
-          const previousUnits = existingFarm.units;
-          const nextUnits = Math.min(cap, previousUnits + addU);
-          const addedUnits = nextUnits - previousUnits;
-          if (addedUnits > 0) {
-            const addedBookValue = expansionRangeCostCents(
-              'farm',
-              previousUnits,
-              addedUnits,
-              getReserveRatioForAsset(state, existingFarm)
-            );
-            const addedEquity = splitProportionalCents(addedBookValue, existingFarm.equityCents);
-            existingFarm.equityCents.state += addedEquity.state;
-            existingFarm.equityCents.privatePool += addedEquity.privatePool;
-            existingFarm.equityCents.citizens += addedEquity.citizens;
-          }
-          existingFarm.units = nextUnits;
-          existingFarm.cashCents = Math.max(
-            existingFarm.cashCents,
-            computeStarterCashCents(city, 'farm', existingFarm.units)
-          );
-          estFood = calcFoodProd();
-        } else {
-          const newFarmHex = findCandidateHexForSector(state, city, 'farm');
-          if (!newFarmHex) break;
-          const ev = evaluateAssetSite(state, city, 'farm', newFarmHex.tile, riverSet);
-          const u = ev.outputPerUnit > 0 ? Math.ceil((foodNeed - estFood) / ev.outputPerUnit) : undefined;
-          seedCapitalAsset('farm', newFarmHex.tile, u, true);
-          estFood = calcFoodProd();
-        }
-      }
-
-      // 3. Basic extractors for nearby owned deposits (iron, coal, oil).
+      // Basic extractors for nearby owned deposits (iron, coal, oil). No gifted coal stock!
       for (const depSector of ['iron', 'coal', 'oil'] as AssetSector[]) {
         if (hasSectorNow(depSector)) continue;
         const found = findCandidateHexForSector(state, city, depSector);
@@ -4076,14 +4126,941 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         }
       }
 
-      // 4. Refinery if oil extractor exists nearby (so fuel chain works out of the box).
+      // Refinery if oil extractor exists nearby (so fuel chain works out of the box).
       if (hasSectorNow('oil') && !hasSectorNow('refinery')) {
         seedCapitalAsset('refinery', null, undefined, false);
       }
     }
+
+    // Balance full production chains (population + all built asset inputs) up to +5%
+    // for EVERY city (capitals and neutrals alike) before Turn 1.
+    // Neutral cities run preSimulateNeutralCities(state, 6) immediately afterwards,
+    // so only non-neutral cities receive the pre-turn-1 warehouse buffer here to avoid double-stocking.
+    balanceCityStartingEconomy(state, city, riverSet, {
+      computeStarterCashCents,
+      stockTurns: isNeutral ? 0 : STARTING_BALANCE_STOCK_TURNS,
+    });
   }
 
   syncDisplayCreditsFromCents(state);
+}
+
+export interface CityFullDemandBalance {
+  civTier: CivTier;
+  availableWorkers: number;
+  workersUsed: number;
+  popDemand: { food: number; water: number; heat: number; fuel: number };
+  demand: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>>;
+  supply: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>>;
+}
+
+/**
+ * Computes full single-turn demand and supply across both population needs and
+ * all active asset input chains (e.g., farm water, thermal plant fuel/water,
+ * refinery oil/water, energy, logistics, and workforce).
+ */
+export function computeCityFullDemandBalance(
+  state: GameState,
+  city: City,
+  riverSet?: Set<string>
+): CityFullDemandBalance {
+  const rivers = riverSet ?? new Set(state.riverEdges);
+  const civTier = computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  const popK = city.pop / 1000;
+
+  const popDemand = {
+    food: popK * 2.0,
+    water: popK * 1.0,
+    heat: popK * tMeta.heatPer1k * climateHeatMult,
+    fuel: popK * tMeta.fuelPer1k,
+  };
+
+  const demand: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>> = {
+    food: popDemand.food,
+    water: popDemand.water,
+    heat: popDemand.heat,
+    fuel: popDemand.fuel,
+    energy: 0,
+    logistics: 0,
+  };
+  const supply: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>> = {
+    food: 0,
+    water: 0,
+    heat: 0,
+    fuel: 0,
+    energy: 0,
+    logistics: 0,
+  };
+
+  let workersUsed = 0;
+  const cityAssets = (state.assets ?? []).filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
+  for (const a of cityAssets) {
+    const def = SECTOR_DEFS[a.sector];
+    const tile = getTileByHexId(state, a.hexId);
+    const ev = evaluateAssetSite(state, city, a.sector, def.isUrban ? null : (tile ?? null), rivers, a.resource);
+    workersUsed += a.units * def.workersPerUnit;
+
+    const eNeed = a.units * assetEnergyNeedPerUnit(a.sector, ev.reserveRatio);
+    if (eNeed > 0) demand.energy = (demand.energy ?? 0) + eNeed;
+    if (def.lisDemandPerUnit > 0) {
+      demand.logistics = (demand.logistics ?? 0) + a.units * def.lisDemandPerUnit;
+    }
+
+    for (const [rk, perUnit] of Object.entries(def.inputsPerUnit)) {
+      if (!perUnit || perUnit <= 0) continue;
+      const key = rk as PhysicalResourceKey;
+      demand[key] = (demand[key] ?? 0) + a.units * perUnit;
+    }
+
+    if (def.energyProdPerUnit > 0) {
+      const perUnit =
+        a.sector === 'power_grid' && city.powerGridOutput
+          ? city.powerGridOutput / 10
+          : def.energyProdPerUnit;
+      supply.energy = (supply.energy ?? 0) + perUnit * a.units;
+    }
+    if (def.lisGenPerUnit > 0) {
+      supply.logistics = (supply.logistics ?? 0) + def.lisGenPerUnit * a.units;
+    }
+
+    if (a.sector === 'heating_plant') {
+      supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
+    } else if (a.sector === 'recycler' && tile?.ruins) {
+      if ((tile.ruins.fuel ?? 0) > 0) {
+        supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
+      }
+      const rem = getRuinsRemaining(tile);
+      const rawOut = Math.min(rem, def.outputPerUnit * a.units);
+      if (rem > 0 && rawOut > 0 && (tile.ruins.water ?? 0) > 0) {
+        const frac = rawOut / rem;
+        const waterEst = (tile.ruins.water ?? 0) * frac * RECYCLER_WATER_OUTPUT_MULT;
+        supply.water = (supply.water ?? 0) + waterEst;
+      }
+    } else {
+      const outRes = (a.sector === 'deep_extractor' && a.resource ? a.resource : def.outputResource) as PhysicalResourceKey | null;
+      if (outRes && ev.valid) {
+        supply[outRes] = (supply[outRes] ?? 0) + def.outputPerUnit * ev.siteMult * a.units;
+      }
+    }
+  }
+
+  return {
+    civTier,
+    availableWorkers: Math.round(city.pop * WORKFORCE_PARTICIPATION),
+    workersUsed,
+    popDemand,
+    demand,
+    supply,
+  };
+}
+
+export interface BalanceStartingEconomyResult {
+  iterations: number;
+  changed: boolean;
+  finalBalance: CityFullDemandBalance;
+}
+
+/**
+ * Iteratively scales and builds starting city sectors to cover full population +
+ * building input chains with a target buffer (+5% by default) and optionally seeds
+ * starting warehouse stock proportional to per-turn production.
+ *
+ * Safeguards:
+ * - Hard iteration cap (max 12) with early exit when no asset changes.
+ * - Strict workforce budget (never exceeds pop * WORKFORCE_PARTICIPATION).
+ * - Priority order: 1) water, food, heat -> 2) energy, logistics -> 3) fuel & raw inputs.
+ * - Graceful fallback (e.g. wind_water, solar_panel) or clean stop when deposits/tiles run out.
+ * - Never creates treasury money or gifts coal.
+ */
+export function balanceCityStartingEconomy(
+  state: GameState,
+  city: City,
+  riverSet?: Set<string>,
+  opts?: {
+    bufferMult?: number;
+    maxIterations?: number;
+    stockTurns?: number;
+    computeStarterCashCents?: (city: City, sector: AssetSector, units: number) => number;
+  }
+): BalanceStartingEconomyResult {
+  const rivers = riverSet ?? new Set(state.riverEdges);
+  const bufferMult = opts?.bufferMult ?? STARTING_BALANCE_BUFFER_MULT;
+  const maxIterations = Math.max(
+    1,
+    Math.min(STARTING_BALANCE_MAX_ITERATIONS, Math.trunc(opts?.maxIterations ?? STARTING_BALANCE_MAX_ITERATIONS))
+  );
+  const isNeutral = city.owner < 0;
+  const availableWorkers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
+  const cityKeySet = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
+  const villageKeySet = new Set((state.villages ?? []).map((v) => hexKey(v.x, v.y)));
+  const cityTile = state.tiles[city.y * state.width + city.x] ?? null;
+
+  const defaultCash = (c: City, sector: AssetSector, units: number): number => {
+    const def = SECTOR_DEFS[sector];
+    const wageRate =
+      c.owner < 0
+        ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
+        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((c.policy?.publicWage ?? 10) * 100));
+    const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
+    const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
+    let starterInputs = 0;
+    for (const [rk, amt] of Object.entries(def.inputsPerUnit)) {
+      if (!amt) continue;
+      starterInputs += Math.round(units * amt * getCityMarketPriceCents(c, rk as PhysicalResourceKey));
+    }
+    const starterEnergy = Math.round(units * def.energyNeedPerUnit * ENERGY_TARIFF_PRICE * 100);
+    const starterLis = Math.round(units * def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
+    return Math.max(
+      300,
+      (starterWages + starterUpkeep + starterInputs + starterEnergy + starterLis) *
+        Math.max(2, TARGET_WORKING_BUFFER_TURNS)
+    );
+  };
+  const calcCash = opts?.computeStarterCashCents ?? defaultCash;
+
+  const getAssets = () => (state.assets ?? []).filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
+  const getWorkersUsed = () =>
+    getAssets().reduce((sum, a) => sum + a.units * SECTOR_DEFS[a.sector].workersPerUnit, 0);
+
+  const findRegionalTileForSector = (sector: AssetSector): HexTile | null => {
+    const def = SECTOR_DEFS[sector];
+    if (def.isUrban) return cityTile;
+    let best: { tile: HexTile; score: number } | null = null;
+    for (const tile of state.tiles) {
+      if (tile.owner !== city.owner) continue;
+      const isCityHex = tile.x === city.x && tile.y === city.y;
+      if (!isCityHex && tile.regionCityId !== city.id) continue;
+      const hKey = hexKey(tile.x, tile.y);
+      if (!isCityHex && (cityKeySet.has(hKey) || villageKeySet.has(hKey))) continue;
+      if (state.assets.some((a) => a.hexId === hKey && a.sector === sector && a.units > 0)) continue;
+      const ev = evaluateAssetSite(state, city, sector, tile, rivers);
+      if (!ev.valid) continue;
+      const score = ev.siteMult * 100 - ev.distFromCity * 12;
+      if (!best || score > best.score) best = { tile, score };
+    }
+    return best?.tile ?? null;
+  };
+
+  const expandAsset = (asset: PropertyAsset, neededOutput: number, outputPerUnit: number): boolean => {
+    if (neededOutput <= 1e-4 || outputPerUnit <= 1e-6) return false;
+    const desiredAdd = Math.max(1, Math.ceil(neededOutput / outputPerUnit));
+    const cap = asset.hardCap ?? MAX_ASSET_UNITS;
+    const roomCap = Math.max(0, cap - asset.units);
+    if (roomCap <= 0) return false;
+    const wPerUnit = SECTOR_DEFS[asset.sector].workersPerUnit;
+    const roomWorkers =
+      wPerUnit > 0 ? Math.floor(Math.max(0, availableWorkers - getWorkersUsed()) / wPerUnit) : desiredAdd;
+    const addedUnits = Math.min(desiredAdd, roomCap, roomWorkers);
+    if (addedUnits <= 0) return false;
+
+    const prevUnits = asset.units;
+    const addedBookValue = expansionRangeCostCents(
+      asset.sector,
+      prevUnits,
+      addedUnits,
+      getReserveRatioForAsset(state, asset)
+    );
+    const addedEquity = splitProportionalCents(addedBookValue, asset.equityCents);
+    asset.equityCents.state += addedEquity.state;
+    asset.equityCents.privatePool += addedEquity.privatePool;
+    asset.equityCents.citizens += addedEquity.citizens;
+    asset.units = prevUnits + addedUnits;
+    asset.cashCents = Math.max(asset.cashCents, calcCash(city, asset.sector, asset.units));
+    return true;
+  };
+
+  const openAsset = (
+    sector: AssetSector,
+    tile: HexTile | null,
+    neededOutput: number,
+    privOwned: boolean
+  ): PropertyAsset | null => {
+    const def = SECTOR_DEFS[sector];
+    if (!def.isUrban && !tile) return null;
+    if (def.isUrban && getAssets().some((a) => a.sector === sector && a.hexId === null)) return null;
+    const ev = evaluateAssetSite(state, city, sector, def.isUrban ? null : tile, rivers);
+    if (!ev.valid) return null;
+    const wPerUnit = def.workersPerUnit;
+    const roomWorkers =
+      wPerUnit > 0 ? Math.floor(Math.max(0, availableWorkers - getWorkersUsed()) / wPerUnit) : MAX_ASSET_UNITS;
+    if (roomWorkers <= 0) return null;
+
+    let perUnit = ev.outputPerUnit;
+    if (sector === 'power_grid') {
+      perUnit = city.powerGridOutput ? city.powerGridOutput / 10 : def.energyProdPerUnit;
+    } else if (def.energyProdPerUnit > 0) {
+      perUnit = def.energyProdPerUnit;
+    } else if (def.lisGenPerUnit > 0) {
+      perUnit = def.lisGenPerUnit;
+    } else if (def.heatOutputPerUnit && def.heatOutputPerUnit > 0) {
+      perUnit = def.heatOutputPerUnit;
+    }
+    const desiredUnits =
+      neededOutput > 0 && perUnit > 1e-6 ? Math.ceil(neededOutput / perUnit) : def.starterUnits;
+    const units = Math.min(
+      ev.hardCap ?? MAX_ASSET_UNITS,
+      roomWorkers,
+      Math.max(Math.min(def.starterUnits, roomWorkers), desiredUnits)
+    );
+    if (units <= 0) return null;
+
+    const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
+    const usePriv = isNeutral || privOwned;
+    const equity: EquityMap = usePriv
+      ? {
+          state: 0,
+          privatePool: Math.round(bookVal * 0.8),
+          citizens: bookVal - Math.round(bookVal * 0.8),
+        }
+      : {
+          state: Math.round(bookVal * 0.7),
+          privatePool: Math.round(bookVal * 0.2),
+          citizens: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
+        };
+    return createPropertyAsset(state, {
+      cityId: city.id,
+      hexId: def.isUrban || !tile ? null : hexKey(tile.x, tile.y),
+      sector,
+      units,
+      hardCap: ev.hardCap,
+      equityCents: equity,
+      cashCents: calcCash(city, sector, units),
+    });
+  };
+
+  const scaleOrOpenResource = (
+    sectors: AssetSector[],
+    deficit: number,
+    privOwned: boolean,
+    allowOpen = true
+  ): boolean => {
+    if (deficit <= 1e-4) return false;
+    let rem = deficit;
+    let didChange = false;
+    for (const sector of sectors) {
+      if (rem <= 1e-4) break;
+      for (const asset of getAssets().filter((a) => a.sector === sector)) {
+        if (rem <= 1e-4) break;
+        const tile = getTileByHexId(state, asset.hexId);
+        const ev = evaluateAssetSite(state, city, sector, SECTOR_DEFS[sector].isUrban ? null : (tile ?? null), rivers);
+        if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+        const beforeUnits = asset.units;
+        if (expandAsset(asset, rem, ev.outputPerUnit)) {
+          didChange = true;
+          rem -= (asset.units - beforeUnits) * ev.outputPerUnit;
+        }
+      }
+    }
+    if (!allowOpen || rem <= 1e-4) return didChange;
+    for (const sector of sectors) {
+      if (rem <= 1e-4) break;
+      const tile = findRegionalTileForSector(sector);
+      if (!tile) continue;
+      const created = openAsset(sector, tile, rem, privOwned);
+      if (created) {
+        didChange = true;
+        const ev = evaluateAssetSite(state, city, sector, SECTOR_DEFS[sector].isUrban ? null : tile, rivers);
+        rem -= created.units * Math.max(0, ev.outputPerUnit);
+      }
+    }
+    return didChange;
+  };
+
+  let anyChange = false;
+  let iterations = 0;
+
+  for (let iter = 0; iter < maxIterations; iter++) {
+    iterations = iter + 1;
+    const bal = computeCityFullDemandBalance(state, city, rivers);
+    let stepChanged = false;
+
+    // --- Priority 1: Core Infrastructure & Vital (energy, water, food, logistics) ---
+    // Energy is balanced first because power_grid/solar are worker-efficient and power every other sector.
+    const energyTarget = (bal.demand.energy ?? 0) * bufferMult;
+    const energyDeficit = energyTarget - (bal.supply.energy ?? 0);
+    if (energyDeficit > 1e-4) {
+      let remEnergy = energyDeficit;
+      for (const pg of getAssets().filter((a) => a.sector === 'power_grid')) {
+        if (remEnergy <= 1e-4) break;
+        const perUnit = city.powerGridOutput ? city.powerGridOutput / 10 : SECTOR_DEFS.power_grid.energyProdPerUnit;
+        const prev = pg.units;
+        if (expandAsset(pg, remEnergy, perUnit)) {
+          stepChanged = true;
+          remEnergy -= (pg.units - prev) * perUnit;
+        }
+      }
+      for (const sp of getAssets().filter((a) => a.sector === 'solar_panel')) {
+        if (remEnergy <= 1e-4) break;
+        const perUnit = SECTOR_DEFS.solar_panel.energyProdPerUnit;
+        const prev = sp.units;
+        if (expandAsset(sp, remEnergy, perUnit)) {
+          stepChanged = true;
+          remEnergy -= (sp.units - prev) * perUnit;
+        }
+      }
+      if (remEnergy > 1e-4 && cityTile) {
+        // Fallback to fuel-free solar_panel so no gifted coal or timber is required on Turn 1.
+        if (openAsset('solar_panel', cityTile, remEnergy, isNeutral)) {
+          stepChanged = true;
+        }
+      }
+    }
+
+    const waterTarget = (bal.demand.water ?? 0) * bufferMult;
+    const waterDeficit = waterTarget - (bal.supply.water ?? 0);
+    if (waterDeficit > 1e-4) {
+      if (scaleOrOpenResource(['glacier_water', 'water', 'wind_water'], waterDeficit, true)) {
+        stepChanged = true;
+      }
+    }
+
+    const foodTarget = (bal.demand.food ?? 0) * bufferMult;
+    const foodDeficit = foodTarget - (bal.supply.food ?? 0);
+    if (foodDeficit > 1e-4) {
+      if (scaleOrOpenResource(['farm'], foodDeficit, true)) {
+        stepChanged = true;
+      }
+    }
+
+    const lisTarget = (bal.demand.logistics ?? 0) * bufferMult;
+    const lisDeficit = lisTarget - (bal.supply.logistics ?? 0);
+    if (lisDeficit > 1e-4) {
+      let remLis = lisDeficit;
+      for (const sector of ['city_logistics', 'truck_station', 'depot'] as AssetSector[]) {
+        if (remLis <= 1e-4) break;
+        const perUnit = SECTOR_DEFS[sector].lisGenPerUnit;
+        if (perUnit <= 0) continue;
+        for (const asset of getAssets().filter((a) => a.sector === sector)) {
+          if (remLis <= 1e-4) break;
+          const prev = asset.units;
+          if (expandAsset(asset, remLis, perUnit)) {
+            stepChanged = true;
+            remLis -= (asset.units - prev) * perUnit;
+          }
+        }
+      }
+      if (remLis > 1e-4 && cityTile && openAsset('city_logistics', cityTile, remLis, isNeutral)) {
+        stepChanged = true;
+      }
+    }
+
+    // --- Priority 2: Heating (after energy/water/food/logistics secure workforce) ---
+    // Note: keep a small workforce reserve (~10%) while scaling labor-heavy recyclers for heat
+    // so subsequent iterations can still scale energy/water/logistics as demand converges.
+    const heatTarget = (bal.demand.heat ?? 0) * bufferMult;
+    const heatDeficit = heatTarget - (bal.supply.heat ?? 0);
+    if (heatDeficit > 1e-4) {
+      let remHeat = heatDeficit;
+      // Recyclers with remaining ruin fuel cover heat on ALL civ tiers without consuming extra fuel.
+      const heatWorkerReserve = Math.round(availableWorkers * 0.1);
+      for (const rec of getAssets().filter((a) => a.sector === 'recycler')) {
+        if (remHeat <= 1e-4) break;
+        const t = getTileByHexId(state, rec.hexId);
+        if (!t?.ruins || (t.ruins.fuel ?? 0) <= 0) continue;
+        const heatPerUnit = SECTOR_DEFS.recycler.heatOutputPerUnit ?? 0;
+        if (heatPerUnit <= 0) continue;
+        const freeForHeat = Math.max(0, availableWorkers - getWorkersUsed() - heatWorkerReserve);
+        const maxHeatUnits = Math.floor(freeForHeat / SECTOR_DEFS.recycler.workersPerUnit);
+        if (maxHeatUnits <= 0) break;
+        const cappedDeficit = Math.min(remHeat, maxHeatUnits * heatPerUnit);
+        const prev = rec.units;
+        if (expandAsset(rec, cappedDeficit, heatPerUnit)) {
+          stepChanged = true;
+          remHeat -= (rec.units - prev) * heatPerUnit;
+        }
+      }
+      if (remHeat > 1e-4 && bal.civTier >= 3) {
+        const hp = getAssets().find((a) => a.sector === 'heating_plant');
+        const hpOut = SECTOR_DEFS.heating_plant.heatOutputPerUnit ?? 0.45;
+        if (hp) {
+          const prev = hp.units;
+          if (expandAsset(hp, remHeat, hpOut)) {
+            stepChanged = true;
+            remHeat -= (hp.units - prev) * hpOut;
+          }
+        } else if (cityTile && openAsset('heating_plant', cityTile, remHeat, false)) {
+          stepChanged = true;
+          remHeat = 0;
+        }
+      }
+      // Heating fallback uses ONLY coal and timber (never oil/liquid fuel, never gifted coal).
+      // Scale existing extractors if already present; avoid spamming unrequested sawmills on empty land.
+      if (remHeat > 1e-4 && bal.civTier >= 1) {
+        const coalAssets = getAssets().filter((a) => a.sector === 'coal');
+        if (coalAssets.length > 0 && scaleOrOpenResource(['coal'], remHeat / 2.0, false, false)) {
+          stepChanged = true;
+        }
+      }
+      if (remHeat > 1e-4) {
+        const timberAssets = getAssets().filter((a) => a.sector === 'timber');
+        if (timberAssets.length > 0 && scaleOrOpenResource(['timber'], remHeat, false, false)) {
+          stepChanged = true;
+        }
+      }
+    }
+
+    // --- Priority 3: Fuel & Raw Inputs (only if workers and sites remain) ---
+    const fuelTarget = (bal.demand.fuel ?? 0) * bufferMult;
+    const fuelDeficit = fuelTarget - (bal.supply.fuel ?? 0);
+    if (fuelDeficit > 1e-4) {
+      const hasOilSupply = getAssets().some((a) => a.sector === 'oil');
+      if (hasOilSupply) {
+        if (scaleOrOpenResource(['refinery'], fuelDeficit, isNeutral, true)) {
+          stepChanged = true;
+        }
+      } else if ((bal.supply.food ?? 0) > (bal.demand.food ?? 0) * bufferMult) {
+        if (scaleOrOpenResource(['biofuel_plant'], fuelDeficit, isNeutral, false)) {
+          stepChanged = true;
+        }
+      }
+    }
+
+    for (const rawKey of ['oil', 'iron', 'coal', 'timber'] as const) {
+      const rawTarget = (bal.demand[rawKey] ?? 0) * bufferMult;
+      const rawDeficit = rawTarget - (bal.supply[rawKey] ?? 0);
+      if (rawDeficit > 1e-4) {
+        // Avoid spawning unsolicited coal mines or sawmills when none exist unless a built facility demands them.
+        const allowOpen = rawKey === 'oil' || rawKey === 'iron' || rawKey === 'coal';
+        if (scaleOrOpenResource([rawKey], rawDeficit, isNeutral, allowOpen)) {
+          stepChanged = true;
+        }
+      }
+    }
+
+    if (!stepChanged) break;
+    anyChange = true;
+  }
+
+  const stockTurns = Math.max(0, opts?.stockTurns ?? STARTING_BALANCE_STOCK_TURNS);
+  if (stockTurns > 0) {
+    for (const asset of getAssets()) {
+      const flows = computeAssetTurnFlows(state, asset);
+      for (const [rk, perTurn] of Object.entries(flows.produced) as Array<[PhysicalResourceKey, number]>) {
+        if (!perTurn || perTurn <= 0 || rk === 'coal') continue;
+        distributeResourceToCityStocks(city, asset.equityCents, rk, perTurn * stockTurns, isNeutral);
+      }
+    }
+  }
+
+  return {
+    iterations,
+    changed: anyChange,
+    finalBalance: computeCityFullDemandBalance(state, city, rivers),
+  };
+}
+
+export interface AssetFlowEntry {
+  key: string;
+  label: string;
+  amount: number;
+  kind: 'prod' | 'cons';
+  resource?: PhysicalResourceKey;
+  special?: 'energy' | 'heat' | 'lis' | 'credits';
+}
+
+export interface AssetTurnFlows {
+  entries: AssetFlowEntry[];
+  produced: Partial<Record<PhysicalResourceKey, number>>;
+  consumed: Partial<Record<PhysicalResourceKey, number>>;
+  energyProd: number;
+  energyCons: number;
+  heatProd: number;
+  lisGen: number;
+  lisDemand: number;
+  creditsFromRuins: number;
+  productivityPct: number;
+  laborRatio: number;
+  energyRatio: number;
+  inputRatio: number;
+  lisEff: number;
+  siteMult: number;
+}
+
+/**
+ * Computes ALL produced and consumed resources per turn for a PropertyAsset
+ * at its actual size (or `unitsOverride`) and real operational productivity.
+ */
+export function computeAssetTurnFlows(
+  state: GameState,
+  asset: PropertyAsset,
+  logistics?: LogisticsSnapshot,
+  unitsOverride?: number,
+  options?: { ignorePaused?: boolean }
+): AssetTurnFlows {
+  const def = SECTOR_DEFS[asset.sector];
+  const city = state.cities.find((c) => c.id === asset.cityId);
+  const tile = getTileByHexId(state, asset.hexId);
+  const units = unitsOverride ?? asset.units;
+  const paused = !options?.ignorePaused && Boolean(asset.paused);
+
+  const site = city
+    ? evaluateAssetSite(state, city, asset.sector, tile ?? null, undefined, asset.resource)
+    : { valid: true, siteMult: 1, reserveRatio: 1, hardCap: null, outputPerUnit: def.outputPerUnit, energyNeedPerUnit: def.energyNeedPerUnit, distFromCity: 0 };
+  const siteMult = site.valid ? site.siteMult : 0;
+  const reserveRatio = site.reserveRatio;
+
+  const wNeed = asset.lastWorkersNeeded ?? asset.units * def.workersPerUnit;
+  const wAlloc = paused ? 0 : (asset.lastWorkersAllocated ?? wNeed);
+  const laborRatio = paused ? 0 : wNeed > 0 ? Math.max(0, Math.min(1, wAlloc / wNeed)) : 1;
+
+  const eNeedBasePerUnit = assetEnergyNeedPerUnit(asset.sector, reserveRatio);
+  const eNeedPrev = asset.lastEnergyNeeded ?? asset.units * eNeedBasePerUnit * laborRatio;
+  const eAllocPrev = paused ? 0 : (asset.lastEnergyAllocated ?? eNeedPrev);
+  const energyRatio = paused ? 0 : eNeedPrev > 0 ? Math.max(0, Math.min(1, eAllocPrev / eNeedPrev)) : 1;
+
+  const inputRatio = paused ? 0 : Math.max(0, Math.min(1, asset.lastInputRatio ?? 1));
+
+  let lisEff = 1;
+  if (!def.isUrban && tile && logistics?.hexes[hexKey(tile.x, tile.y)]) {
+    lisEff = Math.max(0.15, Math.min(1, logistics.hexes[hexKey(tile.x, tile.y)].efficiency));
+  } else if (asset.lastLisEff !== undefined) {
+    lisEff = Math.max(0, Math.min(1, asset.lastLisEff));
+  }
+
+  const effectiveProdFactor = def.energyProdPerUnit > 0
+    ? laborRatio * inputRatio
+    : laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio * lisEff;
+  const productivityPct = paused ? 0 : Math.round(effectiveProdFactor * 100);
+
+  const produced: Partial<Record<PhysicalResourceKey, number>> = {};
+  const consumed: Partial<Record<PhysicalResourceKey, number>> = {};
+  const entries: AssetFlowEntry[] = [];
+
+  const scaleForInputs = paused
+    ? 0
+    : def.energyProdPerUnit > 0
+      ? units * laborRatio * inputRatio
+      : units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
+
+  let energyProd = 0;
+  let energyCons = 0;
+  let heatProd = 0;
+  let lisGen = 0;
+  let lisDemand = 0;
+  let creditsFromRuins = 0;
+
+  // Physical outputs
+  if (units > 0 && !paused) {
+    if (asset.sector === 'heating_plant') {
+      heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
+    } else if (asset.sector === 'recycler' && tile?.ruins) {
+      if ((tile.ruins.fuel ?? 0) > 0) {
+        heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
+      }
+      const rem = getRuinsRemaining(tile);
+      const rawOut = def.outputPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * lisEff;
+      const totalOut = Math.min(rem, rawOut);
+      if (totalOut > 0 && rem > 0) {
+        const frac = totalOut / rem;
+        const ruinsItems: Array<[PhysicalResourceKey, number]> = [
+          ['steel', (tile.ruins.steel ?? 0) * frac],
+          ['fuel', (tile.ruins.fuel ?? 0) * frac],
+          ['rare', (tile.ruins.rare ?? 0) * frac],
+          ['water', (tile.ruins.water ?? 0) * frac * RECYCLER_WATER_OUTPUT_MULT],
+          ['food', (tile.ruins.food ?? 0) * frac],
+          ['hitech', (tile.ruins.hitech ?? 0) * frac],
+        ];
+        for (const [rk, val] of ruinsItems) {
+          if (val > 0.005) produced[rk] = (produced[rk] ?? 0) + val;
+        }
+        const prevCreditsCents = Math.max(
+          0,
+          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
+        );
+        creditsFromRuins = (prevCreditsCents * frac) / 100;
+      }
+    } else {
+      const outRes: PhysicalResourceKey | null =
+        asset.sector === 'deep_extractor' && asset.resource ? asset.resource : def.outputResource;
+      if (outRes && def.outputPerUnit > 0) {
+        let out = def.outputPerUnit * siteMult * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio * lisEff;
+        if (def.depletable && tile?.deposit && tile.deposit.type === outRes) {
+          out = Math.min(tile.deposit.reserves, out);
+        }
+        if (out > 0.005) {
+          produced[outRes] = out;
+        }
+      }
+    }
+
+    // Energy production / consumption
+    if (def.energyProdPerUnit > 0) {
+      energyProd = asset.sector === 'power_grid' && city?.powerGridOutput
+        ? (city.powerGridOutput / 10) * units * laborRatio
+        : def.energyProdPerUnit * units * laborRatio * inputRatio;
+    }
+    if (def.energyNeedPerUnit > 0) {
+      energyCons = units * eNeedBasePerUnit * laborRatio;
+    }
+
+    // LIS generation / demand
+    if (def.lisGenPerUnit > 0) {
+      lisGen = def.lisGenPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
+    }
+    if (def.lisDemandPerUnit > 0) {
+      lisDemand = def.lisDemandPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
+    }
+
+    // Physical inputs
+    for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
+      if (!perUnit || perUnit <= 0) continue;
+      const rk = resKey as PhysicalResourceKey;
+      const used = scaleForInputs * perUnit;
+      if (used > 0.005) {
+        consumed[rk] = (consumed[rk] ?? 0) + used;
+      }
+    }
+  }
+
+  for (const [rk, amt] of Object.entries(produced) as Array<[PhysicalResourceKey, number]>) {
+    if (amt > 0.005) {
+      entries.push({ key: `prod:${rk}`, label: getPhysicalResourceShort(rk), amount: amt, kind: 'prod', resource: rk });
+    }
+  }
+  if (creditsFromRuins > 0.05) {
+    entries.push({ key: 'prod:credits', label: 'Кр', amount: creditsFromRuins, kind: 'prod', special: 'credits' });
+  }
+  if (heatProd > 0.005) {
+    entries.push({ key: 'prod:heat', label: 'Тепло', amount: heatProd, kind: 'prod', special: 'heat' });
+  }
+  if (energyProd > 0.005) {
+    entries.push({ key: 'prod:energy', label: 'Энерг.', amount: energyProd, kind: 'prod', special: 'energy' });
+  }
+  if (lisGen > 0.005) {
+    entries.push({ key: 'prod:lis', label: 'Лог.', amount: lisGen, kind: 'prod', special: 'lis' });
+  }
+
+  for (const [rk, amt] of Object.entries(consumed) as Array<[PhysicalResourceKey, number]>) {
+    if (amt > 0.005) {
+      entries.push({ key: `cons:${rk}`, label: getPhysicalResourceShort(rk), amount: amt, kind: 'cons', resource: rk });
+    }
+  }
+  if (energyCons > 0.005) {
+    entries.push({ key: 'cons:energy', label: 'Энерг.', amount: energyCons, kind: 'cons', special: 'energy' });
+  }
+  if (lisDemand > 0.005) {
+    entries.push({ key: 'cons:lis', label: 'Лог.', amount: lisDemand, kind: 'cons', special: 'lis' });
+  }
+
+  return {
+    entries,
+    produced,
+    consumed,
+    energyProd,
+    energyCons,
+    heatProd,
+    lisGen,
+    lisDemand,
+    creditsFromRuins,
+    productivityPct,
+    laborRatio,
+    energyRatio,
+    inputRatio,
+    lisEff,
+    siteMult,
+  };
+}
+
+export type ResourceBreakdownEntry = ResourceBreakdownItem;
+
+export interface ResourceFlowBreakdownMap {
+  publicSources: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>;
+  publicSinks: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>;
+  privateSources: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>;
+  privateSinks: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>;
+  /** True when at least one owned city uses a Turn-1 fallback estimate instead of recorded turn data. */
+  hasForecast?: boolean;
+}
+
+/**
+ * Aggregates per-source and per-sink resource flow breakdowns across all cities
+ * owned by `faction` for ResourceStrip hover tooltips. Prefers the exact
+ * breakdowns recorded during `runCityPropertyTurn` (`city.lastResourceFlowBreakdowns`)
+ * so totals match `city.marketStats` directly; falls back to an accurate simulation
+ * estimate only for cities that have not yet resolved their first turn.
+ */
+export function computeResourceFlowBreakdowns(
+  state: GameState,
+  faction: number,
+  logistics?: LogisticsSnapshot
+): ResourceFlowBreakdownMap {
+  const pubSrc: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>> = {};
+  const pubSnk: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>> = {};
+  const privSrc: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>> = {};
+  const privSnk: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>> = {};
+
+  const push = (
+    map: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>,
+    rk: PhysicalResourceKey,
+    entry: ResourceBreakdownEntry
+  ) => {
+    if (entry.amount <= 0.005) return;
+    if (!map[rk]) map[rk] = [];
+    map[rk]!.push(entry);
+  };
+
+  const ownedCities = state.cities.filter((c) => c.owner === faction);
+  const unrecordedCities: City[] = [];
+  const unrecordedCityById = new Map<string, City>();
+
+  for (const city of ownedCities) {
+    const rec = city.lastResourceFlowBreakdowns;
+    if (rec) {
+      const copyBucket = (
+        src: Partial<Record<PhysicalResourceKey, ResourceBreakdownItem[]>>,
+        dst: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>
+      ) => {
+        for (const [rk, list] of Object.entries(src) as Array<[PhysicalResourceKey, ResourceBreakdownItem[]]>) {
+          if (!list) continue;
+          for (const item of list) push(dst, rk, item);
+        }
+      };
+      copyBucket(rec.publicSources, pubSrc);
+      copyBucket(rec.publicSinks, pubSnk);
+      copyBucket(rec.privateSources, privSrc);
+      copyBucket(rec.privateSinks, privSnk);
+    } else {
+      unrecordedCities.push(city);
+      unrecordedCityById.set(city.id, city);
+    }
+  }
+
+  // Fallback estimate strictly for cities that have not yet completed a PropertyAsset turn (e.g. Turn 1).
+  if (unrecordedCities.length > 0) {
+    const cityHeatNeed = new Map<string, number>();
+    const cityCivTier = new Map<string, CivTier>();
+    const cityHeatFromPlants = new Map<string, number>();
+    const cityHeatFromRecyclers = new Map<string, number>();
+    for (const city of unrecordedCities) {
+      const popK = city.pop / 1000;
+      const civTier = computeAssetCityCivTier(state, city);
+      const tierMeta = CIV_TIER_META[civTier];
+      const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+      const climateHeatMult = 0.75 + latitude * 0.35;
+      cityCivTier.set(city.id, civTier);
+      cityHeatNeed.set(city.id, popK * tierMeta.heatPer1k * climateHeatMult);
+    }
+
+    for (const asset of state.assets ?? []) {
+      if (asset.units <= 0 || asset.paused) continue;
+      const city = unrecordedCityById.get(asset.cityId);
+      if (!city) continue;
+      const def = SECTOR_DEFS[asset.sector];
+      const shares = getOwnershipShares(asset.equityCents);
+      const pubShare = Math.max(0, Math.min(1, shares.state));
+      const privShare = Math.max(0, 1 - pubShare);
+      const flows = computeAssetTurnFlows(state, asset, logistics);
+      const detail = `${city.name} · ${asset.units} ед.${flows.productivityPct < 100 ? ` · КПД ${flows.productivityPct}%` : ''}`;
+
+      if (asset.sector === 'recycler' && flows.heatProd > 0) {
+        cityHeatFromRecyclers.set(city.id, (cityHeatFromRecyclers.get(city.id) ?? 0) + flows.heatProd);
+      } else if (asset.sector === 'heating_plant' && flows.heatProd > 0) {
+        cityHeatFromPlants.set(city.id, (cityHeatFromPlants.get(city.id) ?? 0) + flows.heatProd);
+      }
+
+      for (const [rk, amt] of Object.entries(flows.produced) as Array<[PhysicalResourceKey, number]>) {
+        let effAmt = amt;
+        if (rk === 'timber') {
+          const timberInStock =
+            getStockpilePhysicalValue(city.publicStock, 'timber') +
+            getStockpilePhysicalValue(city.privateStock, 'timber');
+          const timberTarget = Math.max(40, (cityHeatNeed.get(city.id) ?? 0) * 2);
+          effAmt = Math.min(effAmt, Math.max(0, timberTarget - timberInStock));
+        }
+        if (effAmt <= 0.01) continue;
+        if (pubShare > 0.001) {
+          push(pubSrc, rk, { label: def.name, detail, amount: effAmt * pubShare, tone: 'pos' });
+        }
+        if (privShare > 0.001) {
+          push(privSrc, rk, { label: def.name, detail, amount: effAmt * privShare, tone: 'pos' });
+        }
+      }
+
+      for (const [rk, amt] of Object.entries(flows.consumed) as Array<[PhysicalResourceKey, number]>) {
+        if (amt <= 0.01) continue;
+        const openPub = getStockpilePhysicalValue(city.publicStock, rk);
+        const openPriv = getStockpilePhysicalValue(city.privateStock, rk);
+        const totStock = openPub + openPriv;
+        const pubFrac = totStock > 0 ? openPub / totStock : pubShare;
+        const privFrac = 1 - pubFrac;
+        if (pubFrac > 0.001) {
+          push(pubSnk, rk, { label: def.name, detail, amount: amt * pubFrac, tone: 'neg' });
+        }
+        if (privFrac > 0.001) {
+          push(privSnk, rk, { label: def.name, detail, amount: amt * privFrac, tone: 'neg' });
+        }
+      }
+    }
+
+    for (const city of unrecordedCities) {
+      const popK = city.pop / 1000;
+      const civTier = cityCivTier.get(city.id) ?? computeAssetCityCivTier(state, city);
+      const tierMeta = CIV_TIER_META[civTier];
+      const foodNeed = popK * 2.0;
+      const waterNeed = popK * 1.0;
+      const fuelNeed = popK * tierMeta.fuelPer1k;
+      const heatNeed = cityHeatNeed.get(city.id) ?? 0;
+
+      const addCitNeed = (rk: PhysicalResourceKey, qty: number, label: string) => {
+        if (qty <= 0.01) return;
+        const openPub = getStockpilePhysicalValue(city.publicStock, rk);
+        const openPriv = getStockpilePhysicalValue(city.privateStock, rk);
+        const tot = openPub + openPriv;
+        const availQty = Math.min(qty, tot);
+        if (availQty <= 0.01) return;
+        const pubFrac = tot > 0 ? openPub / tot : 0;
+        const privFrac = 1 - pubFrac;
+        if (pubFrac > 0.001) push(pubSnk, rk, { label, detail: city.name, amount: availQty * pubFrac, tone: 'neg' });
+        if (privFrac > 0.001) push(privSnk, rk, { label, detail: city.name, amount: availQty * privFrac, tone: 'neg' });
+      };
+
+      addCitNeed('food', foodNeed, 'Жители (еда)');
+      addCitNeed('water', waterNeed, 'Жители (вода)');
+      addCitNeed('fuel', fuelNeed, 'Жители (топливо)');
+
+      // Mirror runCityPropertyTurn heating dispatch order (recyclers -> tier 3+ plant -> coal/timber -> tier <3 plant).
+      let remHeat = Math.max(0, heatNeed - (cityHeatFromRecyclers.get(city.id) ?? 0));
+      const plantHeat = cityHeatFromPlants.get(city.id) ?? 0;
+      if (civTier >= 3) remHeat = Math.max(0, remHeat - plantHeat);
+      if (civTier >= 1 && remHeat > 1e-4) {
+        const coalAvail =
+          getStockpilePhysicalValue(city.publicStock, 'coal') +
+          getStockpilePhysicalValue(city.privateStock, 'coal');
+        const coalUsed = Math.min(remHeat / 2.0, coalAvail);
+        addCitNeed('coal', coalUsed, 'Отопление города (уголь)');
+        remHeat = Math.max(0, remHeat - coalUsed * 2.0);
+      }
+      if (remHeat > 1e-4) {
+        const timberAvail =
+          getStockpilePhysicalValue(city.publicStock, 'timber') +
+          getStockpilePhysicalValue(city.privateStock, 'timber');
+        const timberUsed = Math.min(remHeat, timberAvail);
+        addCitNeed('timber', timberUsed, 'Отопление города (древесина)');
+        remHeat = Math.max(0, remHeat - timberUsed);
+      }
+    }
+  }
+
+  const sortMap = (map: Partial<Record<PhysicalResourceKey, ResourceBreakdownEntry[]>>) => {
+    for (const key of Object.keys(map) as PhysicalResourceKey[]) {
+      map[key]?.sort((a, b) => b.amount - a.amount);
+    }
+  };
+  sortMap(pubSrc);
+  sortMap(pubSnk);
+  sortMap(privSrc);
+  sortMap(privSnk);
+
+  return {
+    publicSources: pubSrc,
+    publicSinks: pubSnk,
+    privateSources: privSrc,
+    privateSinks: privSnk,
+    hasForecast: unrecordedCities.length > 0,
+  };
 }
 
 export { ASSET_SECTOR_LIST, totalEquityCents };

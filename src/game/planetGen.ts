@@ -84,7 +84,7 @@ function makeInitialCity(
   // Keep neutral starting stocks close to the old per-city scale despite larger populations.
   const neutralStockScale = (pop / 15000) * (0.85 + r() * 0.3);
   const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
-  const publicJobs = isCapital ? 2450 : 0; // city_logistics (450) + starter sawmill (1000) + starter recycler (500) + starter truck_station (500)
+  const publicJobs = isCapital ? 1450 : 0; // city_logistics (450) + starter recycler (500) + starter truck_station (500)
   const privateJobs = isCapital ? 500 : neutralJobs;
   const startingCitizenCredits = isCapital
     ? Math.max(1, Math.round(650 * (pop / 15000)))
@@ -465,7 +465,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     }
   }
 
-  // Clear starting capitals and ensure at least 1 nearby forest and 1 fertile plains hex
+  // Clear starting capitals and ensure at least 1 nearby fertile plains hex
   for (const [cx, cy] of activeCaps) {
     terrains[cy * width + cx] = 1;
     const nbs = getNeighbors(cx, cy, width, height);
@@ -473,10 +473,6 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       if (terrains[ny * width + nx] === 6 || terrains[ny * width + nx] === 0) {
         terrains[ny * width + nx] = 1;
       }
-    }
-    const hasForestNear = nbs.some(([nx, ny]) => terrains[ny * width + nx] === 2);
-    if (!hasForestNear && nbs[0]) {
-      terrains[nbs[0][1] * width + nbs[0][0]] = 2;
     }
     const hasPlainsNear = nbs.some(([nx, ny]) => terrains[ny * width + nx] === 1);
     if (!hasPlainsNear && nbs[1]) {
@@ -614,59 +610,21 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       tiles[ny * width + nx].regionCityId = capId;
     }
 
-    // Starter Sawmill on adjacent forest + explicit dirt road to capital only
-    const forestNb = nbs.find(([nx, ny]) => tiles[ny * width + nx].terrain === 2);
-    if (forestNb) {
-      const ft = tiles[forestNb[1] * width + forestNb[0]];
-      ft.buildings.push({
-        id: `init-saw-${idx}`,
-        type: 'sawmill',
-        level: 1,
-        builtTurn: 1,
-        ownership: 'public',
-      });
-      ft.road = 1;
-      setRoadEdgeTier(roadEdges, cx, cy, ft.x, ft.y, 1);
-    }
-
     // Preserve the existing seeded RNG sequence: name first, then population, then city setup.
     const cityName = generateCityName(r, idx, true);
     const cityPop = rollInitialCityPopulation(idx, true, r);
 
-    // Starter farms use the first ring, then expand to the second ring if needed.
-    const farmCandidateMap = new Map<string, [number, number]>();
-    for (const [nx, ny] of nbs) {
-      farmCandidateMap.set(hexKey(nx, ny), [nx, ny]);
-      for (const [fx, fy] of getNeighbors(nx, ny, width, height)) {
-        if (hexDistance(cx, cy, fx, fy, width) === 2) {
-          farmCandidateMap.set(hexKey(fx, fy), [fx, fy]);
-        }
-      }
-    }
-    const isValidRoadConnector = (mx: number, my: number): boolean => {
-      const tile = tiles[my * width + mx];
-      return !!tile &&
-        TERRAIN_MOVE_COST[tile.terrain] < 9 &&
-        tile.terrain !== 4 &&
-        tile.terrain !== 6 &&
-        tile.terrain !== 7 &&
-        tile.buildings.length === 0;
-    };
-    const getValidFarmConnector = (fx: number, fy: number): [number, number] | undefined =>
-      getCommonNeighbors(cx, cy, fx, fy, width, height)
-        .find(([mx, my]) => isValidRoadConnector(mx, my));
-    const farmTiles = [...farmCandidateMap.values()]
+    // Starter farms stay strictly within the capital's starting 1-hex border.
+    const farmTiles = nbs
       .filter(([fx, fy]) => {
         const tile = tiles[fy * width + fx];
-        if (!tile || tile.buildings.length > 0 || TERRAIN_FERTILITY[tile.terrain] <= 0) return false;
-        return hexDistance(cx, cy, fx, fy, width) === 1 || !!getValidFarmConnector(fx, fy);
+        return !!tile && tile.buildings.length === 0 && TERRAIN_FERTILITY[tile.terrain] > 0;
       })
-      .sort((a, b) => {
-        const dist = hexDistance(cx, cy, a[0], a[1], width) - hexDistance(cx, cy, b[0], b[1], width);
-        if (dist !== 0) return dist;
-        return TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
-          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain];
-      });
+      .sort(
+        (a, b) =>
+          TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
+          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
+      );
     const starterFarmCount = Math.min(farmTiles.length, Math.ceil(cityPop / 15000));
     for (let farmIndex = 0; farmIndex < starterFarmCount; farmIndex++) {
       const [fx, fy] = farmTiles[farmIndex];
@@ -678,19 +636,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         builtTurn: 1,
         ownership: 'private',
       });
-      if (hexDistance(cx, cy, fx, fy, width) === 1) {
-        fmt.road = 1;
-        setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
-      } else {
-        const connector = getValidFarmConnector(fx, fy);
-        // Farm candidates without a valid connector are filtered out above.
-        if (!connector) continue;
-        const [mx, my] = connector;
-        tiles[my * width + mx].road = Math.max(tiles[my * width + mx].road, 1) as RoadTier;
-        fmt.road = 1;
-        setRoadEdgeTier(roadEdges, cx, cy, mx, my, 1);
-        setRoadEdgeTier(roadEdges, mx, my, fx, fy, 1);
-      }
+      fmt.road = 1;
+      setRoadEdgeTier(roadEdges, cx, cy, fx, fy, 1);
     }
 
     cities.push(makeInitialCity(capId, cityName, cx, cy, idx, true, cityPop, r));

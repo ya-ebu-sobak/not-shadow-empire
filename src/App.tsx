@@ -47,7 +47,7 @@ import {
   syncFactionStockpilesFromCities,
 } from './game/logistics';
 import { computeUnitMoveArrow, type UnitMoveArrow } from './game/movement';
-import { getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
+import { computeResourceFlowBreakdowns, getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
@@ -356,7 +356,6 @@ export default function App() {
   const [battleReportOpen, setBattleReportOpen] = useState(false);
   const lastSeenReportIdRef = useRef<number | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [buildMaterial, setBuildMaterial] = useState<BuildMaterial>('steel');
 
   // RMB context menu & continuous road-dragging state
   const [contextMenu, setContextMenu] = useState<{
@@ -535,6 +534,11 @@ export default function App() {
     return flows;
   }, [state.cities, viewerFaction]);
 
+  const resourceFlowBreakdowns = useMemo(
+    () => computeResourceFlowBreakdowns(state, viewerFaction, logistics),
+    [state, viewerFaction, logistics]
+  );
+
   const advisorNotes = useMemo(
     () => (state.phase === 'play' ? computeAdvisor(state, viewerFaction, economy) : []),
     [state, viewerFaction, economy]
@@ -684,7 +688,7 @@ export default function App() {
           type: 'BUILD_ROAD_PATH',
           path,
           tier: roadTool.tier,
-          material: roadTool.material ?? buildMaterial,
+          material: roadTool.material ?? 'steel',
         });
         setRoadTool({ ...roadTool, anchor: [x, y] });
         setSelectedHex([x, y]);
@@ -834,7 +838,7 @@ export default function App() {
     x: number,
     y: number,
     tier: RoadTier,
-    material: BuildMaterial = buildMaterial
+    material: BuildMaterial = 'steel'
   ) => {
     setRoadTool({ tier, anchor: [x, y], material });
     setSelectedHex([x, y]);
@@ -1046,6 +1050,7 @@ export default function App() {
 
           <ResourceStrip
             marketFlows={resourceMarketFlows}
+            flowBreakdowns={resourceFlowBreakdowns}
             stockpile={state.stockpiles[viewerFaction]}
             privateStockpile={getPrivateStockpile(state, viewerFaction)}
             economy={economy}
@@ -1170,11 +1175,6 @@ export default function App() {
               <div>
                 <span className="font-semibold text-[#E6EDF3]">
                   Прокладка: {ROAD_META[roadTool.tier].name}
-                  {roadTool.tier === 1 && (
-                    <span className="text-[#8B98A8] font-normal ml-1">
-                      ({(roadTool.material ?? buildMaterial) === 'timber' ? 'дерево' : 'сталь'})
-                    </span>
-                  )}
                 </span>
                 <span className="text-[#8B98A8] ml-2">
                   {roadPreviewNewSegments > 0
@@ -1214,8 +1214,6 @@ export default function App() {
             logistics={logistics}
             economy={economy}
             visible={visible}
-            buildMaterial={buildMaterial}
-            onChangeBuildMaterial={setBuildMaterial}
             onSelectUnits={(ids, hex) => {
               setSelectedUnitIds(ids);
               if (hex) setSelectedHex(hex);
@@ -1235,8 +1233,6 @@ export default function App() {
           clientX={contextMenu.clientX}
           clientY={contextMenu.clientY}
           logistics={logistics}
-          buildMaterial={buildMaterial}
-          onChangeBuildMaterial={setBuildMaterial}
           onClose={() => setContextMenu(null)}
           onDispatch={dispatch}
           onBuildCity={(cityId, building, material) =>

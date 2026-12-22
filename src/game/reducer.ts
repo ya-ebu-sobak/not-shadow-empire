@@ -348,26 +348,6 @@ export function startGameState(state: GameState): GameState {
     reserves.push({ faction: i, modelId: infModel.id, amount: infModel.step });
 
     const cap = world.capitals[i];
-    const passableAdj = getNeighbors(cap[0], cap[1], world.width, world.height).filter(
-      ([nx, ny]) => TERRAIN_MOVE_COST[world.tiles[ny * world.width + nx].terrain] < 9
-    );
-    if (passableAdj.length < 2) {
-      for (let y = 0; y < world.height && passableAdj.length < 2; y++) {
-        for (let x = 0; x < world.width && passableAdj.length < 2; x++) {
-          if (hexDistance(cap[0], cap[1], x, y, world.width) === 2) {
-            const tile = world.tiles[y * world.width + x];
-            if (
-              tile &&
-              TERRAIN_MOVE_COST[tile.terrain] < 9 &&
-              !passableAdj.some(([ax, ay]) => ax === x && ay === y)
-            ) {
-              passableAdj.push([x, y]);
-            }
-          }
-        }
-      }
-    }
-
     const hq = createUnitFromModel(nextUnitId++, i, infModel, cap[0], cap[1], {
       isHq: true,
       mv: i === 0 ? infModel.mv : 0,
@@ -375,9 +355,7 @@ export function startGameState(state: GameState): GameState {
     units.push(hq);
 
     for (let s = 0; s < 2; s++) {
-      const spot = passableAdj[s];
-      if (!spot) break;
-      const inf = createUnitFromModel(nextUnitId++, i, infModel, spot[0], spot[1], {
+      const inf = createUnitFromModel(nextUnitId++, i, infModel, cap[0], cap[1], {
         mv: i === 0 ? infModel.mv : 0,
       });
       inf.hqId = hq.id;
@@ -449,6 +427,7 @@ export function startGameState(state: GameState): GameState {
   syncFactionStockpilesFromCities(next);
   ensureStateMoneyCents(next);
   preSimulateNeutralCities(next, 6);
+  syncFactionStockpilesFromCities(next);
   ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
   syncHqInvariants(next);

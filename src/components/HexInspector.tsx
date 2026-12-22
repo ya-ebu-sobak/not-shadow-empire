@@ -2,6 +2,10 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  ChevronDown,
+  ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Droplets,
   Flame,
@@ -17,11 +21,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BUILDING_UI_CATEGORIES,
   CITY_BUILDING_DEFS,
   CITY_ECON_CITY_BUILDINGS,
   CITY_ECON_HEX_BUILDINGS,
   CITY_INFRA_BUILDINGS,
   CIV_TIER_META,
+  getSectorUiCategory,
+  type BuildingUiCategory,
   CRITICAL_RESOURCES,
   DEEP_EXTRACTOR_RESOURCES,
   DIFFICULTY_LABELS,
@@ -145,8 +152,6 @@ interface HexInspectorProps {
   logistics: LogisticsSnapshot;
   economy: EconomyBreakdown;
   visible: Set<string>;
-  buildMaterial: BuildMaterial;
-  onChangeBuildMaterial: (m: BuildMaterial) => void;
   onSelectUnits?: (unitIds: number[], focusHex?: [number, number]) => void;
   onDispatch: (action: GameAction) => void;
   onStartRoadDrag?: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
@@ -200,14 +205,18 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   logistics,
   economy,
   visible,
-  buildMaterial,
-  onChangeBuildMaterial,
   onSelectUnits,
   onDispatch,
   onStartRoadDrag,
 }) => {
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
-  const [cityBuildTab, setCityBuildTab] = useState<'infra' | 'economy'>('infra');
+  const [cityTab, setCityTab] = useState<'info' | 'infra' | 'economy' | 'army'>('info');
+  const [econSubTab, setEconSubTab] = useState<BuildingUiCategory | 'all'>('all');
+  const [econBulkDetailsCmd, setEconBulkDetailsCmd] = useState<{
+    expanded: boolean;
+    version: number;
+  } | null>(null);
+  const [allAssetsOpen, setAllAssetsOpen] = useState(true);
   const [recruitAsHq, setRecruitAsHq] = useState(false);
   const [showAllCityRes, setShowAllCityRes] = useState(false);
   const [showAllCityPrices, setShowAllCityPrices] = useState(false);
@@ -331,7 +340,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
     !city &&
     tile.terrain !== 0 &&
     tile.terrain !== 6
-      ? findAutoRoadPlan(state, tile.x, tile.y, state.currentFaction, buildMaterial)
+      ? findAutoRoadPlan(state, tile.x, tile.y, state.currentFaction, 'steel')
       : { pathTiles: [], neededTiles: [], cost: {} };
 
   const regSnap = city
@@ -341,40 +350,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
       : null;
 
   const waterFarmBonus = economy.waterRatio >= 1 ? 1.3 : 0.85;
-
-  const renderMaterialSelector = (compactLabel = false) => (
-    <div className="flex items-center justify-between gap-2 text-[11px]">
-      <span className="text-[#8B98A8] shrink-0">
-        {compactLabel ? 'Материал:' : 'Материал стройки:'}
-      </span>
-      <div className="flex items-center gap-1 whitespace-nowrap">
-        <button
-          type="button"
-          onClick={() => onChangeBuildMaterial('timber')}
-          className={`px-2 py-0.5 rounded font-mono-tabular border transition-colors ${
-            buildMaterial === 'timber'
-              ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3] font-semibold'
-              : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
-          }`}
-          title="Строительство из древесины (в 3 раза дольше)"
-        >
-          Дерево (×3 х.)
-        </button>
-        <button
-          type="button"
-          onClick={() => onChangeBuildMaterial('steel')}
-          className={`px-2 py-0.5 rounded font-mono-tabular border transition-colors ${
-            buildMaterial === 'steel'
-              ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3] font-semibold'
-              : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
-          }`}
-          title="Строительство из стали (стандартный срок)"
-        >
-          Сталь
-        </button>
-      </div>
-    </div>
-  );
 
   const villageHasRoadNear = village
     ? hasAnyRoadEdge(state.roadEdges, village.x, village.y, state.width, state.height) ||
@@ -1145,17 +1120,19 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
             );
           })()}
 
-          {/* Property Ownership Assets & Equity Shares */}
-          <div className="p-3 border-b border-[#2A3441]">
-            <PropertyAssetsPanel
-              state={state}
-              tile={tile}
-              city={city ?? null}
-              canAct={canAct && isOwnedByCurrent}
-              logistics={logistics}
-              onDispatch={onDispatch}
-            />
-          </div>
+          {/* Property Ownership Assets & Equity Shares (non-city hexes only; cities manage assets inside their tabs) */}
+          {!city && (
+            <div className="p-3 border-b border-[#2A3441]">
+              <PropertyAssetsPanel
+                state={state}
+                tile={tile}
+                city={null}
+                canAct={canAct && isOwnedByCurrent}
+                logistics={logistics}
+                onDispatch={onDispatch}
+              />
+            </div>
+          )}
 
           {/* Active Construction Projects on Hex */}
           {(tile.roadProject || tile.buildingProjects.length > 0) && (
@@ -1357,12 +1334,12 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     tier,
                     state.currentFaction,
                     false,
-                    buildMaterial
+                    'steel'
                   );
                   const resolvedRoad = resolveRoadMaterial(
                     stockpile,
                     tier,
-                    buildMaterial,
+                    'steel',
                     privStock,
                     autoProcure
                   );
@@ -1418,8 +1395,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
             </div>
           )}
 
-          {/* Ruins Deposit & Recycler (works both inside cities and on open map) */}
-          {tile.ruins && (ruinsRem > 0 || tile.buildings.some((b) => b.type === 'recycler')) && (
+          {/* Ruins Deposit & Recycler on open map (for cities, displayed inside Info tab) */}
+          {!city && tile.ruins && (ruinsRem > 0 || tile.buildings.some((b) => b.type === 'recycler')) && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -1568,9 +1545,52 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
             const entVal = regSnap?.entertainment ?? city.entertainment;
             const cityOnRiver = regSnap?.hasRiver ?? onRiver;
 
+            const cityAssetsCount = (state.assets ?? []).filter(
+              (a) => a.cityId === city.id && a.units > 0
+            ).length;
+            const econCategories: BuildingUiCategory[] = [
+              'extraction_agri',
+              'energy_heating',
+              'industry',
+              'logistics_defense',
+            ];
+            const catShort = new Map<BuildingUiCategory, string>(
+              BUILDING_UI_CATEGORIES.map((c) => [c.id, c.shortLabel])
+            );
+            const catLabel = new Map<BuildingUiCategory, string>(
+              BUILDING_UI_CATEGORIES.map((c) => [c.id, c.label])
+            );
+
             return (
-              <div className="p-4 border-b border-[#2A3441] space-y-4">
-                {/* Population & QoL Overview */}
+              <div className="border-b border-[#2A3441]">
+                {/* 4-Tab City Navigation */}
+                <div className="grid grid-cols-4 gap-1 p-2 bg-[#141A21] border-b border-[#2A3441] text-[11px] sticky top-0 z-10">
+                  {(
+                    [
+                      ['info', 'Инфо'],
+                      ['infra', 'Инфрастр.'],
+                      ['economy', 'Экономика'],
+                      ['army', 'Армия'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setCityTab(id)}
+                      className={`px-1.5 py-1.5 rounded border text-center truncate transition-colors ${
+                        cityTab === id
+                          ? 'border-[#E08A3C] bg-[#E08A3C]/20 text-[#E6EDF3] font-semibold'
+                          : 'border-[#2A3441] bg-[#182028] text-[#8B98A8] hover:text-[#E6EDF3]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="p-4 space-y-4">
+                {/* TAB 1: INFO (Population, QoL, Ruins, Wages & Citizen Money) */}
+                {cityTab === 'info' && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-[#E6EDF3]">
@@ -1761,10 +1781,208 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       )}
                     </div>
                   </div>
+                  {/* City Ruins Info inside City Info tab */}
+                  {tile.ruins && (ruinsRem > 0 || tile.buildings.some((b) => b.type === 'recycler')) && (
+                    <div className="pt-3 border-t border-[#2A3441] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <span className="w-2.5 h-2.5 rotate-45 inline-block bg-[#D97706]" />
+                          <span className="text-xs font-semibold text-[#E6EDF3]">
+                            Городские руины (РН)
+                          </span>
+                        </div>
+                        <span className="font-mono-tabular text-xs text-[#8B98A8]">
+                          {ruinsRem} / {tile.ruins.maxTotal}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5 text-[11px] font-mono-tabular">
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">Кред</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.credits ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">Сталь</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.steel ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">Топл</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.fuel ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">La</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.rare ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">H₂O</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.water ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">Еда</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.food ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">HiTech</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.hitech ?? 0).toFixed(0)}</div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
+                )}
 
-                {/* City Warehouses, Orders & Logistics Section */}
-                {city.owner === viewerFaction && (() => {
+                {/* TAB 2: URBAN INFRASTRUCTURE ONLY */}
+                {cityTab === 'infra' && (
+                  <div className="space-y-2">
+                    <div className="text-[11px] text-[#8B98A8]">
+                      Исключительно городские инфраструктурные постройки (жильё, медицина, порядок, культура, терминал, склад).
+                    </div>
+                    <PropertyAssetsPanel
+                      state={state}
+                      tile={tile}
+                      city={city}
+                      canAct={canAct && isOwnedByCurrent}
+                      logistics={logistics}
+                      onDispatch={onDispatch}
+                      sectorFilter={(s) => getSectorUiCategory(s) === 'urban_infra'}
+                      titleOverride="Городская инфраструктура"
+                    />
+                  </div>
+                )}
+
+                {/* TAB 3: ECONOMY (Collapsible ALL built assets list + Economic category subtabs + Warehouses & Market) */}
+                {cityTab === 'economy' && (
+                  <div className="space-y-3">
+                    {/* Collapsible list of ALL built assets */}
+                    <div className="rounded-lg border border-[#2A3441] bg-[#141A21] overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setAllAssetsOpen((v) => !v)}
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 hover:bg-[#1E2732] transition-colors text-xs"
+                      >
+                        <span className="flex items-center gap-1.5 font-semibold text-[#E6EDF3]">
+                          <Building2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          <span>Все построенные активы</span>
+                          <span className="font-mono-tabular text-[11px] text-[#8B98A8] font-normal">
+                            ({cityAssetsCount})
+                          </span>
+                        </span>
+                        {allAssetsOpen ? (
+                          <ChevronUp className="w-3.5 h-3.5 text-[#8B98A8]" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-[#8B98A8]" />
+                        )}
+                      </button>
+                      {allAssetsOpen && (
+                        <div className="p-2 border-t border-[#2A3441]">
+                          <PropertyAssetsPanel
+                            state={state}
+                            tile={tile}
+                            city={city}
+                            canAct={canAct && isOwnedByCurrent}
+                            logistics={logistics}
+                            onDispatch={onDispatch}
+                            includeAllCityAssets
+                            hideHeader
+                            hideOpenList
+                            compact
+                            bulkDetailsCommand={econBulkDetailsCmd}
+                            hideBulkDetailsControls
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Economic buildings subtabs */}
+                    <div className="space-y-2">
+                      <div className="text-[11px] font-semibold text-[#E6EDF3]">
+                        Экономические постройки
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEconSubTab('all')}
+                            className={`px-2 py-0.5 rounded border text-[10.5px] transition-colors ${
+                              econSubTab === 'all'
+                                ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#E6EDF3] font-semibold'
+                                : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
+                            }`}
+                          >
+                            Все
+                          </button>
+                          {econCategories.map((catId) => (
+                            <button
+                              key={catId}
+                              type="button"
+                              title={catLabel.get(catId)}
+                              onClick={() => setEconSubTab(catId)}
+                              className={`px-2 py-0.5 rounded border text-[10.5px] transition-colors ${
+                                econSubTab === catId
+                                  ? 'border-[#38BDF8] bg-[#38BDF8]/15 text-[#E6EDF3] font-semibold'
+                                  : 'border-[#2A3441] bg-[#141A21] text-[#8B98A8] hover:text-[#E6EDF3]'
+                              }`}
+                            >
+                              {catShort.get(catId)}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEconBulkDetailsCmd((prev) => ({
+                                expanded: false,
+                                version: (prev?.version ?? 0) + 1,
+                              }))
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#38BDF8] text-[9.5px] text-[#94A3B8] hover:text-[#E6EDF3] transition-colors"
+                            title="Скрыть дополнительную информацию по всем активам"
+                          >
+                            <ChevronsDownUp className="w-2.5 h-2.5" />
+                            <span>Свернуть все</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEconBulkDetailsCmd((prev) => ({
+                                expanded: true,
+                                version: (prev?.version ?? 0) + 1,
+                              }))
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#38BDF8] text-[9.5px] text-[#94A3B8] hover:text-[#E6EDF3] transition-colors"
+                            title="Показать дополнительную информацию по всем активам"
+                          >
+                            <ChevronsUpDown className="w-2.5 h-2.5" />
+                            <span>Развернуть все</span>
+                          </button>
+                        </div>
+                      </div>
+                      <PropertyAssetsPanel
+                        state={state}
+                        tile={tile}
+                        city={city}
+                        canAct={canAct && isOwnedByCurrent}
+                        logistics={logistics}
+                        onDispatch={onDispatch}
+                        sectorFilter={(s) => {
+                          const c = getSectorUiCategory(s);
+                          if (c === 'urban_infra') return false;
+                          return econSubTab === 'all' || c === econSubTab;
+                        }}
+                        titleOverride={
+                          econSubTab === 'all'
+                            ? 'Экономические активы города'
+                            : catLabel.get(econSubTab)
+                        }
+                        bulkDetailsCommand={econBulkDetailsCmd}
+                        hideBulkDetailsControls
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* City Warehouses, Orders & Logistics Section (Economy tab) */}
+                {cityTab === 'economy' && city.owner === viewerFaction && (() => {
                   const pubCap = getCityPublicCapacity(state, city);
                   const pubPeak = getStockpileMaxPhysicalEntry(city.publicStock);
                   const pubUsed = getStockpilePhysicalTotal(city.publicStock);
@@ -2262,8 +2480,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   );
                 })()}
 
-                {/* Regional Labor Market & Private Pool */}
-                {canAct && city.owner === state.currentFaction && regSnap && (
+                {/* Regional Labor Market, Salaries, Citizen Money & Private Pool (Info tab) */}
+                {cityTab === 'info' && canAct && city.owner === state.currentFaction && regSnap && (
                   <div className="pt-3 border-t border-[#2A3441] space-y-2.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="flex items-center gap-1.5 font-semibold text-[#E6EDF3]">
@@ -2620,15 +2838,37 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   </div>
                 )}
 
-                {canAct && city.owner === state.currentFaction && (
-                  <>
-                    {/* Legacy city/hex construction UI replaced by PropertyAssetsPanel */}
-                    <div className="pt-3 border-t border-[#2A3441] text-[11px] text-[#8B98A8]">
-                      Строительство, расширение, пауза и закрытие городских объектов выполняются через панель «Городские активы и доли» выше.
+                {/* TAB 4: ARMY */}
+                {cityTab === 'army' && city.owner === -1 && city.neutralArmy && (
+                  <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#E6EDF3]">Частная городская милиция</span>
+                      <span className="font-mono-tabular text-[#E6EDF3]">
+                        {formatPop(city.neutralArmy.personnel)} чел.
+                      </span>
                     </div>
+                    <div className="flex justify-between text-[10px] text-[#8B98A8] font-mono-tabular">
+                      <span>Целевая численность</span>
+                      <span>{formatPop(city.neutralArmy.targetPersonnel)}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 text-[10px] font-mono-tabular">
+                      <div><span className="text-[#8B98A8]">Еда </span>{city.neutralArmy.lastFoodUse.toFixed(1)}</div>
+                      <div><span className="text-[#8B98A8]">БК </span>{city.neutralArmy.lastAmmoUse.toFixed(1)}</div>
+                      <div><span className="text-[#8B98A8]">ЗП </span>{city.neutralArmy.lastWages.toFixed(1)}</div>
+                    </div>
+                  </div>
+                )}
 
+                {cityTab === 'army' && city.owner === state.currentFaction && !canAct && (
+                  <div className="text-[11px] text-[#8B98A8]">
+                    Формирование войск доступно во время вашего хода.
+                  </div>
+                )}
+
+                {cityTab === 'army' && canAct && city.owner === state.currentFaction && (
+                  <>
                     {/* Unit Recruitment (from Models + Reserves + optional HQ) */}
-                    <div className="pt-3 border-t border-[#2A3441] space-y-2">
+                    <div className="space-y-2">
                       {(() => {
                         const hqCount = state.units.filter(
                           (u) => u.owner === state.currentFaction && u.isHq
@@ -2786,6 +3026,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     </div>
                   </>
                 )}
+                </div>
               </div>
             );
           })()}

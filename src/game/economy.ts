@@ -6832,26 +6832,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       }
     }
 
-    // 4. Sawmill on a regional forest hex.
-    if (!hasTypeInRegion('sawmill')) {
-      const forestTile = getFreeTiles()
-        .filter((t) => t.terrain === 2)
-        .sort((a, b) => {
-          const adjA = getNeighbors(a.x, a.y, state.width, state.height).filter(
-            ([nx, ny]) => state.tiles[ny * state.width + nx]?.terrain === 2
-          ).length;
-          const adjB = getNeighbors(b.x, b.y, state.width, state.height).filter(
-            ([nx, ny]) => state.tiles[ny * state.width + nx]?.terrain === 2
-          ).length;
-          if (adjB !== adjA) return adjB - adjA;
-          return distToCity(a) - distToCity(b);
-        })[0];
-      if (forestTile) {
-        placePrivateBuilding(forestTile, 'sawmill', 'saw', true);
-      }
-    }
-
-    // 5. Basic mines on regional deposits (iron, coal, oil — one per type).
+    // 4. Basic mines on regional deposits (iron, coal, oil — one per type).
     for (const res of ['iron', 'coal', 'oil'] as RawResourceType[]) {
       const bt = depositMineType[res]!;
       if (hasTypeInRegion(bt)) continue;

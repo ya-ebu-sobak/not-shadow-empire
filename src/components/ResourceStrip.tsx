@@ -12,9 +12,12 @@ import type {
   ResourceFlowSubDetail,
 } from '../game/types';
 
+import type { ResourceFlowBreakdownMap } from '../game/propertyEconomy';
+
 interface ResourceStripProps {
   stockpile: FactionStockpile;
   marketFlows: Partial<Record<PhysicalResourceKey, { publicProd: number; publicCons: number; privateProd: number; privateCons: number }>>;
+  flowBreakdowns?: ResourceFlowBreakdownMap;
   privateStockpile?: FactionStockpile;
   economy: EconomyBreakdown;
   cities: City[];
@@ -34,7 +37,7 @@ interface TooltipSectionData {
   rows: TooltipRowData[];
 }
 
-interface HoverTooltip {
+interface TooltipContent {
   key: string;
   title: string;
   subtitle?: string;
@@ -42,6 +45,10 @@ interface HoverTooltip {
   sections: TooltipSectionData[];
   extraNote?: string;
   unitSuffix?: string;
+}
+
+interface TooltipAnchor {
+  key: string;
   left: number;
   top: number;
   width: number;
@@ -49,20 +56,13 @@ interface HoverTooltip {
   tabH: number;
 }
 
-interface ActiveSubTooltip {
+interface ActiveSubAnchor {
   rowKey: string;
-  title: string;
-  valueText: string;
-  valueColorClass: string;
-  subTitle?: string;
-  subDetails: ResourceFlowSubDetail[];
-  note?: string;
-  unitSuffix?: string;
   left: number;
   top: number;
 }
 
-const STICKY_DELAY_MS = 500;
+const STICKY_DELAY_MS = 250;
 const CLOSE_GRACE_MS = 220;
 
 const fmt = (n: number) => (Math.abs(n) >= 100 ? Math.round(n).toString() : n.toFixed(0));
@@ -89,14 +89,15 @@ function getToneClass(tone: 'pos' | 'neg' | 'neutral' | 'warn' | undefined): str
 export const ResourceStrip: React.FC<ResourceStripProps> = ({
   stockpile,
   marketFlows,
+  flowBreakdowns,
   privateStockpile,
   economy,
   cities,
   onOpenArtisanalAmmo,
 }) => {
-  const [tooltip, setTooltip] = useState<HoverTooltip | null>(null);
+  const [tooltipAnchor, setTooltipAnchor] = useState<TooltipAnchor | null>(null);
   const [isSticky, setIsSticky] = useState(false);
-  const [activeSub, setActiveSub] = useState<ActiveSubTooltip | null>(null);
+  const [activeSubAnchor, setActiveSubAnchor] = useState<ActiveSubAnchor | null>(null);
 
   const stickyTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -106,7 +107,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const tooltipElRef = useRef<HTMLDivElement | null>(null);
 
   isStickyRef.current = isSticky;
-  activeKeyRef.current = tooltip?.key ?? null;
+  activeKeyRef.current = tooltipAnchor?.key ?? null;
 
   const clearStickyTimer = useCallback(() => {
     if (stickyTimerRef.current !== null) {
@@ -127,8 +128,8 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     clearCloseTimer();
     pointerInTooltipRef.current = false;
     setIsSticky(false);
-    setActiveSub(null);
-    setTooltip(null);
+    setActiveSubAnchor(null);
+    setTooltipAnchor(null);
   }, [clearCloseTimer, clearStickyTimer]);
 
   const scheduleClose = useCallback(() => {
@@ -154,32 +155,39 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
 
   const openTip = (
     e: React.MouseEvent<HTMLElement>,
-    data: Omit<HoverTooltip, 'left' | 'top' | 'tabW' | 'tabH' | 'width'> & { width?: number }
+    key: string,
+    width = 316
   ) => {
     clearCloseTimer();
     const rect = e.currentTarget.getBoundingClientRect();
-    const tipW = data.width ?? 316;
-    const left = Math.min(Math.max(10, rect.left), window.innerWidth - tipW - 10);
-    const sameKey = activeKeyRef.current === data.key;
+    const left = Math.min(Math.max(10, rect.left), window.innerWidth - width - 10);
+    const sameKey = activeKeyRef.current === key;
 
     if (!sameKey) {
       clearStickyTimer();
       setIsSticky(false);
-      setActiveSub(null);
+      setActiveSubAnchor(null);
       stickyTimerRef.current = window.setTimeout(() => {
         stickyTimerRef.current = null;
         setIsSticky(true);
       }, STICKY_DELAY_MS);
     }
 
-    setTooltip({
-      ...data,
-      width: tipW,
+    setTooltipAnchor({
+      key,
+      width,
       left,
       top: rect.bottom + 8,
       tabW: Math.ceil(rect.width),
       tabH: Math.ceil(rect.height),
     });
+  };
+
+  const pinTip = (key: string) => {
+    if (activeKeyRef.current === key) {
+      clearStickyTimer();
+      setIsSticky(true);
+    }
   };
 
   const handleTabLeave = (key: string) => {
@@ -205,13 +213,10 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const handleRowEnter = (
     e: React.MouseEvent<HTMLElement>,
     rowKey: string,
-    row: TooltipRowData,
-    valueText: string,
-    valueColorClass: string,
-    unitSuffix?: string
+    row: TooltipRowData
   ) => {
     if (!isStickyRef.current || !hasRowDetails(row)) {
-      setActiveSub(null);
+      setActiveSubAnchor(null);
       return;
     }
     const rowRect = e.currentTarget.getBoundingClientRect();
@@ -226,24 +231,13 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     const estH = Math.min(360, 88 + (row.subDetails?.length ?? 0) * 34 + (row.note ? 36 : 0));
     const top = Math.min(Math.max(10, rowRect.top - 10), window.innerHeight - estH - 10);
 
-    setActiveSub({
-      rowKey,
-      title: row.label,
-      valueText,
-      valueColorClass,
-      subTitle: row.subTitle,
-      subDetails: row.subDetails ?? [],
-      note: row.note,
-      unitSuffix,
-      left,
-      top,
-    });
+    setActiveSubAnchor({ rowKey, left, top });
   };
 
   const renderRing = (key: string) => {
-    if (!tooltip || tooltip.key !== key) return null;
-    const w = tooltip.tabW + 4;
-    const h = tooltip.tabH + 4;
+    if (!tooltipAnchor || tooltipAnchor.key !== key) return null;
+    const w = tooltipAnchor.tabW + 4;
+    const h = tooltipAnchor.tabH + 4;
     return (
       <svg
         key={isSticky ? `${key}-ready` : `${key}-charge`}
@@ -294,34 +288,75 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const deltaClass = (net: number) =>
     net > 0 ? 'text-[#22C55E]' : net < 0 ? 'text-[#EF4444]' : 'text-[#64748B]';
 
+  const buildAssetRows = (
+    key: PhysicalResourceKey,
+    pubAmount: number,
+    privAmount: number,
+    kind: 'source' | 'sink'
+  ): ResourceFlowDetail[] => {
+    const rows: ResourceFlowDetail[] = [];
+    const pubList =
+      kind === 'source'
+        ? flowBreakdowns?.publicSources[key] ?? []
+        : flowBreakdowns?.publicSinks[key] ?? [];
+    const privList =
+      kind === 'source'
+        ? flowBreakdowns?.privateSources[key] ?? []
+        : flowBreakdowns?.privateSinks[key] ?? [];
+
+    const toSubDetails = (list: typeof pubList): ResourceFlowSubDetail[] =>
+      list.map((item) => ({
+        label: item.label,
+        detail: item.detail,
+        amount: item.amount,
+        tone: item.tone,
+      }));
+
+    if (pubAmount > 0.01 || pubList.length > 0) {
+      const displayAmt = pubAmount > 0.01 ? pubAmount : pubList.reduce((s, r) => s + r.amount, 0);
+      const isForecastOnly = pubAmount <= 0.01 && Boolean(flowBreakdowns?.hasForecast);
+      rows.push({
+        label: kind === 'source' ? 'Гос. поступления' : 'Гос. расход',
+        amount: displayAmt,
+        subTitle: kind === 'source' ? 'Источники (гос.)' : 'Расход (гос.)',
+        subDetails: toSubDetails(pubList),
+        note: pubList.length === 0
+          ? 'Детализация обновится после следующего хода.'
+          : isForecastOnly
+            ? 'Прогноз (точные данные появятся после завершения хода).'
+            : undefined,
+      });
+    }
+    if (privAmount > 0.01 || privList.length > 0) {
+      const displayAmt = privAmount > 0.01 ? privAmount : privList.reduce((s, r) => s + r.amount, 0);
+      const isForecastOnly = privAmount <= 0.01 && Boolean(flowBreakdowns?.hasForecast);
+      rows.push({
+        label: kind === 'source' ? 'Частн. поступления' : 'Частн. расход',
+        amount: displayAmt,
+        subTitle: kind === 'source' ? 'Источники (частн.)' : 'Расход (частн.)',
+        subDetails: toSubDetails(privList),
+        note: privList.length === 0
+          ? 'Детализация обновится после следующего хода.'
+          : isForecastOnly
+            ? 'Прогноз (точные данные появятся после завершения хода).'
+            : undefined,
+      });
+    }
+    return rows;
+  };
+
   const renderRaw = (key: RawResourceType) => {
     const meta = RAW_RESOURCE_META[key];
     const val = stockpile.raw[key];
     const flow = marketFlows[key] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
     const net = flow.publicProd - flow.publicCons;
-    const privStock = privateStockpile?.raw[key] ?? 0;
-    const privNet = flow.privateProd - flow.privateCons;
-    const privAct = privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05;
-    const notes: string[] = [];
-    if (privAct) notes.push(`Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
     const tipKey = `raw:${key}`;
 
     return (
       <div
         key={key}
-        onMouseEnter={(e) =>
-          openTip(e, {
-            key: tipKey,
-            title: `${meta.name} (${meta.symbol})`,
-            subtitle: meta.role,
-            summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
-            sections: flowSections(
-              flow.publicProd > 0 ? [{ label: 'Активы', amount: flow.publicProd }] : [],
-              flow.publicCons > 0 ? [{ label: 'Входы активов', amount: flow.publicCons }] : []
-            ),
-            extraNote: notes.length ? notes.join(' · ') : undefined,
-          })
-        }
+        onClick={() => pinTip(tipKey)}
+        onMouseEnter={(e) => openTip(e, tipKey)}
         onMouseLeave={() => handleTabLeave(tipKey)}
         className="relative flex items-baseline gap-1 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
       >
@@ -339,9 +374,6 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     const val = stockpile.derived[key];
     const flow = marketFlows[key as PhysicalResourceKey] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
     const net = flow.publicProd - flow.publicCons;
-    const privStock = privateStockpile?.derived[key] ?? 0;
-    const privNet = flow.privateProd - flow.privateCons;
-    const privAct = key !== 'ammo' && (privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05);
     const isAmmo = key === 'ammo';
     const tipKey = `der:${key}`;
     const inner = (
@@ -352,17 +384,6 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         <span className={`font-mono-tabular text-[11px] ${deltaClass(net)}`}>{fmtDelta(net)}</span>
       </>
     );
-    const handleMouseEnter = (e: React.MouseEvent<HTMLElement>) =>
-      openTip(e, {
-        key: tipKey,
-        title: meta.name,
-        summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
-        sections: flowSections(
-          flow.publicProd > 0 ? [{ label: 'Активы', amount: flow.publicProd }] : [],
-          flow.publicCons > 0 ? [{ label: 'Входы активов', amount: flow.publicCons }] : []
-        ),
-        extraNote: privAct ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : undefined,
-      });
 
     if (isAmmo) {
       return (
@@ -373,7 +394,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
             closeAll();
             onOpenArtisanalAmmo?.();
           }}
-          onMouseEnter={handleMouseEnter}
+          onMouseEnter={(e) => openTip(e, tipKey)}
           onMouseLeave={() => handleTabLeave(tipKey)}
           className="relative flex items-baseline gap-1.5 whitespace-nowrap cursor-pointer rounded px-2 py-1 border border-[#E08A3C]/45 bg-[#182028] hover:border-[#E08A3C] hover:bg-[#1E2732]"
         >
@@ -384,7 +405,8 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     return (
       <div
         key={key}
-        onMouseEnter={handleMouseEnter}
+        onClick={() => pinTip(tipKey)}
+        onMouseEnter={(e) => openTip(e, tipKey)}
         onMouseLeave={() => handleTabLeave(tipKey)}
         className="relative flex items-baseline gap-1 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
       >
@@ -394,25 +416,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   };
 
   const renderEnergy = () => {
-    const tariffNote =
-      Math.abs(economy.privateEnergyTariffTotal) > 0.05
-        ? `Энерготариф (гос → частн.): ${fmtDelta(economy.privateEnergyTariffTotal)} Кр`
-        : undefined;
-    const autoNote = `Автозакупка частн. энергии: ${economy.autoProcureEnergy ? 'ВКЛ' : 'ВЫКЛ'}`;
-    const sectorSub = `Гос: ${economy.pubEnergyProduced}/${economy.pubEnergyRequired} (${Math.round(economy.pubEnergyRatio * 100)}%) · Частн: ${economy.privEnergyProduced}/${economy.privEnergyRequired} (${Math.round(economy.privEnergyRatio * 100)}%)`;
     const tipKey = 'energy';
     return (
       <div
-        onMouseEnter={(e) =>
-          openTip(e, {
-            key: tipKey,
-            title: 'Энергосеть',
-            subtitle: sectorSub,
-            summary: `Всего: ${fmtDetail(economy.energyProduced)} / ${fmtDetail(economy.energyRequired)} · КПД гос: ${Math.round(economy.pubEnergyRatio * 100)}%`,
-            sections: flowSections(economy.energySources, economy.energySinks),
-            extraNote: [autoNote, tariffNote].filter(Boolean).join(' · '),
-          })
-        }
+        onClick={() => pinTip(tipKey)}
+        onMouseEnter={(e) => openTip(e, tipKey)}
         onMouseLeave={() => handleTabLeave(tipKey)}
         className="relative flex items-baseline justify-center gap-1.5 whitespace-nowrap cursor-help rounded px-2 py-1 bg-[#182028] hover:bg-[#1E2732]"
       >
@@ -425,7 +433,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     );
   };
 
-  const buildPopulationTooltip = (): Omit<HoverTooltip, 'left' | 'top' | 'tabW' | 'tabH' | 'width'> => {
+  const buildPopulationTooltip = (): TooltipContent => {
     const cityRows: TooltipRowData[] = [...economy.regions]
       .sort((a, b) => b.pop - a.pop)
       .map((r) => {
@@ -536,7 +544,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     };
   };
 
-  const buildQolTooltip = (): Omit<HoverTooltip, 'left' | 'top' | 'tabW' | 'tabH' | 'width'> => {
+  const buildQolTooltip = (): TooltipContent => {
     const rows: TooltipRowData[] = [...economy.regions]
       .sort((a, b) => b.pop - a.pop)
       .map((r) => {
@@ -584,22 +592,127 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const logiAutoNote = `Автозакупка частн. логистики: ${economy.autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}`;
   const logiSectorSub = `Гос: ${economy.pubLisUsed}/${economy.pubLisGenerated} (${Math.round(economy.pubLisRatio * 100)}%) · Частн: ${economy.privLisUsed}/${economy.privLisGenerated} (${Math.round(economy.privLisRatio * 100)}%)`;
 
+  const buildTooltipContent = (key: string): TooltipContent | null => {
+    if (key.startsWith('raw:')) {
+      const rk = key.slice(4) as RawResourceType;
+      const meta = RAW_RESOURCE_META[rk];
+      if (!meta) return null;
+      const val = stockpile.raw[rk];
+      const flow = marketFlows[rk] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
+      const net = flow.publicProd - flow.publicCons;
+      const privStock = privateStockpile?.raw[rk] ?? 0;
+      const privNet = flow.privateProd - flow.privateCons;
+      const privAct = privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05;
+      const notes: string[] = [];
+      if (privAct) notes.push(`Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
+      return {
+        key,
+        title: `${meta.name} (${meta.symbol})`,
+        subtitle: meta.role,
+        summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
+        sections: flowSections(
+          buildAssetRows(rk, flow.publicProd, flow.privateProd, 'source'),
+          buildAssetRows(rk, flow.publicCons, flow.privateCons, 'sink')
+        ),
+        extraNote: notes.length ? notes.join(' · ') : undefined,
+      };
+    }
+    if (key.startsWith('der:')) {
+      const dk = key.slice(4) as Exclude<DerivedResourceType, 'credits'>;
+      const meta = DERIVED_RESOURCE_META[dk];
+      if (!meta) return null;
+      const val = stockpile.derived[dk];
+      const flow = marketFlows[dk as PhysicalResourceKey] ?? { publicProd: 0, publicCons: 0, privateProd: 0, privateCons: 0 };
+      const net = flow.publicProd - flow.publicCons;
+      const privStock = privateStockpile?.derived[dk] ?? 0;
+      const privNet = flow.privateProd - flow.privateCons;
+      const privAct = dk !== 'ammo' && (privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05);
+      return {
+        key,
+        title: meta.name,
+        summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
+        sections: flowSections(
+          buildAssetRows(dk as PhysicalResourceKey, flow.publicProd, flow.privateProd, 'source'),
+          buildAssetRows(dk as PhysicalResourceKey, flow.publicCons, flow.privateCons, 'sink')
+        ),
+        extraNote: privAct ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : undefined,
+      };
+    }
+    if (key === 'energy') {
+      const tariffNote =
+        Math.abs(economy.privateEnergyTariffTotal) > 0.05
+          ? `Энерготариф (гос → частн.): ${fmtDelta(economy.privateEnergyTariffTotal)} Кр`
+          : undefined;
+      const autoNote = `Автозакупка частн. энергии: ${economy.autoProcureEnergy ? 'ВКЛ' : 'ВЫКЛ'}`;
+      const sectorSub = `Гос: ${economy.pubEnergyProduced}/${economy.pubEnergyRequired} (${Math.round(economy.pubEnergyRatio * 100)}%) · Частн: ${economy.privEnergyProduced}/${economy.privEnergyRequired} (${Math.round(economy.privEnergyRatio * 100)}%)`;
+      return {
+        key,
+        title: 'Энергосеть',
+        subtitle: sectorSub,
+        summary: `Всего: ${fmtDetail(economy.energyProduced)} / ${fmtDetail(economy.energyRequired)} · КПД гос: ${Math.round(economy.pubEnergyRatio * 100)}%`,
+        sections: flowSections(economy.energySources, economy.energySinks),
+        extraNote: [autoNote, tariffNote].filter(Boolean).join(' · '),
+      };
+    }
+    if (key === 'credits') {
+      return {
+        key,
+        title: 'Кредиты (казна государства)',
+        subtitle: `В казне: ${fmtDetail(stockpile.derived.credits)} Кр · Прогноз на след. ход`,
+        summary: `Ожидаемые доходы: +${fmtDetail(economy.derivedProduced.credits)} · Расходы: −${fmtDetail(economy.derivedConsumed.credits)} (${fmtDelta(economy.derivedNet.credits)}/ход)`,
+        sections: flowSections(economy.derivedSources.credits, economy.derivedSinks.credits),
+        unitSuffix: ' Кр',
+        extraNote: `Жители: ${fmtDetail(economy.citizenCreditsTotal)} Кр · Инвест-пулы: ${fmtDetail(economy.regionalPoolTotal)} Кр`,
+      };
+    }
+    if (key === 'logistics') {
+      return {
+        key,
+        title: 'Логистика (пропускная способность)',
+        subtitle: logiSectorSub,
+        summary: `Нагрузка: ${economy.lisUsed} / Мощность: ${economy.lisGenerated}${economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0 ? ` · Узких: ${economy.bottleneckHexes}, без сети: ${economy.disconnectedBuildings}` : ''}`,
+        sections: flowSections(economy.logisticsSources, economy.logisticsSinks),
+        extraNote: [logiAutoNote, logiTariffNote].filter(Boolean).join(' · '),
+      };
+    }
+    if (key === 'pop') return buildPopulationTooltip();
+    if (key === 'qol') return buildQolTooltip();
+    return null;
+  };
+
+  const tooltip = tooltipAnchor ? buildTooltipContent(tooltipAnchor.key) : null;
+  const activeSub = (() => {
+    if (!tooltip || !tooltipAnchor || !isSticky || !activeSubAnchor) return null;
+    for (let si = 0; si < tooltip.sections.length; si++) {
+      const section = tooltip.sections[si];
+      for (let ri = 0; ri < section.rows.length; ri++) {
+        const rowKey = `${tooltip.key}:${si}:${ri}`;
+        if (rowKey !== activeSubAnchor.rowKey) continue;
+        const row = section.rows[ri];
+        if (!hasRowDetails(row)) return null;
+        return {
+          rowKey,
+          title: row.label,
+          valueText: row.valueText ?? `${row.valuePrefix ?? ''}${fmtDetail(row.amount)}`,
+          valueColorClass: getToneClass(row.tone),
+          subTitle: row.subTitle,
+          subDetails: row.subDetails ?? [],
+          note: row.note,
+          unitSuffix: tooltip.unitSuffix,
+          left: activeSubAnchor.left,
+          top: activeSubAnchor.top,
+        };
+      }
+    }
+    return null;
+  })();
+
   return (
     <div className="bg-[#141A21] border-b border-[#2A3441] px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs relative">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <div
-          onMouseEnter={(e) =>
-            openTip(e, {
-              key: 'credits',
-              title: 'Кредиты (казна государства)',
-              subtitle: `В казне: ${fmtDetail(stockpile.derived.credits)} Кр · Прогноз на след. ход`,
-              summary: `Ожидаемые доходы: +${fmtDetail(economy.derivedProduced.credits)} · Расходы: −${fmtDetail(economy.derivedConsumed.credits)} (${fmtDelta(economy.derivedNet.credits)}/ход)`,
-              sections: flowSections(economy.derivedSources.credits, economy.derivedSinks.credits),
-              unitSuffix: ' Кр',
-              extraNote: `Жители: ${fmtDetail(economy.citizenCreditsTotal)} Кр · Инвест-пулы: ${fmtDetail(economy.regionalPoolTotal)} Кр`,
-              width: 344,
-            })
-          }
+          onClick={() => pinTip('credits')}
+          onMouseEnter={(e) => openTip(e, 'credits', 344)}
           onMouseLeave={() => handleTabLeave('credits')}
           className="relative flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
         >
@@ -610,16 +723,8 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         </div>
 
         <div
-          onMouseEnter={(e) =>
-            openTip(e, {
-              key: 'logistics',
-              title: 'Логистика (пропускная способность)',
-              subtitle: logiSectorSub,
-              summary: `Нагрузка: ${economy.lisUsed} / Мощность: ${economy.lisGenerated}${economy.bottleneckHexes > 0 || economy.disconnectedBuildings > 0 ? ` · Узких: ${economy.bottleneckHexes}, без сети: ${economy.disconnectedBuildings}` : ''}`,
-              sections: flowSections(economy.logisticsSources, economy.logisticsSinks),
-              extraNote: [logiAutoNote, logiTariffNote].filter(Boolean).join(' · '),
-            })
-          }
+          onClick={() => pinTip('logistics')}
+          onMouseEnter={(e) => openTip(e, 'logistics')}
           onMouseLeave={() => handleTabLeave('logistics')}
           className="relative flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
         >
@@ -631,7 +736,8 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         </div>
 
         <div
-          onMouseEnter={(e) => openTip(e, { ...buildPopulationTooltip(), width: 348 })}
+          onClick={() => pinTip('pop')}
+          onMouseEnter={(e) => openTip(e, 'pop', 348)}
           onMouseLeave={() => handleTabLeave('pop')}
           className="relative flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
         >
@@ -646,7 +752,8 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         </div>
 
         <div
-          onMouseEnter={(e) => openTip(e, { ...buildQolTooltip(), width: 296 })}
+          onClick={() => pinTip('qol')}
+          onMouseEnter={(e) => openTip(e, 'qol', 296)}
           onMouseLeave={() => handleTabLeave('qol')}
           className="relative flex items-baseline gap-1.5 whitespace-nowrap cursor-help rounded px-1 py-0.5 hover:bg-[#1E2732]/80"
         >
@@ -679,12 +786,12 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         {renderDerived('ammo')}
       </div>
 
-      {tooltip && (
+      {tooltip && tooltipAnchor && (
         <div
           ref={tooltipElRef}
           onMouseEnter={handleTooltipEnter}
           onMouseLeave={handleTooltipLeave}
-          style={{ left: tooltip.left, top: tooltip.top, width: tooltip.width }}
+          style={{ left: tooltipAnchor.left, top: tooltipAnchor.top, width: tooltipAnchor.width }}
           className={`fixed z-50 bg-[#182028] rounded-lg shadow-2xl p-3 space-y-2 text-[11px] max-h-[76vh] overflow-y-auto transition-colors duration-150 ${
             isSticky
               ? 'pointer-events-auto border border-[#46566A]'
@@ -714,9 +821,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
                   return (
                     <div
                       key={rowKey}
-                      onMouseEnter={(e) =>
-                        handleRowEnter(e, rowKey, row, valText, valColor, tooltip.unitSuffix)
-                      }
+                      onMouseEnter={(e) => handleRowEnter(e, rowKey, row)}
                       className={`flex items-center justify-between gap-2 rounded px-1.5 py-0.5 -mx-1.5 transition-colors ${
                         isSticky && interactive ? 'cursor-default hover:bg-[#232E3C]' : ''
                       } ${isFocused ? 'bg-[#232E3C]' : ''}`}

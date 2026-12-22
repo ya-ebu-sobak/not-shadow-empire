@@ -843,7 +843,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     short: 'Утл',
     category: 'scavenger',
     description:
-      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, топливо, немного редкозёмов и капли воды, еды и Hi-Tech.',
+      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, топливо, редкозёмы, Hi-Tech, еду и воду (×45). Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
     requiresRuins: true,
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
@@ -1924,6 +1924,15 @@ export interface SectorDef {
   iconKey: HexBuildingType | CityBuildingType;
 }
 
+/** Multiplier applied to recycler water output without accelerating ruin depletion. */
+export const RECYCLER_WATER_OUTPUT_MULT = 45;
+/** Target safety margin for pre-turn-1 full-chain starting economy balancing (+5%). */
+export const STARTING_BALANCE_BUFFER_MULT = 1.05;
+/** Hard iteration cap for the pre-turn-1 starting economy convergence loop. */
+export const STARTING_BALANCE_MAX_ITERATIONS = 12;
+/** Turns of produced physical goods seeded into city warehouses by the starting economy balance. */
+export const STARTING_BALANCE_STOCK_TURNS = 5;
+
 export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   // ---- Priority 1: Vital ----
   farm: {
@@ -2580,8 +2589,10 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 3.0,
+    heatOutputPerUnit: 0.45,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 14,
+    serviceTariffCentsPerUnit: 300,
     steelPer10Units: 20,
     iconKey: 'recycler',
   },
@@ -2813,6 +2824,95 @@ export function getSectorForHexBuilding(type: HexBuildingType): AssetSector {
 
 export function getSectorForCityBuilding(type: CityBuildingType): AssetSector {
   return CITY_BUILDING_TO_SECTOR[type];
+}
+
+export type BuildingUiCategory =
+  | 'extraction_agri'
+  | 'energy_heating'
+  | 'industry'
+  | 'urban_infra'
+  | 'logistics_defense';
+
+export interface BuildingUiCategoryMeta {
+  id: BuildingUiCategory;
+  label: string;
+  shortLabel: string;
+}
+
+export const BUILDING_UI_CATEGORIES: readonly BuildingUiCategoryMeta[] = [
+  { id: 'extraction_agri', label: 'Добыча и сельское хозяйство', shortLabel: 'Добыча и С/Х' },
+  { id: 'energy_heating', label: 'Энергетика и отопление', shortLabel: 'Энергия и тепло' },
+  { id: 'industry', label: 'Промышленность', shortLabel: 'Промышленность' },
+  { id: 'urban_infra', label: 'Городская инфраструктура', shortLabel: 'Инфраструктура' },
+  { id: 'logistics_defense', label: 'Логистика и оборона', shortLabel: 'Логистика' },
+] as const;
+
+const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
+  // Добыча и сельское хозяйство
+  farm: 'extraction_agri',
+  water: 'extraction_agri',
+  glacier_water: 'extraction_agri',
+  wind_water: 'extraction_agri',
+  timber: 'extraction_agri',
+  iron: 'extraction_agri',
+  coal: 'extraction_agri',
+  oil: 'extraction_agri',
+  rare: 'extraction_agri',
+  uranium: 'extraction_agri',
+  deep_extractor: 'extraction_agri',
+  recycler: 'extraction_agri',
+  // Энергетика и отопление
+  heating_plant: 'energy_heating',
+  wood_power: 'energy_heating',
+  coal_power: 'energy_heating',
+  nuclear_plant: 'energy_heating',
+  solar_panel: 'energy_heating',
+  power_grid: 'energy_heating',
+  // Промышленность
+  steel_mill: 'industry',
+  refinery: 'industry',
+  biofuel_plant: 'industry',
+  ammo_plant: 'industry',
+  hitech_fab: 'industry',
+  // Городская инфраструктура
+  housing: 'urban_infra',
+  hospital: 'urban_infra',
+  security_hq: 'urban_infra',
+  entertainment_hub: 'urban_infra',
+  city_logistics: 'urban_infra',
+  warehouse: 'urban_infra',
+  // Логистика и оборона
+  truck_station: 'logistics_defense',
+  depot: 'logistics_defense',
+  outpost: 'logistics_defense',
+};
+
+const SECTOR_UI_CATEGORY_RANK = new Map<BuildingUiCategory, number>(
+  BUILDING_UI_CATEGORIES.map((c, i) => [c.id, i])
+);
+
+export function getSectorUiCategory(sector: AssetSector): BuildingUiCategory {
+  return SECTOR_UI_CATEGORY[sector];
+}
+
+export function getCityBuildingUiCategory(building: CityBuildingType): BuildingUiCategory {
+  return SECTOR_UI_CATEGORY[CITY_BUILDING_TO_SECTOR[building]];
+}
+
+export function getHexBuildingUiCategory(building: HexBuildingType): BuildingUiCategory {
+  return SECTOR_UI_CATEGORY[HEX_BUILDING_TO_SECTOR[building]];
+}
+
+export function sortSectorsForUi(sectors: AssetSector[]): AssetSector[] {
+  return [...sectors].sort((a, b) => {
+    const ca = SECTOR_UI_CATEGORY_RANK.get(SECTOR_UI_CATEGORY[a]) ?? 99;
+    const cb = SECTOR_UI_CATEGORY_RANK.get(SECTOR_UI_CATEGORY[b]) ?? 99;
+    if (ca !== cb) return ca - cb;
+    const da = SECTOR_DEFS[a];
+    const db = SECTOR_DEFS[b];
+    if (da.priority !== db.priority) return da.priority - db.priority;
+    return da.name.localeCompare(db.name, 'ru');
+  });
 }
 
 /** Integer-cent base market price for a physical resource. */
