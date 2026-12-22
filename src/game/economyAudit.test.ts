@@ -641,6 +641,104 @@ test('incomeTaxRate, subsidyPerTurn, citizen consumption, village trade and demo
   assert.notEqual(city.pop, popBefore, 'city population must update from demographics');
 });
 
+test('villages never buy from state/public warehouse stock', () => {
+  const state = makeStartedTestState(314);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assets = [];
+  city.privateStock.derived.food = 0;
+  city.privateStock.raw.water = 0;
+  city.privateStock.derived.fuel = 0;
+  city.privateStock.derived.steel = 0;
+  city.publicStock.derived.food = 1000;
+  city.publicStock.raw.water = 1000;
+  city.publicStock.derived.fuel = 1000;
+  city.publicStock.derived.steel = 1000;
+  state.villages = [
+    {
+      id: 'vil-public-test',
+      name: 'PublicTestVil',
+      x: Math.min(state.width - 1, city.x + 1),
+      y: city.y,
+      pop: 5000,
+      maxPop: 10000,
+      qol: 15,
+      lastMigrationOut: 0,
+      lastTargetCityName: null,
+      creditsCents: 500000,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+
+  assert.equal(summary.villageTradeBuyCents, 0, 'village must not buy anything from public stock');
+  assert.equal(
+    ledger.filter((entry) => entry.reason.startsWith('village_buy')).length,
+    0,
+    'no village purchase transfers may be recorded when only public stock is available'
+  );
+  const publicSinkEntries = Object.values(city.lastResourceFlowBreakdowns?.publicSinks ?? {}).flat();
+  assert.ok(
+    !publicSinkEntries.some((entry) => entry.label.startsWith('Торговля с деревней')),
+    'village trade must never be recorded as public warehouse consumption'
+  );
+});
+
+test('villages buy only from private warehouse stock and pay private sellers', () => {
+  const state = makeStartedTestState(315);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assets = [];
+  city.publicStock.derived.food = 1000;
+  city.publicStock.raw.water = 1000;
+  city.publicStock.derived.fuel = 1000;
+  city.publicStock.derived.steel = 1000;
+  city.privateStock.derived.food = 1000;
+  city.privateStock.raw.water = 1000;
+  city.privateStock.derived.fuel = 1000;
+  city.privateStock.derived.steel = 1000;
+  city.privateEco.citizenCreditsCents = 100000;
+  state.treasuryCents[faction] = 200000;
+  state.villages = [
+    {
+      id: 'vil-private-test',
+      name: 'PrivateTestVil',
+      x: Math.min(state.width - 1, city.x + 1),
+      y: city.y,
+      pop: 5000,
+      maxPop: 10000,
+      qol: 15,
+      lastMigrationOut: 0,
+      lastTargetCityName: null,
+      creditsCents: 500000,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+
+  assert.ok(summary.villageTradeBuyCents > 0, 'village must still buy goods from private stock');
+  const villageBuys = ledger.filter((entry) => entry.reason.startsWith('village_buy'));
+  assert.ok(villageBuys.length > 0);
+  for (const entry of villageBuys) {
+    assert.ok(
+      entry.to.startsWith('privatePool:') || entry.to.startsWith('asset:'),
+      `village purchase must pay a private seller, got ${entry.to} (${entry.reason})`
+    );
+  }
+  const publicSinkEntries = Object.values(city.lastResourceFlowBreakdowns?.publicSinks ?? {}).flat();
+  assert.ok(
+    !publicSinkEntries.some((entry) => entry.label.startsWith('Торговля с деревней')),
+    'village trade must not consume public warehouse stock'
+  );
+  const privateSinkEntries = Object.values(city.lastResourceFlowBreakdowns?.privateSinks ?? {}).flat();
+  assert.ok(
+    privateSinkEntries.some((entry) => entry.label.startsWith('Торговля с деревней')),
+    'village trade must be recorded as private warehouse consumption'
+  );
+});
+
 test('multi-turn end-turn progression keeps exact zero money drift across all factions and neutrals', () => {
   let state = makeStartedTestState(123);
   state.config.debugLogEnabled = true;

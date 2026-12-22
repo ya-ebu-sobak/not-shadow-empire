@@ -1925,16 +1925,33 @@ export function runCityPropertyTurn(
   const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
   const stateRef = isNeutral ? null : { kind: 'state' as const, faction: city.owner };
 
-  // Unsold current-turn output per resource per asset (pay-on-sale clearing!)
+  // Unsold current-turn output per resource per asset (pay-on-sale clearing!).
+  // The private map tracks only the privately owned output deposited into
+  // city.privateStock, so private-only buyers (villages) never draw from
+  // public warehouse stock or pay state-owned assets.
   const unsoldOutputByRes: Partial<Record<PhysicalResourceKey, Map<string, number>>> = {};
-  const addUnsoldOutput = (rk: PhysicalResourceKey, assetId: string, qty: number) => {
-    if (qty <= 0) return;
+  const unsoldPrivateOutputByRes: Partial<Record<PhysicalResourceKey, Map<string, number>>> = {};
+  const addUnsoldOutput = (
+    rk: PhysicalResourceKey,
+    assetId: string,
+    qty: number,
+    privateQty: number
+  ) => {
+    if (qty <= 1e-6) return;
     let map = unsoldOutputByRes[rk];
     if (!map) {
       map = new Map<string, number>();
       unsoldOutputByRes[rk] = map;
     }
     map.set(assetId, (map.get(assetId) ?? 0) + qty);
+    if (privateQty > 1e-6) {
+      let privMap = unsoldPrivateOutputByRes[rk];
+      if (!privMap) {
+        privMap = new Map<string, number>();
+        unsoldPrivateOutputByRes[rk] = privMap;
+      }
+      privMap.set(assetId, (privMap.get(assetId) ?? 0) + privateQty);
+    }
   };
 
   // Neutral cities have no faction-level export market. Keep their warehouses at a
@@ -2031,7 +2048,7 @@ export function runCityPropertyTurn(
           if (split.privateAmount > 1e-6) {
             recordFlow(flowBreakdowns.privateSources, rk, def.name, recDetail, split.privateAmount, 'pos');
           }
-          addUnsoldOutput(rk, a.id, val);
+          addUnsoldOutput(rk, a.id, val, split.privateAmount);
         };
         addR('steel', steelOut);
         addR('fuel', fuelOut);
@@ -2086,7 +2103,7 @@ export function runCityPropertyTurn(
         if (split.privateAmount > 1e-6) {
           recordFlow(flowBreakdowns.privateSources, outResource, def.name, prodDetail, split.privateAmount, 'pos');
         }
-        addUnsoldOutput(outResource, a.id, output);
+        addUnsoldOutput(outResource, a.id, output, split.privateAmount);
       }
     }
     assetOutputQty.set(a.id, output);
@@ -2111,16 +2128,27 @@ export function runCityPropertyTurn(
     maxBuyerSpendCents?: number;
     breakdownLabel?: string;
     breakdownDetail?: string;
+    /** Restrict the sale to private warehouse stock and private sellers (villages). */
+    privateSellersOnly?: boolean;
   }): { qtySettled: number; paidCents: number } => {
-    const { buyer, resource, unitPriceCents, reasonPrefix, deductPhysical, breakdownLabel, breakdownDetail } = params;
+    const {
+      buyer,
+      resource,
+      unitPriceCents,
+      reasonPrefix,
+      deductPhysical,
+      breakdownLabel,
+      breakdownDetail,
+      privateSellersOnly = false,
+    } = params;
     let qtyWanted = Math.max(0, params.qty);
     if (qtyWanted <= 1e-6 || unitPriceCents <= 0) return { qtySettled: 0, paidCents: 0 };
 
-    const unsoldMap = unsoldOutputByRes[resource];
+    const unsoldMap = privateSellersOnly ? unsoldPrivateOutputByRes[resource] : unsoldOutputByRes[resource];
     const totalUnsold = unsoldMap
       ? Array.from(unsoldMap.values()).reduce((s, v) => s + v, 0)
       : 0;
-    const stockPub = Math.max(0, getStockpilePhysicalValue(city.publicStock, resource));
+    const stockPub = privateSellersOnly ? 0 : Math.max(0, getStockpilePhysicalValue(city.publicStock, resource));
     const stockPriv = Math.max(0, getStockpilePhysicalValue(city.privateStock, resource));
     const availPhysical = deductPhysical ? stockPub + stockPriv : Infinity;
     qtyWanted = Math.min(qtyWanted, availPhysical);
@@ -2154,9 +2182,25 @@ export function runCityPropertyTurn(
         totalPaid += paid;
         creditAssetRev(assetId, paid);
         const soldFromThis = Math.min(assetUnsold, paid / unitPriceCents);
-        const nextUnsold = Math.max(0, assetUnsold - soldFromThis);
-        if (nextUnsold <= 1e-6) unsoldMap.delete(assetId);
-        else unsoldMap.set(assetId, nextUnsold);
+        if (soldFromThis <= 1e-6) continue;
+
+        const totalMap = unsoldOutputByRes[resource];
+        const privMap = unsoldPrivateOutputByRes[resource];
+        const totalBefore = Math.max(0, totalMap?.get(assetId) ?? 0);
+        const privBefore = Math.max(0, privMap?.get(assetId) ?? 0);
+        const setUnsoldQty = (map: Map<string, number> | undefined, qty: number) => {
+          if (!map) return;
+          if (qty <= 1e-6) map.delete(assetId);
+          else map.set(assetId, qty);
+        };
+        const nextTotal = Math.max(0, totalBefore - soldFromThis);
+        setUnsoldQty(totalMap, nextTotal);
+        if (privateSellersOnly) {
+          setUnsoldQty(privMap, Math.max(0, privBefore - soldFromThis));
+        } else {
+          const ratio = totalBefore > 1e-9 ? nextTotal / totalBefore : 0;
+          setUnsoldQty(privMap, Math.max(0, privBefore * ratio));
+        }
       }
     }
 
@@ -2167,7 +2211,10 @@ export function runCityPropertyTurn(
         Math.max(0, capCents - totalPaid)
       );
       if (remCents > 0) {
-        const pubWeight = isNeutral ? 0 : Math.max(0, deductPhysical ? stockPub : openingPub[resource] ?? 0);
+        const pubWeight =
+          isNeutral || privateSellersOnly
+            ? 0
+            : Math.max(0, deductPhysical ? stockPub : openingPub[resource] ?? 0);
         const privWeight = Math.max(0, deductPhysical ? stockPriv : openingPriv[resource] ?? 0);
         const wSum = pubWeight + privWeight;
         const pubCents = stateRef && wSum > 0 ? Math.round((remCents * pubWeight) / wSum) : 0;
@@ -2190,7 +2237,7 @@ export function runCityPropertyTurn(
     const actualQty = Math.min(qtySettled, totalPaid / unitPriceCents);
     if (deductPhysical && actualQty > 1e-6) {
       const totStock = stockPub + stockPriv;
-      const takePub = isNeutral || totStock <= 0 ? 0 : actualQty * (stockPub / totStock);
+      const takePub = isNeutral || privateSellersOnly || totStock <= 0 ? 0 : actualQty * (stockPub / totStock);
       const takePriv = actualQty - takePub;
       let actualTakePub = 0;
       let actualTakePriv = 0;
@@ -2435,11 +2482,10 @@ export function runCityPropertyTurn(
     const vRef: WalletRef = { kind: 'village', villageId: village.id };
     const vPopK = village.pop / 1000;
 
-    // Village buys surplus essentials from city warehouses at VILLAGE_TRADE_PRICE_MULT
+    // Village buys surplus essentials only from the private warehouse at VILLAGE_TRADE_PRICE_MULT
+    // (villages never buy from state/public stock and never pay the state treasury).
     for (const rk of villageTradeKeys) {
-      const avail =
-        getStockpilePhysicalValue(city.publicStock, rk) +
-        getStockpilePhysicalValue(city.privateStock, rk);
+      const avail = getStockpilePhysicalValue(city.privateStock, rk);
       const safetyReserve = rk === 'food' ? popK * 4 : rk === 'water' ? popK * 2 : rk === 'steel' ? 20 : 0;
       const exportable = Math.max(0, avail - safetyReserve);
       const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk as keyof typeof VILLAGE_DEMAND_PER_1K];
@@ -2453,6 +2499,7 @@ export function runCityPropertyTurn(
         unitPriceCents,
         reasonPrefix: `village_buy:${village.id}`,
         deductPhysical: true,
+        privateSellersOnly: true,
         breakdownLabel: `Торговля с деревней (${village.name})`,
         breakdownDetail: city.name,
       });
