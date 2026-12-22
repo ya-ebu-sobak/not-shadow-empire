@@ -164,7 +164,7 @@ export interface MoneyTransferRecord {
 
 export type UnitType = 'inf' | 'tank' | 'art' | 'recon';
 
-export type MapLayerMode = 'terrain' | 'resources' | 'logistics' | 'territory';
+export type MapLayerMode = 'terrain' | 'buildings' | 'resources' | 'logistics' | 'territory';
 
 export interface ResourceDeposit {
   type: RawResourceType;

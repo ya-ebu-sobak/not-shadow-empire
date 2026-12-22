@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LocateFixed, Minus, Plus } from 'lucide-react';
 import {
   FACTION_COLORS,
@@ -22,6 +22,16 @@ import {
   type StylizedTerrainCache,
 } from './terrainRenderer';
 import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from './satelliteRivers';
+import {
+  buildingCountsSignature,
+  computeHexBuildingFamilyCounts,
+  computeHexBuildingLayout,
+  type HexBuildingLayout,
+} from '../game/buildingFamilies';
+import {
+  drawBuildingLayerFills,
+  drawBuildingLayerLabels,
+} from './buildingLayerRenderer';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
@@ -58,6 +68,7 @@ interface HexMapCanvasProps {
   visible: Set<string>;
   logistics: LogisticsSnapshot;
   selectedHex: [number, number] | null;
+  hoveredHex?: [number, number] | null;
   selectedUnitIds: number[];
   reachable: Map<string, number> | null;
   targets: Set<number> | null;
@@ -197,6 +208,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   visible,
   logistics,
   selectedHex,
+  hoveredHex = null,
   selectedUnitIds,
   reachable,
   targets,
@@ -248,8 +260,38 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const animRafRef = useRef<number | null>(null);
   const terrainCacheRef = useRef<StylizedTerrainCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
+  const buildingLayoutCacheRef = useRef<
+    Map<string, { signature: string; layout: HexBuildingLayout }>
+  >(new Map());
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
+
+  // Per-hex building layout is cached and only recomputed when a hex's building counts change.
+  const buildingLayouts = useMemo(() => {
+    const countsByHex = computeHexBuildingFamilyCounts(state);
+    const cache = buildingLayoutCacheRef.current;
+    const layouts = new Map<string, HexBuildingLayout>();
+    const seen = new Set<string>();
+    for (const [key, counts] of countsByHex) {
+      const signature = buildingCountsSignature(counts);
+      const cached = cache.get(key);
+      if (cached && cached.signature === signature) {
+        layouts.set(key, cached.layout);
+        seen.add(key);
+        continue;
+      }
+      const layout = computeHexBuildingLayout(counts, signature);
+      if (layout) {
+        cache.set(key, { signature, layout });
+        layouts.set(key, layout);
+        seen.add(key);
+      }
+    }
+    for (const key of Array.from(cache.keys())) {
+      if (!seen.has(key)) cache.delete(key);
+    }
+    return layouts;
+  }, [state]);
 
   const normalizeCamX = useCallback(
     (rawX: number, z: number) => {
@@ -670,6 +712,23 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
+    // 1.8 Building / development layer (hex fills, hatching, type borders, overflow rings)
+    if (layer === 'buildings') {
+      drawBuildingLayerFills(ctx, {
+        layouts: buildingLayouts,
+        visible,
+        shifts,
+        visMinWx,
+        visMaxWx,
+        cam,
+        dpr: dp,
+        canvasWidth: w,
+        canvasHeight: h,
+        selectedHex,
+        hoveredHex,
+      });
+    }
+
     // 2. Road Network Links (strictly explicit edges only — no automatic neighbor connections)
     const drawnRoadEdges = new Set<string>();
     if (state.roadEdges) {
@@ -848,6 +907,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     // 3.5 Ruins Markers (Diamond markers across all layers; pulsing ring for unexploited owned ruins)
     const cityKeys = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
     const pulsePhase = 0.5 + 0.5 * Math.sin(performance.now() / 320);
+    if (layer !== 'buildings') {
     for (const tile of state.tiles) {
       const rem = ruinsTotal(tile.ruins);
       if (rem <= 0 || !tile.ruins) continue;
@@ -909,9 +969,12 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.restore();
       }
     }
+    }
 
     // 4. Property assets: one compact marker per active asset, scaled by units.
+    // Ownership markers are intentionally not shown on the building/development layer.
     const assetsByHex = new Map<string, PropertyAsset[]>();
+    if (layer !== 'buildings') {
     for (const asset of state.assets ?? []) {
       if (!asset.hexId || asset.units <= 0) continue;
       const list = assetsByHex.get(asset.hexId) ?? [];
@@ -975,8 +1038,10 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         });
       }
     }
+    }
 
     // 4.5 Hex Building Construction / Upgrade Blueprints
+    if (layer !== 'buildings') {
     for (const tile of state.tiles) {
       if (tile.buildingProjects.length === 0) continue;
       const k = hexKey(tile.x, tile.y);
@@ -1042,6 +1107,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.restore();
         });
       }
+    }
     }
 
     // 5. Logistics Edges, Supply Zones, Bottlenecks, Cut Markers & Shipments Overlay
@@ -1686,8 +1752,25 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
+    // 7.9 Building / development layer badges, hover & selection overlays
+    if (layer === 'buildings') {
+      drawBuildingLayerLabels(ctx, {
+        layouts: buildingLayouts,
+        visible,
+        shifts,
+        visMinWx,
+        visMaxWx,
+        cam,
+        dpr: dp,
+        canvasWidth: w,
+        canvasHeight: h,
+        selectedHex,
+        hoveredHex,
+      });
+    }
+
     // 8. Selected Hex Cursor
-    if (selectedHex) {
+    if (selectedHex && layer !== 'buildings') {
       const [baseSx, sy] = hexCenter(selectedHex[0], selectedHex[1]);
       for (const shiftX of shifts) {
         const sx = baseSx + shiftX;
@@ -1724,11 +1807,13 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     visible,
     logistics,
     selectedHex,
+    hoveredHex,
     selectedUnitIds,
     reachable,
     targets,
     moveArrows,
     roadPreviewPath,
+    buildingLayouts,
   ]);
 
   useEffect(() => {
