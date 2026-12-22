@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -158,7 +158,9 @@ interface ExpandTooltipState {
   deltaWorkers: number;
   afterWorkers: number;
   left: number;
-  top: number;
+  anchorTop: number;
+  anchorBottom: number;
+  placement: 'below' | 'above';
 }
 
 interface PropertyAssetsPanelProps {
@@ -196,10 +198,26 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
 }) => {
   const [showOpenList, setShowOpenList] = useState(false);
   const [expandTip, setExpandTip] = useState<ExpandTooltipState | null>(null);
+  const expandTipRef = useRef<HTMLDivElement | null>(null);
   const [detailsState, setDetailsState] = useState<{
     defaultExpanded: boolean;
     overrides: Record<string, boolean>;
   }>({ defaultExpanded: false, overrides: {} });
+
+  // Measure actual tooltip height after render so it flips above the button whenever
+  // placing it below would clip or overlap the cursor/button.
+  useLayoutEffect(() => {
+    if (!expandTip || !expandTipRef.current) return;
+    const h = expandTipRef.current.getBoundingClientRect().height;
+    const gap = 8;
+    const spaceBelow = window.innerHeight - expandTip.anchorBottom - gap - 10;
+    const spaceAbove = expandTip.anchorTop - gap - 10;
+    const shouldBeAbove = h > spaceBelow && spaceAbove >= Math.min(h, spaceBelow + 1);
+    const nextPlacement: 'below' | 'above' = shouldBeAbove ? 'above' : 'below';
+    if (nextPlacement !== expandTip.placement) {
+      setExpandTip((prev) => (prev ? { ...prev, placement: nextPlacement } : prev));
+    }
+  }, [expandTip]);
 
   useEffect(() => {
     if (!bulkDetailsCommand) return;
@@ -316,12 +334,13 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   ) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const tipW = 264;
-    const estH = 180;
+    const estH = 260;
+    const gap = 8;
     const left = Math.min(Math.max(10, rect.left), window.innerWidth - tipW - 10);
-    const top =
-      rect.bottom + 6 + estH <= window.innerHeight - 10
-        ? rect.bottom + 6
-        : Math.max(10, rect.top - estH - 8);
+    const spaceBelow = window.innerHeight - rect.bottom - gap - 10;
+    const spaceAbove = rect.top - gap - 10;
+    const placement: 'below' | 'above' =
+      spaceBelow >= estH || spaceBelow >= spaceAbove ? 'below' : 'above';
     const deltaFlows = computeAssetTurnFlows(state, asset, logistics, deltaUnits, {
       ignorePaused: true,
     });
@@ -340,7 +359,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       deltaWorkers: deltaUnits * workersPerUnit,
       afterWorkers: (asset.units + deltaUnits) * workersPerUnit,
       left,
-      top,
+      anchorTop: rect.top,
+      anchorBottom: rect.bottom,
+      placement,
     });
   };
 
@@ -410,10 +431,10 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio);
           const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio);
           const matCheck1 = regionCity
-            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false, state, tile.x, tile.y)
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false, state, tile.x, tile.y, asset.units, reserveRatio)
             : null;
           const matCheck10 = regionCity
-            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false, state, tile.x, tile.y)
+            ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false, state, tile.x, tile.y, asset.units, reserveRatio)
             : null;
           const canExpand1 =
             asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
@@ -842,8 +863,19 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
       {/* Floating hover tooltip for +1 / +10 expansion buttons */}
       {expandTip && (
         <div
-          style={{ left: expandTip.left, top: expandTip.top, width: 264 }}
-          className="fixed z-[70] pointer-events-none bg-[#141A21] border border-[#46566A] rounded-lg shadow-2xl p-2.5 space-y-1.5 text-[10.5px]"
+          ref={expandTipRef}
+          style={{
+            left: expandTip.left,
+            width: 264,
+            maxHeight:
+              expandTip.placement === 'above'
+                ? Math.max(120, expandTip.anchorTop - 18)
+                : Math.max(120, window.innerHeight - expandTip.anchorBottom - 18),
+            ...(expandTip.placement === 'above'
+              ? { bottom: Math.max(10, window.innerHeight - expandTip.anchorTop + 8) }
+              : { top: expandTip.anchorBottom + 8 }),
+          }}
+          className="fixed z-[70] pointer-events-none overflow-y-auto bg-[#141A21] border border-[#46566A] rounded-lg shadow-2xl p-2.5 space-y-1.5 text-[10.5px]"
         >
           <div className="font-semibold text-[#E6EDF3] leading-snug">{expandTip.title}</div>
           <div className="font-mono-tabular text-[#94A3B8]">

@@ -1925,7 +1925,13 @@ export interface SectorDef {
 }
 
 /** Multiplier applied to recycler water output without accelerating ruin depletion. */
-export const RECYCLER_WATER_OUTPUT_MULT = 45;
+export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
+/** Multiplier applied to recycler steel output without slowing ruin depletion. */
+export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
+/** Multiplier applied to base unit expansion cost in credits. */
+export const ASSET_EXPAND_BASE_COST_MULT = 3;
+/** Multiplier applied to steel (and construction materials) when opening a new asset from scratch. */
+export const ASSET_OPEN_STEEL_MULT = 25;
 /** Target safety margin for pre-turn-1 full-chain starting economy balancing (+5%). */
 export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 /** Hard iteration cap for the pre-turn-1 starting economy convergence loop. */
@@ -2988,11 +2994,10 @@ export function computeNextCityResourcePriceCents(params: {
 }
 
 /**
- * Strictly increasing marginal unit expansion cost in integer cents.
- * Investments grow more expensive as an asset scales up, with quadratic congestion
- * above optimalUnits. For depletable mines/oil, cost also rises as reserves deplete.
+ * Shared growth + depletion cost multiplier applied identically to credits and
+ * construction materials (steel / timber) as an asset scales up or depletes.
  */
-export function unitCostCents(
+export function assetCostScaleFactor(
   sector: AssetSector,
   currentUnits: number,
   reserveRatio = 1
@@ -3004,7 +3009,28 @@ export function unitCostCents(
   const growthFactor = 1 + SCALE_GROWTH_RATE * r + 0.5 * r * r;
   const clampedReserve = Math.max(0, Math.min(1, reserveRatio));
   const depletionFactor = def.depletable ? 1 + (1 - clampedReserve) * DEPLETION_COST_MULT_AT_ZERO : 1;
-  return Math.max(1, Math.round(def.baseUnitCostCents * growthFactor * depletionFactor));
+  return growthFactor * depletionFactor;
+}
+
+/**
+ * Strictly increasing marginal unit expansion cost in integer cents.
+ * Investments grow more expensive as an asset scales up, with quadratic congestion
+ * above optimalUnits. For depletable mines/oil, cost also rises as reserves deplete.
+ */
+export function unitCostCents(
+  sector: AssetSector,
+  currentUnits: number,
+  reserveRatio = 1
+): number {
+  const def = SECTOR_DEFS[sector];
+  return Math.max(
+    1,
+    Math.round(
+      def.baseUnitCostCents *
+        ASSET_EXPAND_BASE_COST_MULT *
+        assetCostScaleFactor(sector, currentUnits, reserveRatio)
+    )
+  );
 }
 
 /** Exact total integer-cent cost to expand from `currentUnits` by `addUnits`. */
@@ -3022,13 +3048,13 @@ export function expansionRangeCostCents(
   return total;
 }
 
-/** Total integer-cent cost to open a new hex asset with its starter package (10..20 units). */
+/** Total integer-cent cost to open a new hex asset from scratch (always yields 1 asset). */
 export function hexOpenTotalCostCents(
   sector: AssetSector,
   distFromCity: number
 ): { setupCents: number; starterPackCents: number; logisticsPenaltyCents: number; totalCents: number; starterUnits: number } {
   const def = SECTOR_DEFS[sector];
-  const starterUnits = def.starterUnits;
+  const starterUnits = 1;
   const setupCents = def.setupCostCents;
   const logisticsPenaltyCents = Math.max(0, Math.trunc(distFromCity)) * def.distanceLogisticsFeeCentsPerHex;
   const starterPackCents = expansionRangeCostCents(sector, 0, starterUnits, 1);
@@ -3048,20 +3074,29 @@ export interface AssetMaterialCost {
 
 /**
  * Compute required physical materials (steel / timber) to open or expand `units` of a sector.
- * Derived from `SECTOR_DEFS[sector].steelPer10Units` (plus +20% foundation surcharge when opening non-urban hexes).
+ * Derived from `SECTOR_DEFS[sector].steelPer10Units` and scaled by the exact same
+ * growth & depletion multiplier as credits. Opening from scratch applies `ASSET_OPEN_STEEL_MULT`
+ * (plus +20% foundation surcharge for non-urban hexes).
  */
 export function computeAssetMaterialCost(
   sector: AssetSector,
   units: number,
-  isOpening = false
+  isOpening = false,
+  currentUnits = 0,
+  reserveRatio = 1
 ): AssetMaterialCost {
   const count = Math.max(0, Math.trunc(units));
   if (count <= 0) return { steel: 0, timber: 0 };
   const def = SECTOR_DEFS[sector];
   const steelRate = Math.max(0, def.steelPer10Units ?? 0);
   if (steelRate <= 0) return { steel: 0, timber: 0 };
-  const mult = isOpening && !def.isUrban ? 1.2 : 1.0;
-  const steel = Math.max(1, Math.ceil((steelRate * count * mult) / 10));
+  const openMult = isOpening ? ASSET_OPEN_STEEL_MULT : 1.0;
+  const foundationMult = isOpening && !def.isUrban ? 1.2 : 1.0;
+  let scaledUnits = 0;
+  for (let i = 0; i < count; i++) {
+    scaledUnits += assetCostScaleFactor(sector, currentUnits + i, reserveRatio);
+  }
+  const steel = Math.max(1, Math.ceil((steelRate * scaledUnits * openMult * foundationMult) / 10));
   return { steel, timber: 0 };
 }
 

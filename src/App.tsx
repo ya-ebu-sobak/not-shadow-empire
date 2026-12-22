@@ -886,7 +886,6 @@ export default function App() {
 
   const layers: { id: MapLayerMode; label: string }[] = [
     { id: 'terrain', label: 'Ландшафт' },
-    { id: 'buildings', label: 'Постройки' },
     { id: 'resources', label: 'Ресурсы' },
     { id: 'logistics', label: 'Логистика' },
     { id: 'territory', label: 'Территория' },

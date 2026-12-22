@@ -4,7 +4,6 @@ import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HQ_MAX_ATTACHED,
-  SECTOR_DEFS,
   RAW_RESOURCE_META,
   getFactionColor,
   getRaiderFillColor,
@@ -35,8 +34,6 @@ import {
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
-import { getLargestOwner, getOwnershipShares } from '../game/money';
-import type { PropertyAsset } from '../game/types';
 import type { UnitMoveArrow } from '../game/movement';
 import {
   DIRS_ODD_R,
@@ -85,6 +82,11 @@ interface HexMapCanvasProps {
 
 const HEX_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 180) * (60 * i - 30)));
 const HEX_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 180) * (60 * i - 30)));
+const EDGE_NEIGHBOR_COS = Array.from({ length: 6 }, (_, i) => Math.cos((Math.PI / 3) * i));
+const EDGE_NEIGHBOR_SIN = Array.from({ length: 6 }, (_, i) => Math.sin((Math.PI / 3) * i));
+const SQRT3 = Math.sqrt(3);
+const BORDER_INSET = 1.95;
+const BORDER_INSET_DIST = BORDER_INSET / (SQRT3 / 2);
 
 function addHexSubpath(
   target: CanvasPath,
@@ -254,6 +256,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     moved: boolean;
   } | null>(null);
   const lastDimsRef = useRef<string>('');
+  const lastHoverKeyRef = useRef<string | null>(null);
   const drawRef = useRef<() => void>(() => {});
   const unitAnimsRef = useRef<Map<number, UnitAnim>>(new Map());
   const prevUnitPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -265,6 +268,96 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   >(new Map());
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
+
+  const riverEdgeSet = useMemo(
+    () => new Set(state.riverEdges ?? []),
+    [state.riverEdges]
+  );
+
+  const cityKeys = useMemo(
+    () => new Set(state.cities.map((c) => hexKey(c.x, c.y))),
+    [state.cities]
+  );
+
+  const terrainHash = useMemo(() => {
+    let h = 2166136261;
+    for (let i = 0; i < state.tiles.length; i++) {
+      h = Math.imul(h ^ state.tiles[i].terrain, 16777619);
+    }
+    return h >>> 0;
+  }, [state.tiles]);
+
+  // Precompute seamless mitered outer border segments per faction so adjacent hex edges
+  // meet at exact shared inset vertices without gaps, seams, or doubled alpha corners.
+  const borderSegmentsByFaction = useMemo(() => {
+    const byOwner = new Map<number, [number, number, number, number][]>();
+    const w = state.width;
+    const h = state.height;
+    const tiles = state.tiles;
+    const nDist = SQRT3 * HEX_SIZE;
+
+    const getOwnerAt = (tx: number, ty: number, dirs: readonly (readonly [number, number])[], edgeIdx: number): number => {
+      const [dx, dy] = dirs[EDGE_TO_DIR[edgeIdx]];
+      const ny = ty + dy;
+      if (ny < 0 || ny >= h) return -2;
+      const nx = wrapX(tx + dx, w);
+      return tiles[ny * w + nx].owner;
+    };
+
+    const getCornerPos = (
+      baseCx: number,
+      cy: number,
+      cornerIdx: number,
+      otherOwner: number,
+      tileOwner: number,
+      edgeNcx: number,
+      edgeNcy: number
+    ): [number, number] => {
+      if (otherOwner !== tileOwner) {
+        // Convex corner: pull vertex radially toward tile center.
+        return [
+          baseCx + (HEX_SIZE - BORDER_INSET_DIST) * HEX_COS[cornerIdx],
+          cy + (HEX_SIZE - BORDER_INSET_DIST) * HEX_SIN[cornerIdx],
+        ];
+      }
+      // Concave corner shared by 2 owned hexes and 1 unowned hex (edgeNcx, edgeNcy):
+      // push vertex straight away from the unowned hex center so both owned edges meet identically.
+      const vx0 = baseCx + HEX_SIZE * HEX_COS[cornerIdx];
+      const vy0 = cy + HEX_SIZE * HEX_SIN[cornerIdx];
+      const dx = (vx0 - edgeNcx) / HEX_SIZE;
+      const dy = (vy0 - edgeNcy) / HEX_SIZE;
+      return [vx0 + dx * BORDER_INSET_DIST, vy0 + dy * BORDER_INSET_DIST];
+    };
+
+    for (const tile of tiles) {
+      if (tile.owner < 0) continue;
+      const k = hexKey(tile.x, tile.y);
+      if (!visible.has(k) && tile.owner !== viewerFaction) continue;
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
+      const dirs = DIRS_ODD_R[tile.y & 1];
+
+      for (let edge = 0; edge < 6; edge++) {
+        const edgeOwner = getOwnerAt(tile.x, tile.y, dirs, edge);
+        if (edgeOwner === tile.owner) continue;
+        const prevEdge = (edge + 5) % 6;
+        const nextEdge = (edge + 1) % 6;
+        const prevOwner = getOwnerAt(tile.x, tile.y, dirs, prevEdge);
+        const nextOwner = getOwnerAt(tile.x, tile.y, dirs, nextEdge);
+        const edgeNcx = baseCx + nDist * EDGE_NEIGHBOR_COS[edge];
+        const edgeNcy = cy + nDist * EDGE_NEIGHBOR_SIN[edge];
+        const [x1, y1] = getCornerPos(baseCx, cy, edge, prevOwner, tile.owner, edgeNcx, edgeNcy);
+        const [x2, y2] = getCornerPos(baseCx, cy, nextEdge, nextOwner, tile.owner, edgeNcx, edgeNcy);
+
+        let arr = byOwner.get(tile.owner);
+        if (!arr) {
+          arr = [];
+          byOwner.set(tile.owner, arr);
+        }
+        arr.push([x1, y1, x2, y2]);
+      }
+    }
+    return byOwner;
+  }, [state.tiles, state.width, state.height, visible, viewerFaction]);
 
   // Per-hex building layout is cached and only recomputed when a hex's building counts change.
   const buildingLayouts = useMemo(() => {
@@ -382,25 +475,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const cam = camRef.current;
     ctx.setTransform(dp * cam.z, 0, 0, dp * cam.z, dp * cam.x, dp * cam.y);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = 'medium';
 
     const wrapW = wrapWorldWidth(state.width);
     const margin = HEX_SIZE * 3;
     const visMinWx = (0 - cam.x) / cam.z - margin;
     const visMaxWx = (w - cam.x) / cam.z + margin;
-    const minK = Math.floor((visMinWx - wrapW - HEX_SIZE * 2) / wrapW);
-    const maxK = Math.ceil((visMaxWx + HEX_SIZE * 2) / wrapW);
+    const minK = Math.floor((visMinWx - wrapW) / wrapW);
+    const maxK = Math.ceil(visMaxWx / wrapW);
     const shifts: number[] = [];
-    for (let k = minK - 1; k <= maxK + 1; k++) {
+    for (let k = minK; k <= maxK; k++) {
       shifts.push(k * wrapW);
     }
 
     // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours + tree sprites close)
-    let terrainHash = 2166136261;
-    for (let i = 0; i < state.tiles.length; i++) {
-      terrainHash = Math.imul(terrainHash ^ state.tiles[i].terrain, 16777619);
-    }
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash >>> 0}|v2`;
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v2`;
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
       terrainCache = buildStylizedTerrainCache(state, cacheKey);
@@ -521,7 +610,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
-    const riverEdgeSet = new Set(state.riverEdges ?? []);
     if (state.riverEdges && state.riverEdges.length > 0) {
       const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}`;
       let riverNet = riverCacheRef.current;
@@ -538,60 +626,36 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
     }
 
-    // 1.6 Crisp Country Outer Borders (inset along river edges so both river & border stay crisp)
-    for (const tile of state.tiles) {
-      if (tile.owner < 0) continue;
-      const k = hexKey(tile.x, tile.y);
-      if (!visible.has(k) && tile.owner !== viewerFaction) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const dirs = DIRS_ODD_R[tile.y & 1];
-
-      for (let edge = 0; edge < 6; edge++) {
-        const [dx, dy] = dirs[EDGE_TO_DIR[edge]];
-        const nx = wrapX(tile.x + dx, state.width);
-        const ny = tile.y + dy;
-        const outOfBounds = ny < 0 || ny >= state.height;
-        const neighborOwner = outOfBounds
-          ? -2
-          : state.tiles[ny * state.width + nx].owner;
-        if (neighborOwner === tile.owner) continue;
-
-        const onRiverEdge = !outOfBounds && riverEdgeSet.has(riverEdgeKey(tile.x, tile.y, nx, ny));
-        const borderR = onRiverEdge ? HEX_SIZE - 3.6 : HEX_SIZE - 2.1;
-
-        const a1 = (Math.PI / 180) * (60 * edge - 30);
-        const a2 = (Math.PI / 180) * (60 * ((edge + 1) % 6) - 30);
-        const ox1 = borderR * Math.cos(a1);
-        const oy1 = borderR * Math.sin(a1);
-        const ox2 = borderR * Math.cos(a2);
-        const oy2 = borderR * Math.sin(a2);
-
-        for (const shiftX of shifts) {
-          const cx = baseCx + shiftX;
-          if (cx < visMinWx || cx > visMaxWx) continue;
-          const x1 = cx + ox1;
-          const y1 = cy + oy1;
-          const x2 = cx + ox2;
-          const y2 = cy + oy2;
-
-          ctx.save();
-          ctx.lineCap = 'round';
-          ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
-          ctx.lineWidth = onRiverEdge ? 3.8 : 4.2;
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-
-          ctx.strokeStyle = FACTION_COLORS[tile.owner];
-          ctx.lineWidth = 2.4;
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-          ctx.restore();
+    // 1.6 Seamless Continuous Country Outer Borders (batched per faction, single stroke, zero seams)
+    if (borderSegmentsByFaction.size > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const [owner, segs] of borderSegmentsByFaction) {
+        if (segs.length === 0) continue;
+        ctx.beginPath();
+        let any = false;
+        for (let i = 0; i < segs.length; i++) {
+          const [x1, y1, x2, y2] = segs[i];
+          const minX = x1 < x2 ? x1 : x2;
+          const maxX = x1 > x2 ? x1 : x2;
+          for (let s = 0; s < shifts.length; s++) {
+            const shiftX = shifts[s];
+            if (maxX + shiftX < visMinWx || minX + shiftX > visMaxWx) continue;
+            ctx.moveTo(x1 + shiftX, y1);
+            ctx.lineTo(x2 + shiftX, y2);
+            any = true;
+          }
         }
+        if (!any) continue;
+        ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
+        ctx.lineWidth = 4.2;
+        ctx.stroke();
+        ctx.strokeStyle = FACTION_COLORS[owner];
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
       }
+      ctx.restore();
     }
 
     // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
@@ -713,21 +777,19 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1.8 Building / development layer (hex fills, hatching, type borders, overflow rings)
-    if (layer === 'buildings') {
-      drawBuildingLayerFills(ctx, {
-        layouts: buildingLayouts,
-        visible,
-        shifts,
-        visMinWx,
-        visMaxWx,
-        cam,
-        dpr: dp,
-        canvasWidth: w,
-        canvasHeight: h,
-        selectedHex,
-        hoveredHex,
-      });
-    }
+    drawBuildingLayerFills(ctx, {
+      layouts: buildingLayouts,
+      visible,
+      shifts,
+      visMinWx,
+      visMaxWx,
+      cam,
+      dpr: dp,
+      canvasWidth: w,
+      canvasHeight: h,
+      selectedHex,
+      hoveredHex,
+    });
 
     // 2. Road Network Links (strictly explicit edges only — no automatic neighbor connections)
     const drawnRoadEdges = new Set<string>();
@@ -904,10 +966,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
-    // 3.5 Ruins Markers (Diamond markers across all layers; pulsing ring for unexploited owned ruins)
-    const cityKeys = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
-    const pulsePhase = 0.5 + 0.5 * Math.sin(performance.now() / 320);
-    if (layer !== 'buildings') {
+    // 3.5 Ruins Markers (Static diamond markers across all layers — no blinking ring)
     for (const tile of state.tiles) {
       const rem = ruinsTotal(tile.ruins);
       if (rem <= 0 || !tile.ruins) continue;
@@ -920,10 +979,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
       const ratio = rem / Math.max(1, tile.ruins.maxTotal);
       const isHalfOrMore = ratio >= 0.5;
-      const ringUnexploited =
-        tile.owner === viewerFaction &&
-        !tile.buildings.some((b) => b.type === 'recycler') &&
-        !tile.buildingProjects.some((p) => p.buildingType === 'recycler');
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
@@ -933,14 +988,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         const ry = isCityHex ? cy - 13 : isRes ? cy - 2 : cy - 11;
 
         ctx.save();
-        if (ringUnexploited) {
-          ctx.strokeStyle = `rgba(250, 204, 21, ${(0.35 + pulsePhase * 0.55).toFixed(2)})`;
-          ctx.lineWidth = 1.5 + pulsePhase * 1.1;
-          ctx.beginPath();
-          ctx.arc(rx, ry, sz + 2.5 + pulsePhase * 3.5, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-
         ctx.fillStyle = isHalfOrMore ? '#1C1917' : '#161412';
         ctx.strokeStyle = isHalfOrMore ? '#FACC15' : '#92702A';
         ctx.lineWidth = isRes ? 2 : 1.4;
@@ -969,79 +1016,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.restore();
       }
     }
-    }
-
-    // 4. Property assets: one compact marker per active asset, scaled by units.
-    // Ownership markers are intentionally not shown on the building/development layer.
-    const assetsByHex = new Map<string, PropertyAsset[]>();
-    if (layer !== 'buildings') {
-    for (const asset of state.assets ?? []) {
-      if (!asset.hexId || asset.units <= 0) continue;
-      const list = assetsByHex.get(asset.hexId) ?? [];
-      list.push(asset);
-      assetsByHex.set(asset.hexId, list);
-    }
-
-    const ownerColors = {
-      state: '#3B82F6',
-      privatePool: '#F59E0B',
-      citizens: '#22C55E',
-    } as const;
-
-    for (const tile of state.tiles) {
-      const k = hexKey(tile.x, tile.y);
-      const hexAssets = assetsByHex.get(k);
-      if (!hexAssets?.length || !visible.has(k)) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const onCity = cityKeys.has(k);
-
-      for (const shiftX of shifts) {
-        const cx = baseCx + shiftX;
-        if (cx < visMinWx || cx > visMaxWx) continue;
-
-        const rowHeight = Math.min(13, 8 + hexAssets.length * 1.5);
-        hexAssets.forEach((asset, index) => {
-          const shares = getOwnershipShares(asset.equityCents);
-          const largestOwner = getLargestOwner(asset.equityCents);
-          const def = SECTOR_DEFS[asset.sector];
-          const boxW = Math.min(25, 13 + Math.log2(Math.max(1, asset.units)) * 2.2);
-          const boxH = Math.min(12, 8 + Math.log10(Math.max(1, asset.units)) * 1.5);
-          const boxX = cx - boxW / 2 + (onCity ? 12 : 0);
-          const boxY =
-            (onCity ? cy - 24 : cy + 3) +
-            (index - (hexAssets.length - 1) / 2) * rowHeight;
-
-          ctx.save();
-          ctx.fillStyle = asset.paused ? '#334155' : '#182028';
-          ctx.strokeStyle = ownerColors[largestOwner];
-          ctx.lineWidth = 1.25;
-          ctx.fillRect(boxX, boxY, boxW, boxH);
-          ctx.strokeRect(boxX, boxY, boxW, boxH);
-
-          ctx.fillStyle = '#E6EDF3';
-          ctx.font = '700 6px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(def.short, boxX + boxW / 2, boxY + boxH / 2);
-
-          const barY = boxY + boxH - 1.5;
-          const barW = Math.max(0, boxW - 2);
-          let barX = boxX + 1;
-          for (const owner of ['state', 'privatePool', 'citizens'] as const) {
-            const segmentW = barW * shares[owner];
-            if (segmentW <= 0) continue;
-            ctx.fillStyle = ownerColors[owner];
-            ctx.fillRect(barX, barY, segmentW, 1.5);
-            barX += segmentW;
-          }
-          ctx.restore();
-        });
-      }
-    }
-    }
 
     // 4.5 Hex Building Construction / Upgrade Blueprints
-    if (layer !== 'buildings') {
     for (const tile of state.tiles) {
       if (tile.buildingProjects.length === 0) continue;
       const k = hexKey(tile.x, tile.y);
@@ -1107,7 +1083,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.restore();
         });
       }
-    }
     }
 
     // 5. Logistics Edges, Supply Zones, Bottlenecks, Cut Markers & Shipments Overlay
@@ -1753,36 +1728,19 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 7.9 Building / development layer badges, hover & selection overlays
-    if (layer === 'buildings') {
-      drawBuildingLayerLabels(ctx, {
-        layouts: buildingLayouts,
-        visible,
-        shifts,
-        visMinWx,
-        visMaxWx,
-        cam,
-        dpr: dp,
-        canvasWidth: w,
-        canvasHeight: h,
-        selectedHex,
-        hoveredHex,
-      });
-    }
-
-    // 8. Selected Hex Cursor
-    if (selectedHex && layer !== 'buildings') {
-      const [baseSx, sy] = hexCenter(selectedHex[0], selectedHex[1]);
-      for (const shiftX of shifts) {
-        const sx = baseSx + shiftX;
-        if (sx < visMinWx || sx > visMaxWx) continue;
-        ctx.save();
-        drawHexPath(ctx, sx, sy, HEX_SIZE - 1.5);
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 2.4;
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
+    drawBuildingLayerLabels(ctx, {
+      layouts: buildingLayouts,
+      visible,
+      shifts,
+      visMinWx,
+      visMaxWx,
+      cam,
+      dpr: dp,
+      canvasWidth: w,
+      canvasHeight: h,
+      selectedHex,
+      hoveredHex,
+    });
 
     // 9. LMB Marquee Selection Box (screen-space)
     const bs = boxSelectRef.current;
@@ -1814,6 +1772,10 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     moveArrows,
     roadPreviewPath,
     buildingLayouts,
+    riverEdgeSet,
+    cityKeys,
+    terrainHash,
+    borderSegmentsByFaction,
   ]);
 
   useEffect(() => {
@@ -1895,47 +1857,30 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     return () => cancelAnimationFrame(id);
   }, [draw, renderTick]);
 
-  const hasPulsingRuins =
-    state.phase === 'play' &&
-    state.tiles.some(
-      (t) =>
-        t.owner === viewerFaction &&
-        ruinsTotal(t.ruins) > 0 &&
-        !t.buildings.some((b) => b.type === 'recycler') &&
-        !t.buildingProjects.some((p) => p.buildingType === 'recycler') &&
-        visible.has(hexKey(t.x, t.y))
-    );
-
-  useEffect(() => {
-    if (!hasPulsingRuins) return;
-    let rafId = 0;
-    let last = 0;
-    const loop = (ts: number) => {
-      if (ts - last >= 50) {
-        last = ts;
-        drawRef.current();
-      }
-      rafId = requestAnimationFrame(loop);
-    };
-    rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [hasPulsingRuins]);
-
   useEffect(() => {
     const onResize = () => draw();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, [draw]);
 
+  // O(1) hex picking using approximate row/col lookup + 3x3 neighborhood distance check.
   const pickHex = (px: number, py: number): [number, number] | null => {
     const cam = camRef.current;
     const wx = (px - cam.x) / cam.z;
     const wy = (py - cam.y) / cam.z;
     const wrapW = wrapWorldWidth(state.width);
+    const colW = HEX_SIZE * SQRT3;
+    const rowH = HEX_SIZE * 1.5;
+    const approxY = Math.round((wy - HEX_SIZE) / rowH);
+    const yMin = Math.max(0, approxY - 2);
+    const yMax = Math.min(state.height - 1, approxY + 2);
     let best: [number, number] | null = null;
     let bestDist = Infinity;
-    for (let y = 0; y < state.height; y++) {
-      for (let x = 0; x < state.width; x++) {
+    for (let y = yMin; y <= yMax; y++) {
+      const rowOff = y & 1 ? colW * 0.5 : 0;
+      const approxX = Math.round((wx - colW * 0.5 - rowOff) / colW);
+      for (let ox = -2; ox <= 2; ox++) {
+        const x = wrapX(approxX + ox, state.width);
         const [cx, cy] = hexCenter(x, y);
         const dx = wrapDeltaX(wx - cx, wrapW);
         const dy = wy - cy;
@@ -2102,7 +2047,12 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           }
           if (onHexHover) {
             const rect = e.currentTarget.getBoundingClientRect();
-            onHexHover(pickHex(e.clientX - rect.left, e.clientY - rect.top));
+            const picked = pickHex(e.clientX - rect.left, e.clientY - rect.top);
+            const nextKey = picked ? hexKey(picked[0], picked[1]) : null;
+            if (nextKey !== lastHoverKeyRef.current) {
+              lastHoverKeyRef.current = nextKey;
+              onHexHover(picked);
+            }
           }
         }}
         onPointerUp={(e) => {
@@ -2193,6 +2143,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           draw();
         }}
         onPointerLeave={() => {
+          lastHoverKeyRef.current = null;
           if (onHexHover) onHexHover(null);
         }}
       />

@@ -152,6 +152,10 @@ export interface PropertyAsset {
   lastLisEff?: number;
   lastLossDownsize?: boolean;
   lastPaybackTurns?: number | null;
+  /** Dynamic target utilization (0.1..1.0) lowered when asset is unprofitable & heavily overstocked. */
+  targetUtilization?: number;
+  /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
+  lossStreak?: number;
 }
 
 export interface MoneyTransferRecord {
@@ -164,7 +168,7 @@ export interface MoneyTransferRecord {
 
 export type UnitType = 'inf' | 'tank' | 'art' | 'recon';
 
-export type MapLayerMode = 'terrain' | 'buildings' | 'resources' | 'logistics' | 'territory';
+export type MapLayerMode = 'terrain' | 'resources' | 'logistics' | 'territory';
 
 export interface ResourceDeposit {
   type: RawResourceType;
@@ -415,6 +419,10 @@ export interface PendingPropertyAssetOrder {
   localSteel: number;
   deliveredSteel: number;
   createdTurn: number;
+  /** Starting unit count used when quoting scaled expansion material costs. */
+  currentUnits?: number;
+  /** Reserve ratio used when quoting scaled expansion material costs. */
+  reserveRatio?: number;
   roadPlan?: {
     pathTiles: { x: number; y: number }[];
     neededTiles: { x: number; y: number }[];
@@ -492,6 +500,8 @@ export interface City {
   lastHeatingSupplied?: number;
   lastHeatingFromPlant?: number;
   lastHeatingSatisfied?: number;
+  /** Cooldown turn per sector after private AI closes/downsizes an unprofitable asset. */
+  privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
   policy: RegionPolicy;
   privateEco: CityPrivateEconomy;
   builtUnitTurn: number;

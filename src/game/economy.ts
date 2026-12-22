@@ -133,6 +133,7 @@ import {
   transfer,
 } from './money';
 import {
+  computePublicOffer,
   getCityHousingPopCap,
   runFactionPropertyEconomyTurn,
   runNeutralPropertyEconomyTurn,
@@ -169,6 +170,7 @@ export function getVillageTradePartnerMap(state: GameState, includeNeutral = fal
 
   for (const v of state.villages) {
     const tile = state.tiles[v.y * state.width + v.x];
+    if (!tile) continue;
     const hasRoadNear =
       hasAnyRoadEdge(state.roadEdges, v.x, v.y, state.width, state.height) ||
       getNeighbors(v.x, v.y, state.width, state.height).some(([nx, ny]) =>
@@ -180,10 +182,11 @@ export function getVillageTradePartnerMap(state: GameState, includeNeutral = fal
     let bestScore = Infinity;
 
     for (const c of ownedCities) {
+      if (c.owner !== tile.owner) continue;
+      if (c.owner < 0 && tile.regionCityId !== c.id) continue;
       const dist = hexDistance(v.x, v.y, c.x, c.y, state.width);
       if (dist > maxDist) continue;
-      const ownerPenalty = tile && tile.owner >= 0 && c.owner === tile.owner ? 0 : 1000;
-      const score = ownerPenalty + dist;
+      const score = dist;
       if (
         score < bestScore ||
         (score === bestScore &&
@@ -4761,20 +4764,16 @@ export function computeFactionEconomy(
     for (const key of PHYSICAL_RESOURCE_KEYS) {
       const rule = autoTradeRules[key];
       if (!rule) continue;
-      const balPct = Math.max(0, Math.min(100, rule.sellBalancePct ?? 0));
-      const threshold = rule.sellAboveStock;
-      if (balPct <= 0 && (threshold === null || threshold === undefined)) continue;
-
       const curNet = (fl.pubProd[key] ?? 0) - (fl.pubCons[key] ?? 0);
       const curStock = getCityStockVal(city.id, 'public', key);
-      const sellFromBal = balPct > 0 && curNet > 0 ? curNet * (balPct / 100) : 0;
-      const afterBal = curStock - sellFromBal;
-      const sellFromStock =
-        threshold !== null && threshold !== undefined && threshold >= 0 && afterBal > threshold
-          ? afterBal - threshold
-          : 0;
-
-      const desiredQty = Math.min(curStock, sellFromBal + sellFromStock);
+      const { pubOffer } = computePublicOffer({
+        rule,
+        pubStock: curStock,
+        pubNet: curNet,
+        city,
+        resource: key,
+      });
+      const desiredQty = Math.min(curStock, pubOffer);
       if (desiredQty <= 0.05) continue;
       const category = getPhysicalResourceCategory(key);
       const price = getCityPrice(city.id, category, key);

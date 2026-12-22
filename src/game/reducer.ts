@@ -3194,8 +3194,8 @@ function gameReducerCore(
       }
       next.log.push(
         sellBalancePct === 0 && sellAboveStock === null
-          ? 'Автопродажа ресурсов частникам сброшена'
-          : `Автопродажа для всех ресурсов: ${sellBalancePct}% баланса${
+          ? 'Продажа из госсклада сброшена'
+          : `Продажа из госсклада (для всех ресурсов): ${sellBalancePct}% баланса${
               sellAboveStock !== null ? `, склад > ${sellAboveStock}` : ''
             }`
       );

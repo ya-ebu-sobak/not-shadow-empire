@@ -842,14 +842,7 @@ export function drawBuildingLayerLabels(
         continue;
       }
 
-      if (kind === 'hover') {
-        ctx.save();
-        tracePointyHex(ctx, sx, sy, outlineR);
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-        ctx.restore();
-      } else {
+      if (kind === 'selected') {
         ctx.save();
         tracePointyHex(ctx, sx, sy, outlineR);
         ctx.strokeStyle = '#f5d76e';

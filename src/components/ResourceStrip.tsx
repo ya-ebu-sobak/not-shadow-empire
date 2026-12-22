@@ -63,7 +63,8 @@ interface ActiveSubAnchor {
 }
 
 const STICKY_DELAY_MS = 250;
-const CLOSE_GRACE_MS = 220;
+const CLOSE_GRACE_MS = 340;
+const STICKY_SWITCH_DELAY_MS = 260;
 
 const fmt = (n: number) => (Math.abs(n) >= 100 ? Math.round(n).toString() : n.toFixed(0));
 const fmtDetail = (n: number) => {
@@ -101,6 +102,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
 
   const stickyTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const switchTimerRef = useRef<number | null>(null);
   const isStickyRef = useRef(false);
   const activeKeyRef = useRef<string | null>(null);
   const pointerInTooltipRef = useRef(false);
@@ -123,14 +125,22 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     }
   }, []);
 
+  const clearSwitchTimer = useCallback(() => {
+    if (switchTimerRef.current !== null) {
+      window.clearTimeout(switchTimerRef.current);
+      switchTimerRef.current = null;
+    }
+  }, []);
+
   const closeAll = useCallback(() => {
     clearStickyTimer();
     clearCloseTimer();
+    clearSwitchTimer();
     pointerInTooltipRef.current = false;
     setIsSticky(false);
     setActiveSubAnchor(null);
     setTooltipAnchor(null);
-  }, [clearCloseTimer, clearStickyTimer]);
+  }, [clearCloseTimer, clearStickyTimer, clearSwitchTimer]);
 
   const scheduleClose = useCallback(() => {
     clearCloseTimer();
@@ -150,16 +160,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       window.removeEventListener('keydown', onKey);
       clearStickyTimer();
       clearCloseTimer();
+      clearSwitchTimer();
     };
-  }, [clearCloseTimer, clearStickyTimer, closeAll]);
+  }, [clearCloseTimer, clearStickyTimer, clearSwitchTimer, closeAll]);
 
-  const openTip = (
-    e: React.MouseEvent<HTMLElement>,
-    key: string,
-    width = 316
-  ) => {
-    clearCloseTimer();
-    const rect = e.currentTarget.getBoundingClientRect();
+  const activateTip = (rect: DOMRect, key: string, width: number) => {
     const left = Math.min(Math.max(10, rect.left), window.innerWidth - width - 10);
     const sameKey = activeKeyRef.current === key;
 
@@ -177,13 +182,48 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       key,
       width,
       left,
-      top: rect.bottom + 8,
+      top: rect.bottom + 6,
       tabW: Math.ceil(rect.width),
       tabH: Math.ceil(rect.height),
     });
   };
 
+  const openTip = (
+    e: React.MouseEvent<HTMLElement>,
+    key: string,
+    width = 316
+  ) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sameKey = activeKeyRef.current === key;
+
+    if (sameKey) {
+      clearCloseTimer();
+      clearSwitchTimer();
+      return;
+    }
+
+    // While a sticky tooltip is active, passing over another resource tab on the way
+    // down to the tooltip must NOT immediately dismiss or replace it.
+    if (isStickyRef.current && activeKeyRef.current !== null) {
+      clearSwitchTimer();
+      switchTimerRef.current = window.setTimeout(() => {
+        switchTimerRef.current = null;
+        if (!pointerInTooltipRef.current) {
+          clearCloseTimer();
+          activateTip(rect, key, width);
+        }
+      }, STICKY_SWITCH_DELAY_MS);
+      return;
+    }
+
+    clearCloseTimer();
+    clearSwitchTimer();
+    activateTip(rect, key, width);
+  };
+
   const pinTip = (key: string) => {
+    clearSwitchTimer();
+    clearCloseTimer();
     if (activeKeyRef.current === key) {
       clearStickyTimer();
       setIsSticky(true);
@@ -191,7 +231,11 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   };
 
   const handleTabLeave = (key: string) => {
-    if (activeKeyRef.current !== key) return;
+    if (activeKeyRef.current !== key) {
+      // Leaving an intermediate tab while crossing to the sticky tooltip cancels switching to it.
+      clearSwitchTimer();
+      return;
+    }
     if (isStickyRef.current) {
       scheduleClose();
     } else {
@@ -203,6 +247,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     if (!isStickyRef.current) return;
     pointerInTooltipRef.current = true;
     clearCloseTimer();
+    clearSwitchTimer();
   };
 
   const handleTooltipLeave = () => {

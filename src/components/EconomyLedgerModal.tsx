@@ -356,7 +356,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
 
                 <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <span className="text-[#8B98A8]">
-                    Автопродажа гос → частн. (для всех ресурсов):
+                    Продажа из госсклада (для всех ресурсов):
                   </span>
                   <div className="flex flex-wrap items-center gap-2.5">
                     <label className="flex items-center gap-2 text-[#E6EDF3]">
@@ -469,15 +469,15 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         <th className="text-right font-medium px-2 py-2 text-[#FACC15]">Частн. рынок</th>
                         <th
                           className="text-center font-medium px-2 py-2"
-                          title="Процент от положительного баланса за ход, автоматически продаваемый частникам"
+                          title="Процент от положительного баланса за ход, доступный для продажи из госсклада"
                         >
-                          Авто: %
+                          Продажа: %
                         </th>
                         <th
                           className="text-right font-medium px-2 py-2"
-                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                          title="Минимальный резерв госсклада: продавать только излишек выше порога (при 0/выкл действует безопасный резерв)"
                         >
-                          Авто: &gt;
+                          Склад &gt;
                         </th>
                         <th
                           className="text-right font-medium px-2.5 py-2"
@@ -719,15 +719,15 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                         <th className="text-right font-medium px-2.5 py-2 text-[#FACC15]">Частн. рынок</th>
                         <th
                           className="text-center font-medium px-2 py-2"
-                          title="Процент от положительного баланса за ход, автоматически продаваемый частникам"
+                          title="Процент от положительного баланса за ход, доступный для продажи из госсклада"
                         >
-                          Авто: %
+                          Продажа: %
                         </th>
                         <th
                           className="text-right font-medium px-2 py-2"
-                          title="Порог госсклада: всё, что выше этого значения, автоматически продаётся частникам"
+                          title="Минимальный резерв госсклада: продавать только излишек выше порога (при 0/выкл действует безопасный резерв)"
                         >
-                          Авто: &gt;
+                          Склад &gt;
                         </th>
                         <th
                           className="text-right font-medium px-2.5 py-2"

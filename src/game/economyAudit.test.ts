@@ -1480,7 +1480,7 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   // Fuel depleted = 30 * 0.5 = 15, fuel produced = 15 (unchanged!)
   assert.ok(Math.abs(tile.ruins.water - 15) < 0.05, `expected ruin water depleted to 15, got ${tile.ruins.water}`);
   assert.ok(Math.abs(tile.ruins.fuel - 15) < 0.05, `expected ruin fuel depleted to 15, got ${tile.ruins.fuel}`);
-  assert.equal(RECYCLER_WATER_OUTPUT_MULT, 45);
+  assert.equal(RECYCLER_WATER_OUTPUT_MULT, 22.5);
   assert.ok(
     Math.abs((summary.produced.water ?? 0) - 15 * RECYCLER_WATER_OUTPUT_MULT) < 0.5,
     `expected ${RECYCLER_WATER_OUTPUT_MULT}x water output (${15 * RECYCLER_WATER_OUTPUT_MULT}), got ${summary.produced.water}`
