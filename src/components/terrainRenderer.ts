@@ -1,5 +1,5 @@
 import { DIRS_ODD_R, HEX_SIZE, SQRT3, hexCenter, wrapWorldWidth, wrapX } from '../game/hexMath';
-import type { GameState, TerrainType } from '../game/types';
+import type { TerrainType } from '../game/types';
 
 /**
  * Stylized top-down physical military strategy map renderer.
