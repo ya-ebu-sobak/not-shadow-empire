@@ -658,7 +658,15 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.stroke(visGridPath);
     }
 
-
+    if (hasFog) {
+      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
+      ctx.fill(fogPath);
+    }
+    if (hasFogGrid) {
+      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
+      ctx.lineWidth = 0.65;
+      ctx.stroke(fogGridPath);
+    }
 
     // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
     // Drawn strictly along outer edges separating impassable ridges from non-ridge hexes,
