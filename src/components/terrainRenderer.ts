@@ -779,14 +779,16 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const wDesert = sampleField(weightFields[5], xr, yr);
         const wRidges = sampleField(weightFields[6], xr, yr);
         const wGlacier = sampleField(weightFields[7], xr, yr);
-        const base = color([112, 124, 82], [166, 145, 104], Math.max(0, Math.min(1, (0.5 - climate) * 9)));
-        const hillTint = [base[0] * 1.13, base[1] * 1.09, base[2] * 1.01];
-        col = base.map((v, n) => v * (1 - wHills) + hillTint[n] * wHills);
-        col = color(col, [68, 82, 54], wForest * 0.9);
+        let surrounding = color([112, 124, 82], [166, 145, 104], Math.max(0, Math.min(1, (0.5 - climate) * 9)));
+        surrounding = color(surrounding, [68, 82, 54], wForest * 0.9);
+        surrounding = color(surrounding, [206, 174, 116], wDesert * 0.88);
+        surrounding = color(surrounding, [188, 204, 210], wGlacier * 0.92);
+        const hillTint = [surrounding[0] * 1.13, surrounding[1] * 1.09, surrounding[2] * 1.01];
+        col = surrounding.map((v, n) => v * (1 - wHills) + hillTint[n] * wHills);
         col = color(col, [112, 103, 100], wMountains * 0.85);
         col = color(col, [126, 120, 112], wRidges * 0.85);
-        col = color(col, [188, 204, 210], wGlacier * 0.92);
-        col = color(col, [206, 174, 116], wDesert * 0.88);
+        const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
+        col = color(col, [137, 132, 126], rock);
         const glacierCrack = Math.abs(noise(xr / 24, yr / 5, 120) - 0.5);
         if (wGlacier > 0.2 && glacierCrack < 0.018) col = color(col, [54, 104, 130], wGlacier * 0.75);
         const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
