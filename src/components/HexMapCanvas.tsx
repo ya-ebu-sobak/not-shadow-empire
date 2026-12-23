@@ -235,7 +235,10 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   useEffect(
     () => () => {
       terrainWorkerRef.current?.terminate();
+      terrainWorkerRef.current = null;
+      terrainWorkerKeyRef.current = null;
       const cache = terrainCacheRef.current;
+      terrainCacheRef.current = null;
       if (cache) {
         for (const mip of [...cache.mips, ...cache.reliefOnlyMips]) {
           if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
@@ -554,7 +557,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const forestCache = syncForestLayerCache(forestCacheRef.current, state, terrainHash);
     forestCacheRef.current = forestCache;
 
-    if (terrainCache?.key === cacheKey) {
+    // Keep the previous raster visible while a replacement is being baked.
+    if (terrainCache) {
       drawStylizedTerrain(ctx, terrainCache, shifts, visMinWx, visMaxWx, cam.z * dp);
     }
 
