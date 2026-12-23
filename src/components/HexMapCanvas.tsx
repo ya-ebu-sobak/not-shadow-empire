@@ -74,8 +74,6 @@ interface TerrainWorkerResult {
   contourMinor: StylizedTerrainCache['contourMinor'];
   contourMajor: StylizedTerrainCache['contourMajor'];
   plateauRims: StylizedTerrainCache['plateauRims'];
-  ridgeHighlights: StylizedTerrainCache['ridgeHighlights'];
-  ridgeShadows: StylizedTerrainCache['ridgeShadows'];
 }
 
 interface HexMapCanvasProps {
@@ -238,8 +236,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       const cache = terrainCacheRef.current;
       terrainCacheRef.current = null;
       if (cache) {
-        for (const mip of [...cache.mips, ...cache.reliefOnlyMips]) {
-          if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+        for (const canvas of new Set([...cache.mips, ...cache.reliefOnlyMips].map((mip) => mip.canvas))) {
+          if (canvas instanceof ImageBitmap) canvas.close();
         }
       }
     },
@@ -468,7 +466,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours close)
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v5`;
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v6`;
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
       if (typeof Worker !== 'undefined' && !terrainWorkerFailedRef.current) {
@@ -479,8 +477,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             worker.onmessage = (event: MessageEvent<TerrainWorkerResult>) => {
               const result = event.data;
               if (result.key !== terrainWorkerKeyRef.current) {
-                for (const item of [...(result.mips ?? []), ...(result.reliefOnlyMips ?? [])]) {
-                  item.bitmap.close();
+                for (const bitmap of new Set([...(result.mips ?? []), ...(result.reliefOnlyMips ?? [])].map((item) => item.bitmap))) {
+                  bitmap.close();
                 }
                 return;
               }
@@ -493,8 +491,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               }
               const previous = terrainCacheRef.current;
               if (previous) {
-                for (const mip of [...previous.mips, ...previous.reliefOnlyMips]) {
-                  if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+                for (const canvas of new Set([...previous.mips, ...previous.reliefOnlyMips].map((mip) => mip.canvas))) {
+                  if (canvas instanceof ImageBitmap) canvas.close();
                 }
               }
               terrainCacheRef.current = {
@@ -509,8 +507,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
                 contourMinor: result.contourMinor,
                 contourMajor: result.contourMajor,
                 plateauRims: result.plateauRims,
-                ridgeHighlights: result.ridgeHighlights,
-                ridgeShadows: result.ridgeShadows,
               };
               setRenderTick((tick) => tick + 1);
             };
@@ -546,8 +542,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (terrainWorkerFailedRef.current || typeof Worker === 'undefined') {
         const previous = terrainCacheRef.current;
         if (previous) {
-          for (const mip of [...previous.mips, ...previous.reliefOnlyMips]) {
-            if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+          for (const canvas of new Set([...previous.mips, ...previous.reliefOnlyMips].map((mip) => mip.canvas))) {
+            if (canvas instanceof ImageBitmap) canvas.close();
           }
         }
         terrainCache = buildStylizedTerrainCache(state, cacheKey);
