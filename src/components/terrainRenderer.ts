@@ -304,6 +304,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
 
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
+  const terrainAt = new Uint8Array(total);
   const peakByHex = new Float32Array(width * height);
   for (let py = 0; py < gh; py++) {
     const yRef = py * pxToRef;
@@ -313,6 +314,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       const wx = xRef;
       const wy = yRef;
       const t = cellAt(xRef, yRef);
+      terrainAt[i] = t.type;
       wet[i] = t.type === 0 ? 1 : 0;
       if (wet[i]) continue;
       const amp = typeAmp[Math.max(0, Math.min(7, t.type | 0))];
@@ -467,7 +469,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     for (let x = 0; x < gw; x++) {
       const i = row + x, p = i * 4;
       const xr = x * pxToRef, yr = y * pxToRef;
-      const terrainType = cellAt(xr, yr).type;
+      const terrainType = terrainAt[i];
       let col: number[];
       let light = 1;
       if (wet[i]) {
