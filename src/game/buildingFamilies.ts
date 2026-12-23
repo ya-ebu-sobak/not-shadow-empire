@@ -395,7 +395,6 @@ export function getBuildingFamilyForSector(
     case 'nuclear_plant':
     case 'solar_panel':
     case 'heating_plant':
-    case 'power_grid':
       return 'power';
     case 'steel_mill':
     case 'refinery':

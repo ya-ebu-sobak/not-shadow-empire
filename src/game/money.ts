@@ -16,9 +16,19 @@ export const DEFAULT_CLASS_PARAMS: Record<
   SocialClassKey,
   { savingsRate: number; taxRate: number; spendRate: number }
 > = {
-  workers: { savingsRate: 0.05, taxRate: 10, spendRate: 0.28 },
-  specialists: { savingsRate: 0.14, taxRate: 14, spendRate: 0.24 },
-  elites: { savingsRate: 0.30, taxRate: 18, spendRate: 0.20 },
+  workers: { savingsRate: 0.03, taxRate: 10, spendRate: 0.28 },
+  specialists: { savingsRate: 0.06, taxRate: 14, spendRate: 0.24 },
+  elites: { savingsRate: 0.25, taxRate: 18, spendRate: 0.20 },
+};
+
+/**
+ * Hard caps on the share of gross class inflow moved to investPool per turn.
+ * Keeps existing saves with higher legacy savingsRate from locking up their wallet.
+ */
+export const MAX_CLASS_SAVINGS_RATE: Record<SocialClassKey, number> = {
+  workers: 0.03,
+  specialists: 0.06,
+  elites: 0.25,
 };
 
 /** Convert a display/input credit amount to integer cents. Never store floats in balances. */
@@ -417,9 +427,6 @@ export function ensureStateMoneyCents(state: GameState): void {
     asset.cashCents = Math.trunc(asset.cashCents ?? 0);
     asset.investmentBufferCents = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
     asset.equityCents = normalizeEquityMap(asset.equityCents);
-    if (asset.sector === 'power_grid' && asset.static === undefined) {
-      asset.static = true;
-    }
   }
   for (const village of state.villages ?? []) {
     if (!Number.isInteger(village.creditsCents)) {
@@ -695,10 +702,18 @@ export function transferClassSavings(
   classKey: SocialClassKey,
   grossInflowCents: number,
   reason: string,
-  ledger?: MoneyTransferRecord[]
+  ledger?: MoneyTransferRecord[],
+  reserveCents = 0
 ): number {
   const cls = ensureCityClasses(city)[classKey];
-  const amount = Math.max(0, Math.round(grossInflowCents * Math.max(0, Math.min(1, cls.savingsRate))));
+  const effectiveRate = Math.max(
+    0,
+    Math.min(MAX_CLASS_SAVINGS_RATE[classKey], Math.min(1, cls.savingsRate))
+  );
+  const rawAsk = Math.max(0, Math.round(grossInflowCents * effectiveRate));
+  if (rawAsk <= 0) return 0;
+  const freeWallet = Math.max(0, Math.trunc(cls.walletCents) - Math.max(0, Math.trunc(reserveCents)));
+  const amount = Math.min(rawAsk, freeWallet);
   if (amount <= 0) return 0;
   const paid = transfer(
     state,

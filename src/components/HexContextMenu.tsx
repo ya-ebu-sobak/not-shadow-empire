@@ -506,7 +506,6 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
 
   const renderCityBuildingRow = (cbKey: CityBuildingType) => {
     if (!city) return null;
-    if (cbKey === 'power_grid') return null;
     const sector = cbKey as AssetSector;
     const def = SECTOR_DEFS[sector];
     if (!def) return null;
@@ -571,10 +570,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                 {def.workersPerUnit} раб./ед.
               </span>
             </div>
-            <div className="text-[10px] text-[#22C55E]">
-              {formatAssetSectorFlow(sector)}
-              {sector === 'housing' ? ' · Жильё +2 500/ед.' : ''}
-            </div>
+            <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
             <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-tabular">
               <span className="text-[#8B98A8] shrink-0">Цена (+1):</span>
               <span
@@ -636,7 +632,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     return (
       <div key={cbKey}>
         {renderAssetOpenButton({
-          label: `${def.name} · открыть (${openCost.starterUnits} ед.)${sector === 'housing' ? ' · +2.5к/ед.' : ''}`,
+          label: `${def.name} · открыть (${openCost.starterUnits} ед.)`,
           sector,
           ok,
           reason,

@@ -67,14 +67,7 @@ export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   7: 15,
 };
 export const SOLAR_PANEL_ENERGY = 9;
-export const ANCIENT_GEN_MIN_ENERGY = 8;
-export const ANCIENT_GEN_MAX_ENERGY = 20;
-export function rollAncientGeneratorOutput(rng: () => number = Math.random): number {
-  return (
-    ANCIENT_GEN_MIN_ENERGY +
-    Math.floor(rng() * (ANCIENT_GEN_MAX_ENERGY - ANCIENT_GEN_MIN_ENERGY + 1))
-  );
-}
+export const BASE_CITY_HOUSING_CAP = 50000;
 export const ARTISANAL_AMMO_STEP = 10;
 export const ARTISANAL_AMMO_STEEL_PER_UNIT = 2; // В 3 раза менее эффективно, чем Оружейный завод (8 стали -> 12 боепр = 0.67 стали/боепр)
 export const ARTISANAL_AMMO_CREDITS_PER_10 = 5;
@@ -132,7 +125,6 @@ export const CITY_INFRA_BUILDINGS: CityBuildingType[] = [
   'warehouse',
 ];
 
-// Existing generators still operate, but cannot be built through the UI.
 export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [];
 
 export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
@@ -1072,15 +1064,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     woodCost: { raw: { timber: 360 }, derived: { credits: 200 } },
     energyNeed: 4,
   },
-  power_grid: {
-    name: 'Древний генератор',
-    description: 'Статично вырабатывает от 8 до 20 Энергии в ход (выпуск случайно меняется каждый ход). Без топлива. Древняя технология: нельзя строить или улучшать.',
-    buildTurns: 1,
-    cost: { derived: { steel: 35, credits: 120 } },
-    woodCost: { raw: { timber: 140 }, derived: { credits: 120 } },
-    energyNeed: 0,
-    energyProd: 14,
-  },
 };
 
 export interface UnitDef {
@@ -1181,7 +1164,6 @@ export const PRIVATE_POOL_CITY_COST: Record<CityBuildingType, number> = {
   city_logistics: 240,
   warehouse: 180,
   hitech_fab: 400,
-  power_grid: 260,
 };
 
 export function makeEmptyStockpile(): FactionStockpile {
@@ -1922,8 +1904,8 @@ export interface SectorDef {
   steelPer10Units?: number;
   /** Optional electronics (hitech) cost per 10 units for player opening/expansion. */
   hitechPer10Units?: number;
-  /** True for static relic assets that cannot be expanded (e.g. ancient generator / power_grid). */
-  static?: boolean;
+  /** Housing capacity bonus per unit (only meaningful for `housing`). */
+  housingCapacityPerUnit?: number;
   /** Optional link back to legacy icon/meta names. */
   iconKey: HexBuildingType | CityBuildingType;
 }
@@ -1958,7 +1940,6 @@ export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffin
   coal_power: { workers: 0.74, specialists: 0.20, elites: 0.06 },
   solar_panel: { workers: 0.56, specialists: 0.34, elites: 0.10 },
   nuclear_plant: { workers: 0.38, specialists: 0.48, elites: 0.14 },
-  power_grid: { workers: 0.60, specialists: 0.30, elites: 0.10 },
   steel_mill: { workers: 0.72, specialists: 0.21, elites: 0.07 },
   refinery: { workers: 0.65, specialists: 0.26, elites: 0.09 },
   biofuel_plant: { workers: 0.70, specialists: 0.22, elites: 0.08 },
@@ -2078,7 +2059,7 @@ export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
 /** Multiplier applied to steel (and construction materials) when opening a new asset from scratch. */
-export const ASSET_OPEN_STEEL_MULT = 20;
+export const ASSET_OPEN_STEEL_MULT = 10;
 /** Target safety margin for pre-turn-1 full-chain starting economy balancing (+5%). */
 export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 /** Hard iteration cap for the pre-turn-1 starting economy convergence loop. */
@@ -2214,6 +2195,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 240,
+    housingCapacityPerUnit: 2500,
     steelPer10Units: 240,
     iconKey: 'housing',
   },
@@ -2299,32 +2281,6 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   },
 
   // ---- Priority 2: Energy & Logistics ----
-  power_grid: {
-    sector: 'power_grid',
-    name: 'Древний генератор',
-    short: 'Ген',
-    category: 'energy',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 100,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 4000,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 20,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 1.4,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: {},
-    upkeepCentsPerUnit: 10,
-    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
-    static: true,
-    iconKey: 'power_grid',
-  },
   wood_power: {
     sector: 'wood_power',
     name: 'Дровяная ТЭС',
@@ -2739,8 +2695,8 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     baseUnitCostCents: 1600,
     distanceLogisticsFeeCentsPerHex: 4000,
     workersPerUnit: 150,
-    energyNeedPerUnit: 0.1,
-    energyProdPerUnit: 0,
+    energyNeedPerUnit: 0,
+    energyProdPerUnit: 0.5,
     lisDemandPerUnit: 0.6,
     lisGenPerUnit: 0,
     outputResource: null,
@@ -2971,7 +2927,6 @@ export const CITY_BUILDING_TO_SECTOR: Record<CityBuildingType, AssetSector> = {
   city_logistics: 'city_logistics',
   warehouse: 'warehouse',
   hitech_fab: 'hitech_fab',
-  power_grid: 'power_grid',
 };
 
 export function getSectorForHexBuilding(type: HexBuildingType): AssetSector {
@@ -3023,7 +2978,6 @@ const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
   coal_power: 'energy_heating',
   nuclear_plant: 'energy_heating',
   solar_panel: 'energy_heating',
-  power_grid: 'energy_heating',
   // Промышленность
   steel_mill: 'industry',
   refinery: 'industry',

@@ -32,7 +32,6 @@ import {
   formatAssetSectorFlow,
   getAssetOperationalIssues,
   getReserveRatioForAsset,
-  isAssetStatic,
   type AssetTurnFlows,
 } from '../game/propertyEconomy';
 import type {
@@ -471,7 +470,6 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
             asset.equityCents.state,
             Math.max(1000, Math.round(totalEq * 0.1))
           );
-          const isStatic = isAssetStatic(asset);
           const stateLoadPct = Math.max(0, Math.min(100, Math.round((asset.stateLoadPct ?? 100) / 10) * 10));
           const maxWorkers = asset.units * def.workersPerUnit;
           const workingWorkers = asset.paused ? 0 : (asset.lastWorkersAllocated ?? 0);
@@ -676,11 +674,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     >
                       {asset.units} / {capText}
                     </span>
-                    {isStatic && (
-                      <span className="text-[9.5px] font-mono text-[#94A3B8]">Статичный</span>
-                    )}
-                    {!isStatic && (
-                      <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1">
                         <span
                           className="inline-flex"
                           onMouseEnter={(e) =>
@@ -721,8 +715,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                             {matText10 ? ` ${matText10}` : ''})
                           </button>
                         </span>
-                      </div>
-                    )}
+                    </div>
                   </div>
                   {!isNeutral && asset.equityCents.state > 0 && (
                     <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[#94A3B8]">

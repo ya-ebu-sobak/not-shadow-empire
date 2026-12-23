@@ -24,7 +24,6 @@ import {
   addStockpilePhysicalValue,
   ensureCityMarketPrices,
   getStockpilePhysicalValue,
-  rollAncientGeneratorOutput,
 } from './game/constants';
 import { computeCombatPreview, computeDetection } from './game/combat';
 import { createStarterModelsForFaction, getUnitModel, roundToStep } from './game/design';
@@ -226,7 +225,6 @@ function normalizeGameState(parsed: GameState): GameState {
             ...c.buildings,
             warehouse: c.buildings?.warehouse ?? 0,
           },
-          powerGridOutput: c.powerGridOutput ?? rollAncientGeneratorOutput(),
         };
         ensureCityStocks(nextCity);
         ensureCityMarketPrices(nextCity);

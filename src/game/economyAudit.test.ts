@@ -338,21 +338,8 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
   };
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
-  city.powerGridOutput = 20;
   state.treasuryCents[faction] = 100000;
   state.assets = [
-    {
-      id: 'pg-for-rec',
-      cityId: city.id,
-      hexId: null,
-      sector: 'power_grid',
-      units: 20,
-      hardCap: 20,
-      builtTurn: 1,
-      cashCents: 50000,
-      investmentBufferCents: 0,
-      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
-    },
     {
       id: 'rec-test',
       cityId: city.id,
@@ -408,7 +395,6 @@ test('recycler auto-dismisses once host ruins are exhausted and conserves all mo
   city.civTier = 0;
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
-  city.powerGridOutput = 20;
   state.treasuryCents[faction] = 100000;
   tile.ruins = {
     steel: 0,
@@ -422,18 +408,6 @@ test('recycler auto-dismisses once host ruins are exhausted and conserves all mo
     maxTotal: 10,
   };
   state.assets = [
-    {
-      id: 'pg-for-rec-auto',
-      cityId: city.id,
-      hexId: null,
-      sector: 'power_grid',
-      units: 20,
-      hardCap: 20,
-      builtTurn: 1,
-      cashCents: 50000,
-      investmentBufferCents: 0,
-      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
-    },
     {
       id: 'rec-auto-close',
       cityId: city.id,
@@ -467,7 +441,6 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   state.villages = [];
   city.pop = 10000;
   city.civTier = 0;
-  city.powerGridOutput = 20;
   city.publicStock.raw.timber = 500;
   city.publicStock.raw.water = 500;
   city.publicStock.raw.coal = 500;
@@ -480,12 +453,12 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   state.treasuryCents[faction] = 100000;
   state.assets = [
     {
-      id: 'pg-for-energy',
+      id: 'solar-for-energy',
       cityId: city.id,
       hexId: null,
-      sector: 'power_grid',
-      units: 10,
-      hardCap: 20,
+      sector: 'solar_panel',
+      units: 20,
+      hardCap: 40,
       builtTurn: 1,
       cashCents: 500000,
       investmentBufferCents: 0,
@@ -542,26 +515,24 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   assert.equal(eco.energyRequired, Number(summary.energyRequired.toFixed(1)));
 });
 
-test('power_grid revenue scales with actually consumed energy and city.powerGridOutput', () => {
+test('solar_panel energy revenue scales with actually consumed energy', () => {
   const stateLow = makeStartedTestState();
   const stateHigh = structuredClone(stateLow);
-  const setupPower = (s: typeof stateLow, output: number) => {
+  const setupPower = (s: typeof stateLow, consumerUnits: number) => {
     const f = s.currentFaction;
     const c = s.cities.find((ct) => ct.owner === f)!;
     s.villages = [];
-    c.powerGridOutput = output;
     c.privateEco.citizenCreditsCents = 100000;
     c.privateEco.regionalPoolCents = 100000;
     s.treasuryCents[f] = 100000;
-    // Include housing assets demanding 35 energy (> max generator output 20) so output determines energy sold
     s.assets = [
       {
-        id: 'pg-test',
+        id: 'solar-test',
         cityId: c.id,
         hexId: null,
-        sector: 'power_grid',
-        units: 10,
-        hardCap: 20,
+        sector: 'solar_panel',
+        units: 60,
+        hardCap: 100,
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
@@ -572,7 +543,7 @@ test('power_grid revenue scales with actually consumed energy and city.powerGrid
         cityId: c.id,
         hexId: null,
         sector: 'housing',
-        units: 100,
+        units: consumerUnits,
         hardCap: 200,
         builtTurn: 1,
         cashCents: 50000,
@@ -583,10 +554,10 @@ test('power_grid revenue scales with actually consumed energy and city.powerGrid
     syncDisplayCreditsFromCents(s);
     const sum = runCityPropertyTurn(s, c, { allowAIExpansion: false });
     assert.equal(sum.driftCents, 0);
-    return s.assets.find((a) => a.id === 'pg-test')!.lastRevenueCents ?? 0;
+    return s.assets.find((a) => a.id === 'solar-test')!.lastRevenueCents ?? 0;
   };
-  const revLow = setupPower(stateLow, 8);
-  const revHigh = setupPower(stateHigh, 20);
+  const revLow = setupPower(stateLow, 10);
+  const revHigh = setupPower(stateHigh, 100);
   assert.ok(revHigh > revLow * 2, `expected ${revHigh} > ${revLow * 2}`);
 });
 
@@ -668,7 +639,7 @@ test('finalizeFactionTurnAudit attributes ruins credits to privatePool and citiz
 
 test('energy and logistics serviceTariffCentsPerUnit match single-source tariff constants and all non-recycler sectors are profitable', () => {
   for (const [sector, def] of Object.entries(SECTOR_DEFS)) {
-    if (def.energyProdPerUnit > 0) {
+    if (def.energyProdPerUnit > 0 && (def.heatOutputPerUnit ?? 0) <= 0) {
       assert.equal(
         def.serviceTariffCentsPerUnit,
         Math.round(ENERGY_TARIFF_PRICE * 100 * def.energyProdPerUnit),
@@ -708,18 +679,17 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
   tile.deposit = { type: 'iron', reserves: 5000, maxReserves: 5000, richness: 2, difficulty: 1 };
   city.publicStock.raw.iron = 100;
   city.publicStock.raw.coal = 100;
-  city.powerGridOutput = 20;
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
   state.assets = [
     {
-      id: 'pg-sm',
+      id: 'solar-sm',
       cityId: city.id,
       hexId: null,
-      sector: 'power_grid',
-      units: 20,
-      hardCap: 20,
+      sector: 'solar_panel',
+      units: 30,
+      hardCap: 100,
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
@@ -1076,7 +1046,6 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     const f = s.currentFaction;
     const c = s.cities.find((ct) => ct.owner === f)!;
     s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
-    c.powerGridOutput = 10;
     c.publicStock.raw.iron = 100;
     c.publicStock.raw.coal = 100;
     c.privateEco.citizenCreditsCents = 200000;
@@ -1084,12 +1053,12 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     s.treasuryCents[f] = 200000;
     s.assets = [
       {
-        id: 'pg-e',
+        id: 'solar-e',
         cityId: c.id,
         hexId: null,
-        sector: 'power_grid',
+        sector: 'solar_panel',
         units: powerUnits,
-        hardCap: 50,
+        hardCap: 100,
         builtTurn: 1,
         cashCents: 20000,
         investmentBufferCents: 0,
@@ -1261,7 +1230,6 @@ function prepareLossTestAsset(
   const city = state.cities.find((c) => c.owner === faction)!;
   state.villages = [];
   city.pop = 30000;
-  city.powerGridOutput = 0;
   const cls = ensureCityClasses(city);
   cls.workers.walletCents = 5_000_000;
   cls.specialists.walletCents = 2_000_000;
@@ -1376,7 +1344,6 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
     'warehouse',
     'truck_station',
     'security_hq',
-    'power_grid',
     'water',
     'hospital',
     'recycler',
@@ -1466,7 +1433,6 @@ function prepareHeatingTestState(
   const city = state.cities.find((c) => c.owner === faction)!;
   state.villages = [];
   city.pop = pop;
-  city.powerGridOutput = 0;
   city.civTier = 0;
   const isTier3 = civTier >= 3;
   city.buildings = {
@@ -1475,9 +1441,8 @@ function prepareHeatingTestState(
     security_hq: 1,
     entertainment_hub: 1,
     city_logistics: 1,
-    warehouse: 1,
+    warehouse: isTier3 ? 2 : 1,
     hitech_fab: isTier3 ? 1 : 0,
-    power_grid: 2,
   };
   const hCls = ensureCityClasses(city);
   hCls.workers.walletCents = 2_500_000;
@@ -1494,10 +1459,10 @@ function prepareHeatingTestState(
   city.privateStock.raw.timber = 0;
   state.assets = [
     {
-      id: 'heat-pg',
+      id: 'heat-solar',
       cityId: city.id,
       hexId: null,
-      sector: 'power_grid',
+      sector: 'solar_panel',
       units: 20,
       hardCap: 100,
       builtTurn: 1,
@@ -1645,7 +1610,6 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   city.privateEco.citizenCreditsCents = 1_000_000;
   city.privateEco.regionalPoolCents = 1_000_000;
   state.treasuryCents[faction] = 1_000_000;
-  city.powerGridOutput = 20;
   tile.ruins = {
     steel: 0,
     fuel: 30,
@@ -1658,18 +1622,6 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
     maxTotal: 60,
   };
   state.assets = [
-    {
-      id: 'rec-w-pg',
-      cityId: city.id,
-      hexId: null,
-      sector: 'power_grid',
-      units: 20,
-      hardCap: 40,
-      builtTurn: 1,
-      cashCents: 50000,
-      investmentBufferCents: 0,
-      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
-    },
     {
       id: 'rec-w-test',
       cityId: city.id,
@@ -1708,7 +1660,6 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
     const tile = state.tiles[city.y * state.width + city.x];
     state.villages = [];
     city.pop = 12000;
-    city.powerGridOutput = 20;
     city.buildings = {
       housing: 2,
       hospital: 1,
@@ -1717,7 +1668,6 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
       city_logistics: 1,
       warehouse: 1,
       hitech_fab: 0,
-      power_grid: 2,
     };
     const rhCls = ensureCityClasses(city);
     rhCls.workers.walletCents = 2_500_000;
@@ -1748,18 +1698,6 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
       maxTotal: 100 + ruinFuel,
     };
     state.assets = [
-      {
-        id: 'rh-pg',
-        cityId: city.id,
-        hexId: null,
-        sector: 'power_grid',
-        units: 20,
-        hardCap: 40,
-        builtTurn: 1,
-        cashCents: 20000,
-        investmentBufferCents: 0,
-        equityCents: { state: 500, workers: 0, specialists: 0, elites: 500 },
-      },
       {
         id: 'rh-rec',
         cityId: city.id,
@@ -1988,12 +1926,12 @@ test('3-class economy: housing consumption is billed strictly to specialists', (
   state.treasuryCents[faction] = 1_000_000;
   state.assets = [
     {
-      id: 'pg-housing-test',
+      id: 'solar-housing-test',
       cityId: city.id,
       hexId: null,
-      sector: 'power_grid',
-      units: 20,
-      hardCap: 20,
+      sector: 'solar_panel',
+      units: 30,
+      hardCap: 100,
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
@@ -2026,7 +1964,7 @@ test('3-class economy: housing consumption is billed strictly to specialists', (
   assert.equal(elitePay.length, 0, 'elites must not be billed for housing');
 });
 
-test('3-class economy: static assets cannot be expanded and stateLoadPct scales only state equity share', () => {
+test('3-class economy: stateLoadPct scales only state equity share', () => {
   const state = makeStartedTestState(717);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -2035,19 +1973,6 @@ test('3-class economy: static assets cannot be expanded and stateLoadPct scales 
   city.publicStock.raw.iron = 500;
   city.publicStock.raw.coal = 500;
   state.assets = [
-    {
-      id: 'static-pg',
-      cityId: city.id,
-      hexId: null,
-      sector: 'power_grid',
-      static: true,
-      units: 10,
-      hardCap: 50,
-      builtTurn: 1,
-      cashCents: 20000,
-      investmentBufferCents: 0,
-      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
-    },
     {
       id: 'mixed-mill',
       cityId: city.id,
@@ -2063,9 +1988,6 @@ test('3-class economy: static assets cannot be expanded and stateLoadPct scales 
     },
   ];
   syncDisplayCreditsFromCents(state);
-
-  const expandStatic = expandAssetForOwner(state, 'static-pg', 5, 'state');
-  assert.equal(expandStatic.ok, false, 'static power_grid must reject expansion');
 
   const mill = state.assets.find((a) => a.id === 'mixed-mill')!;
   const flowsFull = computeAssetTurnFlows(state, mill);
@@ -2108,12 +2030,12 @@ test('3-class economy: social mobility transfers strictly proportional wallet ca
   // Create heavy specialist job demand via hospital & hitech_fab so workers->specialists triggers
   state.assets = [
     {
-      id: 'mob-pg',
+      id: 'mob-solar',
       cityId: city.id,
       hexId: null,
-      sector: 'power_grid',
-      units: 30,
-      hardCap: 30,
+      sector: 'solar_panel',
+      units: 60,
+      hardCap: 100,
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,

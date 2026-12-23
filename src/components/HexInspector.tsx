@@ -126,6 +126,7 @@ import {
   getPriceDeltaInfo,
 } from './PriceSparkline';
 import { getCityHousingPopCap } from '../game/propertyEconomy';
+import { ensureCityClasses } from '../game/money';
 import { PropertyAssetsPanel } from './PropertyAssetsPanel';
 import type {
   BuildMaterial,
@@ -1514,7 +1515,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           {/* City & Regional Capital Panel */}
           {city && (() => {
             const cap = getCityHousingPopCap(state, city.id);
-            const overcrowded = city.pop > cap;
+            const specialistsPop = ensureCityClasses(city).specialists.pop;
+            const overcrowded = specialistsPop > cap;
             const d = city.demographics;
             const qb = regSnap?.qolBreakdown ?? city.qolBreakdown;
             const qolVal = regSnap?.qol ?? city.qol;
@@ -1601,13 +1603,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
                   <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                     <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5">
-                      <div className="text-[#8B98A8]">Жилой фонд (мягкий)</div>
+                      <div className="text-[#8B98A8]">Жилой фонд (специалисты)</div>
                       <div
                         className={`font-mono-tabular font-semibold ${
                           overcrowded ? 'text-[#EF4444]' : 'text-[#E6EDF3]'
                         }`}
                       >
-                        {formatPop(city.pop)} / {formatPop(cap)}
+                        {formatPop(specialistsPop)} / {formatPop(cap)}
                       </div>
                     </div>
                     <div className="bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5">

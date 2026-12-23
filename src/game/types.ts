@@ -65,8 +65,7 @@ export type CityBuildingType =
   | 'entertainment_hub'
   | 'city_logistics'
   | 'warehouse'
-  | 'hitech_fab'
-  | 'power_grid';
+  | 'hitech_fab';
 
 export type AssetSector =
   | 'farm'
@@ -85,7 +84,6 @@ export type AssetSector =
   | 'coal_power'
   | 'nuclear_plant'
   | 'solar_panel'
-  | 'power_grid'
   | 'steel_mill'
   | 'refinery'
   | 'biofuel_plant'
@@ -195,8 +193,6 @@ export interface PropertyAsset {
   lastLisEff?: number;
   lastLossDownsize?: boolean;
   lastPaybackTurns?: number | null;
-  /** Static relic asset that cannot be auto-expanded or manually upgraded (e.g. power_grid). */
-  static?: boolean;
   /** Manual state-share utilization percentage (0..100, step 10, default 100). Affects only state share. */
   stateLoadPct?: number;
   /** Source wallet that funded the most recent build/expansion/loss_call. */
@@ -205,6 +201,12 @@ export interface PropertyAsset {
   targetUtilization?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
   lossStreak?: number;
+  /** Turn of the last completed equity trade in this asset (prevents same-turn counter trades). */
+  lastEquityTradeTurn?: number;
+  /** Per-owner trade direction recorded in lastEquityTradeTurn. */
+  equityTradeDirections?: Partial<Record<OwnerKey, 'buy' | 'sell'>>;
+  /** Per-owner cooldown turn for the (asset, owner) pair. */
+  equityTradeCooldownUntil?: Partial<Record<OwnerKey, number>>;
 }
 
 export interface MoneyTransferRecord {
@@ -591,7 +593,6 @@ export interface City {
   lastResourceFlowBreakdowns?: CityResourceFlowBreakdowns;
   /** Authoritative energy sources/sinks recorded during runCityPropertyTurn. */
   lastEnergyFlowBreakdowns?: CityEnergyFlowBreakdowns;
-  powerGridOutput?: number; // Randomized energy output per 10 units of Ancient Generator for current turn (8..20)
   pausedBuildings?: Partial<Record<CityBuildingType, number>>;
   buildingRates?: Partial<Record<CityBuildingType, number>>;
   buildingCosts?: Partial<Record<CityBuildingType, ResourceCost[]>>;
@@ -1142,9 +1143,9 @@ export type WalletId =
   | 'workersWallet'
   | 'specialistsWallet'
   | 'elitesWallet'
-  | 'workersPool'
-  | 'specialistsPool'
-  | 'elitesPool'
+  | 'investPool.workers'
+  | 'investPool.specialists'
+  | 'investPool.elites'
   | 'asset'
   | 'assetBuffer'
   | 'village'
@@ -1303,13 +1304,14 @@ export interface DebugTurnLogEntry {
   wallets: {
     treasury: WalletAudit | null;
     citizens: WalletAudit;
+    /** Legacy aggregate across all three class investPool wallets. */
     privatePool: WalletAudit;
+    'investPool.workers': WalletAudit;
+    'investPool.specialists': WalletAudit;
+    'investPool.elites': WalletAudit;
     workersWallet?: WalletAudit;
     specialistsWallet?: WalletAudit;
     elitesWallet?: WalletAudit;
-    workersPool?: WalletAudit;
-    specialistsPool?: WalletAudit;
-    elitesPool?: WalletAudit;
   };
   flowLines: MoneyFlowLine[];
   stageDrifts: DebugStageDrift[];

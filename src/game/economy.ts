@@ -1,8 +1,7 @@
 import {
-  ANCIENT_GEN_MAX_ENERGY,
-  ANCIENT_GEN_MIN_ENERGY,
   BASE_PRIVATE_WAGE,
   CITY_BUILDING_DEFS,
+  CITY_BUILDING_TO_SECTOR,
   CIV_TIER_META,
   CUMULATIVE_HEX_LEVEL_MULT,
   DEEP_EXTRACTOR_YIELD,
@@ -11,6 +10,7 @@ import {
   DIFFICULTY_MULT,
   ENERGY_TARIFF_PRICE,
   HEX_BUILDING_DEFS,
+  HEX_BUILDING_TO_SECTOR,
   HEX_UPGRADE_COST_MULT,
   HEX_UPGRADE_TURNS,
   LOGISTICS_TARIFF_PRICE,
@@ -50,7 +50,6 @@ import {
   getStockpilePhysicalValue,
   makeEmptyStockpile,
   multiplyResourceCost,
-  rollAncientGeneratorOutput,
 } from './constants';
 import {
   findRoadPath,
@@ -135,6 +134,7 @@ import {
 } from './money';
 import {
   computePublicOffer,
+  formatAssetSectorFlowTokens,
   getCityHousingPopCap,
   runFactionPropertyEconomyTurn,
   runNeutralPropertyEconomyTurn,
@@ -587,8 +587,7 @@ export function computeCityCivTier(city: City): CivTier {
     b.entertainment_hub +
     b.city_logistics +
     (b.warehouse ?? 0) +
-    b.hitech_fab +
-    b.power_grid;
+    b.hitech_fab;
   const socialDistinct =
     (b.hospital > 0 ? 1 : 0) +
     (b.security_hq > 0 ? 1 : 0) +
@@ -1096,8 +1095,13 @@ export function getHexBuildingPreview(
   const def = HEX_BUILDING_DEFS[buildingType];
   const rSet = new Set(state.riverEdges);
   const workers = getHexBuildingWorkers(buildingType, 1);
-  const energyFlow: ResourceFlowToken[] =
-    def.energyNeed > 0 ? [{ label: `−${def.energyNeed} Эн`, direction: 'out' }] : [];
+  const sector = HEX_BUILDING_TO_SECTOR[buildingType];
+  const sharedEnergyFlow: ResourceFlowToken[] = sector
+    ? formatAssetSectorFlowTokens(sector)
+        .filter((t) => t.key === 'prod:energy' || t.key === 'cons:energy' || t.key === 'prod:heat')
+        .map((t) => ({ label: t.label, direction: t.direction }))
+    : [];
+  const energyFlow: ResourceFlowToken[] = sharedEnergyFlow;
 
   if (buildingType === 'deep_extractor') {
     const r = resource && resource !== 'timber' ? resource : 'iron';
@@ -1433,178 +1437,31 @@ export function getHexBuildingPreview(
 }
 
 export function getExistingHexBuildingFlows(
-  tile: HexTile,
+  _tile: HexTile,
   b: HexBuilding,
-  deliveredOutput?: number,
-  runRatio = 1
+  _deliveredOutput?: number,
+  _runRatio = 1
 ): ResourceFlowToken[] {
-  const lvl = b.level;
-  const outMult = getHexLevelOutputMult(lvl);
-  const def = HEX_BUILDING_DEFS[b.type];
-  const rate = getHexBuildingRate(b);
-  const scale = rate * runRatio;
-  const energyOut: ResourceFlowToken[] =
-    def.energyNeed > 0
-      ? [{ label: `−${fmtFlowNum(Number((def.energyNeed * lvl * rate).toFixed(1)))} Эн`, direction: 'out' }]
-      : [];
-
-  if (b.type === 'steel_mill') {
-    return [
-      { label: `+${fmtFlowNum(Number((24 * outMult * scale).toFixed(1)))} Сталь`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((16 * outMult * scale).toFixed(1)))} Fe`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} C`, direction: 'out' },
-      ...energyOut,
-    ];
-  }
-  if (b.type === 'refinery') {
-    return [
-      { label: `+${fmtFlowNum(Number((30 * outMult * scale).toFixed(1)))} Топл`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((16 * outMult * scale).toFixed(1)))} CH`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((4 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
-      ...energyOut,
-    ];
-  }
-  if (b.type === 'biofuel_plant') {
-    return [
-      { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Топл`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((36 * outMult * scale).toFixed(1)))} Еда`, direction: 'out' },
-      ...energyOut,
-    ];
-  }
-  if (b.type === 'ammo_plant') {
-    return [
-      { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Боепр`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} Сталь`, direction: 'out' },
-      ...energyOut,
-    ];
-  }
-  if (b.type === 'wood_power') {
-    return [
-      { label: `+${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((10 * outMult * scale).toFixed(1)))} Др`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((3 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
-    ];
-  }
-  if (b.type === 'coal_power') {
-    return [
-      { label: `+${fmtFlowNum(Number((20 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((8 * outMult * scale).toFixed(1)))} C`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((3 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
-    ];
-  }
-  if (b.type === 'nuclear_plant') {
-    return [
-      { label: `+${fmtFlowNum(Number((46 * outMult * scale).toFixed(1)))} Эн`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((6 * outMult * scale).toFixed(1)))} U`, direction: 'out' },
-      { label: `−${fmtFlowNum(Number((12 * outMult * scale).toFixed(1)))} H₂O`, direction: 'out' },
-    ];
-  }
-  if (b.type === 'solar_panel') {
-    return [
-      {
-        label: `+${fmtFlowNum(Number(((def.energyProd ?? 0) * outMult * scale).toFixed(1)))} Эн`,
-        direction: 'in',
-      },
-    ];
-  }
-  if (b.type === 'truck_station') {
-    return [
-      { label: `+${fmtFlowNum(Math.round(95 * outMult * rate))} Лог`, direction: 'in' },
-      { label: `−${fmtFlowNum(Number((4 * lvl * rate).toFixed(1)))} Топл`, direction: 'out' },
-      ...energyOut,
-    ];
-  }
-  if (b.type === 'depot') {
-    return [{ label: `+${fmtFlowNum(Math.round(40 * outMult * rate))} Лог`, direction: 'in' }, ...energyOut];
-  }
-  if (b.type === 'outpost') {
-    return [
-      { label: '+25% Защ', direction: 'in' },
-      { label: `+${fmtFlowNum(Number((6 * rate).toFixed(1)))} Безоп`, direction: 'in' },
-    ];
-  }
-
-  const amt =
-    deliveredOutput !== undefined
-      ? fmtFlowNum(deliveredOutput)
-      : fmtFlowNum(Number((def.baseOutput * outMult).toFixed(1)));
-  let resSym = '';
-  if (b.type === 'farm') resSym = 'Еда';
-  else if (b.type === 'sawmill') resSym = 'Др';
-  else if (
-    b.type === 'water_pump' ||
-    b.type === 'glacier_water_pump' ||
-    b.type === 'wind_catcher'
-  )
-    resSym = 'H₂O';
-  else if (b.type === 'deep_extractor' && b.resource) resSym = RAW_RESOURCE_META[b.resource].symbol;
-  else if (tile.deposit) resSym = RAW_RESOURCE_META[tile.deposit.type].symbol;
-
-  return [
-    { label: `+${amt}${resSym ? ` ${resSym}` : ''}`, direction: 'in' },
-    ...energyOut,
-  ];
+  const sector = HEX_BUILDING_TO_SECTOR[b.type];
+  if (!sector) return [];
+  return formatAssetSectorFlowTokens(sector).map((t) => ({
+    label: t.label,
+    direction: t.direction,
+  }));
 }
 
 export function getCityBuildingPreview(building: keyof typeof CITY_BUILDING_DEFS): {
   flows: ResourceFlowToken[];
   workers: number;
 } {
-  const def = CITY_BUILDING_DEFS[building];
-  const energyOut: ResourceFlowToken[] =
-    def.energyNeed > 0 ? [{ label: `−${def.energyNeed} Эн`, direction: 'out' }] : [];
-
-  switch (building) {
-    case 'housing':
-      return {
-        flows: [{ label: '+50к Жилья', direction: 'in' }, ...energyOut],
-        workers: 0,
-      };
-    case 'hospital':
-      return {
-        flows: [{ label: '+Здоровье', direction: 'in' }, ...energyOut],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'security_hq':
-      return {
-        flows: [{ label: '+Безоп.', direction: 'in' }, ...energyOut],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'entertainment_hub':
-      return {
-        flows: [{ label: '+Досуг', direction: 'in' }, ...energyOut],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'city_logistics':
-      return {
-        flows: [
-          { label: '+80 Лог', direction: 'in' },
-          { label: '+2000/рес. Склад', direction: 'in' },
-          ...energyOut,
-        ],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'warehouse':
-      return {
-        flows: [{ label: '+5000/рес. Склад', direction: 'in' }, ...energyOut],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'hitech_fab':
-      return {
-        flows: [
-          { label: '+16 HiTech', direction: 'in' },
-          { label: '−12 La', direction: 'out' },
-          { label: '−8 CH', direction: 'out' },
-          ...energyOut,
-        ],
-        workers: WORKERS_PER_CITY_BUILDING,
-      };
-    case 'power_grid':
-      return {
-        flows: [{ label: `+${ANCIENT_GEN_MIN_ENERGY}–${ANCIENT_GEN_MAX_ENERGY} Эн`, direction: 'in' }],
-        workers: 0,
-      };
-  }
+  const sector = CITY_BUILDING_TO_SECTOR[building];
+  const flows: ResourceFlowToken[] = sector
+    ? formatAssetSectorFlowTokens(sector).map((t) => ({ label: t.label, direction: t.direction }))
+    : [];
+  return {
+    flows,
+    workers: building === 'housing' ? 0 : WORKERS_PER_CITY_BUILDING,
+  };
 }
 
 function computeRegionSocialStats(
@@ -2445,16 +2302,6 @@ export function computeFactionEconomy(
         pubEnergyRequired += need;
         addFlowDetail(energySinkMap, CITY_BUILDING_DEFS[cb].name, need);
       }
-    }
-
-    const activeGrid = getActiveCityBuildings(c, 'power_grid');
-    if (activeGrid > 0) {
-      const perGen =
-        c.powerGridOutput ??
-        Math.round((ANCIENT_GEN_MIN_ENERGY + ANCIENT_GEN_MAX_ENERGY) / 2);
-      const prod = Number((activeGrid * perGen).toFixed(1));
-      pubEnergyProduced += prod;
-      addFlowDetail(energySourceMap, CITY_BUILDING_DEFS.power_grid.name, prod);
     }
   }
 
@@ -5546,7 +5393,7 @@ function runPrivateInvestmentAI(
         regSnap.qolBreakdown.waterScore < 6 ||
         (!c.privateSectorOnly && eco.waterRatio < 0.98));
 
-    // 1. Check City Public Infrastructure Investment (ancient generator power_grid is forbidden).
+    // 1. Check City Public Infrastructure Investment.
     // Defer cosmetic/secondary city projects until local food and water needs are addressed.
     if (!c.construction && !(c.privateSectorOnly && (foodDeficitNow || waterDeficitNow))) {
       let desiredCityBuild: keyof typeof CITY_BUILDING_DEFS | null = null;
@@ -6428,11 +6275,6 @@ export function applyEconomyTurn(
   // Real trade counters (publicBought/Sold/Credits, privateBought/Sold/Credits) are reset
   // at the start of beginActiveFactionTurn and preserved here.
 
-  // Keep city demographics & QoL independent of legacy eco.regions; only reroll ancient generator output
-  for (const c of ownedCities) {
-    c.powerGridOutput = rollAncientGeneratorOutput();
-  }
-
   applyReserveFoodStarvation(state, faction, sumFoodDeficit > 0.25);
   syncDisplayCreditsFromCents(state);
   syncFactionStockpilesFromCities(state, faction);
@@ -6965,8 +6807,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       0
     );
     const totalEnergyNeed = urbanEnergyNeed + hexEnergyNeed;
-    const baseEnergy = city.buildings.power_grid > 0 ? city.powerGridOutput ?? 10 : 0;
-    if (totalEnergyNeed > baseEnergy) {
+    if (totalEnergyNeed > 0) {
       const powerType: HexBuildingType | null = hasTypeInRegion('coal_mine')
         ? 'coal_power'
         : hasTypeInRegion('sawmill')
@@ -6990,7 +6831,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
             .reduce((bs, b) => bs + 9.5 * getHexLevelOutputMult(b.level), 0),
         0
       );
-      const solarTarget = Math.min(28.5, Math.max(0, totalEnergyNeed - baseEnergy));
+      const solarTarget = Math.min(28.5, Math.max(0, totalEnergyNeed));
       let solarCount = regionTiles.reduce(
         (sum, t) => sum + t.buildings.filter((b) => b.type === 'solar_panel').length,
         0

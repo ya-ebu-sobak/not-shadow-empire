@@ -5,7 +5,6 @@ import {
   TERRAIN_MOVE_COST,
   WORKFORCE_PARTICIPATION,
   makeEmptyStockpile,
-  rollAncientGeneratorOutput,
 } from './constants';
 import {
   createRng,
@@ -67,9 +66,6 @@ function makeInitialCity(
   const entertainment_hub = 0;
   const warehouse = 0;
   const city_logistics = 0;
-  const cityEnergyNeed =
-    housing * 6 + hospital * 2 + security_hq + entertainment_hub * 2 + city_logistics * 2 + warehouse;
-  // Each ancient generator can produce as little as 8 energy; size the fleet for a 20% reserve.
   const cityBuildings = {
     housing,
     hospital,
@@ -78,7 +74,6 @@ function makeInitialCity(
     city_logistics,
     warehouse,
     hitech_fab: 0,
-    power_grid: Math.max(1, Math.ceil((cityEnergyNeed * 1.2) / 8)),
   };
   const neutralJobs = 0;
   // Keep neutral starting stocks close to the old per-city scale despite larger populations.
@@ -189,7 +184,6 @@ function makeInitialCity(
     overflowMode: 'block',
     autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
     avgConsumption: {},
-    powerGridOutput: rollAncientGeneratorOutput(r),
     pausedBuildings: {},
     construction: null,
   };

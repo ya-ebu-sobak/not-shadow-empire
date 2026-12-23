@@ -428,7 +428,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.lastTransferLedger?.length ?? 0}</div></div>
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">PropertyAsset</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.assets?.length ?? 0}</div></div>
               </div>
-              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Гос %</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-2 py-2">Elites</th><th className="text-left px-3 py-2">Источник</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}{a.static ? ' (stat)' : ''}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.stateLoadPct ?? 100}%</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.elites}</td><td className="px-3 py-2 text-[#8B98A8]">{a.lastFundingSource ?? '—'}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Гос %</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-2 py-2">Elites</th><th className="text-left px-3 py-2">Источник</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.stateLoadPct ?? 100}%</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.elites}</td><td className="px-3 py-2 text-[#8B98A8]">{a.lastFundingSource ?? '—'}</td></tr>)}</tbody></table></div>
               {activeEntry && (
                 <div className="space-y-3">
                   {activeEntry.cities.some((c) => c.classes) && (
@@ -540,7 +540,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                         <th className="text-left font-medium px-3 py-2">Субъект</th>
                         <th className="text-right font-medium px-2.5 py-2">Казна Δ / невяз.</th>
                         <th className="text-right font-medium px-2.5 py-2">Граждане Δ / невяз.</th>
-                        <th className="text-right font-medium px-2.5 py-2">Пул Δ / невяз.</th>
+                        <th className="text-right font-medium px-2.5 py-2">Пулы Δ / невяз.</th>
                         <th className="text-right font-medium px-2.5 py-2">Внешн. + / −</th>
                         <th className="text-right font-medium px-3 py-2">Аномалии</th>
                       </tr>
@@ -646,8 +646,22 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                         audit={activeEntry.wallets.citizens}
                       />
                       <WalletCard
-                        title="Кошелёк 3: Частный региональный пул"
+                        title="Кошелёк 3: Инвест-пулы (всего)"
                         audit={activeEntry.wallets.privatePool}
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <WalletCard
+                        title="Инвест-пул: рабочие"
+                        audit={activeEntry.wallets['investPool.workers']}
+                      />
+                      <WalletCard
+                        title="Инвест-пул: специалисты"
+                        audit={activeEntry.wallets['investPool.specialists']}
+                      />
+                      <WalletCard
+                        title="Инвест-пул: элита"
+                        audit={activeEntry.wallets['investPool.elites']}
                       />
                     </div>
                   </div>
@@ -1058,7 +1072,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                       <thead className="bg-[#141A21] text-[#8B98A8] border-b border-[#2A3441]">
                         <tr>
                           <th className="text-left font-medium px-3 py-2">Город</th>
-                          <th className="text-right font-medium px-2.5 py-2">Насел. / Жильё</th>
+                          <th className="text-right font-medium px-2.5 py-2">Спец. / Жильё</th>
                           <th className="text-right font-medium px-2.5 py-2">УЖ</th>
                           <th className="text-right font-medium px-2.5 py-2">Рожд. / Смерт.</th>
                           <th className="text-right font-medium px-2.5 py-2">Безраб. / Вакан.</th>
@@ -1073,7 +1087,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                               {c.cityName}
                             </td>
                             <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#E6EDF3] whitespace-nowrap">
-                              {c.pop} / {c.housingCap || '—'}
+                              {c.classes?.specialists.pop ?? 0} / {c.housingCap || '—'}
                             </td>
                             <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#8B98A8]">
                               {c.qol}
