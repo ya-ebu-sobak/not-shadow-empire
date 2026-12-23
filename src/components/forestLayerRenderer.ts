@@ -1,0 +1,564 @@
+import { createRng, HEX_SIZE, SQRT3, wrapWorldWidth } from '../game/hexMath';
+import type { GameState } from '../game/types';
+
+/**
+ * Forest layer renderer adapted from the reference 72px leaf-crown design:
+ *  - 16 pre-rendered 72x72 crown textures (10 broadleaf, 6 conifer)
+ *  - deterministic Poisson-disc scatter (min distance 9.8 at R=62), sorted by y
+ *  - soft density blobs around forest hexes + ragged noise boundary
+ *  - cached per-chunk textures (with neighbor trees / wrap bleed) so trees are
+ *    generated once and stay above the hex grid but below units, cities and labels
+ */
+
+const REF_HEX_RADIUS = 62;
+const RADIUS_SCALE = HEX_SIZE / REF_HEX_RADIUS;
+
+const CROWN_TEX_SIZE = 72;
+const BROADLEAF_CROWN_COUNT = 10;
+const CONIFER_CROWN_COUNT = 6;
+const TOTAL_CROWN_COUNT = BROADLEAF_CROWN_COUNT + CONIFER_CROWN_COUNT;
+
+const SCATTER_MIN_REF = 9.8;
+const SCATTER_PAD_REF = 10;
+const REF_SCATTER_AREA = 920 * 620;
+const REF_SCATTER_ATTEMPTS = 70000;
+
+const EDGE_NOISE_CELL_REF = 28;
+const KIND_NOISE_CELL_REF = 60;
+const EDGE_NOISE_AMPLITUDE = 0.5 * RADIUS_SCALE;
+
+const CHUNK_TARGET_WORLD = 320;
+const CHUNK_PIXEL_SCALE = 2;
+const CHUNK_PAD_PX = 4;
+const TREE_EXTENT = 16 * RADIUS_SCALE;
+
+interface ScatterPoint {
+  x: number;
+  y: number;
+  s: number;
+  v: number;
+  edge: number;
+  kind: number;
+}
+
+interface ForestTree {
+  x: number;
+  y: number;
+  size: number;
+  crown: number;
+  dens: number;
+}
+
+interface ForestChunk {
+  signature: number;
+  canvas: HTMLCanvasElement;
+  innerW: number;
+  innerH: number;
+}
+
+export interface ForestLayerCache {
+  seed: number;
+  width: number;
+  height: number;
+  wrapW: number;
+  mapH: number;
+  tilesRef: GameState['tiles'];
+  terrainHash: number;
+  forestMask: Uint8Array;
+  points: ScatterPoint[];
+  crowns: HTMLCanvasElement[];
+  chunkCols: number;
+  chunkRows: number;
+  chunkW: number;
+  chunkH: number;
+  chunks: Map<string, ForestChunk>;
+}
+
+let cachedCrowns: HTMLCanvasElement[] | null = null;
+
+function buildCrownTexture(isPine: boolean, index: number): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = CROWN_TEX_SIZE;
+  canvas.height = CROWN_TEX_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const rnd = createRng(index + 50);
+  const hue = isPine ? 98 + rnd() * 16 : 68 + rnd() * 20;
+  const baseLightness = isPine ? 22 + rnd() * 4 : 31 + rnd() * 6;
+  const clumps: [number, number, number][] = [[36, 36, 22]];
+  for (let i = 0; i < 5; i++) {
+    const angle = i * 1.26 + rnd();
+    clumps.push([36 + Math.cos(angle) * 15, 36 + Math.sin(angle) * 15, 12 + rnd() * 5]);
+  }
+
+  for (const [cx, cy, radius] of clumps) {
+    const leafCount = Math.floor(radius * radius * 0.55);
+    for (let i = 0; i < leafCount; i++) {
+      const angle = rnd() * Math.PI * 2;
+      const q = Math.sqrt(rnd()) * radius;
+      const x = cx + Math.cos(angle) * q;
+      const y = cy + Math.sin(angle) * q;
+      const lit =
+        ((36 - x) + (36 - y)) / 40 + (-Math.cos(angle) - Math.sin(angle)) * (q / radius) * 0.35;
+      const lightness = baseLightness + lit * 9 + (rnd() - 0.5) * 11;
+      ctx.fillStyle = `hsl(${hue + rnd() * 10} ${isPine ? 24 : 28}% ${lightness}%)`;
+      ctx.beginPath();
+      ctx.arc(x, y, 1.3 + rnd() * 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  return canvas;
+}
+
+function getCrownTextures(): HTMLCanvasElement[] {
+  if (cachedCrowns) return cachedCrowns;
+  const crowns: HTMLCanvasElement[] = [];
+  for (let i = 0; i < TOTAL_CROWN_COUNT; i++) {
+    crowns.push(buildCrownTexture(i >= BROADLEAF_CROWN_COUNT, i));
+  }
+  cachedCrowns = crowns;
+  return crowns;
+}
+
+function hashNoiseCell(ix: number, iy: number, periodX: number, seed: number): number {
+  const px = ((ix % periodX) + periodX) % periodX;
+  let h =
+    Math.imul(px, 374761393) ^
+    Math.imul(iy, 668265263) ^
+    Math.imul(seed | 0, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+/**
+ * Smooth value noise scaled to the current hex radius and periodic horizontally
+ * across the map cylinder, so forest edges match at the wrap seam.
+ */
+function makeWorldNoise(
+  seed: number,
+  cellWorld: number,
+  wrapW: number
+): (x: number, y: number) => number {
+  const periodX = Math.max(1, Math.round(wrapW / Math.max(1e-6, cellWorld)));
+  const cellX = wrapW / periodX;
+  const cellY = cellWorld;
+  const fade = (t: number) => t * t * (3 - 2 * t);
+  const mix = (a: number, b: number, t: number) => a + (b - a) * t;
+
+  return (wx: number, wy: number): number => {
+    const x = wx / cellX;
+    const y = wy / cellY;
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = fade(x - ix);
+    const fy = fade(y - iy);
+    const n00 = hashNoiseCell(ix, iy, periodX, seed);
+    const n10 = hashNoiseCell(ix + 1, iy, periodX, seed);
+    const n01 = hashNoiseCell(ix, iy + 1, periodX, seed);
+    const n11 = hashNoiseCell(ix + 1, iy + 1, periodX, seed);
+    return mix(mix(n00, n10, fx), mix(n01, n11, fx), fy);
+  };
+}
+
+function buildScatterPoints(
+  seed: number,
+  wrapW: number,
+  mapH: number,
+  edgeNoise: (x: number, y: number) => number,
+  kindNoise: (x: number, y: number) => number
+): ScatterPoint[] {
+  const minDist = SCATTER_MIN_REF * RADIUS_SCALE;
+  const minDistSq = minDist * minDist;
+  const pad = SCATTER_PAD_REF * RADIUS_SCALE;
+  const domainH = mapH + pad * 2;
+
+  const nx = Math.max(1, Math.round(wrapW / minDist));
+  const cellW = wrapW / nx;
+  const reachX = cellW < minDist ? 2 : 1;
+  const halfW = wrapW * 0.5;
+
+  const attempts = Math.max(
+    500,
+    Math.round(
+      (REF_SCATTER_ATTEMPTS * (wrapW * domainH)) /
+        REF_SCATTER_AREA /
+        (RADIUS_SCALE * RADIUS_SCALE)
+    )
+  );
+
+  const rnd = createRng((seed ^ 0x1459a2d3) >>> 0);
+  const grid = new Map<number, ScatterPoint[]>();
+  const out: ScatterPoint[] = [];
+
+  for (let n = 0; n < attempts; n++) {
+    const x = rnd() * wrapW;
+    const y = rnd() * domainH - pad;
+    const ix = Math.min(nx - 1, Math.max(0, Math.floor(x / cellW)));
+    const jy = Math.floor(y / minDist);
+
+    let free = true;
+    for (let ox = -reachX; ox <= reachX && free; ox++) {
+      const ix2 = ((ix + ox) % nx + nx) % nx;
+      for (let oy = -1; oy <= 1 && free; oy++) {
+        const bucket = grid.get((jy + oy) * nx + ix2);
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const p = bucket[i];
+          let dx = p.x - x;
+          if (dx > halfW) dx -= wrapW;
+          else if (dx < -halfW) dx += wrapW;
+          const dy = p.y - y;
+          if (dx * dx + dy * dy < minDistSq) {
+            free = false;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!free) continue;
+
+    const s = rnd();
+    const v = rnd();
+    const point: ScatterPoint = {
+      x,
+      y,
+      s,
+      v,
+      edge: edgeNoise(x, y),
+      kind: kindNoise(x, y),
+    };
+    const key = jy * nx + ix;
+    const bucket = grid.get(key);
+    if (bucket) bucket.push(point);
+    else grid.set(key, [point]);
+    out.push(point);
+  }
+
+  out.sort((a, b) => a.y - b.y);
+  return out;
+}
+
+function buildForestMask(state: GameState): Uint8Array {
+  const mask = new Uint8Array(state.width * state.height);
+  for (let i = 0; i < state.tiles.length; i++) {
+    if (state.tiles[i].terrain === 2) mask[i] = 1;
+  }
+  return mask;
+}
+
+function densityAt(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  x: number,
+  y: number
+): number {
+  const colStep = HEX_SIZE * SQRT3;
+  const rowStep = HEX_SIZE * 1.5;
+  const influenceR = HEX_SIZE * 1.25;
+  const influenceR2 = influenceR * influenceR;
+  const halfW = wrapWorldWidth(width) * 0.5;
+  const wrapW = halfW * 2;
+
+  const approxRow = Math.round((y - HEX_SIZE) / rowStep);
+  let sum = 0;
+
+  // Only nearby forest hexes can contribute to the compact R*1.25 kernel.
+  for (let r = approxRow - 2; r <= approxRow + 2; r++) {
+    if (r < 0 || r >= height) continue;
+    const rowShift = (r & 1) * 0.5 * colStep;
+    const approxCol = Math.round((x - HEX_SIZE - rowShift) / colStep);
+
+    for (let dc = -2; dc <= 2; dc++) {
+      const wrappedCol = ((approxCol + dc) % width + width) % width;
+      if (!mask[r * width + wrappedCol]) continue;
+
+      const cx = colStep * (wrappedCol + 0.5 * (r & 1)) + HEX_SIZE;
+      const cy = rowStep * r + HEX_SIZE;
+      let dx = x - cx;
+      if (dx > halfW) dx -= wrapW;
+      else if (dx < -halfW) dx += wrapW;
+      const dy = y - cy;
+      const t = (dx * dx + dy * dy) / influenceR2;
+      if (t < 1) {
+        const falloff = 1 - t;
+        sum += falloff * falloff;
+      }
+    }
+  }
+
+  return sum;
+}
+
+function computeChunkSignature(cache: ForestLayerCache, col: number, row: number): number {
+  const x0 = col * cache.chunkW;
+  const x1 = x0 + cache.chunkW;
+  const y0 = row * cache.chunkH;
+  const y1 = y0 + cache.chunkH;
+  const colStep = HEX_SIZE * SQRT3;
+  const rowStep = HEX_SIZE * 1.5;
+  const influence = HEX_SIZE * 1.25 + TREE_EXTENT + CHUNK_PAD_PX / CHUNK_PIXEL_SCALE + 2;
+
+  const rMin = Math.max(0, Math.floor((y0 - influence - HEX_SIZE) / rowStep));
+  const rMax = Math.min(cache.height - 1, Math.ceil((y1 + influence - HEX_SIZE) / rowStep));
+
+  let hash = 2166136261;
+  for (let r = rMin; r <= rMax; r++) {
+    const rowShift = (r & 1) * 0.5 * colStep;
+    let cMin = Math.floor((x0 - influence - HEX_SIZE - rowShift) / colStep) - 1;
+    let cMax = Math.ceil((x1 + influence - HEX_SIZE - rowShift) / colStep) + 1;
+    if (cMax - cMin + 1 >= cache.width) {
+      cMin = 0;
+      cMax = cache.width - 1;
+    }
+    for (let c = cMin; c <= cMax; c++) {
+      const wrappedCol = ((c % cache.width) + cache.width) % cache.width;
+      hash = Math.imul(hash ^ cache.forestMask[r * cache.width + wrappedCol], 16777619);
+    }
+  }
+  return hash >>> 0;
+}
+
+function findFirstPointAtOrAbove(points: readonly ScatterPoint[], y: number): number {
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].y < y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function buildChunk(
+  cache: ForestLayerCache,
+  col: number,
+  row: number,
+  signature: number
+): ForestChunk {
+  const x0 = col * cache.chunkW;
+  const x1 = x0 + cache.chunkW;
+  const y0 = row * cache.chunkH;
+  const y1 = y0 + cache.chunkH;
+
+  const innerW = Math.max(1, Math.round(cache.chunkW * CHUNK_PIXEL_SCALE));
+  const innerH = Math.max(1, Math.round(cache.chunkH * CHUNK_PIXEL_SCALE));
+  const canvas = document.createElement('canvas');
+  canvas.width = innerW + CHUNK_PAD_PX * 2;
+  canvas.height = innerH + CHUNK_PAD_PX * 2;
+  const chunk: ForestChunk = { signature, canvas, innerW, innerH };
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return chunk;
+
+  const sx = innerW / cache.chunkW;
+  const sy = innerH / cache.chunkH;
+  const ex0 = x0 - CHUNK_PAD_PX / sx;
+  const ex1 = x1 + CHUNK_PAD_PX / sx;
+  const ey0 = y0 - CHUNK_PAD_PX / sy;
+  const ey1 = y1 + CHUNK_PAD_PX / sy;
+
+  const minX = ex0 - TREE_EXTENT;
+  const maxX = ex1 + TREE_EXTENT;
+  const minY = ey0 - TREE_EXTENT;
+  const maxY = ey1 + TREE_EXTENT;
+
+  const trees: ForestTree[] = [];
+  const points = cache.points;
+  let start = findFirstPointAtOrAbove(points, minY);
+  for (; start < points.length && points[start].y <= maxY; start++) {
+    const p = points[start];
+    const kMin = Math.floor((minX - p.x) / cache.wrapW);
+    const kMax = Math.ceil((maxX - p.x) / cache.wrapW);
+
+    const copies: number[] = [];
+    for (let k = kMin; k <= kMax; k++) {
+      const px = p.x + k * cache.wrapW;
+      if (px >= minX && px <= maxX) copies.push(px);
+    }
+    if (copies.length === 0) continue;
+
+    const dens = densityAt(cache.forestMask, cache.width, cache.height, p.x, p.y);
+    const d = dens + (p.edge - 0.5) * EDGE_NOISE_AMPLITUDE;
+    const stray = dens > 0.04 && d > 0.14 && p.v < 0.07;
+    if (d <= 0.36 && !stray) continue;
+
+    const isPine = ((p.v * 997) % 1) < (p.kind - 0.3) * 1.3;
+    const size = ((isPine ? 15 : 18) + p.s * 6 - (d < 0.45 ? 3 : 0)) * RADIUS_SCALE;
+    const crown = isPine
+      ? BROADLEAF_CROWN_COUNT + ((p.v * CONIFER_CROWN_COUNT) | 0)
+      : (p.v * BROADLEAF_CROWN_COUNT) | 0;
+
+    for (let i = 0; i < copies.length; i++) {
+      trees.push({ x: copies[i], y: p.y, size, crown, dens });
+    }
+  }
+
+  trees.sort((a, b) => a.y - b.y);
+
+  ctx.setTransform(sx, 0, 0, sy, -ex0 * sx, -ey0 * sy);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  // Undergrowth pool first: all soft woodland floor circles sit under every tree.
+  const underRadius = 8 * RADIUS_SCALE;
+  ctx.fillStyle = '#46562f';
+  ctx.beginPath();
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i];
+    if (t.dens <= 0.55) continue;
+    ctx.moveTo(t.x + underRadius, t.y);
+    ctx.arc(t.x, t.y, underRadius, 0, Math.PI * 2);
+  }
+  ctx.fill();
+
+  // Then per tree: shadow + crown, back-to-front sorted by y.
+  const shadowOffX = 2.5 * RADIUS_SCALE;
+  const shadowOffY = 3.5 * RADIUS_SCALE;
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i];
+    ctx.fillStyle = 'rgba(20,30,15,.28)';
+    ctx.beginPath();
+    ctx.arc(t.x + shadowOffX, t.y + shadowOffY, t.size * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    const crownImg = cache.crowns[t.crown];
+    if (crownImg) {
+      ctx.drawImage(crownImg, t.x - t.size / 2, t.y - t.size / 2, t.size, t.size);
+    }
+  }
+
+  return chunk;
+}
+
+function getChunk(cache: ForestLayerCache, col: number, row: number): ForestChunk {
+  const key = `${col},${row}`;
+  const signature = computeChunkSignature(cache, col, row);
+  const existing = cache.chunks.get(key);
+  if (existing && existing.signature === signature) return existing;
+  const chunk = buildChunk(cache, col, row, signature);
+  cache.chunks.set(key, chunk);
+  return chunk;
+}
+
+/**
+ * Keeps the scatter/crown caches across ordinary state updates. Only the terrain
+ * mask is refreshed when terrain changes; individual chunks rebuild lazily when
+ * the local forest pattern around them changes.
+ */
+export function syncForestLayerCache(
+  prev: ForestLayerCache | null,
+  state: GameState,
+  terrainHash: number
+): ForestLayerCache {
+  const seed = state.config.seed >>> 0;
+  const width = state.width;
+  const height = state.height;
+
+  if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
+    if (prev.terrainHash === terrainHash) {
+      if (prev.tilesRef === state.tiles) return prev;
+      return { ...prev, tilesRef: state.tiles };
+    }
+    return {
+      ...prev,
+      tilesRef: state.tiles,
+      terrainHash,
+      forestMask: buildForestMask(state),
+    };
+  }
+
+  const wrapW = wrapWorldWidth(width);
+  const mapH = height * HEX_SIZE * 1.5 + HEX_SIZE * 0.5;
+  const edgeNoise = makeWorldNoise(
+    (seed ^ 0x51f15e5d) >>> 0,
+    EDGE_NOISE_CELL_REF * RADIUS_SCALE,
+    wrapW
+  );
+  const kindNoise = makeWorldNoise(
+    (seed ^ 0x2c1b3c6d) >>> 0,
+    KIND_NOISE_CELL_REF * RADIUS_SCALE,
+    wrapW
+  );
+  const points = buildScatterPoints(seed, wrapW, mapH, edgeNoise, kindNoise);
+  const chunkCols = Math.max(1, Math.ceil(wrapW / CHUNK_TARGET_WORLD));
+  const chunkRows = Math.max(1, Math.ceil(mapH / CHUNK_TARGET_WORLD));
+
+  return {
+    seed,
+    width,
+    height,
+    wrapW,
+    mapH,
+    tilesRef: state.tiles,
+    terrainHash,
+    forestMask: buildForestMask(state),
+    points,
+    crowns: getCrownTextures(),
+    chunkCols,
+    chunkRows,
+    chunkW: wrapW / chunkCols,
+    chunkH: mapH / chunkRows,
+    chunks: new Map(),
+  };
+}
+
+export function drawForestLayer(
+  ctx: CanvasRenderingContext2D,
+  cache: ForestLayerCache,
+  shifts: readonly number[],
+  visMinWx: number,
+  visMaxWx: number,
+  visMinWy: number,
+  visMaxWy: number
+): void {
+  if (shifts.length === 0 || cache.points.length === 0) return;
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  for (let row = 0; row < cache.chunkRows; row++) {
+    const y0 = row * cache.chunkH;
+    const y1 = y0 + cache.chunkH;
+    if (y1 < visMinWy || y0 > visMaxWy) continue;
+
+    for (let col = 0; col < cache.chunkCols; col++) {
+      const x0 = col * cache.chunkW;
+      const x1 = x0 + cache.chunkW;
+
+      let visible = false;
+      for (let s = 0; s < shifts.length; s++) {
+        const shiftX = shifts[s];
+        if (x1 + shiftX >= visMinWx && x0 + shiftX <= visMaxWx) {
+          visible = true;
+          break;
+        }
+      }
+      if (!visible) continue;
+
+      const chunk = getChunk(cache, col, row);
+      for (let s = 0; s < shifts.length; s++) {
+        const shiftX = shifts[s];
+        if (x1 + shiftX < visMinWx || x0 + shiftX > visMaxWx) continue;
+        ctx.drawImage(
+          chunk.canvas,
+          CHUNK_PAD_PX,
+          CHUNK_PAD_PX,
+          chunk.innerW,
+          chunk.innerH,
+          x0 + shiftX,
+          y0,
+          cache.chunkW,
+          cache.chunkH
+        );
+      }
+    }
+  }
+
+  ctx.restore();
+}

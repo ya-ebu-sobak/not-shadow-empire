@@ -15,8 +15,8 @@ import type { GameState, TerrainType } from '../game/types';
  *  - Multi-level mipmap pyramid for shimmer-free zoomed-out overview
  *  - Resolution-independent vector contours (shoreline, bathymetry, elevation,
  *    subtle mountain ridge accents) via marching squares
- *  - Dense, tiny overlapping stylized forest canopies with soft NW lighting and
- *    zero cartoon ink outlines, mipmapped far away and crisp sprite-culled up close
+ *  - Forest canopy layer is rendered separately by forestLayerRenderer so the
+ *    hex grid can sit underneath trees and above the ground.
  */
 
 const LIGHT_X = -0.64;
@@ -32,16 +32,6 @@ interface PolyLineSeg {
   y1: number;
   x2: number;
   y2: number;
-}
-
-interface ForestTree {
-  x: number;
-  y: number;
-  r: number;
-  variant: number;
-  tone: number; // subtle per-tree shade variation [-1..1]
-  elevLift: number; // subtle brightness adjust on sunlit slopes
-  isConifer: boolean;
 }
 
 interface RidgeAccent {
@@ -76,12 +66,6 @@ export interface StylizedTerrainCache {
   plateauRims: PolyLineSeg[];
   ridgeHighlights: RidgeAccent[];
   ridgeShadows: RidgeAccent[];
-  /** Deterministic dense tiny forest canopy scatter (sorted NW->SE for natural overlap). */
-  trees: ForestTree[];
-  /** Pre-rendered soft-shaded stylized top-down tree crown sprites (no ink outlines). */
-  crownSprites: HTMLCanvasElement[];
-  /** Soft shadow stamp matching the crowns. */
-  crownShadowSprite: HTMLCanvasElement;
 }
 
 // ---------- Fast deterministic hashing & cylindrically periodic noise ----------
@@ -224,157 +208,6 @@ function directionalRidge(
   const spurs = (sCenter + sOther) * 0.5;
 
   return clamp01(broadSpine * 0.42 + elongatedMain * 0.40 + spurs * 0.18);
-}
-
-// ---------- Stylized Top-Down Tree Crown Sprite Atlas (Zero Ink Outlines!) ----------
-
-let cachedCrownSprites: HTMLCanvasElement[] | null = null;
-let cachedShadowSprite: HTMLCanvasElement | null = null;
-
-/**
- * Generates 8 tiny soft-shaded stylized top-down tree crown sprites and a
- * matching soft shadow sprite. Zero dark comic outlines, muted natural greens,
- * consistent NW illumination so dense clusters read as coherent velvety forests.
- */
-function ensureCrownSprites(): {
-  sprites: HTMLCanvasElement[];
-  shadow: HTMLCanvasElement;
-} {
-  if (cachedCrownSprites && cachedShadowSprite) {
-    return { sprites: cachedCrownSprites, shadow: cachedShadowSprite };
-  }
-
-  const size = 48;
-  const half = size * 0.5;
-
-  // Muted natural forest canopy palettes (highlight NW -> mid -> shade SE)
-  const palettes: [
-    [number, number, number],
-    [number, number, number],
-    [number, number, number],
-    boolean, // conifer-ish star/tiered feel vs broad rounded crown
-  ][] = [
-    [[86, 104, 68], [58, 76, 52], [38, 52, 38], true],   // deep pine
-    [[96, 112, 74], [66, 84, 56], [42, 58, 40], true],   // dark spruce
-    [[102, 118, 78], [72, 90, 58], [48, 64, 42], false], // olive evergreen
-    [[108, 122, 82], [78, 96, 62], [52, 68, 44], false], // muted moss broadleaf
-    [[92, 108, 70], [64, 82, 54], [40, 56, 38], true],   // boreal cedar
-    [[114, 122, 82], [84, 98, 64], [58, 72, 46], false], // warm sage canopy
-    [[118, 116, 76], [88, 92, 58], [58, 62, 40], false], // rare dry-olive birch
-    [[80, 96, 64], [54, 70, 48], [34, 48, 36], true],    // shadowed deep fir
-  ];
-
-  const sprites = palettes.map(([hi, mid, lo, isConifer], pIdx) => {
-    const c = document.createElement('canvas');
-    c.width = size;
-    c.height = size;
-    const ctx = c.getContext('2d');
-    if (!ctx) return c;
-
-    // Soft organic crown silhouette with subtle lobes (NO hard outline!)
-    const lobes = isConifer ? 9 : 7;
-    const baseR = size * 0.34;
-    const drawCrownShape = (ox: number, oy: number, rScale: number, phaseShift: number) => {
-      ctx.beginPath();
-      const steps = 36;
-      for (let i = 0; i <= steps; i++) {
-        const a = (i / steps) * Math.PI * 2;
-        const wob =
-          Math.sin(a * lobes + pIdx * 1.7 + phaseShift) * (isConifer ? 0.14 : 0.10) +
-          Math.cos(a * (lobes + 4) - pIdx * 2.3) * 0.05;
-        const r = baseR * rScale * (1 + wob);
-        const px = half + ox + Math.cos(a) * r;
-        const py = half + oy + Math.sin(a) * r;
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-    };
-
-    // Base crown mass shaded smoothly from NW (highlight) to SE (shadow)
-    drawCrownShape(0, 0, 1.0, 0);
-    const grad = ctx.createRadialGradient(
-      half - size * 0.13,
-      half - size * 0.13,
-      size * 0.04,
-      half + size * 0.06,
-      half + size * 0.06,
-      baseR * 1.24
-    );
-    grad.addColorStop(0, `rgb(${hi[0]}, ${hi[1]}, ${hi[2]})`);
-    grad.addColorStop(0.55, `rgb(${mid[0]}, ${mid[1]}, ${mid[2]})`);
-    grad.addColorStop(1, `rgb(${lo[0]}, ${lo[1]}, ${lo[2]})`);
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    // Soft interior tufted foliage crown volume (gives readable stylized density)
-    const tuftCount = isConifer ? 3 : 4;
-    for (let t = 0; t < tuftCount; t++) {
-      const ang = (t / tuftCount) * Math.PI * 2 + pIdx * 0.9 - 2.3;
-      const dist = baseR * (isConifer ? 0.20 : 0.26);
-      const tx = Math.cos(ang) * dist - size * 0.03;
-      const ty = Math.sin(ang) * dist - size * 0.03;
-      const tr = baseR * (isConifer ? 0.44 : 0.46);
-      const isLit = Math.cos(ang) * LX + Math.sin(ang) * LY > -0.15;
-      const tGrad = ctx.createRadialGradient(tx + half - 2, ty + half - 2, 1, tx + half, ty + half, tr);
-      if (isLit) {
-        tGrad.addColorStop(0, `rgba(${Math.min(255, hi[0] + 12)}, ${Math.min(255, hi[1] + 11)}, ${Math.min(255, hi[2] + 8)}, 0.48)`);
-        tGrad.addColorStop(1, `rgba(${mid[0]}, ${mid[1]}, ${mid[2]}, 0)`);
-      } else {
-        tGrad.addColorStop(0, `rgba(${lo[0]}, ${lo[1]}, ${lo[2]}, 0.36)`);
-        tGrad.addColorStop(1, `rgba(${lo[0]}, ${lo[1]}, ${lo[2]}, 0)`);
-      }
-      ctx.fillStyle = tGrad;
-      ctx.beginPath();
-      ctx.arc(half + tx, half + ty, tr, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Subtle sunlit upper crown tip on conifers for crisp top-down relief
-    if (isConifer) {
-      drawCrownShape(-size * 0.035, -size * 0.035, 0.46, 0.8);
-      const topGrad = ctx.createRadialGradient(
-        half - size * 0.08,
-        half - size * 0.08,
-        0.5,
-        half - size * 0.03,
-        half - size * 0.03,
-        baseR * 0.54
-      );
-      topGrad.addColorStop(0, `rgba(${Math.min(255, hi[0] + 16)}, ${Math.min(255, hi[1] + 15)}, ${Math.min(255, hi[2] + 10)}, 0.55)`);
-      topGrad.addColorStop(1, `rgba(${mid[0]}, ${mid[1]}, ${mid[2]}, 0)`);
-      ctx.fillStyle = topGrad;
-      ctx.fill();
-    }
-
-    // Very soft ambient canopy rim darkening (never a comic black outline!)
-    drawCrownShape(0, 0, 1.0, 0);
-    ctx.strokeStyle = `rgba(${Math.max(18, lo[0] - 10)}, ${Math.max(24, lo[1] - 10)}, ${Math.max(20, lo[2] - 8)}, 0.22)`;
-    ctx.lineWidth = 1.3;
-    ctx.stroke();
-
-    return c;
-  });
-
-  // Soft elliptical SE ground shadow sprite
-  const shadow = document.createElement('canvas');
-  shadow.width = size;
-  shadow.height = size;
-  const sctx = shadow.getContext('2d');
-  if (sctx) {
-    const sg = sctx.createRadialGradient(half, half, size * 0.08, half, half, size * 0.44);
-    sg.addColorStop(0, 'rgba(20, 30, 22, 0.36)');
-    sg.addColorStop(0.65, 'rgba(20, 30, 22, 0.16)');
-    sg.addColorStop(1, 'rgba(20, 30, 22, 0)');
-    sctx.fillStyle = sg;
-    sctx.beginPath();
-    sctx.arc(half, half, size * 0.44, 0, Math.PI * 2);
-    sctx.fill();
-  }
-
-  cachedCrownSprites = sprites;
-  cachedShadowSprite = shadow;
-  return { sprites, shadow };
 }
 
 // ---------- Marching-Squares Contour Extractor (Resolution-Independent Lines!) ----------
@@ -610,14 +443,13 @@ export function buildStylizedTerrainCache(
 
   // Choose base raster resolution intelligently from map architecture:
   // ~1.1-1.35x world pixels gives silky smooth heightfield & slopes (<200ms bake),
-  // while vector contours & viewport-culled tree crown sprites stay razor sharp at ANY zoom!
+  // while vector contours stay razor sharp at ANY zoom!
   const baseScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
   const gw = Math.max(2, Math.ceil(wrapW * baseScale));
   const gh = Math.max(2, Math.ceil(mapH * baseScale));
   const invS = 1 / baseScale;
 
   const rangeInfo = precomputeTileRangeInfo(state);
-  const { sprites: crownSprites, shadow: crownShadowSprite } = ensureCrownSprites();
 
   // Precompute hex centers into flat Float32Arrays for super-fast tight-loop lookup
   const hexCx = new Float32Array(width * height);
@@ -941,9 +773,6 @@ export function buildStylizedTerrainCache(
       plateauRims: [],
       ridgeHighlights: [],
       ridgeShadows: [],
-      trees: [],
-      crownSprites,
-      crownShadowSprite,
     };
   }
 
@@ -1199,92 +1028,10 @@ export function buildStylizedTerrainCache(
   const contourMajor = extractContours(elevField, gw, gh, 0.44, baseScale, landField, 0.58, 1.0);
   const plateauRims = extractContours(elevField, gw, gh, 0.31, baseScale, plateauField, 0.25, 1.0);
 
-  // --- Pass 5: Dense, Tiny Stylized Overlapping Forest Canopies ---
-  // Jittered fine Poisson-like grid across the continuous forest weight field!
-  // Individual tree canopies are 2.4..4.0 world units radius (~55..65 trees per dense hex),
-  // forming lush, coherent overlapping vegetation masses — NEVER isolated giant bushes!
-  const trees: ForestTree[] = [];
-  const cellSize = 5.6; // dense velvety woods with fast render performance!
-  const cols = Math.ceil(wrapW / cellSize);
-  const rows = Math.ceil(mapH / cellSize);
-
-  for (let ry = 0; ry < rows; ry++) {
-    for (let cx = 0; cx < cols; cx++) {
-      const id = ry * cols + cx;
-      const jx = (hashInt(id, seed + 1701) - 0.5) * cellSize * 0.86;
-      const jy = (hashInt(id, seed + 1907) - 0.5) * cellSize * 0.86;
-      const wx = ((cx + 0.5) * cellSize + jx + wrapW) % wrapW;
-      const wy = (ry + 0.5) * cellSize + jy;
-      if (wy < 2 || wy > mapH - 2) continue;
-
-      const gx = Math.min(gw - 1, Math.max(0, Math.floor(wx * baseScale)));
-      const gy = Math.min(gh - 1, Math.max(0, Math.floor(wy * baseScale)));
-      const fIdx = gy * gw + gx;
-
-      // Skip ocean, high snow peaks, glaciers & bare desert cores
-      if (landField[fIdx] < 0.55) continue;
-      const wf = wForestArr[fIdx];
-      const wh = wHillsArr[fIdx];
-      const wp = wPlainsArr[fIdx];
-      const wm = wMtnArr[fIdx];
-
-      // Subtle low-frequency natural woodland clearings/glades inside huge forest belts
-      const gladeNoise = cylFbm(wx, wy, wrapW, Math.max(10, Math.round(width * 1.4)), 2, seed + 2203);
-      const effectiveForest = wf + (wh * 0.08 + wp * 0.05) * smoothstep(0.18, 0.45, wf);
-
-      // Keep forest strictly where forest weight exists, feathering cleanly at woodland borders
-      let spawnProb = 0;
-      if (effectiveForest >= 0.24) {
-        spawnProb = smoothstep(0.24, 0.60, effectiveForest) * 0.96;
-        if (gladeNoise < 0.25) spawnProb *= 0.26; // small natural interior clearings
-      } else if (effectiveForest >= 0.14 && gladeNoise > 0.52) {
-        // Sparse scattered edge trees tapering naturally out onto neighboring plains/hills
-        spawnProb = 0.24 * smoothstep(0.14, 0.24, effectiveForest);
-      }
-
-      // Reduce trees on high rocky mountain slopes for realistic timberline!
-      if (wm > 0.35 || elevField[fIdx] > 0.52) {
-        spawnProb *= smoothstep(0.62, 0.38, elevField[fIdx]);
-      }
-
-      if (spawnProb <= 0.02 || hashInt(id, seed + 2411) > spawnProb) continue;
-
-      const sizeRoll = hashInt(id, seed + 2609);
-      const edgeTaper = lerp(0.74, 1.0, smoothstep(0.20, 0.60, effectiveForest));
-      const r = (2.35 + sizeRoll * 1.65) * edgeTaper;
-
-      // Favor darker conifers toward higher elevation / cooler latitudes
-      const latCool = 1 - Math.sin(clamp01(wy / mapH) * Math.PI);
-      const coniferProb = clamp01(0.28 + latCool * 0.38 + wh * 0.20 + wm * 0.35);
-      const isConifer = hashInt(id, seed + 2801) < coniferProb;
-
-      const variant = isConifer
-        ? [0, 1, 4, 7][Math.floor(hashInt(id, seed + 3001) * 4)]
-        : [2, 3, 5, 6][Math.floor(hashInt(id, seed + 3001) * 4)];
-
-      const eL = elevField[gy * gw + ((gx - 1 + gw) % gw)];
-      const eU = elevField[Math.max(0, gy - 1) * gw + gx];
-      const elevLift = clamp01(0.5 + (eL + eU - elevField[fIdx] * 2) * 5) - 0.5;
-
-      trees.push({
-        x: wx,
-        y: wy,
-        r,
-        variant,
-        tone: (hashInt(id, seed + 3203) - 0.5) * 0.16,
-        elevLift,
-        isConifer,
-      });
-    }
-  }
-
-  // Sort NW -> SE so overlapping tree crowns stack consistently with the NW sun!
-  trees.sort((a, b) => a.y + a.x * 0.22 - (b.y + b.x * 0.22));
-
-  // Build relief-only mip pyramid (used when zoomed IN so live crisp crown sprites replace baked trees cleanly!)
+  // Build relief-only mip pyramid.
   const reliefOnlyMips = buildMipPyramid(reliefCanvas);
 
-  // Build full composite canvas WITH baked canopy layer + crisp contours for ultra-fast,
+  // Build full composite canvas WITH crisp contours for ultra-fast,
   // shimmer-free zoomed-out overview rendering (single blit + mipmap selection!).
   const compositeCanvas = document.createElement('canvas');
   compositeCanvas.width = gw;
@@ -1305,12 +1052,6 @@ export function buildStylizedTerrainCache(
     drawContourLayer(cctx, coastLines, 'rgba(34, 48, 58, 0.42)', 0.9);
     drawRidgeAccents(cctx, ridgeHighlights, ridgeShadows, 1.0);
     cctx.restore();
-
-    // Bake soft canopy carpet directly into the overview canvas (with toroidal X wrap!)
-    cctx.save();
-    cctx.scale(baseScale, baseScale);
-    drawForestCanopies(cctx, trees, crownSprites, crownShadowSprite, wrapW, 0, wrapW, 0.92);
-    cctx.restore();
   }
 
   const mips = buildMipPyramid(compositeCanvas);
@@ -1330,9 +1071,6 @@ export function buildStylizedTerrainCache(
     plateauRims,
     ridgeHighlights,
     ridgeShadows,
-    trees,
-    crownSprites,
-    crownShadowSprite,
   };
 }
 
@@ -1391,55 +1129,6 @@ function drawRidgeAccents(
   }
 }
 
-function drawForestCanopies(
-  ctx: CanvasRenderingContext2D,
-  trees: readonly ForestTree[],
-  crownSprites: readonly HTMLCanvasElement[],
-  shadowSprite: HTMLCanvasElement,
-  wrapW: number,
-  visMinX: number,
-  visMaxX: number,
-  alphaScale: number
-): void {
-  if (trees.length === 0 || alphaScale <= 0.01) return;
-
-  const shifts: number[] = [];
-  const kMin = Math.floor((visMinX - wrapW) / wrapW);
-  const kMax = Math.ceil(visMaxX / wrapW);
-  for (let k = kMin; k <= kMax; k++) shifts.push(k * wrapW);
-
-  // Pass 1: Unified soft SE woodland shadow pools (grounds the entire forest mass!)
-  ctx.save();
-  ctx.globalAlpha = 0.72 * alphaScale;
-  for (let i = 0; i < trees.length; i++) {
-    const t = trees[i];
-    const sr = t.r * 1.48;
-    const offX = t.r * 0.42;
-    const offY = t.r * 0.46;
-    for (let si = 0; si < shifts.length; si++) {
-      const px = t.x + shifts[si] + offX;
-      if (px + sr < visMinX || px - sr > visMaxX) continue;
-      ctx.drawImage(shadowSprite, px - sr, t.y + offY - sr, sr * 2, sr * 2);
-    }
-  }
-  ctx.restore();
-
-  // Pass 2: Crisp soft-shaded overlapping tree crowns (NO ink outlines!)
-  ctx.save();
-  ctx.globalAlpha = alphaScale;
-  for (let i = 0; i < trees.length; i++) {
-    const t = trees[i];
-    const sprite = crownSprites[t.variant % crownSprites.length];
-    const dr = t.r * 1.47; // matches crown shape (0.34/0.50 of sprite canvas)
-    for (let si = 0; si < shifts.length; si++) {
-      const px = t.x + shifts[si];
-      if (px + dr < visMinX || px - dr > visMaxX) continue;
-      ctx.drawImage(sprite, px - dr, t.y - dr, dr * 2, dr * 2);
-    }
-  }
-  ctx.restore();
-}
-
 /**
  * Selects the optimal mip level matching `effectiveScale = cam.z * dpr`
  * so zoomed-out views never shimmer/alias and panning remains silky smooth.
@@ -1455,9 +1144,10 @@ function pickMip(mips: readonly TerrainMipLevel[], effectiveScale: number, baseS
 }
 
 /**
- * Renders the unified stylized strategy map terrain across all visible cylindrical
+ * Renders the unified stylized strategy map ground terrain across all visible cylindrical
  * wrap shifts using adaptive mipmap LOD (far), smooth cross-fade transition,
- * and razor-sharp live vector contours + viewport-culled tree crown sprites (close-up).
+ * and razor-sharp live vector contours (close-up). Trees are drawn separately above
+ * the hex grid by forestLayerRenderer.
  */
 export function drawStylizedTerrain(
   ctx: CanvasRenderingContext2D,
@@ -1520,18 +1210,6 @@ export function drawStylizedTerrain(
     ctx.restore();
   }
   ctx.restore();
-
-  // Viewport-culled crisp overlapping stylized tree canopies (razor-sharp at 2.8x zoom!)
-  drawForestCanopies(
-    ctx,
-    cache.trees,
-    cache.crownSprites,
-    cache.crownShadowSprite,
-    wrapW,
-    visMinWx - 10,
-    visMaxWx + 10,
-    0.96 * liveBlend
-  );
 }
 
 /** Re-export TerrainType usage guard if needed for callers. */

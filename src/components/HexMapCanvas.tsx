@@ -20,6 +20,11 @@ import {
   drawStylizedTerrain,
   type StylizedTerrainCache,
 } from './terrainRenderer';
+import {
+  drawForestLayer,
+  syncForestLayerCache,
+  type ForestLayerCache,
+} from './forestLayerRenderer';
 import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from './satelliteRivers';
 import {
   buildingCountsSignature,
@@ -31,6 +36,7 @@ import {
   drawBuildingLayerFills,
   drawBuildingLayerLabels,
 } from './buildingLayerRenderer';
+import { drawRoadLayer } from './roadLayerRenderer';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
@@ -40,7 +46,6 @@ import {
   EDGE_TO_DIR,
   getNeighbors,
   getRoadEdgeTier,
-  hasAnyRoadEdge,
   HEX_SIZE,
   hexCenter,
   hexKey,
@@ -53,7 +58,6 @@ import type {
   GameState,
   LogisticsSnapshot,
   MapLayerMode,
-  RoadTier,
   Unit,
 } from '../game/types';
 
@@ -109,70 +113,6 @@ function drawHexPath(
 ): void {
   ctx.beginPath();
   addHexSubpath(ctx, cx, cy, size);
-}
-
-function drawRoadLink(
-  ctx: CanvasRenderingContext2D,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  tier: RoadTier,
-  bottleneck: boolean,
-  logisticsMode: boolean
-): void {
-  ctx.save();
-  ctx.lineCap = 'round';
-
-  if (logisticsMode) {
-    ctx.strokeStyle = bottleneck ? '#EF4444' : tier === 3 ? '#38BDF8' : '#22C55E';
-    ctx.lineWidth = tier === 3 ? 5 : tier === 2 ? 4 : 3;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-    ctx.restore();
-    return;
-  }
-
-  if (tier === 1) {
-    ctx.strokeStyle = '#9A7B4F';
-    ctx.lineWidth = 2.5;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-  } else if (tier === 2) {
-    ctx.strokeStyle = '#1E252D';
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-    ctx.strokeStyle = '#E08A3C';
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-  } else if (tier === 3) {
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 5.5;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-    ctx.strokeStyle = '#E2E8F0';
-    ctx.lineWidth = 2;
-    ctx.setLineDash([2, 3]);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-  }
-  ctx.restore();
 }
 
 interface UnitAnim {
@@ -262,6 +202,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const prevUnitPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const animRafRef = useRef<number | null>(null);
   const terrainCacheRef = useRef<StylizedTerrainCache | null>(null);
+  const forestCacheRef = useRef<ForestLayerCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
   const buildingLayoutCacheRef = useRef<
     Map<string, { signature: string; layout: HexBuildingLayout }>
@@ -481,6 +422,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     const margin = HEX_SIZE * 3;
     const visMinWx = (0 - cam.x) / cam.z - margin;
     const visMaxWx = (w - cam.x) / cam.z + margin;
+    const visMinWy = (0 - cam.y) / cam.z - margin;
+    const visMaxWy = (h - cam.y) / cam.z + margin;
     const minK = Math.floor((visMinWx - wrapW) / wrapW);
     const maxK = Math.ceil(visMaxWx / wrapW);
     const shifts: number[] = [];
@@ -488,13 +431,15 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       shifts.push(k * wrapW);
     }
 
-    // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours + tree sprites close)
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v2`;
+    // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours close)
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v3`;
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
       terrainCache = buildStylizedTerrainCache(state, cacheKey);
       terrainCacheRef.current = terrainCache;
     }
+    const forestCache = syncForestLayerCache(forestCacheRef.current, state, terrainHash);
+    forestCacheRef.current = forestCache;
 
     drawStylizedTerrain(ctx, terrainCache, shifts, visMinWx, visMaxWx, cam.z * dp);
 
@@ -585,10 +530,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
     }
 
-    if (hasFog) {
-      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
-      ctx.fill(fogPath);
-    }
     if (resDimPath && hasResDim) {
       ctx.fillStyle = 'rgba(12, 18, 24, 0.46)';
       ctx.fill(resDimPath);
@@ -597,16 +538,26 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.fillStyle = 'rgba(224, 138, 60, 0.34)';
       ctx.fill(reachPath);
     }
-    if (hasFogGrid) {
-      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
-      ctx.lineWidth = 0.65;
-      ctx.stroke(fogGridPath);
-    }
     if (hasVisGrid) {
       ctx.strokeStyle =
         layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
       ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
       ctx.stroke(visGridPath);
+    }
+
+    // 1.2 Forest canopy layer: undergrowth, then per-tree shadows and crowns.
+    // Drawn after the hex grid (so grid lines never cut across trees) and before
+    // fog, rivers, roads, cities, units and all map labels/icons.
+    drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
+
+    if (hasFog) {
+      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
+      ctx.fill(fogPath);
+    }
+    if (hasFogGrid) {
+      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
+      ctx.lineWidth = 0.65;
+      ctx.stroke(fogGridPath);
     }
 
     // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
@@ -624,38 +575,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         riverCacheRef.current = riverNet;
       }
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
-    }
-
-    // 1.6 Seamless Continuous Country Outer Borders (batched per faction, single stroke, zero seams)
-    if (borderSegmentsByFaction.size > 0) {
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-      for (const [owner, segs] of borderSegmentsByFaction) {
-        if (segs.length === 0) continue;
-        ctx.beginPath();
-        let any = false;
-        for (let i = 0; i < segs.length; i++) {
-          const [x1, y1, x2, y2] = segs[i];
-          const minX = x1 < x2 ? x1 : x2;
-          const maxX = x1 > x2 ? x1 : x2;
-          for (let s = 0; s < shifts.length; s++) {
-            const shiftX = shifts[s];
-            if (maxX + shiftX < visMinWx || minX + shiftX > visMaxWx) continue;
-            ctx.moveTo(x1 + shiftX, y1);
-            ctx.lineTo(x2 + shiftX, y2);
-            any = true;
-          }
-        }
-        if (!any) continue;
-        ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
-        ctx.lineWidth = 4.2;
-        ctx.stroke();
-        ctx.strokeStyle = FACTION_COLORS[owner];
-        ctx.lineWidth = 2.4;
-        ctx.stroke();
-      }
-      ctx.restore();
     }
 
     // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
@@ -791,46 +710,53 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       hoveredHex,
     });
 
-    // 2. Road Network Links (strictly explicit edges only — no automatic neighbor connections)
-    const drawnRoadEdges = new Set<string>();
-    if (state.roadEdges) {
-      for (const [ek, tier] of Object.entries(state.roadEdges)) {
-        if (tier <= 0 || drawnRoadEdges.has(ek)) continue;
-        drawnRoadEdges.add(ek);
-        const [aPart, bPart] = ek.split('|');
-        const [ax, ay] = aPart.split(',').map(Number);
-        const [bx, by] = bPart.split(',').map(Number);
-        const kA = hexKey(ax, ay);
-        const kB = hexKey(bx, by);
-        if (!visible.has(kA) && !visible.has(kB)) continue;
-        const [baseAx, ayPx] = hexCenter(ax, ay);
-        const [rawBx, byPx] = hexCenter(bx, by);
-        const dx = wrapDeltaX(rawBx - baseAx, wrapW);
-        const bottleneck = Boolean(logistics.hexes[kA]?.isBottleneck || logistics.hexes[kB]?.isBottleneck);
-
-        for (const shiftX of shifts) {
-          const cx = baseAx + shiftX;
-          if (Math.max(cx, cx + dx) < visMinWx || Math.min(cx, cx + dx) > visMaxWx) continue;
-          drawRoadLink(ctx, cx, ayPx, cx + dx, byPx, tier, bottleneck, layer === 'logistics');
-        }
-      }
-    }
-    // Isolated road hubs without any explicit edge yet
-    for (const tile of state.tiles) {
-      if (tile.road === 0) continue;
-      if (hasAnyRoadEdge(state.roadEdges, tile.x, tile.y, state.width, state.height)) continue;
-      const k = hexKey(tile.x, tile.y);
-      if (!visible.has(k)) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      for (const shiftX of shifts) {
-        const cx = baseCx + shiftX;
-        if (cx < visMinWx || cx > visMaxWx) continue;
-        ctx.fillStyle = tile.road === 3 ? '#E2E8F0' : tile.road === 2 ? '#E08A3C' : '#9A7B4F';
+    // 1.9 Seamless Continuous Country Outer Borders (batched per faction, single stroke, zero seams)
+    if (borderSegmentsByFaction.size > 0) {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const [owner, segs] of borderSegmentsByFaction) {
+        if (segs.length === 0) continue;
         ctx.beginPath();
-        ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
-        ctx.fill();
+        let any = false;
+        for (let i = 0; i < segs.length; i++) {
+          const [x1, y1, x2, y2] = segs[i];
+          const minX = x1 < x2 ? x1 : x2;
+          const maxX = x1 > x2 ? x1 : x2;
+          for (let s = 0; s < shifts.length; s++) {
+            const shiftX = shifts[s];
+            if (maxX + shiftX < visMinWx || minX + shiftX > visMaxWx) continue;
+            ctx.moveTo(x1 + shiftX, y1);
+            ctx.lineTo(x2 + shiftX, y2);
+            any = true;
+          }
+        }
+        if (!any) continue;
+        ctx.strokeStyle = 'rgba(15, 20, 25, 0.9)';
+        ctx.lineWidth = 4.2;
+        ctx.stroke();
+        ctx.strokeStyle = FACTION_COLORS[owner];
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
       }
+      ctx.restore();
     }
+
+    // 2. Road Network (micro-hex edge routing + straight links between neighbouring sites)
+    drawRoadLayer(ctx, {
+      layouts: buildingLayouts,
+      visible,
+      shifts,
+      visMinWx,
+      visMaxWx,
+      cam,
+      dpr: dp,
+      canvasWidth: w,
+      canvasHeight: h,
+      width: state.width,
+      height: state.height,
+      roadEdges: state.roadEdges,
+    });
 
     // 2.2 Road Construction Blueprints (strictly explicit roadConnectTo links)
     for (const tile of state.tiles) {
