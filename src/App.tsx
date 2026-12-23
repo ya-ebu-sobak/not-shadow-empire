@@ -21,10 +21,18 @@ import {
   ROAD_META,
   STATE_VERSION,
   UNIT_DEFS,
-  addStockpilePhysicalValue,
   ensureCityMarketPrices,
   getStockpilePhysicalValue,
 } from './game/constants';
+import {
+  PRIVATE_OWNER_ORDER,
+  addWarehouseQty,
+  cloneWarehouse,
+  makeEmptyWarehouse,
+  splitStockUnits,
+  toStockUnits,
+} from './game/warehouse';
+import { ensureCityClasses } from './game/money';
 import { computeCombatPreview, computeDetection } from './game/combat';
 import { createStarterModelsForFaction, getUnitModel, roundToStep } from './game/design';
 import {
@@ -63,16 +71,139 @@ import {
 } from './game/reducer';
 import type {
   BuildMaterial,
+  CargoShipment,
+  City,
   GameAction,
   GameState,
+  HexConstructionProject,
   MapLayerMode,
+  OwnerKey,
+  PendingPropertyAssetOrder,
+  ReservedMaterialsByOwner,
   RoadTier,
+  SocialClassKey,
   Unit,
   UnitModel,
   PhysicalResourceKey,
 } from './game/types';
 
 const SAVE_KEY = 'shadow_colony_save_v10';
+
+function getLegacyLivePrivateKeys(city: City): SocialClassKey[] {
+  if (!city.classes) return ['workers'];
+  const live = PRIVATE_OWNER_ORDER.filter((k) => {
+    const cls = city.classes?.[k];
+    if (!cls) return false;
+    return (cls.pop ?? 0) > 0 || (cls.walletCents ?? 0) > 0 || (cls.investPoolCents ?? 0) > 0;
+  });
+  return live.length > 0 ? live : ['workers'];
+}
+
+function getLegacyOwnerKey(city: City | undefined, sector: 'public' | 'private' | undefined, preferElites = true): OwnerKey {
+  if (sector === 'public' && city && city.owner >= 0) return 'state';
+  const keys = city ? getLegacyLivePrivateKeys(city) : (['workers'] as OwnerKey[]);
+  if (preferElites && keys.includes('elites')) return 'elites';
+  return keys[keys.length - 1] ?? 'workers';
+}
+
+function addLegacyDisplayStock(
+  city: City,
+  resource: PhysicalResourceKey,
+  displayQty: number,
+  preferElites: boolean
+): void {
+  const units = toStockUnits(Math.max(0, displayQty));
+  if (units <= 0) return;
+  if (city.owner >= 0) {
+    addWarehouseQty(city, resource, 'state', units);
+    return;
+  }
+  const keys = getLegacyLivePrivateKeys(city);
+  if (keys.includes('elites')) {
+    addWarehouseQty(city, resource, 'elites', units);
+    return;
+  }
+  const weights: Partial<Record<OwnerKey, number>> = {};
+  for (const k of keys) {
+    const cls = city.classes?.[k];
+    weights[k] = Math.max(1, Math.round(cls?.pop ?? 1));
+  }
+  const split = splitStockUnits(units, weights, keys, keys);
+  for (const k of keys) {
+    const q = split[k] ?? 0;
+    if (q > 0) addWarehouseQty(city, resource, k, q);
+  }
+  void preferElites;
+}
+
+function migrateCityStocks(rawCity: City): City {
+  const legacyPublic = rawCity.publicStock;
+  const legacyPrivate = rawCity.privateStock;
+  const hasWarehouse = Boolean(rawCity.warehouse && typeof rawCity.warehouse === 'object');
+  const city: City = { ...rawCity };
+  delete city.publicStock;
+  delete city.privateStock;
+  ensureCityClasses(city);
+  if (hasWarehouse) {
+    city.warehouse = cloneWarehouse(rawCity.warehouse);
+    return city;
+  }
+  city.warehouse = makeEmptyWarehouse();
+  if (legacyPublic) {
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const qty = getStockpilePhysicalValue(legacyPublic, r);
+      if (qty > 0) addLegacyDisplayStock(city, r, qty, true);
+    }
+  }
+  if (legacyPrivate) {
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      const qty = getStockpilePhysicalValue(legacyPrivate, r);
+      if (qty > 0) {
+        if (city.owner >= 0) {
+          addLegacyDisplayStock(city, r, qty, true);
+        } else {
+          const units = toStockUnits(qty);
+          const keys = getLegacyLivePrivateKeys(city);
+          if (keys.includes('elites')) {
+            addWarehouseQty(city, r, 'elites', units);
+          } else {
+            const weights: Partial<Record<OwnerKey, number>> = {};
+            for (const k of keys) {
+              const cls = city.classes?.[k];
+              weights[k] = Math.max(1, Math.round(cls?.pop ?? 1));
+            }
+            const split = splitStockUnits(units, weights, keys, keys);
+            for (const k of keys) {
+              const q = split[k] ?? 0;
+              if (q > 0) addWarehouseQty(city, r, k, q);
+            }
+          }
+        }
+      }
+    }
+  }
+  return city;
+}
+
+function migrateProjectKeyed<T extends {
+  reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  reservedByOwner?: ReservedMaterialsByOwner;
+  ownerKey?: OwnerKey;
+  fundedByPool?: boolean;
+  ownership?: 'public' | 'private';
+  fundedByPrivate?: boolean;
+}>(proj: T, fallbackCity: City | undefined): T {
+  const isPrivate = Boolean(proj.fundedByPool || proj.fundedByPrivate || proj.ownership === 'private');
+  const ownerKey: OwnerKey = proj.ownerKey ?? (isPrivate ? getLegacyOwnerKey(fallbackCity, 'private', true) : 'state');
+  if (proj.reservedByOwner && Object.keys(proj.reservedByOwner).length > 0) {
+    return { ...proj, ownerKey };
+  }
+  const reservedByOwner: ReservedMaterialsByOwner = {};
+  for (const [r, qty] of Object.entries(proj.reservedMaterials ?? {}) as Array<[PhysicalResourceKey, number]>) {
+    if ((qty ?? 0) > 0.001) reservedByOwner[r] = { [ownerKey]: qty };
+  }
+  return { ...proj, ownerKey, reservedByOwner };
+}
 
 function normalizeGameState(parsed: GameState): GameState {
   const count = parsed.players?.length ?? parsed.stockpiles?.length ?? 2;
@@ -217,20 +348,95 @@ function normalizeGameState(parsed: GameState): GameState {
       })
     : [];
 
+  const citiesHadNoStoredStock = !(parsed.cities ?? []).some(
+    (c) => c && (c.publicStock || c.privateStock || c.warehouse)
+  );
+  let legacyCitiesMigrated = 0;
+  let legacyStockUnitsMigrated = 0;
+  for (const c of parsed.cities ?? []) {
+    if (!c || c.warehouse || (!c.publicStock && !c.privateStock)) continue;
+    legacyCitiesMigrated++;
+    for (const r of PHYSICAL_RESOURCE_KEYS) {
+      if (c.publicStock) legacyStockUnitsMigrated += toStockUnits(getStockpilePhysicalValue(c.publicStock, r));
+      if (c.privateStock) legacyStockUnitsMigrated += toStockUnits(getStockpilePhysicalValue(c.privateStock, r));
+    }
+  }
+  const legacyShipmentsMigrated = (parsed.cargoShipments ?? []).filter(
+    (s) => !s.sourceOwnerKey || !s.targetOwnerKey
+  ).length;
+  const legacyOrdersMigrated = (parsed.pendingAssetOrders ?? []).filter((o) => !o.ownerKey).length;
+
   const cities = Array.isArray(parsed.cities)
     ? parsed.cities.map((c) => {
-        const nextCity = {
-          ...c,
-          buildings: {
-            ...c.buildings,
-            warehouse: c.buildings?.warehouse ?? 0,
-          },
+        const nextCity = migrateCityStocks(c);
+        nextCity.buildings = {
+          ...nextCity.buildings,
+          warehouse: nextCity.buildings?.warehouse ?? 0,
         };
         ensureCityStocks(nextCity);
         ensureCityMarketPrices(nextCity);
+        if (nextCity.construction) {
+          nextCity.construction = migrateProjectKeyed(nextCity.construction, nextCity);
+        }
         return nextCity;
       })
     : parsed.cities;
+
+  const migrateTileProjects = (tileList: typeof tiles): typeof tiles => {
+    if (!Array.isArray(tileList)) return tileList;
+    return tileList.map((tile) => {
+      const regionCity =
+        cities?.find((c) => c.id === tile.regionCityId) ??
+        cities?.find((c) => c.owner === tile.owner);
+      const buildingProjects = Array.isArray(tile.buildingProjects)
+        ? tile.buildingProjects.map((p) => migrateProjectKeyed(p, regionCity))
+        : tile.buildingProjects;
+      const roadProject = tile.roadProject
+        ? migrateProjectKeyed(tile.roadProject, regionCity)
+        : tile.roadProject;
+      const changed =
+        buildingProjects.some((p, i) => p !== tile.buildingProjects[i]) ||
+        roadProject !== tile.roadProject;
+      return changed ? { ...tile, buildingProjects, roadProject } : tile;
+    });
+  };
+
+  const migrateShipments = (shipments: CargoShipment[]): CargoShipment[] => {
+    return shipments.map((s) => {
+      const sourceCity = cities?.find((c) => c.id === s.sourceCityId);
+      const targetCity = cities?.find((c) => c.id === s.targetCityId);
+      const srcSector = s.sourceSector ?? s.sector;
+      const sourceOwnerKey =
+        s.sourceOwnerKey ?? getLegacyOwnerKey(sourceCity, srcSector, true);
+      const targetOwnerKey =
+        s.targetOwnerKey ?? getLegacyOwnerKey(targetCity ?? sourceCity, s.sector, true);
+      const payerOwnerKey = s.payerOwnerKey ?? targetOwnerKey;
+      return {
+        ...s,
+        sourceOwnerKey,
+        targetOwnerKey,
+        payerOwnerKey,
+      };
+    });
+  };
+
+  const migrateOrders = (orders: PendingPropertyAssetOrder[]): PendingPropertyAssetOrder[] => {
+    return orders.map((order) => {
+      const city = cities?.find((c) => c.id === order.cityId);
+      const ownerKey =
+        order.ownerKey ??
+        (order.owner === 'state' && city && city.owner < 0
+          ? getLegacyOwnerKey(city, 'private', true)
+          : order.owner ?? getLegacyOwnerKey(city, 'public', true));
+      const deliveredByOwner =
+        order.deliveredByOwner && Object.keys(order.deliveredByOwner).length > 0
+          ? order.deliveredByOwner
+          : order.deliveredSteel > 0
+            ? { [ownerKey]: order.deliveredSteel }
+            : order.deliveredByOwner;
+      return { ...order, ownerKey, deliveredByOwner };
+    });
+  };
 
   // Migrate legacy saves that did not store explicit roadEdges
   let roadEdges: Record<string, RoadTier> = parsed.roadEdges ? { ...parsed.roadEdges } : {};
@@ -249,7 +455,7 @@ function normalizeGameState(parsed: GameState): GameState {
   const normalized: GameState = {
     ...parsed,
     version: STATE_VERSION,
-    tiles,
+    tiles: migrateTileProjects(tiles),
     roadEdges,
     cities,
     villages,
@@ -268,7 +474,8 @@ function normalizeGameState(parsed: GameState): GameState {
     nextReportId: parsed.nextReportId ?? 1,
     stockpiles,
     privateStockpiles,
-    cargoShipments: Array.isArray(parsed.cargoShipments) ? parsed.cargoShipments : [],
+    cargoShipments: Array.isArray(parsed.cargoShipments) ? migrateShipments(parsed.cargoShipments) : [],
+    pendingAssetOrders: Array.isArray(parsed.pendingAssetOrders) ? migrateOrders(parsed.pendingAssetOrders) : parsed.pendingAssetOrders,
     nextShipmentId: parsed.nextShipmentId ?? 1,
     autoProcurePrivate,
     autoProcureEnergy,
@@ -296,8 +503,8 @@ function normalizeGameState(parsed: GameState): GameState {
       : undefined,
   };
 
-  // Migrate pre-v15 empire stockpiles into owned city warehouses once
-  if ((parsed.version ?? 0) < 15) {
+  // Older saves without any per-city stocks stored faction stockpiles separately: migrate once.
+  if (citiesHadNoStoredStock) {
     for (let f = 0; f < count; f++) {
       const fCities = normalized.cities.filter((c) => c.owner === f);
       if (fCities.length === 0) continue;
@@ -306,15 +513,40 @@ function normalizeGameState(parsed: GameState): GameState {
       const privSum = privateStockpiles[f];
       if (pubSum) {
         for (const r of PHYSICAL_RESOURCE_KEYS) {
-          addStockpilePhysicalValue(capCity.publicStock, r, getStockpilePhysicalValue(pubSum, r));
+          const qty = getStockpilePhysicalValue(pubSum, r);
+          if (qty > 0) addWarehouseQty(capCity, r, 'state', toStockUnits(qty));
         }
       }
       if (privSum) {
         for (const r of PHYSICAL_RESOURCE_KEYS) {
-          addStockpilePhysicalValue(capCity.privateStock, r, getStockpilePhysicalValue(privSum, r));
+          const qty = getStockpilePhysicalValue(privSum, r);
+          if (qty > 0) {
+            const units = toStockUnits(qty);
+            const keys = getLegacyLivePrivateKeys(capCity);
+            if (keys.includes('elites')) {
+              addWarehouseQty(capCity, r, 'elites', units);
+            } else {
+              const weights: Partial<Record<OwnerKey, number>> = {};
+              for (const k of keys) {
+                const cls = capCity.classes?.[k];
+                weights[k] = Math.max(1, Math.round(cls?.pop ?? 1));
+              }
+              const split = splitStockUnits(units, weights, keys, keys);
+              for (const k of keys) {
+                const q = split[k] ?? 0;
+                if (q > 0) addWarehouseQty(capCity, r, k, q);
+              }
+            }
+          }
         }
       }
     }
+  }
+  if (legacyCitiesMigrated > 0 || legacyShipmentsMigrated > 0 || legacyOrdersMigrated > 0) {
+    normalized.log = [
+      ...(normalized.log ?? []),
+      `Миграция склада: города=${legacyCitiesMigrated}, единиц=${legacyStockUnitsMigrated}, грузы=${legacyShipmentsMigrated}, заказы=${legacyOrdersMigrated}`,
+    ].slice(-10);
   }
   syncFactionStockpilesFromCities(normalized);
   ensureRaiderModels(normalized);

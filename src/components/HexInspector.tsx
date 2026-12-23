@@ -39,6 +39,7 @@ import {
   HQ_SURCHARGE,
   INCOME_TAX_STEPS,
   MAX_HEX_LEVEL,
+  OWNER_LABELS,
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_META,
   ROAD_META,
@@ -127,6 +128,14 @@ import {
 } from './PriceSparkline';
 import { getCityHousingPopCap } from '../game/propertyEconomy';
 import { ensureCityClasses } from '../game/money';
+import {
+  OWNER_STOCK_ORDER,
+  fromStockUnits,
+  getWarehousePeakEntry,
+  getWarehousePhysicalTotal,
+  getWarehouseQty,
+  getWarehouseTotal,
+} from '../game/warehouse';
 import { PropertyAssetsPanel } from './PropertyAssetsPanel';
 import type {
   BuildMaterial,
@@ -1966,11 +1975,11 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                 {/* City Warehouses, Orders & Logistics Section (Economy tab) */}
                 {cityTab === 'economy' && city.owner === viewerFaction && (() => {
                   const pubCap = getCityPublicCapacity(state, city);
-                  const pubPeak = getStockpileMaxPhysicalEntry(city.publicStock);
-                  const pubUsed = getStockpilePhysicalTotal(city.publicStock);
+                  const pubPeak = getWarehousePeakEntry(city, 'state');
+                  const pubUsed = getWarehousePhysicalTotal(city, 'state');
                   const privCap = getCityPrivateCapacity(city);
-                  const privPeak = getStockpileMaxPhysicalEntry(city.privateStock);
-                  const privUsed = getStockpilePhysicalTotal(city.privateStock);
+                  const privPeak = getWarehousePeakEntry(city, 'privateTotal');
+                  const privUsed = getWarehousePhysicalTotal(city, 'privateTotal');
                   const pubPct = pubCap > 0 ? Math.min(100, Math.round((pubPeak.amount / pubCap) * 100)) : 0;
                   const privPct = privCap > 0 ? Math.min(100, Math.round((privPeak.amount / privCap) * 100)) : 0;
                   const overflowMode = city.overflowMode ?? 'block';
@@ -1986,8 +1995,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
                   const resourceRows = PHYSICAL_RESOURCE_KEYS.filter((rk) => {
                     if (showAllCityRes) return true;
-                    const ps = getStockpilePhysicalValue(city.publicStock, rk);
-                    const prs = getStockpilePhysicalValue(city.privateStock, rk);
+                    const ps = getWarehouseTotal(city, rk, 'state');
+                    const prs = getWarehouseTotal(city, rk, 'privateTotal');
                     const prod = (flows?.pubProd[rk] ?? stats?.publicProd[rk] ?? 0) + (flows?.privProd[rk] ?? stats?.privateProd[rk] ?? 0);
                     const cons = (flows?.pubCons[rk] ?? stats?.publicCons[rk] ?? 0) + (flows?.privCons[rk] ?? stats?.privateCons[rk] ?? 0);
                     const imp = stats?.imports[rk] ?? 0;
@@ -2137,8 +2146,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                               </tr>
                             ) : (
                               resourceRows.map((rk) => {
-                                const pubV = getStockpilePhysicalValue(city.publicStock, rk);
-                                const privV = getStockpilePhysicalValue(city.privateStock, rk);
+                                const pubV = getWarehouseTotal(city, rk, 'state');
+                                const privV = getWarehouseTotal(city, rk, 'privateTotal');
                                 const prod =
                                   (flows?.pubProd[rk] ?? stats?.publicProd[rk] ?? 0) +
                                   (flows?.privProd[rk] ?? stats?.privateProd[rk] ?? 0);
@@ -2157,7 +2166,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                   <tr
                                     key={rk}
                                     className="bg-[#11171E] hover:bg-[#1A222C]"
-                                    title={`${getPhysicalResourceName(rk)}: Гос ${pubV.toFixed(1)}/${pubCap}, Част ${privV.toFixed(1)}/${privCap} | Имп +${imp.toFixed(1)} / Эксп -${exp.toFixed(1)} | В пути +${ti.toFixed(1)} / -${to.toFixed(1)} | Переполн. ${over.toFixed(1)}`}
+                                    title={`${getPhysicalResourceName(rk)}: Гос ${pubV.toFixed(1)}/${pubCap}, Част ${privV.toFixed(1)}/${privCap} | Имп +${imp.toFixed(1)} / Эксп -${exp.toFixed(1)} | В пути +${ti.toFixed(1)} / -${to.toFixed(1)} | Переполн. ${over.toFixed(1)} | ${OWNER_STOCK_ORDER.map((k) => `${OWNER_LABELS[k]}: ${fromStockUnits(getWarehouseQty(city, rk, k)) > 0 ? fromStockUnits(getWarehouseQty(city, rk, k)).toFixed(1) : '—'}`).join(' · ')}`}
                                   >
                                     <td className="px-2 py-1 font-medium text-[#E6EDF3] whitespace-nowrap">
                                       <span className={isCrit ? 'text-[#38BDF8]' : ''}>
@@ -2362,8 +2371,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                       basePrice,
                                       stat
                                     );
-                                    const pubV = getStockpilePhysicalValue(city.publicStock, rk);
-                                    const privV = getStockpilePhysicalValue(city.privateStock, rk);
+                                    const pubV = getWarehouseTotal(city, rk, 'state');
+                                    const privV = getWarehouseTotal(city, rk, 'privateTotal');
                                     const canBuy =
                                       canEditCity &&
                                       privV > 0.05 &&

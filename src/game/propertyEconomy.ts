@@ -2342,7 +2342,6 @@ export function runCityPropertyTurn(
 
   const neutralPrivateFallback = (): OwnerKey => {
     const livePrivate = PRIVATE_OWNER_ORDER.filter((k) => getLiveOwnerKeys(city, { includeState: false, state }).includes(k));
-    if (livePrivate.includes('elites')) return 'elites';
     if (livePrivate.length > 0) return livePrivate[livePrivate.length - 1];
     return 'workers';
   };
@@ -3721,8 +3720,7 @@ export function runCityPropertyTurn(
     // Closed-loop two-way trade: village sells modest rural timber/food surplus back to live private pools.
     const lowVillageCash = (village.creditsCents ?? 0) < Math.round(village.pop * 5);
     const livePrivateBuyers = PRIVATE_OWNER_ORDER.filter(
-      (k): k is SocialClassKey =>
-        k !== 'state' && getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
+      (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
     );
     const totalPrivatePoolSpendable = livePrivateBuyers.reduce(
       (sum, k) =>
@@ -4117,8 +4115,12 @@ export function runCityPropertyTurn(
         let wRef = getOwnerDividendWallet(city, owner);
         let payOwner: OwnerKey = owner;
         if (!wRef) {
-          // No wallet for this owner (e.g. neutral state): route explicitly to first active private class.
-          const fallbackClass = primaryClassKey;
+          // No wallet for this owner (e.g. neutral state): route explicitly to a live private class.
+          const fallbackClass = (
+            primaryClassKey && liveOwners.includes(primaryClassKey)
+              ? primaryClassKey
+              : liveOwners.find((k): k is SocialClassKey => k !== 'state')
+          ) as SocialClassKey | undefined;
           if (!fallbackClass || !cityClasses[fallbackClass]) continue;
           payOwner = fallbackClass;
           wRef = getOwnerDividendWallet(city, fallbackClass);

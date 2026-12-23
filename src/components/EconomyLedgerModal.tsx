@@ -20,6 +20,11 @@ import {
 import { formatPop } from '../game/economy';
 import { ensureCityClasses, formatCreditsFromCents } from '../game/money';
 import {
+  getWarehousePeakEntry,
+  getWarehousePhysicalTotal,
+  getWarehouseTotal,
+} from '../game/warehouse';
+import {
   getCityInboundInTransit,
   getCityOutboundInTransit,
   getCityPrivateCapacity,
@@ -513,10 +518,10 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                           marketStat
                         );
                         const cityPubVal = activeMarketCity
-                          ? getStockpilePhysicalValue(activeMarketCity.publicStock, key)
+                          ? getWarehouseTotal(activeMarketCity, key, 'state')
                           : stockpile.raw[key];
                         const cityPrivVal = activeMarketCity
-                          ? getStockpilePhysicalValue(activeMarketCity.privateStock, key)
+                          ? getWarehouseTotal(activeMarketCity, key, 'privateTotal')
                           : privStock;
                         const cityPool = activeMarketCity
                           ? Math.max(0, activeMarketCity.privateEco.regionalPool)
@@ -774,13 +779,13 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                           : '';
                         const cityPubVal =
                           physKey && activeMarketCity
-                            ? getStockpilePhysicalValue(activeMarketCity.publicStock, physKey)
+                            ? getWarehouseTotal(activeMarketCity, physKey, 'state')
                             : isTradable
                             ? stockpile.derived[tradableKey]
                             : 0;
                         const cityPrivVal =
                           physKey && activeMarketCity
-                            ? getStockpilePhysicalValue(activeMarketCity.privateStock, physKey)
+                            ? getWarehouseTotal(activeMarketCity, physKey, 'privateTotal')
                             : privStock;
                         const cityPool = activeMarketCity
                           ? Math.max(0, activeMarketCity.privateEco.regionalPool)
@@ -1430,11 +1435,11 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                       <tbody className="divide-y divide-[#2A3441]">
                         {cities.map((c) => {
                           const st = c.logisticsStats;
-                          const pubPeak = getStockpileMaxPhysicalEntry(c.publicStock);
-                          const pubUsed = getStockpilePhysicalTotal(c.publicStock);
+                          const pubPeak = getWarehousePeakEntry(c, 'state');
+                          const pubUsed = getWarehousePhysicalTotal(c, 'state');
                           const pubCap = st?.publicCap ?? c.publicCapacity ?? WAREHOUSE_BASE_PUBLIC_CAP;
-                          const privPeak = getStockpileMaxPhysicalEntry(c.privateStock);
-                          const privUsed = getStockpilePhysicalTotal(c.privateStock);
+                          const privPeak = getWarehousePeakEntry(c, 'privateTotal');
+                          const privUsed = getWarehousePhysicalTotal(c, 'privateTotal');
                           const privCap = st?.privateCap ?? getCityPrivateCapacity(c);
                           const flows = economy.cityLogisticsFlows?.[c.id];
                           const prodSum = PHYSICAL_RESOURCE_KEYS.reduce(
@@ -1565,10 +1570,10 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                   const outMap = getCityOutboundInTransit({ cargoShipments }, activeLogiCity.id);
                   const pubCap = st?.publicCap ?? activeLogiCity.publicCapacity ?? WAREHOUSE_BASE_PUBLIC_CAP;
                   const privCap = st?.privateCap ?? getCityPrivateCapacity(activeLogiCity);
-                  const pubPeak = getStockpileMaxPhysicalEntry(activeLogiCity.publicStock);
-                  const privPeak = getStockpileMaxPhysicalEntry(activeLogiCity.privateStock);
-                  const pubTotal = getStockpilePhysicalTotal(activeLogiCity.publicStock);
-                  const privTotal = getStockpilePhysicalTotal(activeLogiCity.privateStock);
+                  const pubPeak = getWarehousePeakEntry(activeLogiCity, 'state');
+                  const privPeak = getWarehousePeakEntry(activeLogiCity, 'privateTotal');
+                  const pubTotal = getWarehousePhysicalTotal(activeLogiCity, 'state');
+                  const privTotal = getWarehousePhysicalTotal(activeLogiCity, 'privateTotal');
                   return (
                     <div>
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
@@ -1608,8 +1613,8 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                           </thead>
                           <tbody className="divide-y divide-[#2A3441]">
                             {PHYSICAL_RESOURCE_KEYS.map((rk: PhysicalResourceKey) => {
-                              const pubV = getStockpilePhysicalValue(activeLogiCity.publicStock, rk);
-                              const privV = getStockpilePhysicalValue(activeLogiCity.privateStock, rk);
+                              const pubV = getWarehouseTotal(activeLogiCity, rk, 'state');
+                              const privV = getWarehouseTotal(activeLogiCity, rk, 'privateTotal');
                               const prod =
                                 (flows?.pubProd[rk] ?? st?.publicProd[rk] ?? 0) +
                                 (flows?.privProd[rk] ?? st?.privateProd[rk] ?? 0);

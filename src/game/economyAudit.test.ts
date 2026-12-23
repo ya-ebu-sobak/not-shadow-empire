@@ -51,13 +51,77 @@ import {
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
 import { hexDistance } from './hexMath';
-import type { AssetSector, City, MoneyTransferRecord } from './types';
+import {
+  addWarehouseQty,
+  calcCostCents,
+  fromStockUnits,
+  getLiveOwnerKeys,
+  getWarehouseQty,
+  getWarehouseTotal,
+  maxAffordableStockUnits,
+  setWarehouseQty,
+  splitStockUnits,
+  toStockUnits,
+  tradeStockAtomic,
+} from './warehouse';
+import type { AssetSector, City, MoneyTransferRecord, OwnerKey, PhysicalResourceKey } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
   setup.config.seed = seed;
   setup.config.debugLogEnabled = true;
   return startGameState(setup);
+}
+
+function setPublicStock(city: City, resource: PhysicalResourceKey, qty: number): void {
+  setWarehouseQty(city, resource, 'state', toStockUnits(Math.max(0, qty)));
+}
+
+function setPrivateStockTotal(city: City, resource: PhysicalResourceKey, qty: number): void {
+  for (const k of ['workers', 'specialists', 'elites'] as const) {
+    setWarehouseQty(city, resource, k, 0);
+  }
+  const units = toStockUnits(Math.max(0, qty));
+  if (units <= 0) return;
+  const classes = city.classes;
+  const keys: OwnerKey[] = (['workers', 'specialists', 'elites'] as const).filter((k) => {
+    const cls = classes?.[k];
+    return Boolean(cls && ((cls.pop ?? 0) > 0 || (cls.walletCents ?? 0) > 0 || (cls.investPoolCents ?? 0) > 0));
+  });
+  const liveKeys: OwnerKey[] = keys.length > 0 ? keys : ['workers'];
+  const weights: Partial<Record<OwnerKey, number>> = {};
+  for (const k of liveKeys) {
+    weights[k] = Math.max(1, Math.round(classes?.[k as Exclude<OwnerKey, 'state'>]?.pop ?? 1));
+  }
+  const split = splitStockUnits(units, weights, liveKeys, liveKeys);
+  for (const k of liveKeys) {
+    const q = split[k] ?? 0;
+    if (q > 0) addWarehouseQty(city, resource, k, q);
+  }
+}
+
+function seedPublicStock(city: City, resource: PhysicalResourceKey, qty: number): void {
+  addWarehouseQty(city, resource, 'state', toStockUnits(Math.max(0, qty)));
+}
+
+function seedPrivateStock(city: City, resource: PhysicalResourceKey, qty: number): void {
+  const units = toStockUnits(Math.max(0, qty));
+  if (units <= 0) return;
+  const live = getWarehouseTotal(city, resource, 'privateTotal');
+  void live;
+  setPrivateStockTotal(city, resource, fromStockUnits(toStockUnits(getWarehouseTotal(city, resource, 'privateTotal')) + units));
+}
+
+function pubStock(city: City, resource: PhysicalResourceKey): number {
+  return getWarehouseTotal(city, resource, 'state');
+}
+
+function privStock(city: City, resource: PhysicalResourceKey): number {
+  return getWarehouseTotal(city, resource, 'privateTotal');
+}
+
+function totalStock(city: City, resource: PhysicalResourceKey): number {
+  return getWarehouseTotal(city, resource, 'total');
 }
 
 test('protected labor reserve is capped by actual demand, leaving priority 1-2 budget available', () => {
@@ -247,8 +311,8 @@ test('MARKET_TRADE_RESOURCE transfers integer cents and survives applyEconomyTur
   cls.specialists.investPoolCents = 0;
   cls.elites.investPoolCents = 50000;
   syncCityLegacyMirrors(city);
-  city.privateStock.raw.iron = 50;
-  city.publicStock.raw.iron = 10;
+  setPrivateStockTotal(city, 'iron', 50);
+  setPublicStock(city, 'iron', 10);
   syncDisplayCreditsFromCents(state);
 
   const worldBefore = sumAllMoneyCents(state);
@@ -298,7 +362,7 @@ test('CRAFT_ARTISANAL_AMMO moves wages from treasury to citizens strictly in cen
     .filter((c) => c.owner === faction)
     .sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop)[0];
   state.treasuryCents[faction] = 20000;
-  city.publicStock.derived.steel = 100;
+  setPublicStock(city, 'steel', 100);
   const cls = ensureCityClasses(city);
   cls.workers.walletCents = 1000;
   cls.specialists.walletCents = 0;
@@ -373,8 +437,8 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
 
   // Salvaged food bought by citizens pays recycler exact market value
   tile.ruins = { steel: 0, fuel: 0, rare: 0, water: 0, food: 20, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
-  city.publicStock.derived.food = 0;
-  city.privateStock.derived.food = 0;
+  setPublicStock(city, 'food', 0);
+  setPrivateStockTotal(city, 'food', 0);
   const foodPriceCents = getCityMarketPriceCents(city, 'food');
   const summary3 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   const rec3 = state.assets.find((a) => a.id === 'rec-test')!;
@@ -441,13 +505,13 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   state.villages = [];
   city.pop = 10000;
   city.civTier = 0;
-  city.publicStock.raw.timber = 500;
-  city.publicStock.raw.water = 500;
-  city.publicStock.raw.coal = 500;
-  city.publicStock.derived.steel = 500;
-  city.privateStock.raw.timber = 0;
-  city.privateStock.raw.water = 0;
-  city.privateStock.raw.coal = 0;
+  setPublicStock(city, 'timber', 500);
+  setPublicStock(city, 'water', 500);
+  setPublicStock(city, 'coal', 500);
+  setPublicStock(city, 'steel', 500);
+  setPrivateStockTotal(city, 'timber', 0);
+  setPrivateStockTotal(city, 'water', 0);
+  setPrivateStockTotal(city, 'coal', 0);
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
@@ -677,8 +741,8 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
   const tile = state.tiles.find((t) => t.x === city.x && t.y === city.y)!;
   state.villages = [];
   tile.deposit = { type: 'iron', reserves: 5000, maxReserves: 5000, richness: 2, difficulty: 1 };
-  city.publicStock.raw.iron = 100;
-  city.publicStock.raw.coal = 100;
+  setPublicStock(city, 'iron', 100);
+  setPublicStock(city, 'coal', 100);
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
@@ -740,10 +804,10 @@ test('incomeTaxRate, subsidyPerTurn, citizen consumption, village trade and demo
   const city = state.cities.find((c) => c.owner === faction)!;
   city.policy.incomeTaxRate = 20;
   city.policy.subsidyPerTurn = 100;
-  city.publicStock.derived.food = 200;
-  city.publicStock.raw.water = 200;
-  city.privateStock.derived.food = 50;
-  city.privateStock.raw.water = 50;
+  setPublicStock(city, 'food', 200);
+  setPublicStock(city, 'water', 200);
+  setPrivateStockTotal(city, 'food', 50);
+  setPrivateStockTotal(city, 'water', 50);
   state.treasuryCents[faction] = 200000;
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
@@ -782,14 +846,14 @@ test('villages never buy from state/public warehouse stock', () => {
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.assets = [];
-  city.privateStock.derived.food = 0;
-  city.privateStock.raw.water = 0;
-  city.privateStock.derived.fuel = 0;
-  city.privateStock.derived.steel = 0;
-  city.publicStock.derived.food = 1000;
-  city.publicStock.raw.water = 1000;
-  city.publicStock.derived.fuel = 1000;
-  city.publicStock.derived.steel = 1000;
+  setPrivateStockTotal(city, 'food', 0);
+  setPrivateStockTotal(city, 'water', 0);
+  setPrivateStockTotal(city, 'fuel', 0);
+  setPrivateStockTotal(city, 'steel', 0);
+  setPublicStock(city, 'food', 1000);
+  setPublicStock(city, 'water', 1000);
+  setPublicStock(city, 'fuel', 1000);
+  setPublicStock(city, 'steel', 1000);
   state.villages = [
     {
       id: 'vil-public-test',
@@ -826,14 +890,14 @@ test('villages buy only from private warehouse stock and pay private sellers', (
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.assets = [];
-  city.publicStock.derived.food = 1000;
-  city.publicStock.raw.water = 1000;
-  city.publicStock.derived.fuel = 1000;
-  city.publicStock.derived.steel = 1000;
-  city.privateStock.derived.food = 1000;
-  city.privateStock.raw.water = 1000;
-  city.privateStock.derived.fuel = 1000;
-  city.privateStock.derived.steel = 1000;
+  setPublicStock(city, 'food', 1000);
+  setPublicStock(city, 'water', 1000);
+  setPublicStock(city, 'fuel', 1000);
+  setPublicStock(city, 'steel', 1000);
+  setPrivateStockTotal(city, 'food', 1000);
+  setPrivateStockTotal(city, 'water', 1000);
+  setPrivateStockTotal(city, 'fuel', 1000);
+  setPrivateStockTotal(city, 'steel', 1000);
   city.privateEco.citizenCreditsCents = 100000;
   state.treasuryCents[faction] = 200000;
   state.villages = [
@@ -911,8 +975,8 @@ test('regression #1: annexing a neutral city records annexedCitiesDelta without 
   nCls.specialists.investPoolCents = 0;
   nCls.elites.investPoolCents = 8361;
   syncCityLegacyMirrors(neutral);
-  neutral.privateStock.raw.iron = 40;
-  neutral.privateStock.derived.food = 120;
+  setPrivateStockTotal(neutral, 'iron', 40);
+  setPrivateStockTotal(neutral, 'food', 120);
   const existingNeutralCash = state.assets
     .filter((a) => a.cityId === neutral.id)
     .reduce((s, a) => s + a.cashCents, 0);
@@ -980,10 +1044,10 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   stateAfford.debugLog = createEmptyDebugLog();
   const cityA = stateAfford.cities.find((c) => c.owner === stateAfford.currentFaction)!;
   cityA.pop = 20000;
-  cityA.publicStock.derived.food = 0;
-  cityA.privateStock.derived.food = 500;
-  cityA.publicStock.raw.water = 1000;
-  cityA.privateStock.raw.water = 500;
+  setPublicStock(cityA, 'food', 0);
+  setPrivateStockTotal(cityA, 'food', 500);
+  setPublicStock(cityA, 'water', 1000);
+  setPrivateStockTotal(cityA, 'water', 500);
   stateAfford.treasuryCents[stateAfford.currentFaction] = 0; // disable state emergency supply so affordability shortage bites
   const clsA = ensureCityClasses(cityA);
   clsA.workers.walletCents = 0;
@@ -1002,10 +1066,10 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   const stateWater = makeStartedTestState(88);
   const cityW = stateWater.cities.find((c) => c.owner === stateWater.currentFaction)!;
   cityW.pop = 20000;
-  cityW.publicStock.derived.food = 1000;
-  cityW.privateStock.derived.food = 500;
-  cityW.publicStock.raw.water = 0;
-  cityW.privateStock.raw.water = 0;
+  setPublicStock(cityW, 'food', 1000);
+  setPrivateStockTotal(cityW, 'food', 500);
+  setPublicStock(cityW, 'water', 0);
+  setPrivateStockTotal(cityW, 'water', 0);
   const clsW = ensureCityClasses(cityW);
   clsW.workers.walletCents = 300000;
   clsW.specialists.walletCents = 150000;
@@ -1024,10 +1088,10 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   statePhys.debugLog = createEmptyDebugLog();
   const cityP = statePhys.cities.find((c) => c.owner === -1)!;
   cityP.pop = 20000;
-  cityP.publicStock.derived.food = 0;
-  cityP.privateStock.derived.food = 5;
-  cityP.publicStock.raw.water = 500;
-  cityP.privateStock.raw.water = 500;
+  setPublicStock(cityP, 'food', 0);
+  setPrivateStockTotal(cityP, 'food', 5);
+  setPublicStock(cityP, 'water', 500);
+  setPrivateStockTotal(cityP, 'water', 500);
   cityP.privateEco.citizenCreditsCents = 500000;
   statePhys.assets = statePhys.assets.filter((a) => a.cityId !== cityP.id);
   advanceNeutralWorldTurn(statePhys);
@@ -1046,8 +1110,8 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     const f = s.currentFaction;
     const c = s.cities.find((ct) => ct.owner === f)!;
     s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
-    c.publicStock.raw.iron = 100;
-    c.publicStock.raw.coal = 100;
+    setPublicStock(c, 'iron', 100);
+    setPublicStock(c, 'coal', 100);
     c.privateEco.citizenCreditsCents = 200000;
     c.privateEco.regionalPoolCents = 200000;
     s.treasuryCents[f] = 200000;
@@ -1199,8 +1263,8 @@ test('regression #5: neutral city audit logs real resource flows, net, turnsCove
   state.config.debugLogEnabled = true;
   state.debugLog = createEmptyDebugLog();
   const neutral = state.cities.find((c) => c.owner === -1)!;
-  neutral.privateStock.derived.food = 100;
-  neutral.privateStock.raw.water = 100;
+  setPrivateStockTotal(neutral, 'food', 100);
+  setPrivateStockTotal(neutral, 'water', 100);
   neutral.privateEco.citizenCreditsCents = 200000;
 
   advanceNeutralWorldTurn(state);
@@ -1239,10 +1303,10 @@ function prepareLossTestAsset(
   cls.elites.investPoolCents = 5_000_000;
   syncCityLegacyMirrors(city);
   state.treasuryCents[faction] = 5_000_000;
-  city.publicStock.raw.iron = 0;
-  city.publicStock.raw.coal = 0;
-  city.privateStock.raw.iron = 0;
-  city.privateStock.raw.coal = 0;
+  setPublicStock(city, 'iron', 0);
+  setPublicStock(city, 'coal', 0);
+  setPrivateStockTotal(city, 'iron', 0);
+  setPrivateStockTotal(city, 'coal', 0);
   const privEquityCents = 1_000_000 - stateEquityCents;
   const elitesEquityCents = Math.round(privEquityCents * 0.5);
   const specialistsEquityCents = Math.round(privEquityCents * 0.2);
@@ -1391,10 +1455,10 @@ test('starting stockpiles and generated cities have no initial coal', () => {
   assert.equal(createStarterStockpile().raw.coal, 0);
   const state = makeStartedTestState(731);
   for (const city of state.cities) {
-    assert.equal(city.publicStock.raw.coal, 0, `${city.id} public coal must start at 0`);
+    assert.equal(pubStock(city, 'coal'), 0, `${city.id} public coal must start at 0`);
     if (city.owner >= 0) {
-      assert.equal(city.privateStock.raw.coal, 0, `${city.id} private coal must start at 0`);
-    } else if (city.privateStock.raw.coal > 0) {
+      assert.equal(privStock(city, 'coal'), 0, `${city.id} private coal must start at 0`);
+    } else if (privStock(city, 'coal') > 0) {
       const hasCoalMine = (state.assets ?? []).some(
         (a) => a.cityId === city.id && a.sector === 'coal' && a.units > 0
       );
@@ -1451,12 +1515,12 @@ function prepareHeatingTestState(
   hCls.elites.investPoolCents = 5_000_000;
   syncCityLegacyMirrors(city);
   state.treasuryCents[faction] = 5_000_000;
-  city.publicStock.raw.coal = 100;
-  city.publicStock.raw.timber = 100;
-  city.publicStock.raw.water = 200;
-  city.publicStock.derived.food = 200;
-  city.privateStock.raw.coal = 0;
-  city.privateStock.raw.timber = 0;
+  setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'timber', 100);
+  setPublicStock(city, 'water', 200);
+  setPublicStock(city, 'food', 200);
+  setPrivateStockTotal(city, 'coal', 0);
+  setPrivateStockTotal(city, 'timber', 0);
   state.assets = [
     {
       id: 'heat-solar',
@@ -1513,8 +1577,8 @@ test('heating_plant supplies city heat, is paid by citizens only for delivered h
   assert.ok(Math.abs((city.lastHeatingFromPlant ?? 0) - heatNeed) < 0.02);
   assert.equal(city.lastHeatingSatisfied, 1);
   assert.ok(plant.lastOutput! > 0, 'heat delivered by the plant must be recorded in lastOutput');
-  assert.equal(city.publicStock.raw.coal, 100, 'tier 3 plant must supply heat before burning coal');
-  assert.equal(city.publicStock.raw.timber, 100, 'tier 3 plant must supply heat before burning timber');
+    assert.equal(pubStock(city, 'coal'), 100, 'tier 3 plant must supply heat before burning coal');
+    assert.equal(pubStock(city, 'timber'), 100, 'tier 3 plant must supply heat before burning timber');
 
   const citizenPayments = ledger.filter(
     (t) =>
@@ -1542,8 +1606,8 @@ test('heating dispatch prioritizes coal and timber at tiers 1-2 and the heating 
   const plant2 = tier2.state.assets.find((a) => a.id === 'heat-plant')!;
   assert.equal(tier2.city.lastHeatingFromPlant, 0, 'tiers 1-2 must use coal/timber before the plant');
   assert.equal(plant2.lastRevenueCents, 0);
-  assert.ok(tier2.city.publicStock.raw.coal < 100, 'tier 2 must burn coal for heat');
-  assert.equal(tier2.city.publicStock.raw.timber, 100, 'tier 2 has enough coal so timber stays untouched');
+    assert.ok(pubStock(tier2.city, 'coal') < 100, 'tier 2 must burn coal for heat');
+    assert.equal(pubStock(tier2.city, 'timber'), 100, 'tier 2 has enough coal so timber stays untouched');
 
   const tier3 = prepareHeatingTestState(743, 3, 30000, 60);
   const heatNeed3 = expectedHeatNeed(tier3.state, tier3.city, 3);
@@ -1556,7 +1620,7 @@ test('heating dispatch prioritizes coal and timber at tiers 1-2 and the heating 
     'tier 3+ must use the heating plant first'
   );
   assert.ok((tier3.city.lastHeatingFromPlant ?? 0) < (tier3.city.lastHeatingNeed ?? 0));
-  assert.ok(tier3.city.publicStock.raw.coal < 100, 'remaining heat demand after the plant uses coal');
+    assert.ok(pubStock(tier3.city, 'coal') < 100, 'remaining heat demand after the plant uses coal');
 });
 
 test('heating_plant can only be opened on the city tile and opening conserves money', () => {
@@ -1567,7 +1631,7 @@ test('heating_plant can only be opened on the city tile and opening conserves mo
   const otherTile = state.tiles.find((t) => t.x !== city.x || t.y !== city.y)!;
   state.assets = [];
   state.pendingAssetOrders = [];
-  city.publicStock.derived.steel = 500;
+  setPublicStock(city, 'steel', 500);
   state.treasuryCents[faction] = 5_000_000;
   syncDisplayCreditsFromCents(state);
 
@@ -1603,10 +1667,10 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   const tile = state.tiles[city.y * state.width + city.x];
   state.villages = [];
   city.pop = 10000;
-  city.publicStock.raw.water = 0;
-  city.privateStock.raw.water = 0;
-  city.publicStock.derived.fuel = 0;
-  city.privateStock.derived.fuel = 0;
+  setPublicStock(city, 'water', 0);
+  setPrivateStockTotal(city, 'water', 0);
+  setPublicStock(city, 'fuel', 0);
+  setPrivateStockTotal(city, 'fuel', 0);
   city.privateEco.citizenCreditsCents = 1_000_000;
   city.privateEco.regionalPoolCents = 1_000_000;
   state.treasuryCents[faction] = 1_000_000;
@@ -1676,16 +1740,16 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
     rhCls.elites.investPoolCents = 5_000_000;
     syncCityLegacyMirrors(city);
     state.treasuryCents[faction] = 5_000_000;
-    city.publicStock.raw.coal = 100;
-    city.publicStock.raw.timber = 100;
-    city.publicStock.raw.oil = 100;
-    city.publicStock.derived.fuel = 0; // isolate heating from tier-2 citizen fuel demand
-    city.publicStock.raw.water = 200;
-    city.publicStock.derived.food = 200;
-    city.privateStock.raw.coal = 0;
-    city.privateStock.raw.timber = 0;
-    city.privateStock.raw.oil = 0;
-    city.privateStock.derived.fuel = 0;
+  setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'timber', 100);
+  setPublicStock(city, 'oil', 100);
+  setPublicStock(city, 'fuel', 0); // isolate heating from tier-2 citizen fuel demand
+  setPublicStock(city, 'water', 200);
+  setPublicStock(city, 'food', 200);
+  setPrivateStockTotal(city, 'coal', 0);
+  setPrivateStockTotal(city, 'timber', 0);
+  setPrivateStockTotal(city, 'oil', 0);
+  setPrivateStockTotal(city, 'fuel', 0);
     tile.ruins = {
       steel: 100,
       fuel: ruinFuel,
@@ -1725,9 +1789,9 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   assert.equal(sumWithFuel.driftCents, 0);
   assert.ok((withFuel.city.lastHeatingFromPlant ?? 0) > 0, 'recycler with ruin fuel must supply heat on tier 2');
   assert.equal(withFuel.city.lastHeatingSatisfied, 1);
-  assert.equal(withFuel.city.publicStock.raw.coal, 100, 'recycler heat must run before burning coal');
-  assert.equal(withFuel.city.publicStock.raw.timber, 100, 'recycler heat must run before burning timber');
-  assert.equal(withFuel.city.publicStock.raw.oil, 100, 'heating must never burn oil');
+    assert.equal(pubStock(withFuel.city, 'coal'), 100, 'recycler heat must run before burning coal');
+    assert.equal(pubStock(withFuel.city, 'timber'), 100, 'recycler heat must run before burning timber');
+    assert.equal(pubStock(withFuel.city, 'oil'), 100, 'heating must never burn oil');
   assert.ok(
     ledgerWithFuel.some((t) => t.reason.startsWith('service:recycler:') && t.from.startsWith('wallet:')),
     'citizens must pay recycler only for delivered heat'
@@ -1742,8 +1806,8 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   });
   assert.equal(sumNoFuel.driftCents, 0);
   assert.equal(noFuel.city.lastHeatingFromPlant, 0, 'recycler without ruin fuel must stop heating');
-  assert.ok(noFuel.city.publicStock.raw.coal < 100, 'fallback heating must burn coal');
-  assert.equal(noFuel.city.publicStock.raw.oil, 100, 'fallback heating must never burn oil');
+    assert.ok(pubStock(noFuel.city, 'coal') < 100, 'fallback heating must burn coal');
+    assert.equal(pubStock(noFuel.city, 'oil'), 100, 'fallback heating must never burn oil');
   assert.ok(
     !ledgerNoFuel.some((t) => t.reason.startsWith('service:recycler:') && t.from.startsWith('wallet:')),
     'recycler must not charge for heat when ruin fuel is empty'
@@ -1797,12 +1861,12 @@ test('balanceCityStartingEconomy stops within iteration cap, respects workforce 
         (bal.supply.logistics ?? 0) >= (bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT,
         `seed ${seed} ${cap.id}: logistics supply ${bal.supply.logistics} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
       );
-      const totalFoodStock = (cap.publicStock.derived.food ?? 0) + (cap.privateStock.derived.food ?? 0);
+      const totalFoodStock = totalStock(cap, 'food');
       assert.ok(
         totalFoodStock >= (bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS,
         `seed ${seed} ${cap.id}: total food stock ${totalFoodStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
       );
-      const totalWaterStock = (cap.publicStock.raw.water ?? 0) + (cap.privateStock.raw.water ?? 0);
+      const totalWaterStock = totalStock(cap, 'water');
       assert.ok(
         totalWaterStock >= (bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS * 0.99,
         `seed ${seed} ${cap.id}: total water stock ${totalWaterStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
@@ -1888,8 +1952,8 @@ test('3-class economy: starting class sizing sums to city.pop with all classes a
     );
     assert.equal(
       city.privateEco.regionalPoolCents,
-      cls.elites.investPoolCents,
-      `${city.id}: legacy regionalPoolCents mirror must equal elites investPoolCents`
+      cls.workers.investPoolCents + cls.specialists.investPoolCents + cls.elites.investPoolCents,
+      `${city.id}: legacy regionalPoolCents mirror must equal sum of live class invest pools`
     );
   }
 
@@ -1969,9 +2033,9 @@ test('3-class economy: stateLoadPct scales only state equity share', () => {
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.treasuryCents[faction] = 5_000_000;
-  city.publicStock.derived.steel = 500;
-  city.publicStock.raw.iron = 500;
-  city.publicStock.raw.coal = 500;
+  setPublicStock(city, 'steel', 500);
+  setPublicStock(city, 'iron', 500);
+  setPublicStock(city, 'coal', 500);
   state.assets = [
     {
       id: 'mixed-mill',
@@ -2093,10 +2157,10 @@ test('3-class economy: TRAIN_RESERVE and CANCEL_TRAINING draw from and return st
   const model = state.models.find((m) => m.faction === faction)!;
   assert.ok(model, 'expected a unit model for current faction');
   state.treasuryCents[faction] = 5_000_000;
-  city.publicStock.derived.steel = 500;
-  city.publicStock.derived.fuel = 500;
-  city.publicStock.derived.hitech = 500;
-  city.publicStock.derived.ammo = 500;
+  setPublicStock(city, 'steel', 500);
+  setPublicStock(city, 'fuel', 500);
+  setPublicStock(city, 'hitech', 500);
+  setPublicStock(city, 'ammo', 500);
   syncFactionStockpilesFromCities(state, faction);
   syncDisplayCreditsFromCents(state);
 
@@ -2151,5 +2215,81 @@ test('3-class economy: shadow-colony-ecolog captures classes, marketPrices, owne
     assert.ok(snap.pctOfBase >= 49, `market price floor should be ~50% of base, got ${snap.pctOfBase}%`);
   }
   assert.ok(Array.isArray(factionEntry.fundingEvents));
+});
+
+test('owner-keyed warehouse stores integer stock units and splits remainders exactly', () => {
+  const state = makeStartedTestState(404);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  setPublicStock(city, 'iron', 10);
+  assert.equal(getWarehouseQty(city, 'iron', 'state'), 1000);
+  const equalSplit = splitStockUnits(101, { workers: 1, specialists: 1, elites: 1 }, ['workers', 'specialists', 'elites']);
+  assert.equal(equalSplit.workers + equalSplit.specialists + equalSplit.elites, 101);
+  assert.equal(equalSplit.workers, 35, 'tie remainder goes deterministically to first key in order');
+  assert.equal(equalSplit.specialists, 33);
+  assert.equal(equalSplit.elites, 33);
+  const weighted = splitStockUnits(1001, { workers: 5, specialists: 3, elites: 2 }, ['workers', 'specialists', 'elites']);
+  assert.equal(weighted.workers + weighted.specialists + weighted.elites, 1001);
+  assert.equal(weighted.workers, 501, 'remainder goes to the largest weight');
+  const zero = splitStockUnits(100, {}, ['workers', 'specialists'], ['workers', 'specialists']);
+  assert.deepEqual(zero, { state: 0, workers: 50, specialists: 50, elites: 0 });
+});
+
+test('tradeStockAtomic floors cost, caps at affordable units and handles internal settlements without money drift', () => {
+  const state = makeStartedTestState(405);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const cls = ensureCityClasses(city);
+  setPublicStock(city, 'iron', 10);
+  const priceCents = 250;
+  assert.equal(calcCostCents(100, priceCents), 250);
+  assert.equal(maxAffordableStockUnits(249, priceCents), 99);
+  cls.workers.investPoolCents = 249;
+  const treasuryBefore = state.treasuryCents[faction];
+  const paidResult = tradeStockAtomic(state, {
+    cityId: city.id,
+    resource: 'iron',
+    qtyUnitsFixed: 1000,
+    sellerKey: 'state',
+    buyerWallet: { kind: 'investPool', cityId: city.id, classKey: 'workers' },
+    buyerKey: 'workers',
+    unitPriceCents: priceCents,
+    reason: 'test_buy',
+    ledger: state.lastTransferLedger,
+  });
+  assert.equal(paidResult.movedUnits, 99, 'should only move affordable units, never overspend');
+  assert.equal(paidResult.paidCents, 247);
+  assert.equal(getWarehouseQty(city, 'iron', 'state'), 1000 - 99);
+  assert.equal(getWarehouseQty(city, 'iron', 'workers'), 99);
+  assert.equal(state.treasuryCents[faction] - treasuryBefore, 247);
+  assert.equal(cls.workers.investPoolCents, 2);
+
+  // Internal settlement: same treasury wallet on both sides moves stock but no money.
+  setPublicStock(city, 'coal', 10);
+  const treasuryInternalBefore = state.treasuryCents[faction];
+  const internal = tradeStockAtomic(state, {
+    cityId: city.id,
+    resource: 'coal',
+    qtyUnitsFixed: 100,
+    sellerKey: 'state',
+    buyerWallet: { kind: 'state', faction },
+    consume: true,
+    unitPriceCents: 500,
+    reason: 'test_internal',
+  });
+  assert.equal(internal.movedUnits, 100);
+  assert.equal(internal.internal, true);
+  assert.equal(state.treasuryCents[faction], treasuryInternalBefore);
+  assert.equal(getWarehouseQty(city, 'coal', 'state'), 900);
+});
+
+test('neutral cities have no state warehouse stock and exclude state from live owner keys', () => {
+  const state = makeStartedTestState(406);
+  const neutral = state.cities.find((c) => c.owner < 0)!;
+  assert.equal(getWarehouseQty(neutral, 'food', 'state'), 0);
+  assert.equal(getWarehouseQty(neutral, 'iron', 'state'), 0);
+  assert.equal(getLiveOwnerKeys(neutral, { includeState: true, state }).includes('state'), false);
+  const privateTotal = getWarehouseTotal(neutral, 'food', 'privateTotal');
+  const total = getWarehouseTotal(neutral, 'food', 'total');
+  assert.ok(Math.abs(privateTotal - total) < 1e-6);
 });
 

@@ -3,8 +3,8 @@ import {
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   getPhysicalResourceName,
-  getStockpilePhysicalValue,
 } from './constants';
+import { getWarehouseTotal } from './warehouse';
 import {
   ensureCityClasses,
   getCityTotalClassInvestPoolsCents,
@@ -282,10 +282,13 @@ export function captureFactionWallets(state: GameState, faction: number): Wallet
     ownedCityIds.add(c.id);
     const cls = ensureCityClasses(c);
     citizens += getCityTotalClassWalletsCents(c);
-    investPoolWorkers += Math.trunc(cls.workers.investPoolCents);
-    investPoolSpecialists += Math.trunc(cls.specialists.investPoolCents);
-    investPoolElites += Math.trunc(cls.elites.investPoolCents);
-    privatePool += Math.trunc(cls.elites.investPoolCents);
+    const w = Math.trunc(cls.workers?.investPoolCents ?? 0);
+    const s = Math.trunc(cls.specialists?.investPoolCents ?? 0);
+    const e = Math.trunc(cls.elites?.investPoolCents ?? 0);
+    investPoolWorkers += w;
+    investPoolSpecialists += s;
+    investPoolElites += e;
+    privatePool += w + s + e;
     totalInvestPools += getCityTotalClassInvestPoolsCents(c);
   }
   let assets = 0;
@@ -295,7 +298,7 @@ export function captureFactionWallets(state: GameState, faction: number): Wallet
     assets += Math.trunc(a.cashCents ?? 0);
     assetBuffers += Math.trunc(a.investmentBufferCents ?? 0);
   }
-  const treasury = Math.trunc(state.treasuryCents?.[faction] ?? Math.round((state.stockpiles[faction]?.derived?.credits ?? 0) * 100));
+  const treasury = Math.trunc(state.treasuryCents?.[faction] ?? 0);
   return {
     treasury,
     citizens,
@@ -320,12 +323,15 @@ export function captureCityWallets(city: City, state?: GameState): CityWalletSna
     }
   }
   const cls = ensureCityClasses(city);
+  const w = Math.trunc(cls.workers?.investPoolCents ?? 0);
+  const s = Math.trunc(cls.specialists?.investPoolCents ?? 0);
+  const e = Math.trunc(cls.elites?.investPoolCents ?? 0);
   return {
     citizens: getCityTotalClassWalletsCents(city),
-    privatePool: Math.trunc(cls.elites.investPoolCents),
-    investPoolWorkers: Math.trunc(cls.workers.investPoolCents),
-    investPoolSpecialists: Math.trunc(cls.specialists.investPoolCents),
-    investPoolElites: Math.trunc(cls.elites.investPoolCents),
+    privatePool: w + s + e,
+    investPoolWorkers: w,
+    investPoolSpecialists: s,
+    investPoolElites: e,
     totalInvestPools: getCityTotalClassInvestPoolsCents(city),
     ...(state ? { assets, assetBuffers } : {}),
   };
@@ -342,8 +348,7 @@ export function captureFactionPhysicalStocks(
   for (const c of state.cities) {
     if (c.owner !== faction) continue;
     for (const key of PHYSICAL_RESOURCE_KEYS) {
-      totals[key] += getStockpilePhysicalValue(c.publicStock, key);
-      totals[key] += getStockpilePhysicalValue(c.privateStock, key);
+      totals[key] += getWarehouseTotal(c, key, 'total');
     }
   }
   for (const key of PHYSICAL_RESOURCE_KEYS) {
@@ -364,21 +369,21 @@ export function captureWorldCityOwnership(state: GameState): WorldOwnershipSnaps
   for (const c of state.cities) {
     const stocks = {} as Record<PhysicalResourceKey, number>;
     for (const key of PHYSICAL_RESOURCE_KEYS) {
-      stocks[key] = r2(
-        getStockpilePhysicalValue(c.publicStock, key) +
-          getStockpilePhysicalValue(c.privateStock, key)
-      );
+      stocks[key] = r2(getWarehouseTotal(c, key, 'total'));
     }
     const cls = ensureCityClasses(c);
     const aTot = assetTotalsByCity.get(c.id);
+    const w = Math.trunc(cls.workers?.investPoolCents ?? 0);
+    const s = Math.trunc(cls.specialists?.investPoolCents ?? 0);
+    const e = Math.trunc(cls.elites?.investPoolCents ?? 0);
     byCityId.set(c.id, {
       cityName: c.name,
       owner: c.owner,
       citizens: getCityTotalClassWalletsCents(c),
-      privatePool: Math.trunc(cls.elites.investPoolCents),
-      investPoolWorkers: Math.trunc(cls.workers.investPoolCents),
-      investPoolSpecialists: Math.trunc(cls.specialists.investPoolCents),
-      investPoolElites: Math.trunc(cls.elites.investPoolCents),
+      privatePool: w + s + e,
+      investPoolWorkers: w,
+      investPoolSpecialists: s,
+      investPoolElites: e,
       totalInvestPools: getCityTotalClassInvestPoolsCents(c),
       assets: aTot?.assets ?? 0,
       assetBuffers: aTot?.assetBuffers ?? 0,
@@ -984,8 +989,8 @@ function buildResourceSnapshotsForCities(
     let privStock = 0;
 
     for (const c of relevant) {
-      pubStock += getStockpilePhysicalValue(c.publicStock, key);
-      privStock += getStockpilePhysicalValue(c.privateStock, key);
+      pubStock += getWarehouseTotal(c, key, 'state');
+      privStock += getWarehouseTotal(c, key, 'privateTotal');
       const fl = eco?.cityLogisticsFlows?.[c.id];
       if (fl) {
         pubProd += fl.pubProd[key] ?? 0;

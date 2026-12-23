@@ -59,8 +59,7 @@ function ensureArmy(city: City): NeutralCityArmy {
 
 function getLivePrivateKeys(city: City, state?: Pick<GameState, 'assets'>): SocialClassKey[] {
   return PRIVATE_OWNER_ORDER.filter(
-    (k): k is SocialClassKey =>
-      k !== 'state' && getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
+    (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
   );
 }
 

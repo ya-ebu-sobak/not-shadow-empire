@@ -269,7 +269,7 @@ export function getPrivateStockpile(state: GameState, faction: number): FactionS
 
 function getLivePrivateKeysForCity(city: City, state: Pick<GameState, 'assets'>): SocialClassKey[] {
   return PRIVATE_OWNER_ORDER.filter(
-    (k): k is SocialClassKey => k !== 'state' && getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
+    (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
   );
 }
 

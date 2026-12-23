@@ -22,17 +22,18 @@ import type {
   MoneyTransferRecord,
   OwnerKey,
   PhysicalResourceKey,
+  SocialClassKey,
   StockTransferRecord,
   WarehouseMap,
 } from './types';
-import { OWNER_KEYS } from './types';
+import { OWNER_KEYS, SOCIAL_CLASS_KEYS } from './types';
 
 /** Hundredths of a resource unit. All stored quantities are integer stock units. */
 export const STOCK_SCALE = 100;
 
 /** Fixed deterministic owner ordering for allocations, tie-breaks and sales. */
 export const OWNER_STOCK_ORDER: readonly OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
-export const PRIVATE_OWNER_ORDER: readonly OwnerKey[] = ['workers', 'specialists', 'elites'];
+export const PRIVATE_OWNER_ORDER: readonly SocialClassKey[] = SOCIAL_CLASS_KEYS;
 
 export function toStockUnits(qty: number): number {
   if (!Number.isFinite(qty)) return 0;
@@ -158,6 +159,28 @@ export function getWarehousePhysicalTotal(
     total += getWarehouseTotalUnits(city, r, mode);
   }
   return fromStockUnits(total);
+}
+
+/** Largest single-resource warehouse usage in display units for capacity bars. */
+export function getWarehouseMaxEntry(city: City, mode: StockViewMode = 'total'): number {
+  return getWarehousePeakEntry(city, mode).amount;
+}
+
+/** Resource and display amount of the peak warehouse slot for capacity bars/tooltips. */
+export function getWarehousePeakEntry(
+  city: City,
+  mode: StockViewMode = 'total'
+): { resource: PhysicalResourceKey; amount: number } {
+  let resource: PhysicalResourceKey = PHYSICAL_RESOURCE_KEYS[0];
+  let amount = 0;
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    const v = getWarehouseTotal(city, r, mode);
+    if (v > amount) {
+      amount = v;
+      resource = r;
+    }
+  }
+  return { resource, amount };
 }
 
 /**
@@ -623,6 +646,102 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     sellerCents: Math.max(0, costCents - assetPayments.reduce((s, p) => s + p.cents, 0)),
     internal,
   };
+}
+
+export interface TradeAcrossOwnersParams {
+  cityId: string;
+  resource: PhysicalResourceKey;
+  qtyUnitsFixed: number;
+  buyerWallet: WalletRef;
+  buyerKey?: OwnerKey;
+  consume?: boolean;
+  unitPriceCents: number;
+  reason: string;
+  ledger?: MoneyTransferRecord[];
+  freshOutput?: FreshOutputRegistry;
+  maxBuyerSpendCents?: number;
+  /** Seller keys to try, in order. Defaults to live owner keys (state -> workers -> specialists -> elites). */
+  sellerOrder?: readonly OwnerKey[];
+  includeState?: boolean;
+  sellerRevenueWallet?: WalletRef | null;
+  silent?: boolean;
+}
+
+export interface TradeAcrossOwnersResult {
+  movedUnits: number;
+  paidCents: number;
+  costCents: number;
+  slices: Array<{ sellerKey: OwnerKey; movedUnits: number; paidCents: number; costCents: number; internal: boolean }>;
+  internal: boolean;
+}
+
+/**
+ * Waterfall over seller owner keys using tradeStockAtomic for each slice.
+ * Deterministic fixed order; stops when requested qty or buyer budget is exhausted.
+ */
+export function tradeStockAcrossOwners(
+  state: GameState,
+  params: TradeAcrossOwnersParams
+): TradeAcrossOwnersResult {
+  const city = state.cities.find((c) => c.id === params.cityId);
+  if (!city) return { movedUnits: 0, paidCents: 0, costCents: 0, slices: [], internal: false };
+  ensureCityWarehouse(city);
+  let remaining = Math.max(0, Math.trunc(Number.isFinite(params.qtyUnitsFixed) ? params.qtyUnitsFixed : 0));
+  const result: TradeAcrossOwnersResult = {
+    movedUnits: 0,
+    paidCents: 0,
+    costCents: 0,
+    slices: [],
+    internal: false,
+  };
+  if (remaining <= 0) return result;
+  const order = params.sellerOrder ?? getLiveOwnerKeys(city, { includeState: params.includeState !== false, state });
+  for (const sellerKey of order) {
+    if (remaining <= 0) break;
+    const stock = getWarehouseQty(city, params.resource, sellerKey);
+    if (stock <= 0) continue;
+    const ask = Math.min(stock, remaining);
+    const res = tradeStockAtomic(state, {
+      cityId: params.cityId,
+      resource: params.resource,
+      qtyUnitsFixed: ask,
+      sellerKey,
+      buyerWallet: params.buyerWallet,
+      buyerKey: params.buyerKey,
+      consume: params.consume,
+      unitPriceCents: params.unitPriceCents,
+      reason: params.reason,
+      ledger: params.ledger,
+      freshOutput: params.freshOutput,
+      maxBuyerSpendCents: params.maxBuyerSpendCents,
+      sellerRevenueWallet: params.sellerRevenueWallet,
+      silent: params.silent,
+    });
+    if (res.movedUnits <= 0) continue;
+    remaining -= res.movedUnits;
+    result.movedUnits += res.movedUnits;
+    result.paidCents += res.paidCents;
+    result.costCents += res.costCents;
+    result.internal = result.internal || res.internal;
+    result.slices.push({
+      sellerKey,
+      movedUnits: res.movedUnits,
+      paidCents: res.paidCents,
+      costCents: res.costCents,
+      internal: res.internal,
+    });
+  }
+  return result;
+}
+
+/** Live owner keys holding positive stock of a resource, in deterministic order. */
+export function getOwnerKeysWithStock(
+  city: City,
+  resource: PhysicalResourceKey,
+  opts?: { includeState?: boolean; state?: Pick<GameState, 'assets'> }
+): OwnerKey[] {
+  const live = getLiveOwnerKeys(city, opts);
+  return live.filter((k) => getWarehouseQty(city, resource, k) > 0);
 }
 
 /** Non-monetary explicit consumption from a single owner key (rationing, inputs), with audit. */

@@ -19,7 +19,7 @@ import {
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
-  addStockpilePhysicalValue,
+  getCityMarketPriceCents,
   getCityPhysicalMarketPrice,
   getCityResourceMarketPrice,
   getHexBuildingRate,
@@ -80,6 +80,7 @@ import {
   findLogisticsRoute,
   getCityPrivateCapacity,
   getCityPublicCapacity,
+  getWarehouseFreeUnits,
   getUnitHeadcount,
   assignRegions,
   reclaimTerritory,
@@ -128,7 +129,21 @@ import {
   getWalletBalanceCents,
   toCents,
   transfer,
+  type WalletRef,
 } from './money';
+import {
+  PRIVATE_OWNER_ORDER,
+  addWarehouseQty,
+  calcCostCents,
+  consumeStock,
+  fromStockUnits,
+  getLiveOwnerKeys,
+  getWarehouseQty,
+  maxAffordableStockUnits,
+  toStockUnits,
+  tradeStockAcrossOwners,
+  tradeStockAtomic,
+} from './warehouse';
 import {
   closeAssetAndLiquidate,
   expandAssetForOwner,
@@ -147,11 +162,14 @@ import type {
   GameState,
   HexTile,
   LogisticsSnapshot,
+  OwnerKey,
   PhysicalResourceKey,
   PlanetConfig,
   RawResourceType,
+  ReservedMaterialsByOwner,
   ResourceCost,
   RoadTier,
+  SocialClassKey,
   Unit,
   UnitModel,
   UnitType,
@@ -416,7 +434,7 @@ export function startGameState(state: GameState): GameState {
     if (capCity) {
       const starter = createStarterStockpile();
       for (const r of PHYSICAL_RESOURCE_KEYS) {
-        addStockpilePhysicalValue(capCity.publicStock, r, getStockpilePhysicalValue(starter, r));
+        addWarehouseQty(capCity, r, 'state', toStockUnits(getStockpilePhysicalValue(starter, r)));
       }
     }
   }
@@ -453,7 +471,7 @@ export function validateBuildRoad(
   void allowEngineerFrontier;
   const spec = getRoadBuildSpec(tier, tier === 1 ? material : 'steel');
   const creditsNeed = spec.cost.derived?.credits ?? 0;
-  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < creditsNeed) {
+  if (getWalletBalanceCents(state, { kind: 'state', faction }) + 1e-6 < toCents(creditsNeed)) {
     return { ok: false, reason: 'Недостаточно кредитов для дороги' };
   }
   return { ok: true };
@@ -618,7 +636,7 @@ function applyProcurementCost(
   for (const c of ownedCities) ensureCityStocks(c);
   syncFactionStockpilesFromCities(state, faction);
 
-  const privStock = state.privateStockpiles[faction];
+  const privStock = getPrivateStockpile(state, faction);
   const autoProc = isAutoProcureEnabled(state, faction);
   const anchorCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
   const proc = resolveCostWithProcurement(state.stockpiles[faction], privStock, cost, autoProc, anchorCity);
@@ -635,69 +653,117 @@ function applyProcurementCost(
     return hexDistance(x, y, a.x, a.y, state.width) - hexDistance(x, y, b.x, b.y, state.width);
   });
 
-  const privateMatMap = extractPhysicalCostMap(proc.privateCost);
-  const plannedPrivateTakes: { city: City; resource: PhysicalResourceKey; take: number; pay: number }[] = [];
-  let plannedPrivateBuyCredits = 0;
-  for (const r of PHYSICAL_RESOURCE_KEYS) {
-    let rem = privateMatMap[r] ?? 0;
-    if (rem <= 0.001) continue;
-    for (const c of orderedCities) {
-      if (rem <= 0.001) break;
-      const have = getStockpilePhysicalValue(c.privateStock, r);
-      const take = Math.min(rem, have);
-      if (take > 0.001) {
-        const pay = Number((take * getCityPhysicalMarketPrice(c, r)).toFixed(2));
-        plannedPrivateTakes.push({ city: c, resource: r, take, pay });
-        plannedPrivateBuyCredits = Number((plannedPrivateBuyCredits + pay).toFixed(2));
-        rem = Number((rem - take).toFixed(2));
-      }
+  interface PlannedSlice {
+    city: City;
+    resource: PhysicalResourceKey;
+    sellerKey: OwnerKey;
+    units: number;
+    priceCents: number;
+    costCents: number;
+  }
+  const statePlan: PlannedSlice[] = [];
+  const privatePlan: PlannedSlice[] = [];
+
+  const planFromKeys = (
+    target: PlannedSlice[],
+    city: City,
+    resource: PhysicalResourceKey,
+    remaining: number,
+    keys: OwnerKey[]
+  ): number => {
+    const priceCents = getCityMarketPriceCents(city, resource);
+    for (const sellerKey of keys) {
+      if (remaining <= 0) break;
+      const avail = getWarehouseQty(city, resource, sellerKey);
+      const take = Math.min(avail, remaining);
+      if (take <= 0) continue;
+      target.push({
+        city,
+        resource,
+        sellerKey,
+        units: take,
+        priceCents,
+        costCents: calcCostCents(take, priceCents),
+      });
+      remaining -= take;
     }
+    return remaining;
+  };
+
+  const publicMatMap = extractPhysicalCostMap(proc.stateCost);
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    let remUnits = toStockUnits(publicMatMap[r] ?? 0);
+    if (remUnits <= 0) continue;
+    for (const c of orderedCities) {
+      if (remUnits <= 0) break;
+      remUnits = planFromKeys(statePlan, c, r, remUnits, ['state']);
+    }
+    if (remUnits > 0) return null;
+  }
+
+  const privateMatMap = extractPhysicalCostMap(proc.privateCost);
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    let remUnits = toStockUnits(privateMatMap[r] ?? 0);
+    if (remUnits <= 0) continue;
+    for (const c of orderedCities) {
+      if (remUnits <= 0) break;
+      const privateKeys = PRIVATE_OWNER_ORDER.filter(
+        (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state }).includes(k)
+      );
+      remUnits = planFromKeys(privatePlan, c, r, remUnits, privateKeys);
+    }
+    if (remUnits > 0) return null;
   }
 
   const baseCredits = cost.derived?.credits ?? 0;
   const baseCents = toCents(baseCredits);
-  const plannedPayCents = plannedPrivateTakes.reduce((sum, item) => sum + toCents(item.pay), 0);
-  const totalCents = baseCents + plannedPayCents;
-  const totalCredits = fromCents(totalCents);
+  const plannedPrivateCents = privatePlan.reduce((sum, slice) => sum + slice.costCents, 0);
+  const totalCents = baseCents + plannedPrivateCents;
   ensureStateMoneyCents(state);
   if (getWalletBalanceCents(state, { kind: 'state', faction }) < totalCents) {
     return null;
   }
 
-  const publicMatMap = extractPhysicalCostMap(proc.stateCost);
-  for (const r of PHYSICAL_RESOURCE_KEYS) {
-    let rem = publicMatMap[r] ?? 0;
-    if (rem <= 0.001) continue;
-    for (const c of orderedCities) {
-      if (rem <= 0.001) break;
-      const have = getStockpilePhysicalValue(c.publicStock, r);
-      const take = Math.min(rem, have);
-      if (take > 0.001) {
-        addStockpilePhysicalValue(c.publicStock, r, -take);
-        rem = Number((rem - take).toFixed(2));
-      }
-    }
+  state.lastTransferLedger ??= [];
+  const stateWallet: WalletRef = { kind: 'state', faction };
+
+  // State-owned materials are consumed through internal settlements (treasury -> treasury, no money moves).
+  for (const slice of statePlan) {
+    tradeStockAtomic(state, {
+      cityId: slice.city.id,
+      resource: slice.resource,
+      qtyUnitsFixed: slice.units,
+      sellerKey: 'state',
+      buyerWallet: stateWallet,
+      consume: true,
+      unitPriceCents: slice.priceCents,
+      reason: `b2g_procure_state:${slice.resource}`,
+      ledger: state.lastTransferLedger,
+    });
   }
 
-  state.lastTransferLedger ??= [];
   let actualPrivateBuyCents = 0;
-  for (const item of plannedPrivateTakes) {
-    addStockpilePhysicalValue(item.city.privateStock, item.resource, -item.take);
-    const paidCents = transfer(
-      state,
-      { kind: 'state', faction },
-      { kind: 'privatePool', cityId: item.city.id },
-      toCents(item.pay),
-      'b2g_procure',
-      { capToAvailable: true, ledger: state.lastTransferLedger }
+  for (const slice of privatePlan) {
+    const res = tradeStockAtomic(state, {
+      cityId: slice.city.id,
+      resource: slice.resource,
+      qtyUnitsFixed: slice.units,
+      sellerKey: slice.sellerKey,
+      buyerWallet: stateWallet,
+      consume: true,
+      unitPriceCents: slice.priceCents,
+      reason: 'b2g_procure',
+      ledger: state.lastTransferLedger,
+    });
+    if (res.movedUnits <= 0) continue;
+    actualPrivateBuyCents += res.paidCents;
+    const paidCredits = fromCents(res.paidCents);
+    slice.city.privateEco.lastStateSalesRevenue = Number(
+      ((slice.city.privateEco.lastStateSalesRevenue ?? 0) + paidCredits).toFixed(2)
     );
-    actualPrivateBuyCents += paidCents;
-    const paidCredits = fromCents(paidCents);
-    item.city.privateEco.lastStateSalesRevenue = Number(
-      ((item.city.privateEco.lastStateSalesRevenue ?? 0) + paidCredits).toFixed(2)
-    );
-    recordCityMarketTrade(item.city, item.resource, 'private', 'sell', item.take, paidCredits);
-    recordCityMarketTrade(item.city, item.resource, 'public', 'buy', item.take, paidCredits);
+    const movedDisplay = fromStockUnits(res.movedUnits);
+    recordCityMarketTrade(slice.city, slice.resource, 'private', 'sell', movedDisplay, paidCredits);
+    recordCityMarketTrade(slice.city, slice.resource, 'public', 'buy', movedDisplay, paidCredits);
   }
 
   // Note: baseCredits are transferred separately by the caller via payBuilderWages()
@@ -723,6 +789,7 @@ function reserveProjectMaterialsInSectorCity(
   supplyCityId?: string;
   requiredMaterials: Partial<Record<PhysicalResourceKey, number>>;
   reservedMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  reservedByOwner: ReservedMaterialsByOwner;
   deliveredMaterials: Partial<Record<PhysicalResourceKey, number>>;
   procurementCredits: number;
 } {
@@ -737,6 +804,7 @@ function reserveProjectMaterialsInSectorCity(
       ok: false,
       requiredMaterials: {},
       reservedMaterials: {},
+      reservedByOwner: {},
       deliveredMaterials: {},
       procurementCredits: 0,
     };
@@ -744,50 +812,81 @@ function reserveProjectMaterialsInSectorCity(
 
   const reqMap = extractPhysicalCostMap(cost);
   const reserved: Partial<Record<PhysicalResourceKey, number>> = {};
+  const reservedByOwner: ReservedMaterialsByOwner = {};
   let procurementCents = 0;
   const autoProc = isAutoProcureEnabled(state, faction);
   state.lastTransferLedger ??= [];
+  const stateWallet: WalletRef = { kind: 'state', faction };
+
+  const recordReserve = (r: PhysicalResourceKey, ownerKey: OwnerKey, displayQty: number) => {
+    if (displayQty <= 0) return;
+    reserved[r] = Number(((reserved[r] ?? 0) + displayQty).toFixed(2));
+    if (!reservedByOwner[r]) reservedByOwner[r] = {};
+    reservedByOwner[r]![ownerKey] = Number(((reservedByOwner[r]![ownerKey] ?? 0) + displayQty).toFixed(2));
+  };
 
   if (supplyCity) {
     for (const r of PHYSICAL_RESOURCE_KEYS) {
       const req = reqMap[r] ?? 0;
       if (req <= 0.001) continue;
-      const pubHave = getStockpilePhysicalValue(supplyCity.publicStock, r);
-      const fromPub = Math.min(req, pubHave);
-      if (fromPub > 0.001) {
-        addStockpilePhysicalValue(supplyCity.publicStock, r, -fromPub);
-        reserved[r] = Number(((reserved[r] ?? 0) + fromPub).toFixed(2));
+      let remainingUnits = toStockUnits(req);
+      const priceCents = getCityMarketPriceCents(supplyCity, r);
+
+      const stateTake = Math.min(getWarehouseQty(supplyCity, r, 'state'), remainingUnits);
+      if (stateTake > 0) {
+        const res = tradeStockAtomic(state, {
+          cityId: supplyCity.id,
+          resource: r,
+          qtyUnitsFixed: stateTake,
+          sellerKey: 'state',
+          buyerWallet: stateWallet,
+          consume: true,
+          unitPriceCents: priceCents,
+          reason: `b2g_project_reserve:${r}:state`,
+          ledger: state.lastTransferLedger,
+        });
+        if (res.movedUnits > 0) {
+          recordReserve(r, 'state', fromStockUnits(res.movedUnits));
+          remainingUnits -= res.movedUnits;
+        }
       }
-      const shortfall = Math.max(0, req - fromPub);
-      if (shortfall > 0.01 && autoProc) {
-        const privHave = getStockpilePhysicalValue(supplyCity.privateStock, r);
-        const price = getCityPhysicalMarketPrice(supplyCity, r);
-        const remCents = Math.max(
-          0,
-          getWalletBalanceCents(state, { kind: 'state', faction }) - baseCents
+
+      if (remainingUnits > 0 && autoProc) {
+        const privateKeys = PRIVATE_OWNER_ORDER.filter(
+          (k): k is SocialClassKey => getLiveOwnerKeys(supplyCity, { includeState: false, state }).includes(k)
         );
-        const maxBuy = price > 0 ? Math.min(shortfall, privHave, fromCents(remCents) / price) : 0;
-        if (maxBuy > 0.01) {
-          const payCents = Math.min(remCents, toCents(maxBuy * price));
-          const actualBuy = price > 0 ? Number((fromCents(payCents) / price).toFixed(2)) : maxBuy;
-          if (actualBuy > 0.01 && payCents > 0) {
-            addStockpilePhysicalValue(supplyCity.privateStock, r, -actualBuy);
-            const paidCents = transfer(
-              state,
-              { kind: 'state', faction },
-              { kind: 'privatePool', cityId: supplyCity.id },
-              payCents,
-              'b2g_project_procure',
-              { capToAvailable: true, ledger: state.lastTransferLedger }
-            );
-            const paidCredits = fromCents(paidCents);
+        for (const sellerKey of privateKeys) {
+          if (remainingUnits <= 0) break;
+          const avail = getWarehouseQty(supplyCity, r, sellerKey);
+          if (avail <= 0) continue;
+          const budget = Math.max(
+            0,
+            getWalletBalanceCents(state, stateWallet) - baseCents - procurementCents
+          );
+          if (budget <= 0) break;
+          const res = tradeStockAtomic(state, {
+            cityId: supplyCity.id,
+            resource: r,
+            qtyUnitsFixed: Math.min(avail, remainingUnits),
+            sellerKey,
+            buyerWallet: stateWallet,
+            consume: true,
+            unitPriceCents: priceCents,
+            reason: `b2g_project_procure:${r}:${sellerKey}`,
+            ledger: state.lastTransferLedger,
+            maxBuyerSpendCents: budget,
+          });
+          if (res.movedUnits <= 0) continue;
+          remainingUnits -= res.movedUnits;
+          procurementCents += res.paidCents;
+          recordReserve(r, sellerKey, fromStockUnits(res.movedUnits));
+          const paidCredits = fromCents(res.paidCents);
+          if (paidCredits > 0) {
             supplyCity.privateEco.lastStateSalesRevenue = Number(
               ((supplyCity.privateEco.lastStateSalesRevenue ?? 0) + paidCredits).toFixed(2)
             );
-            recordCityMarketTrade(supplyCity, r, 'private', 'sell', actualBuy, paidCredits);
-            recordCityMarketTrade(supplyCity, r, 'public', 'buy', actualBuy, paidCredits);
-            procurementCents += paidCents;
-            reserved[r] = Number(((reserved[r] ?? 0) + actualBuy).toFixed(2));
+            recordCityMarketTrade(supplyCity, r, 'private', 'sell', fromStockUnits(res.movedUnits), paidCredits);
+            recordCityMarketTrade(supplyCity, r, 'public', 'buy', fromStockUnits(res.movedUnits), paidCredits);
           }
         }
       }
@@ -802,6 +901,7 @@ function reserveProjectMaterialsInSectorCity(
     supplyCityId: supplyCity?.id,
     requiredMaterials: reqMap,
     reservedMaterials: reserved,
+    reservedByOwner,
     deliveredMaterials: delivered,
     procurementCredits: fromCents(procurementCents),
   };
@@ -819,12 +919,16 @@ function refundProjectWithWages(
   opts?: {
     projectId?: string;
     reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+    reservedByOwner?: ReservedMaterialsByOwner;
+    ownerKey?: OwnerKey;
   }
 ): void {
-  const city = findRegionCityForTile(state, faction, x, y, regionCityId);
+  const city =
+    findRegionCityForTile(state, faction, x, y, regionCityId) ??
+    state.cities.find((c) => c.owner === faction);
   const unspentShare = turnsDone <= 0 ? 1 : Math.max(0, 1 - turnsDone / Math.max(1, turnsTotal));
 
-  // Cancel any in-transit cargo shipments for this project and refund prepaid credits + cargo to source sector
+  // Cancel any in-transit cargo shipments for this project and refund prepaid credits + cargo to source
   if (opts?.projectId && state.cargoShipments?.length) {
     const kept = [];
     for (const s of state.cargoShipments) {
@@ -837,20 +941,31 @@ function refundProjectWithWages(
     state.cargoShipments = kept;
   }
 
+  const defaultOwner: OwnerKey = opts?.ownerKey ?? 'state';
   const matSource = opts?.reservedMaterials ?? extractPhysicalCostMap(cost);
   if (city) {
     ensureCityStocks(city);
-    for (const r of PHYSICAL_RESOURCE_KEYS) {
-      const amt = Number(((matSource[r] ?? 0) * unspentShare).toFixed(2));
-      if (amt > 0.01) {
-        addResourceToCityWarehouse(state, city, 'public', r, amt, true);
+    const perOwner: ReservedMaterialsByOwner = {};
+    if (opts?.reservedByOwner && Object.keys(opts.reservedByOwner).length > 0) {
+      for (const [r, byOwner] of Object.entries(opts.reservedByOwner) as Array<
+        [PhysicalResourceKey, Partial<Record<OwnerKey, number>>]
+      >) {
+        perOwner[r] = { ...(byOwner ?? {}) };
+      }
+    } else {
+      for (const r of PHYSICAL_RESOURCE_KEYS) {
+        const qty = matSource[r] ?? 0;
+        if (qty > 0.001) perOwner[r] = { [defaultOwner]: qty };
       }
     }
-  } else {
-    for (const r of PHYSICAL_RESOURCE_KEYS) {
-      const amt = Number(((matSource[r] ?? 0) * unspentShare).toFixed(2));
-      if (amt > 0.01) {
-        addStockpilePhysicalValue(state.stockpiles[faction], r, amt);
+    for (const [r, byOwner] of Object.entries(perOwner) as Array<
+      [PhysicalResourceKey, Partial<Record<OwnerKey, number>>]
+    >) {
+      for (const [ownerKey, qty] of Object.entries(byOwner ?? {}) as Array<[OwnerKey, number]>) {
+        const amt = Number(((qty ?? 0) * unspentShare).toFixed(2));
+        if (amt <= 0.01) continue;
+        const units = toStockUnits(amt);
+        if (units > 0) addResourceToCityWarehouse(state, city, ownerKey, r, units, true);
       }
     }
   }
@@ -1461,63 +1576,67 @@ function refillUnitSupplies(
     }
     reachable.sort((a, b) => a.dist - b.dist);
 
-    let remaining = need;
-    let supplied = 0;
+    let remainingUnits = toStockUnits(need);
+    let suppliedUnits = 0;
     for (const cand of reachable) {
-      if (remaining <= 0.001) break;
-      const avail = getStockpilePhysicalValue(cand.city.publicStock, res);
-      const take = Math.min(remaining, avail);
-      if (take > 0.001) {
-        addStockpilePhysicalValue(cand.city.publicStock, res, -take);
-        cand.city.logisticsStats!.publicCons[res] = Number(
-          ((cand.city.logisticsStats!.publicCons[res] ?? 0) + take).toFixed(2)
-        );
-        remaining -= take;
-        supplied += take;
-      }
-    }
-
-    // Fallback B2G auto-procurement from reachable private warehouses if public stock is empty
-    if (remaining > 0.001 && autoProcure && next.stockpiles[faction]) {
-      ensureStateMoneyCents(next);
-      next.lastTransferLedger ??= [];
-      const priceSorted = [...reachable].sort(
-        (a, b) => getCityPhysicalMarketPrice(a.city, res) - getCityPhysicalMarketPrice(b.city, res) || a.dist - b.dist
-      );
-      for (const cand of priceSorted) {
-        if (remaining <= 0.001) break;
-        const privAvail = getStockpilePhysicalValue(cand.city.privateStock, res);
-        if (privAvail <= 0.001) continue;
-        const price = getCityPhysicalMarketPrice(cand.city, res);
-        const treasuryCents = Math.max(0, getWalletBalanceCents(next, { kind: 'state', faction }));
-        const maxAfford = price > 0 ? fromCents(treasuryCents) / price : remaining;
-        const take = Math.min(remaining, privAvail, maxAfford);
-        if (take > 0.001) {
-          const payCents = Math.min(treasuryCents, toCents(take * price));
-          const actualTake = price > 0 ? Math.min(take, Number((fromCents(payCents) / price).toFixed(2))) : take;
-          if (actualTake <= 0.001) continue;
-          const paidCents = transfer(
-            next,
-            { kind: 'state', faction },
-            { kind: 'privatePool', cityId: cand.city.id },
-            payCents,
-            'b2g_supply_procure',
-            { capToAvailable: true, ledger: next.lastTransferLedger }
+      if (remainingUnits <= 0) break;
+      const avail = getWarehouseQty(cand.city, res, 'state');
+      const take = Math.min(remainingUnits, avail);
+      if (take > 0) {
+        const moved = consumeStock(next, cand.city, 'state', res, take, `unit_supply:${res}`);
+        if (moved > 0) {
+          cand.city.logisticsStats!.publicCons[res] = Number(
+            ((cand.city.logisticsStats!.publicCons[res] ?? 0) + fromStockUnits(moved)).toFixed(2)
           );
-          const paidCredits = fromCents(paidCents);
-          addStockpilePhysicalValue(cand.city.privateStock, res, -actualTake);
-          recordCityMarketTrade(cand.city, res, 'private', 'sell', actualTake, paidCredits);
-          recordCityMarketTrade(cand.city, res, 'public', 'buy', actualTake, paidCredits);
-          cand.city.logisticsStats!.privateCons[res] = Number(
-            ((cand.city.logisticsStats!.privateCons[res] ?? 0) + actualTake).toFixed(2)
-          );
-          remaining -= actualTake;
-          supplied += actualTake;
+          remainingUnits -= moved;
+          suppliedUnits += moved;
         }
       }
     }
 
-    return Number(supplied.toFixed(2));
+    // Fallback B2G auto-procurement from reachable private warehouses if public stock is empty
+    if (remainingUnits > 0 && autoProcure) {
+      ensureStateMoneyCents(next);
+      next.lastTransferLedger ??= [];
+      const priceSorted = [...reachable].sort(
+        (a, b) => getCityMarketPriceCents(a.city, res) - getCityMarketPriceCents(b.city, res) || a.dist - b.dist
+      );
+      const stateWallet: WalletRef = { kind: 'state', faction };
+      for (const cand of priceSorted) {
+        if (remainingUnits <= 0) break;
+        const privateKeys = PRIVATE_OWNER_ORDER.filter(
+          (k): k is SocialClassKey => getLiveOwnerKeys(cand.city, { includeState: false, state: next }).includes(k)
+        );
+        if (privateKeys.length === 0) continue;
+        const priceCents = getCityMarketPriceCents(cand.city, res);
+        const resTrade = tradeStockAcrossOwners(next, {
+          cityId: cand.city.id,
+          resource: res,
+          qtyUnitsFixed: remainingUnits,
+          buyerWallet: stateWallet,
+          consume: true,
+          unitPriceCents: priceCents,
+          reason: 'b2g_supply_procure',
+          ledger: next.lastTransferLedger,
+          sellerOrder: privateKeys,
+        });
+        for (const slice of resTrade.slices) {
+          const movedDisplay = fromStockUnits(slice.movedUnits);
+          const paidCredits = fromCents(slice.paidCents);
+          recordCityMarketTrade(cand.city, res, 'private', 'sell', movedDisplay, paidCredits);
+          recordCityMarketTrade(cand.city, res, 'public', 'buy', movedDisplay, paidCredits);
+          cand.city.logisticsStats!.privateCons[res] = Number(
+            ((cand.city.logisticsStats!.privateCons[res] ?? 0) + movedDisplay).toFixed(2)
+          );
+        }
+        if (resTrade.movedUnits > 0) {
+          remainingUnits -= resTrade.movedUnits;
+          suppliedUnits += resTrade.movedUnits;
+        }
+      }
+    }
+
+    return fromStockUnits(suppliedUnits);
   };
 
   for (const u of next.units) {
@@ -1697,6 +1816,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
         turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
         materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
         requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+        reservedByOwner: roadRes.reservedByOwner, ownerKey: 'state',
         deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
         roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
       };
@@ -1927,6 +2047,8 @@ function runBasicAI(state: GameState, faction: number): void {
         materialsDelivered: 0,
         requiredMaterials: roadRes.requiredMaterials,
         reservedMaterials: roadRes.reservedMaterials,
+        reservedByOwner: roadRes.reservedByOwner,
+        ownerKey: 'state',
         deliveredMaterials: roadRes.deliveredMaterials,
         cost: resolvedRoad.cost,
         roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
@@ -2276,7 +2398,7 @@ function gameReducerCore(
             tile.x,
             tile.y,
             proj.supplyCityId ?? proj.regionCityId ?? tile.regionCityId ?? undefined,
-            { projectId: proj.id, reservedMaterials: proj.reservedMaterials }
+            { projectId: proj.id, reservedMaterials: proj.reservedMaterials, reservedByOwner: proj.reservedByOwner, ownerKey: proj.ownerKey }
           );
           tile.buildingProjects.splice(idx, 1);
           next.log.push(`Стройка объекта отменена (${tile.x}, ${tile.y})`);
@@ -2296,7 +2418,7 @@ function gameReducerCore(
           tile.x,
           tile.y,
           rp.supplyCityId ?? rp.regionCityId ?? tile.regionCityId ?? undefined,
-          { projectId: rp.id, reservedMaterials: rp.reservedMaterials }
+          { projectId: rp.id, reservedMaterials: rp.reservedMaterials, reservedByOwner: rp.reservedByOwner, ownerKey: rp.ownerKey }
         );
         tile.roadProject = null;
         next.log.push(`Прокладка дороги отменена (${tile.x}, ${tile.y})`);
@@ -2322,7 +2444,7 @@ function gameReducerCore(
           tile.x,
           tile.y,
           tile.roadProject.supplyCityId ?? tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined,
-          { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials }
+          { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials, reservedByOwner: tile.roadProject.reservedByOwner, ownerKey: tile.roadProject.ownerKey }
         );
       }
       const resolved = resolveRoadMaterial(
@@ -2367,6 +2489,8 @@ function gameReducerCore(
         materialsDelivered: 0,
         requiredMaterials: rRes.requiredMaterials,
         reservedMaterials: rRes.reservedMaterials,
+        reservedByOwner: rRes.reservedByOwner,
+        ownerKey: 'state',
         deliveredMaterials: rRes.deliveredMaterials,
         cost: resolved.cost,
         roadConnectTo: action.connectTo,
@@ -2432,7 +2556,7 @@ function gameReducerCore(
             hostTile.x,
             hostTile.y,
             hostTile.roadProject.supplyCityId ?? hostTile.roadProject.regionCityId ?? hostTile.regionCityId ?? undefined,
-            { projectId: hostTile.roadProject.id, reservedMaterials: hostTile.roadProject.reservedMaterials }
+            { projectId: hostTile.roadProject.id, reservedMaterials: hostTile.roadProject.reservedMaterials, reservedByOwner: hostTile.roadProject.reservedByOwner, ownerKey: hostTile.roadProject.ownerKey }
           );
           hostTile.roadProject = null;
         }
@@ -2472,6 +2596,13 @@ function gameReducerCore(
           for (const [mk, mv] of Object.entries(rRes.reservedMaterials) as [PhysicalResourceKey, number][]) {
             hostTile.roadProject.reservedMaterials[mk] = Number(((hostTile.roadProject.reservedMaterials[mk] ?? 0) + mv).toFixed(2));
           }
+          if (!hostTile.roadProject.reservedByOwner) hostTile.roadProject.reservedByOwner = {};
+          for (const [mk, byOwner] of Object.entries(rRes.reservedByOwner) as Array<[PhysicalResourceKey, Partial<Record<OwnerKey, number>>]>) {
+            const dst = hostTile.roadProject.reservedByOwner[mk] ?? (hostTile.roadProject.reservedByOwner[mk] = {});
+            for (const [okey, qty] of Object.entries(byOwner ?? {}) as Array<[OwnerKey, number]>) {
+              dst[okey] = Number(((dst[okey] ?? 0) + (qty ?? 0)).toFixed(2));
+            }
+          }
         } else {
           hostTile.roadProject = {
             id: `r-${hostTile.x}-${hostTile.y}-${next.turn}`,
@@ -2487,6 +2618,8 @@ function gameReducerCore(
             materialsDelivered: 0,
             requiredMaterials: rRes.requiredMaterials,
             reservedMaterials: rRes.reservedMaterials,
+            reservedByOwner: rRes.reservedByOwner,
+            ownerKey: 'state',
             deliveredMaterials: rRes.deliveredMaterials,
             cost: resolved.cost,
             roadConnectTo: [[otherTile.x, otherTile.y]],
@@ -2587,6 +2720,8 @@ function gameReducerCore(
         {
           projectId: city.construction.id,
           reservedMaterials: city.construction.reservedMaterials,
+          reservedByOwner: city.construction.reservedByOwner,
+          ownerKey: city.construction.ownerKey,
         }
       );
       city.construction = null;
@@ -2765,13 +2900,10 @@ function gameReducerCore(
         const matMap = extractPhysicalCostMap(halfCost);
         for (const r of PHYSICAL_RESOURCE_KEYS) {
           const amt = matMap[r] ?? 0;
-          if (amt > 0.01) addResourceToCityWarehouse(next, targetCity, 'public', r, amt, true);
+          if (amt > 0.01) {
+            addResourceToCityWarehouse(next, targetCity, 'state', r, toStockUnits(amt), true);
+          }
         }
-      } else {
-        refundCost(next.stockpiles[faction], {
-          raw: halfCost.raw,
-          derived: halfCost.derived ? { ...halfCost.derived, credits: undefined } : undefined,
-        });
       }
       const wageCity = order.cityId
         ? next.cities.find((c) => c.id === order.cityId && c.owner === faction)
@@ -2840,7 +2972,7 @@ function gameReducerCore(
         'artisanal_ammo_wages'
       );
 
-      addResourceToCityWarehouse(next, targetCity, 'public', 'ammo', amount, true);
+      addResourceToCityWarehouse(next, targetCity, 'state', 'ammo', toStockUnits(amount), true);
       syncFactionStockpilesFromCities(next, faction);
       next.log.push(
         `Кустарное производство: +${amount} Боепр (−${steelNeed} Стали, ${creditCost} Кред → зарплата ${targetCity.name})`
@@ -3259,51 +3391,57 @@ function gameReducerCore(
         : undefined;
       if (action.cityId && !prefCity) return state;
 
-      // When a specific city is selected, trade strictly at that city's local market price.
       const targetCities = prefCity
         ? [prefCity]
         : [...ownedCities].sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop);
       next.lastTransferLedger ??= [];
+      const stateWallet: WalletRef = { kind: 'state', faction };
+      let remainingUnits = toStockUnits(action.amount);
 
       if (action.direction === 'buy') {
-        let remNeed = action.amount;
-        let totalQty = 0;
+        let totalUnits = 0;
         let totalCents = 0;
         for (const c of targetCities) {
-          if (remNeed <= 0.05) break;
-          const price = getCityResourceMarketPrice(c, action.category, action.resource);
-          const privAvail = getStockpilePhysicalValue(c.privateStock, resKey);
-          const pubSpace = Math.max(
-            0,
-            getCityPublicCapacity(next, c) - getStockpilePhysicalValue(c.publicStock, resKey)
+          if (remainingUnits <= 0) break;
+          const priceCents = getCityMarketPriceCents(c, resKey);
+          const stateFreeUnits = getWarehouseFreeUnits(next, c, 'state', resKey);
+          if (stateFreeUnits <= 0) continue;
+          const affordableUnits = maxAffordableStockUnits(getWalletBalanceCents(next, stateWallet), priceCents);
+          const askUnits = Math.min(remainingUnits, stateFreeUnits, affordableUnits);
+          if (askUnits <= 0) continue;
+          const privateKeys = PRIVATE_OWNER_ORDER.filter(
+            (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state: next }).includes(k)
           );
-          const treasuryCents = Math.max(0, getWalletBalanceCents(next, { kind: 'state', faction }));
-          const maxAfford = price > 0 ? fromCents(treasuryCents) / price : 0;
-          const take = Number(Math.min(remNeed, privAvail, pubSpace, maxAfford).toFixed(2));
-          if (take <= 0.05) continue;
-          const payCents = Math.min(treasuryCents, toCents(take * price));
-          const actualTake = price > 0 ? Number(Math.min(take, fromCents(payCents) / price).toFixed(2)) : take;
-          if (actualTake <= 0.05 || payCents <= 0) continue;
-          const paidCents = transfer(
-            next,
-            { kind: 'state', faction },
-            { kind: 'privatePool', cityId: c.id },
-            payCents,
-            'market_buy',
-            { capToAvailable: true, ledger: next.lastTransferLedger }
-          );
-          if (paidCents <= 0) continue;
-          const paidCredits = fromCents(paidCents);
-          addStockpilePhysicalValue(c.privateStock, resKey, -actualTake);
-          addStockpilePhysicalValue(c.publicStock, resKey, actualTake);
-          recordCityMarketTrade(c, resKey, 'public', 'buy', actualTake, paidCredits);
-          recordCityMarketTrade(c, resKey, 'private', 'sell', actualTake, paidCredits);
-          totalQty += actualTake;
-          totalCents += paidCents;
-          remNeed = Number((remNeed - actualTake).toFixed(2));
+          if (privateKeys.length === 0) continue;
+          const trade = tradeStockAcrossOwners(next, {
+            cityId: c.id,
+            resource: resKey,
+            qtyUnitsFixed: askUnits,
+            buyerWallet: stateWallet,
+            buyerKey: 'state',
+            consume: false,
+            unitPriceCents: priceCents,
+            reason: 'market_buy',
+            ledger: next.lastTransferLedger,
+            sellerOrder: privateKeys,
+          });
+          if (trade.movedUnits <= 0) continue;
+          for (const slice of trade.slices) {
+            const sliceDisplay = fromStockUnits(slice.movedUnits);
+            const sliceCredits = fromCents(slice.paidCents);
+            recordCityMarketTrade(c, resKey, 'public', 'buy', sliceDisplay, sliceCredits);
+            recordCityMarketTrade(c, resKey, 'private', 'sell', sliceDisplay, sliceCredits);
+            c.privateEco.lastStateSalesRevenue = Number(
+              ((c.privateEco.lastStateSalesRevenue ?? 0) + sliceCredits).toFixed(2)
+            );
+          }
+          totalUnits += trade.movedUnits;
+          totalCents += trade.paidCents;
+          remainingUnits -= trade.movedUnits;
         }
-        if (totalQty <= 0.05) return state;
+        if (totalUnits <= 0) return state;
         syncFactionStockpilesFromCities(next, faction);
+        const totalQty = fromStockUnits(totalUnits);
         const totalCredits = fromCents(totalCents);
         const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
         next.log.push(
@@ -3312,44 +3450,49 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       } else {
-        let remNeed = action.amount;
-        let totalQty = 0;
+        let totalUnits = 0;
         let totalCents = 0;
         for (const c of targetCities) {
-          if (remNeed <= 0.05) break;
-          const price = getCityResourceMarketPrice(c, action.category, action.resource);
-          const stateAvail = getStockpilePhysicalValue(c.publicStock, resKey);
-          const privSpace = Math.max(
-            0,
-            getCityPrivateCapacity(c) - getStockpilePhysicalValue(c.privateStock, resKey)
+          if (remainingUnits <= 0) break;
+          const priceCents = getCityMarketPriceCents(c, resKey);
+          const stateAvailUnits = getWarehouseQty(c, resKey, 'state');
+          const privateFreeUnits = getWarehouseFreeUnits(next, c, 'workers', resKey);
+          const askUnits = Math.min(remainingUnits, stateAvailUnits, privateFreeUnits);
+          if (askUnits <= 0) continue;
+          const buyers = PRIVATE_OWNER_ORDER.filter(
+            (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state: next }).includes(k)
           );
-          const poolCents = Math.max(0, getWalletBalanceCents(next, { kind: 'privatePool', cityId: c.id }));
-          const maxAfford = price > 0 ? fromCents(poolCents) / price : 0;
-          const sell = Number(Math.min(remNeed, stateAvail, privSpace, maxAfford).toFixed(2));
-          if (sell <= 0.05) continue;
-          const payCents = Math.min(poolCents, toCents(sell * price));
-          const actualSell = price > 0 ? Number(Math.min(sell, fromCents(payCents) / price).toFixed(2)) : sell;
-          if (actualSell <= 0.05 || payCents <= 0) continue;
-          const paidCents = transfer(
-            next,
-            { kind: 'privatePool', cityId: c.id },
-            { kind: 'state', faction },
-            payCents,
-            'market_sell',
-            { capToAvailable: true, ledger: next.lastTransferLedger }
-          );
-          if (paidCents <= 0) continue;
-          const paidCredits = fromCents(paidCents);
-          addStockpilePhysicalValue(c.publicStock, resKey, -actualSell);
-          addStockpilePhysicalValue(c.privateStock, resKey, actualSell);
-          recordCityMarketTrade(c, resKey, 'public', 'sell', actualSell, paidCredits);
-          recordCityMarketTrade(c, resKey, 'private', 'buy', actualSell, paidCredits);
-          totalQty += actualSell;
-          totalCents += paidCents;
-          remNeed = Number((remNeed - actualSell).toFixed(2));
+          let cityRemaining = askUnits;
+          for (const buyerKey of buyers) {
+            if (cityRemaining <= 0) break;
+            const buyerWallet: WalletRef = { kind: 'investPool', cityId: c.id, classKey: buyerKey };
+            if (getWalletBalanceCents(next, buyerWallet) <= 0) continue;
+            const res = tradeStockAtomic(next, {
+              cityId: c.id,
+              resource: resKey,
+              qtyUnitsFixed: cityRemaining,
+              sellerKey: 'state',
+              buyerWallet,
+              buyerKey,
+              consume: false,
+              unitPriceCents: priceCents,
+              reason: 'market_sell',
+              ledger: next.lastTransferLedger,
+            });
+            if (res.movedUnits <= 0) continue;
+            cityRemaining -= res.movedUnits;
+            totalUnits += res.movedUnits;
+            totalCents += res.paidCents;
+            remainingUnits -= res.movedUnits;
+            const movedDisplay = fromStockUnits(res.movedUnits);
+            const paidCredits = fromCents(res.paidCents);
+            recordCityMarketTrade(c, resKey, 'public', 'sell', movedDisplay, paidCredits);
+            recordCityMarketTrade(c, resKey, 'private', 'buy', movedDisplay, paidCredits);
+          }
         }
-        if (totalQty <= 0.05) return state;
+        if (totalUnits <= 0) return state;
         syncFactionStockpilesFromCities(next, faction);
+        const totalQty = fromStockUnits(totalUnits);
         const totalCredits = fromCents(totalCents);
         const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
         next.log.push(
@@ -3455,6 +3598,7 @@ function gameReducerCore(
             turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
             materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
             requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+            reservedByOwner: roadRes.reservedByOwner, ownerKey: 'state',
             deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
             roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
           };

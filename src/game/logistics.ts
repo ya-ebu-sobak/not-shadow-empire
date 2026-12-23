@@ -234,8 +234,9 @@ export function getWarehouseFreeUnits(
   ensureCityWarehouse(city);
   const cap = getCityOwnerCapacity(state, city, ownerKey);
   const mode = ownerKey === 'state' ? 'state' : 'privateTotal';
-  const usedDisplay = fromStockUnits(getWarehouseTotalUnits(city, resource, mode));
-  return Math.max(0, Math.floor(Math.max(0, cap - usedDisplay) * STOCK_SCALE));
+  const capUnits = Math.max(0, Math.round(cap * STOCK_SCALE));
+  const usedUnits = getWarehouseTotalUnits(city, resource, mode);
+  return Math.max(0, capUnits - usedUnits);
 }
 
 export interface WarehouseDepositResult {
@@ -726,7 +727,6 @@ export function refundAndCancelCargoShipment(
   const fallbackPrivateOwner = (city: City | undefined): OwnerKey => {
     if (city) {
       const livePrivate = getLiveOwnerKeys(city, { includeState: false, state });
-      if (livePrivate.includes('elites')) return 'elites';
       if (livePrivate.length > 0) return livePrivate[livePrivate.length - 1];
     }
     return 'workers';
@@ -880,16 +880,28 @@ export function dispatchCargoShipment(
   const pickPrivateOwner = (city: City | undefined): OwnerKey => {
     if (city) {
       const livePrivate = getLiveOwnerKeys(city, { includeState: false, state });
-      if (livePrivate.includes('elites')) return 'elites';
       if (livePrivate.length > 0) return livePrivate[livePrivate.length - 1];
     }
     return 'workers';
   };
+  const pickPrivateOwnerWithStock = (city: City, resource: PhysicalResourceKey): OwnerKey => {
+    const livePrivate = PRIVATE_OWNER_ORDER.filter((k) => getLiveOwnerKeys(city, { includeState: false, state }).includes(k));
+    let best: OwnerKey = livePrivate.length > 0 ? livePrivate[livePrivate.length - 1] : 'workers';
+    let bestQty = -1;
+    for (const k of livePrivate) {
+      const qty = getWarehouseQty(city, resource, k);
+      if (qty > bestQty) {
+        bestQty = qty;
+        best = k;
+      }
+    }
+    return best;
+  };
   const sourceOwnerKey: OwnerKey =
     params.sourceOwnerKey ??
     (srcSec === 'public'
-      ? (sourceCity.owner >= 0 ? 'state' : pickPrivateOwner(sourceCity))
-      : pickPrivateOwner(sourceCity));
+      ? (sourceCity.owner >= 0 ? 'state' : pickPrivateOwnerWithStock(sourceCity, resource))
+      : pickPrivateOwnerWithStock(sourceCity, resource));
   const targetOwnerKey: OwnerKey =
     params.targetOwnerKey ??
     (sector === 'public'
@@ -1730,6 +1742,8 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
           tTile.buildingProjects.find((p) => p.id === s.targetProjectId) ??
           (tTile.roadProject?.id === s.targetProjectId ? tTile.roadProject : undefined);
         if (hp) {
+          const deliverOwner = s.targetOwnerKey ?? hp.ownerKey ?? 'state';
+          if (!hp.ownerKey) hp.ownerKey = deliverOwner;
           if (!hp.deliveredMaterials) hp.deliveredMaterials = {};
           hp.deliveredMaterials[s.resource] = Number(
             ((hp.deliveredMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
@@ -1737,6 +1751,16 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
           if (!hp.reservedMaterials) hp.reservedMaterials = {};
           hp.reservedMaterials[s.resource] = Number(
             ((hp.reservedMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!hp.deliveredByOwner) hp.deliveredByOwner = {};
+          if (!hp.deliveredByOwner[s.resource]) hp.deliveredByOwner[s.resource] = {};
+          hp.deliveredByOwner[s.resource]![deliverOwner] = Number(
+            ((hp.deliveredByOwner[s.resource]![deliverOwner] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!hp.reservedByOwner) hp.reservedByOwner = {};
+          if (!hp.reservedByOwner[s.resource]) hp.reservedByOwner[s.resource] = {};
+          hp.reservedByOwner[s.resource]![deliverOwner] = Number(
+            ((hp.reservedByOwner[s.resource]![deliverOwner] ?? 0) + s.amount).toFixed(2)
           );
           hp.materialsDelivered = Math.min(
             hp.materialsTotal,
@@ -1751,6 +1775,8 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
         // Check city construction project
         if (targetCity.construction && targetCity.construction.id === s.targetProjectId) {
           const cp = targetCity.construction;
+          const deliverOwner = s.targetOwnerKey ?? cp.ownerKey ?? 'state';
+          if (!cp.ownerKey) cp.ownerKey = deliverOwner;
           if (!cp.deliveredMaterials) cp.deliveredMaterials = {};
           cp.deliveredMaterials[s.resource] = Number(
             ((cp.deliveredMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
@@ -1758,6 +1784,16 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
           if (!cp.reservedMaterials) cp.reservedMaterials = {};
           cp.reservedMaterials[s.resource] = Number(
             ((cp.reservedMaterials[s.resource] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!cp.deliveredByOwner) cp.deliveredByOwner = {};
+          if (!cp.deliveredByOwner[s.resource]) cp.deliveredByOwner[s.resource] = {};
+          cp.deliveredByOwner[s.resource]![deliverOwner] = Number(
+            ((cp.deliveredByOwner[s.resource]![deliverOwner] ?? 0) + s.amount).toFixed(2)
+          );
+          if (!cp.reservedByOwner) cp.reservedByOwner = {};
+          if (!cp.reservedByOwner[s.resource]) cp.reservedByOwner[s.resource] = {};
+          cp.reservedByOwner[s.resource]![deliverOwner] = Number(
+            ((cp.reservedByOwner[s.resource]![deliverOwner] ?? 0) + s.amount).toFixed(2)
           );
           deliveredToProject = true;
         }
@@ -2743,7 +2779,7 @@ export function runAutomaticCityOrders(
 
     // Fallback B2G procurement across connected cities for unmet public orders (e.g. private farms feeding regional cities)
     if (ord.sector === 'public' && stillNeeded > 0.1 && autoProcure) {
-      const privCandidates: { city: City; surplus: number; route: LogisticsRouteResult; price: number }[] = [];
+      const privCandidates: { city: City; surplus: number; route: LogisticsRouteResult; priceCents: number }[] = [];
       for (const src of ownedCities) {
         if (src.id === ord.targetCity.id && ord.reason !== 'construction') continue;
         if (src.id === ord.targetCity.id && ord.targetX === src.x && ord.targetY === src.y) continue;
@@ -2759,21 +2795,22 @@ export function runAutomaticCityOrders(
           city: src,
           surplus,
           route,
-          price: getCityPhysicalMarketPrice(src, ord.resource),
+          priceCents: getCityMarketPriceCents(src, ord.resource),
         });
       }
       privCandidates.sort((a, b) => {
-        const pa = a.price + a.route.turns * travelPenaltyPerTurn;
-        const pb = b.price + b.route.turns * travelPenaltyPerTurn;
+        const pa = a.priceCents + a.route.turns * travelPenaltyPerTurn * 100;
+        const pb = b.priceCents + b.route.turns * travelPenaltyPerTurn * 100;
         return pa - pb || a.route.turns - b.route.turns || b.surplus - a.surplus;
       });
 
+      const stateWallet: WalletRef = { kind: 'state', faction };
       for (const cand of privCandidates) {
         if (stillNeeded <= 0.1) break;
-        const price = cand.price;
-        const treasury = Math.max(0, fromCents(getWalletBalanceCents(state, { kind: 'state', faction })));
-        const maxAfford = price > 0 ? treasury / price : stillNeeded;
-        const sendAmt = Math.min(stillNeeded, cand.surplus, maxAfford);
+        const priceCents = cand.priceCents;
+        const treasuryCents = Math.max(0, getWalletBalanceCents(state, stateWallet));
+        const maxAffordUnits = maxAffordableStockUnits(treasuryCents, priceCents);
+        const sendAmt = Math.min(stillNeeded, cand.surplus, fromStockUnits(maxAffordUnits));
         if (sendAmt <= 0.1) continue;
 
         const shipped = dispatchCargoShipment(state, {
@@ -2789,26 +2826,23 @@ export function runAutomaticCityOrders(
           resource: ord.resource,
           amount: sendAmt,
           routeInfo: cand.route,
-          unitPriceCredits: price,
+          unitPriceCredits: fromCents(priceCents),
           payerOwnerKey: 'state',
         });
         if (shipped) {
           const sellerOwner = shipped.sourceOwnerKey ?? resolveShipmentOwnerKey(state, cand.city, shipped);
-          const sellerWallet: WalletRef = { kind: 'investPool', cityId: cand.city.id, classKey: sellerOwner === 'state' ? 'workers' : sellerOwner };
-          const requiredCents = calcCostCents(toStockUnits(shipped.amount), toCents(price));
+          const sellerWallet: WalletRef | null =
+            sellerOwner === 'state'
+              ? (cand.city.owner >= 0 ? { kind: 'state', faction: cand.city.owner } : null)
+              : { kind: 'investPool', cityId: cand.city.id, classKey: sellerOwner };
+          const requiredCents = calcCostCents(toStockUnits(shipped.amount), priceCents);
           let paidCents = 0;
-          if (sellerOwner === 'state' && cand.city.owner >= 0) {
-            const stateWallet: WalletRef = { kind: 'state', faction: cand.city.owner };
-            paidCents = walletRefKey(stateWallet) === walletRefKey({ kind: 'state', faction })
-              ? requiredCents
-              : transfer(state, { kind: 'state', faction }, stateWallet, requiredCents, 'intercity_b2g_trade', {
-                  capToAvailable: true,
-                  ledger: state.lastTransferLedger,
-                });
-          } else {
+          if (sellerWallet && walletRefKey(stateWallet) === walletRefKey(sellerWallet)) {
+            paidCents = requiredCents;
+          } else if (sellerWallet) {
             paidCents = transfer(
               state,
-              { kind: 'state', faction },
+              stateWallet,
               sellerWallet,
               requiredCents,
               'intercity_b2g_trade',
@@ -2854,9 +2888,9 @@ export function runAutomaticCityOrders(
     if (!c.logisticsStats) c.logisticsStats = createEmptyCityLogisticsStats(state, c);
     c.logisticsStats.inTransitIn = getCityInboundInTransit(state, c.id);
     c.logisticsStats.inTransitOut = getCityOutboundInTransit(state, c.id);
-    c.logisticsStats.publicUsed = getStockpileMaxPhysicalEntry(c.publicStock).amount;
+    c.logisticsStats.publicUsed = getWarehouseMaxPhysicalEntry(c, 'state');
     c.logisticsStats.publicCap = getCityPublicCapacity(state, c);
-    c.logisticsStats.privateUsed = getStockpileMaxPhysicalEntry(c.privateStock).amount;
+    c.logisticsStats.privateUsed = getWarehouseMaxPhysicalEntry(c, 'privateTotal');
     c.logisticsStats.privateCap = getCityPrivateCapacity(c);
   }
 }

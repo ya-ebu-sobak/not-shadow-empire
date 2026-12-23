@@ -24,6 +24,7 @@ import {
 import { hexDistance, hexKey } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { formatCreditsFromCents, getOwnershipShares, totalEquityCents } from '../game/money';
+import { getWarehouseTotal } from '../game/warehouse';
 import {
   checkAssetMaterialCost,
   computeAssetTurnFlows,
@@ -830,9 +831,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   );
                   const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber, matCheck.cost.hitech);
                   const creditsOk = treasuryCents >= openCostCents;
-                  const steelHave = Math.trunc(regionCity?.publicStock.derived.steel ?? 0);
-                  const timberHave = Math.trunc(regionCity?.publicStock.raw.timber ?? 0);
-                  const hitechHave = Math.trunc(regionCity?.publicStock.derived.hitech ?? 0);
+                  const steelHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'steel', 'state')) : 0;
+                  const timberHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'timber', 'state')) : 0;
+                  const hitechHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'hitech', 'state')) : 0;
                   const steelOk = steelHave >= matCheck.cost.steel;
                   const timberOk = timberHave >= matCheck.cost.timber;
                   const hitechOk = hitechHave >= matCheck.cost.hitech;

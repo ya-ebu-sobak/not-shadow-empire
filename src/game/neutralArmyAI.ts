@@ -2,6 +2,7 @@ import { computeDetection } from './combat';
 import { buildModelStats, getUnitModel } from './design';
 import { getNeighbors, hexDistance, hexKey } from './hexMath';
 import { computeUnitReach, findUnitPath } from './movement';
+import { fromStockUnits, takeStockFromLiveKeys, toStockUnits } from './warehouse';
 import type { City, GameState, TerrainType, Unit, UnitModel } from './types';
 
 const MILITIA_MODEL_ID = 'm-neutral-city-militia';
@@ -168,17 +169,27 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     // Both tactical supply buffers are purchased from this city's own private
     // warehouse. No free ammo/food is granted on initial or replacement spawn.
     const ammoCapacity = MILITIA_SUPPLY_CAP * unit.size / model.fullSize;
-    const ammoAvailable = Math.max(0, city.privateStock?.derived?.ammo ?? 0);
-    const ammoReplenished = Math.min(Math.max(0, ammoCapacity - unit.ammo), ammoAvailable);
-    unit.ammo = Number((unit.ammo + ammoReplenished).toFixed(2));
-    if (ammoReplenished > 0 && city.privateStock?.derived) {
-      city.privateStock.derived.ammo = Number((ammoAvailable - ammoReplenished).toFixed(2));
+    const ammoWantedUnits = toStockUnits(Math.max(0, ammoCapacity - unit.ammo));
+    if (ammoWantedUnits > 0) {
+      const taken = takeStockFromLiveKeys(state, city, 'ammo', ammoWantedUnits, {
+        includeState: false,
+        reason: 'militia_supply:ammo',
+        consume: true,
+      });
+      if (taken.takenUnits > 0) {
+        unit.ammo = Number((unit.ammo + fromStockUnits(taken.takenUnits)).toFixed(2));
+      }
     }
-    const foodAvailable = Math.max(0, city.privateStock?.derived?.food ?? 0);
-    const foodReplenished = Math.min(Math.max(0, ammoCapacity - unit.food), foodAvailable);
-    unit.food = Number((unit.food + foodReplenished).toFixed(2));
-    if (foodReplenished > 0 && city.privateStock?.derived) {
-      city.privateStock.derived.food = Number((foodAvailable - foodReplenished).toFixed(2));
+    const foodWantedUnits = toStockUnits(Math.max(0, ammoCapacity - unit.food));
+    if (foodWantedUnits > 0) {
+      const taken = takeStockFromLiveKeys(state, city, 'food', foodWantedUnits, {
+        includeState: false,
+        reason: 'militia_supply:food',
+        consume: true,
+      });
+      if (taken.takenUnits > 0) {
+        unit.food = Number((unit.food + fromStockUnits(taken.takenUnits)).toFixed(2));
+      }
     }
 
     const enemies = state.units.filter((enemy) => {

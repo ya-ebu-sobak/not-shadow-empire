@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { DERIVED_RESOURCE_META, RAW_RESOURCE_META } from '../game/constants';
+import { DERIVED_RESOURCE_META, OWNER_LABELS, RAW_RESOURCE_META } from '../game/constants';
 import { formatPop } from '../game/economy';
+import { OWNER_STOCK_ORDER, fromStockUnits, getWarehouseQty } from '../game/warehouse';
 import type {
   City,
   EconomyBreakdown,
@@ -637,6 +638,16 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const logiAutoNote = `Автозакупка частн. логистики: ${economy.autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}`;
   const logiSectorSub = `Гос: ${economy.pubLisUsed}/${economy.pubLisGenerated} (${Math.round(economy.pubLisRatio * 100)}%) · Частн: ${economy.privLisUsed}/${economy.privLisGenerated} (${Math.round(economy.privLisRatio * 100)}%)`;
 
+  const stockByOwnerNote = (rk: PhysicalResourceKey): string => {
+    const parts: string[] = [];
+    for (const k of OWNER_STOCK_ORDER) {
+      let units = 0;
+      for (const c of cities) units += getWarehouseQty(c, rk, k);
+      parts.push(`${OWNER_LABELS[k]} ${units > 0 ? fmtDetail(fromStockUnits(units)) : '—'}`);
+    }
+    return `Разбивка: ${parts.join(' · ')}`;
+  };
+
   const buildTooltipContent = (key: string): TooltipContent | null => {
     if (key.startsWith('raw:')) {
       const rk = key.slice(4) as RawResourceType;
@@ -648,7 +659,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       const privStock = privateStockpile?.raw[rk] ?? 0;
       const privNet = flow.privateProd - flow.privateCons;
       const privAct = privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05;
-      const notes: string[] = [];
+      const notes: string[] = [stockByOwnerNote(rk)];
       if (privAct) notes.push(`Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
       return {
         key,
@@ -680,7 +691,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
           buildAssetRows(dk as PhysicalResourceKey, flow.publicProd, flow.privateProd, 'source'),
           buildAssetRows(dk as PhysicalResourceKey, flow.publicCons, flow.privateCons, 'sink')
         ),
-        extraNote: privAct ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : undefined,
+        extraNote: `${stockByOwnerNote(dk as PhysicalResourceKey)}${privAct ? ` · Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : ''}`,
       };
     }
     if (key === 'energy') {

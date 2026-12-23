@@ -44,6 +44,7 @@ import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getReserveRatioForAsset } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
+import { getWarehouseTotal } from '../game/warehouse';
 import { validateBuildRoad } from '../game/reducer';
 import type {
   AssetSector,
@@ -294,9 +295,9 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     }
     const wallet = getOwnerWallet(ownerCity, 'state');
     const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
-    const steelHave = Math.trunc(ownerCity.publicStock.derived.steel ?? 0);
-    const timberHave = Math.trunc(ownerCity.publicStock.raw.timber ?? 0);
-    const hitechHave = Math.trunc(ownerCity.publicStock.derived.hitech ?? 0);
+    const steelHave = Math.trunc(getWarehouseTotal(ownerCity, 'steel', 'state'));
+    const timberHave = Math.trunc(getWarehouseTotal(ownerCity, 'timber', 'state'));
+    const hitechHave = Math.trunc(getWarehouseTotal(ownerCity, 'hitech', 'state'));
     const isUrban = SECTOR_DEFS[sector].isUrban;
     if (
       state.assets.some(
@@ -514,9 +515,9 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     );
     const wallet = getOwnerWallet(city, 'state');
     const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
-    const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
-    const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
-    const hitechHave = Math.trunc(city.publicStock.derived.hitech ?? 0);
+    const steelHave = Math.trunc(getWarehouseTotal(city, 'steel', 'state'));
+    const timberHave = Math.trunc(getWarehouseTotal(city, 'timber', 'state'));
+    const hitechHave = Math.trunc(getWarehouseTotal(city, 'hitech', 'state'));
 
     if (existing) {
       const reserveRatio = getReserveRatioForAsset(state, existing);
@@ -746,9 +747,9 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       );
       const wallet = getOwnerWallet(city, 'state');
       const creditsHave = wallet ? getWalletBalanceCents(state, wallet) : 0;
-      const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
-      const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
-      const hitechHave = Math.trunc(city.publicStock.derived.hitech ?? 0);
+      const steelHave = Math.trunc(getWarehouseTotal(city, 'steel', 'state'));
+      const timberHave = Math.trunc(getWarehouseTotal(city, 'timber', 'state'));
+      const hitechHave = Math.trunc(getWarehouseTotal(city, 'hitech', 'state'));
       const alreadyOpen = state.assets.some(
         (a) => a.cityId === city.id && a.hexId === null && a.sector === sector && a.units > 0
       );
