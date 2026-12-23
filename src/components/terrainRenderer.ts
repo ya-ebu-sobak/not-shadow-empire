@@ -495,6 +495,8 @@ export function buildStylizedTerrainCache(
   const stepField = new Float32Array(totalPx);
   const rockMaskArr = new Float32Array(totalPx);
   const macroArr = new Float32Array(totalPx);
+  // Per-hex peak elevations drive a locally interpolated snow line (no global cutoff).
+  const mountainPeak = new Float32Array(width * height);
 
   // Hex interpolation kernel radius (~1.62 * HEX_SIZE blends seamlessly across hex edges
   // without blurring single-hex strategic identity!)
@@ -543,6 +545,8 @@ export function buildStylizedTerrainCache(
       let dirYSum = 0;
       let dirWSum = 0;
       let plateauHintSum = 0;
+      let peakTileIdx = -1;
+      let peakTileWeight = 0;
 
       for (let ry = rMin; ry <= rMax; ry++) {
         const cy = HEX_SIZE * 1.5 * ry + HEX_SIZE;
@@ -580,6 +584,10 @@ export function buildStylizedTerrainCache(
             dirXSum += rangeInfo[ti].dirX * kStrong;
             dirYSum += rangeInfo[ti].dirY * kStrong;
             dirWSum += kStrong;
+            if (kStrong > peakTileWeight) {
+              peakTileWeight = kStrong;
+              peakTileIdx = ti;
+            }
           } else if (terr === 5) w5 += kStrong;
           else if (terr === 6) {
             w6 += kStrong;
@@ -722,6 +730,47 @@ export function buildStylizedTerrainCache(
       }
 
       elevField[idx] = elev;
+      if (peakTileIdx >= 0 && landRaw > 0.48) {
+        mountainPeak[peakTileIdx] = Math.max(mountainPeak[peakTileIdx], elev);
+      }
+    }
+  }
+
+  // Smoothly interpolate the 66%-of-local-peak snow line between neighboring
+  // mountain/ridge hexes. The broad support avoids visible per-hex snow steps.
+  const snowLineField = new Float32Array(totalPx);
+  snowLineField.fill(1e3);
+  const snowSupportR = kernelR * 1.45;
+  const snowSupportR2 = snowSupportR * snowSupportR;
+  for (let py = 0; py < gh; py++) {
+    const wy = py * invS;
+    const approxRow = Math.round((wy - HEX_SIZE) / rowStep);
+    for (let px = 0; px < gw; px++) {
+      const wx = px * invS;
+      let peakSum = 0;
+      let peakWeight = 0;
+      for (let ry = Math.max(0, approxRow - 2); ry <= Math.min(height - 1, approxRow + 2); ry++) {
+        const cy = HEX_SIZE * 1.5 * ry + HEX_SIZE;
+        const approxCol = Math.round((wx - HEX_SIZE) / colStep - 0.5 * (ry & 1));
+        for (let cxOff = -2; cxOff <= 2; cxOff++) {
+          const rx = wrapX(approxCol + cxOff, width);
+          const ti = ry * width + rx;
+          if (hexTerr[ti] !== 4 && hexTerr[ti] !== 6) continue;
+          let dx = wx - hexCx[ti];
+          if (dx > wrapW * 0.5) dx -= wrapW;
+          else if (dx < -wrapW * 0.5) dx += wrapW;
+          const dy = wy - cy;
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= snowSupportR2 || mountainPeak[ti] <= 0) continue;
+          const weight = 1 - Math.sqrt(d2) / snowSupportR;
+          const smoothWeight = weight * weight;
+          peakSum += mountainPeak[ti] * smoothWeight;
+          peakWeight += smoothWeight;
+        }
+      }
+      if (peakWeight > 1e-5) {
+        snowLineField[py * gw + px] = (peakSum / peakWeight) * 0.66;
+      }
     }
   }
 
@@ -904,7 +953,12 @@ export function buildStylizedTerrainCache(
 
       // 4. Mountains — broad weathered warm slate-granite slopes with soft high-crest frost
       const mElevT = smoothstep(0.30, 0.76, e);
-      const mSnow = smoothstep(0.68, 0.88, e) * (0.42 + 0.58 * clamp01(ndotl * 1.1));
+      const snowJag =
+        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / 22)), seed + 907) - 0.5) * 0.045 +
+        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / 6)), seed + 911) - 0.5) * 0.025 +
+        (e - aoElev[idx]) * 0.7;
+      const snowHeight = e - snowLineField[idx] + snowJag;
+      const mSnow = smoothstep(-0.022, 0.026, snowHeight) * (0.42 + 0.58 * clamp01(ndotl * 1.1));
       const mRockR = lerp(110, 138, mElevT) + (macroVar - 0.5) * 8;
       const mRockG = lerp(108, 134, mElevT) + (macroVar - 0.5) * 7;
       const mRockB = lerp(98, 126, mElevT) + (macroVar - 0.5) * 6;
@@ -922,7 +976,7 @@ export function buildStylizedTerrainCache(
       const dB = lerp(dBaseB, 96, dRock * 0.65);
 
       // 6. Impassable Alpine Ridges — grand slate crags & muted matte overcast snow crests
-      const rSnow = smoothstep(0.48, 0.74, e) * clamp01(1.18 - slope * 6.5);
+      const rSnow = smoothstep(-0.025, 0.035, snowHeight) * 0.32 * clamp01(1.18 - slope * 6.5);
       const rR = lerp(100, 198, rSnow);
       const rG = lerp(104, 204, rSnow);
       const rB = lerp(112, 210, rSnow);
