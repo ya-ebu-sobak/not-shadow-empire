@@ -1,5 +1,5 @@
 import { DIRS_ODD_R, HEX_SIZE, SQRT3, hexCenter, wrapWorldWidth, wrapX } from '../game/hexMath';
-import type { GameState, TerrainType } from '../game/types';
+import type { TerrainType } from '../game/types';
 
 /**
  * Stylized top-down physical military strategy map renderer.
@@ -27,14 +27,14 @@ const LX = LIGHT_X / LIGHT_LEN;
 const LY = LIGHT_Y / LIGHT_LEN;
 const LZ = LIGHT_Z / LIGHT_LEN;
 
-interface PolyLineSeg {
+export interface PolyLineSeg {
   x1: number;
   y1: number;
   x2: number;
   y2: number;
 }
 
-interface RidgeAccent {
+export interface RidgeAccent {
   x1: number;
   y1: number;
   x2: number;
@@ -43,14 +43,23 @@ interface RidgeAccent {
   isAlpine: boolean;
 }
 
+type TerrainCanvas = HTMLCanvasElement | OffscreenCanvas | ImageBitmap;
+type TerrainCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+interface TerrainBakeState {
+  width: number;
+  height: number;
+  config: { seed: number };
+  tiles: ReadonlyArray<{ terrain: number }>;
+}
+
 interface TerrainMipLevel {
-  canvas: HTMLCanvasElement;
+  canvas: TerrainCanvas;
   scale: number;
 }
 
 export interface StylizedTerrainCache {
   key: string;
-  tilesRef: GameState['tiles'];
   wrapW: number;
   mapH: number;
   baseScale: number;
@@ -332,7 +341,7 @@ interface TileRangeInfo {
   isPlateauHint: boolean;
 }
 
-function precomputeTileRangeInfo(state: GameState): TileRangeInfo[] {
+function precomputeTileRangeInfo(state: TerrainBakeState): TileRangeInfo[] {
   const { width, height, tiles } = state;
   const info: TileRangeInfo[] = new Array(width * height);
 
@@ -399,9 +408,19 @@ function precomputeTileRangeInfo(state: GameState): TileRangeInfo[] {
   return info;
 }
 
-// ---------- Mipmap Pyramid Builder ----------
+// ---------- Canvas / Mipmap Helpers ----------
 
-function buildMipPyramid(source: HTMLCanvasElement): TerrainMipLevel[] {
+function createTerrainCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
+  if (typeof OffscreenCanvas !== 'undefined' && typeof document === 'undefined') {
+    return new OffscreenCanvas(width, height);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function buildMipPyramid(source: HTMLCanvasElement | OffscreenCanvas): TerrainMipLevel[] {
   const mips: TerrainMipLevel[] = [{ canvas: source, scale: 1 }];
   let prev = source;
   let scale = 1;
@@ -410,9 +429,7 @@ function buildMipPyramid(source: HTMLCanvasElement): TerrainMipLevel[] {
     const nw = Math.max(1, Math.round(prev.width * 0.5));
     const nh = Math.max(1, Math.round(prev.height * 0.5));
     if (nw < 128 || nh < 64) break;
-    const c = document.createElement('canvas');
-    c.width = nw;
-    c.height = nh;
+    const c = createTerrainCanvas(nw, nh);
     const ctx = c.getContext('2d');
     if (!ctx) break;
     ctx.imageSmoothingEnabled = true;
@@ -433,7 +450,7 @@ function buildMipPyramid(source: HTMLCanvasElement): TerrainMipLevel[] {
  * the current planet map. Completely preserves `state.tiles` gameplay data.
  */
 export function buildStylizedTerrainCache(
-  state: GameState,
+  state: TerrainBakeState,
   key: string
 ): StylizedTerrainCache {
   const { width, height, tiles } = state;
@@ -444,7 +461,16 @@ export function buildStylizedTerrainCache(
   // Choose base raster resolution intelligently from map architecture:
   // ~1.1-1.35x world pixels gives silky smooth heightfield & slopes (<200ms bake),
   // while vector contours stay razor sharp at ANY zoom!
-  const baseScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
+  const preferredScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
+  // Keep worker/offscreen raster allocations below conservative browser canvas limits.
+  const maxCanvasDimension = 8192;
+  const maxCanvasPixels = 8_000_000;
+  const baseScale = Math.min(
+    preferredScale,
+    maxCanvasDimension / wrapW,
+    maxCanvasDimension / mapH,
+    Math.sqrt(maxCanvasPixels / (wrapW * mapH))
+  );
   const gw = Math.max(2, Math.ceil(wrapW * baseScale));
   const gh = Math.max(2, Math.ceil(mapH * baseScale));
   const invS = 1 / baseScale;
@@ -484,6 +510,8 @@ export function buildStylizedTerrainCache(
   const stepField = new Float32Array(totalPx);
   const rockMaskArr = new Float32Array(totalPx);
   const macroArr = new Float32Array(totalPx);
+  // Per-hex peak elevations drive a locally interpolated snow line (no global cutoff).
+  const mountainPeak = new Float32Array(width * height);
 
   // Hex interpolation kernel radius (~1.62 * HEX_SIZE blends seamlessly across hex edges
   // without blurring single-hex strategic identity!)
@@ -504,13 +532,12 @@ export function buildStylizedTerrainCache(
       const wx = px * invS;
       const idx = rowOff + px;
 
-      // Subtle low-frequency cylindrical domain warp breaks geometric hex straight lines!
+      // Seeded world-space domain warp: 0.625 HEX_SIZE noise cells and ±0.1875 HEX_SIZE displacement (30px cells, ±9px at HEX_SIZE=48).
+      const warpPeriodsX = Math.max(2, Math.round(wrapW / (HEX_SIZE * (30 / 48))));
       const warpX =
-        (cylFbm(wx, wy, wrapW, Math.max(4, Math.round(width * 0.5)), 2, seed + 19) - 0.5) * 16.5 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(6, Math.round(width * 1.0)), seed + 53) - 0.5) * 7.5;
+        (cylValueNoise(wx, wy, wrapW, warpPeriodsX, seed + 19) - 0.5) * HEX_SIZE * (18 / 48);
       const warpY =
-        (cylFbm(wx, wy, wrapW, Math.max(4, Math.round(width * 0.5)), 2, seed + 37) - 0.5) * 16.5 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(6, Math.round(width * 1.0)), seed + 79) - 0.5) * 7.5;
+        (cylValueNoise(wx, wy, wrapW, warpPeriodsX, seed + 37) - 0.5) * HEX_SIZE * (18 / 48);
 
       const swx = wx + warpX;
       const swy = wy + warpY;
@@ -532,6 +559,8 @@ export function buildStylizedTerrainCache(
       let dirYSum = 0;
       let dirWSum = 0;
       let plateauHintSum = 0;
+      let peakTileIdx = -1;
+      let peakTileWeight = 0;
 
       for (let ry = rMin; ry <= rMax; ry++) {
         const cy = HEX_SIZE * 1.5 * ry + HEX_SIZE;
@@ -569,12 +598,20 @@ export function buildStylizedTerrainCache(
             dirXSum += rangeInfo[ti].dirX * kStrong;
             dirYSum += rangeInfo[ti].dirY * kStrong;
             dirWSum += kStrong;
+            if (kStrong > peakTileWeight) {
+              peakTileWeight = kStrong;
+              peakTileIdx = ti;
+            }
           } else if (terr === 5) w5 += kStrong;
           else if (terr === 6) {
             w6 += kStrong;
             dirXSum += rangeInfo[ti].dirX * kStrong * 1.4;
             dirYSum += rangeInfo[ti].dirY * kStrong * 1.4;
             dirWSum += kStrong * 1.4;
+            if (kStrong > peakTileWeight) {
+              peakTileWeight = kStrong;
+              peakTileIdx = ti;
+            }
           } else if (terr === 7) w7 += kStrong;
         }
       }
@@ -711,7 +748,111 @@ export function buildStylizedTerrainCache(
       }
 
       elevField[idx] = elev;
+      if (peakTileIdx >= 0 && landRaw > 0.48) {
+        mountainPeak[peakTileIdx] = Math.max(mountainPeak[peakTileIdx], elev);
+      }
     }
+  }
+
+  // Smoothly interpolate the 66%-of-local-peak snow line between neighboring
+  // mountain/ridge hexes. The broad support avoids visible per-hex snow steps.
+  const snowLineField = new Float32Array(totalPx);
+  snowLineField.fill(1e3);
+  const snowPeakSum = new Float32Array(totalPx);
+  const snowWeightSum = new Float32Array(totalPx);
+  const snowSupportR = kernelR * 1.45;
+  const snowSupportR2 = snowSupportR * snowSupportR;
+  for (let ti = 0; ti < hexTerr.length; ti++) {
+    const peak = mountainPeak[ti];
+    if (peak <= 0) continue;
+    const row = Math.floor(ti / width);
+    const cx = hexCx[ti];
+    const cy = HEX_SIZE * 1.5 * row + HEX_SIZE;
+    const minY = Math.max(0, Math.floor((cy - snowSupportR) * baseScale));
+    const maxY = Math.min(gh - 1, Math.ceil((cy + snowSupportR) * baseScale));
+    const centerX = Math.round(cx * baseScale);
+    for (let py = minY; py <= maxY; py++) {
+      const dy = py * invS - cy;
+      const dy2 = dy * dy;
+      if (dy2 >= snowSupportR2) continue;
+      const dxLimit = Math.sqrt(snowSupportR2 - dy2);
+      const minDx = Math.floor(-dxLimit * baseScale);
+      const maxDx = Math.ceil(dxLimit * baseScale);
+      for (let ox = minDx; ox <= maxDx; ox++) {
+        let px = (centerX + ox) % gw;
+        if (px < 0) px += gw;
+        let dx = px * invS - cx;
+        if (dx > wrapW * 0.5) dx -= wrapW;
+        else if (dx < -wrapW * 0.5) dx += wrapW;
+        const d2 = dx * dx + dy2;
+        if (d2 >= snowSupportR2) continue;
+        const weight = 1 - Math.sqrt(d2) / snowSupportR;
+        const smoothWeight = weight * weight;
+        const idx = py * gw + px;
+        snowPeakSum[idx] += peak * smoothWeight;
+        snowWeightSum[idx] += smoothWeight;
+      }
+    }
+  }
+  for (let i = 0; i < totalPx; i++) {
+    if (snowWeightSum[i] > 1e-5) {
+      snowLineField[i] = (snowPeakSum[i] / snowWeightSum[i]) * 0.66;
+    }
+  }
+
+  // Two-pass chamfer distance transform from the continuous shoreline. X wraps
+  // around the cylindrical planet; distances are converted back to world pixels.
+  const shoreDistance = new Float32Array(totalPx);
+  const DIST_INF = 1e6;
+  for (let i = 0; i < totalPx; i++) {
+    shoreDistance[i] = landField[i] <= 0.48 ? 0 : DIST_INF;
+  }
+  const diagCost = Math.SQRT2;
+  for (let py = 0; py < gh; py++) {
+    const row = py * gw;
+    const up = (py - 1) * gw;
+    for (let px = 0; px < gw; px++) {
+      const idx = row + px;
+      let d = shoreDistance[idx];
+      const left = row + (px > 0 ? px - 1 : gw - 1);
+      d = Math.min(d, shoreDistance[left] + 1);
+      if (py > 0) {
+        d = Math.min(d, shoreDistance[up + px] + 1);
+        d = Math.min(d, shoreDistance[up + (px > 0 ? px - 1 : gw - 1)] + diagCost);
+        d = Math.min(d, shoreDistance[up + (px + 1 < gw ? px + 1 : 0)] + diagCost);
+      }
+      shoreDistance[idx] = d;
+    }
+  }
+  for (let py = gh - 1; py >= 0; py--) {
+    const row = py * gw;
+    const down = (py + 1) * gw;
+    for (let px = gw - 1; px >= 0; px--) {
+      const idx = row + px;
+      let d = shoreDistance[idx];
+      const right = row + (px + 1 < gw ? px + 1 : 0);
+      d = Math.min(d, shoreDistance[right] + 1);
+      // The reverse scan has already visited the last column when x=0.
+      if (px === 0) d = Math.min(d, shoreDistance[row + gw - 1] + 1);
+      if (py + 1 < gh) {
+        d = Math.min(d, shoreDistance[down + px] + 1);
+        d = Math.min(d, shoreDistance[down + (px > 0 ? px - 1 : gw - 1)] + diagCost);
+        d = Math.min(d, shoreDistance[down + (px + 1 < gw ? px + 1 : 0)] + diagCost);
+      }
+      shoreDistance[idx] = d;
+    }
+  }
+  // The reverse scan updates x=0 from the right edge after x=1..N-1
+  // have already been visited. Propagate that seam improvement across the row.
+  for (let py = 0; py < gh; py++) {
+    const row = py * gw;
+    for (let px = 1; px < gw; px++) {
+      const idx = row + px;
+      shoreDistance[idx] = Math.min(shoreDistance[idx], shoreDistance[idx - 1] + 1);
+    }
+  }
+  for (let i = 0; i < totalPx; i++) {
+    shoreDistance[i] = (shoreDistance[i] / baseScale);
   }
 
   // --- Pass 2: Precompute Fast Box-Blurred Elevation for Soft Ambient Occlusion ---
@@ -753,14 +894,11 @@ export function buildStylizedTerrainCache(
   }
 
   // --- Pass 3: Compose Unified Shaded Relief Raster (NW Illumination + Imhof Color Split) ---
-  const reliefCanvas = document.createElement('canvas');
-  reliefCanvas.width = gw;
-  reliefCanvas.height = gh;
+  const reliefCanvas = createTerrainCanvas(gw, gh);
   const rctx = reliefCanvas.getContext('2d');
   if (!rctx) {
     return {
       key,
-      tilesRef: state.tiles,
       wrapW,
       mapH,
       baseScale,
@@ -895,7 +1033,17 @@ export function buildStylizedTerrainCache(
 
       // 4. Mountains — broad weathered warm slate-granite slopes with soft high-crest frost
       const mElevT = smoothstep(0.30, 0.76, e);
-      const mSnow = smoothstep(0.68, 0.88, e) * (0.42 + 0.58 * clamp01(ndotl * 1.1));
+      // Snow noise is only needed where mountain/ridge colors contribute.
+      const hasSnowBiome = w4 + w6 > 0.001;
+      const snowJag = hasSnowBiome
+        ? (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (22 / 48)))), seed + 907) - 0.5) * 0.045 +
+          (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (6 / 48)))), seed + 911) - 0.5) * 0.025 +
+          (e - aoElev[idx]) * 0.7
+        : 0;
+      const snowHeight = hasSnowBiome ? e - snowLineField[idx] + snowJag : -1;
+      const mSnow = hasSnowBiome
+        ? smoothstep(-0.022, 0.026, snowHeight) * (0.42 + 0.58 * clamp01(ndotl * 1.1))
+        : 0;
       const mRockR = lerp(110, 138, mElevT) + (macroVar - 0.5) * 8;
       const mRockG = lerp(108, 134, mElevT) + (macroVar - 0.5) * 7;
       const mRockB = lerp(98, 126, mElevT) + (macroVar - 0.5) * 6;
@@ -913,7 +1061,9 @@ export function buildStylizedTerrainCache(
       const dB = lerp(dBaseB, 96, dRock * 0.65);
 
       // 6. Impassable Alpine Ridges — grand slate crags & muted matte overcast snow crests
-      const rSnow = smoothstep(0.48, 0.74, e) * clamp01(1.18 - slope * 6.5);
+      const rSnow = hasSnowBiome
+        ? smoothstep(-0.025, 0.035, snowHeight) * 0.32 * clamp01(1.18 - slope * 6.5)
+        : 0;
       const rR = lerp(100, 198, rSnow);
       const rG = lerp(104, 204, rSnow);
       const rB = lerp(112, 210, rSnow);
@@ -936,17 +1086,21 @@ export function buildStylizedTerrainCache(
         b = lerp(b, 102, slopeRock * 0.26);
       }
 
-      // Soft warm sandy / pebbled beach ribbon right along the true organic coastline!
-      const coastalRim = smoothstep(0.62, 0.48, landRaw);
-      if (coastalRim > 0.01 && w7 < 0.45 && w6 < 0.35) {
-        const isRockyShore = clamp01(w3 + w4 * 1.4);
-        const sR = lerp(166, 124, isRockyShore);
-        const sG = lerp(152, 118, isRockyShore);
-        const sB = lerp(122, 104, isRockyShore);
-        const blend = coastalRim * (0.48 - 0.14 * isRockyShore);
-        r = lerp(r, sR, blend);
-        g = lerp(g, sG, blend);
-        b = lerp(b, sB, blend);
+      // Narrow sand ribbon (4..13 px at R=48), excluded from mountain and glacier shores.
+      const maxBeachWidth = HEX_SIZE * (13 / 48);
+      if (w4 + w6 < 0.25 && w7 < 0.15 && shoreDistance[idx] < maxBeachWidth) {
+        const beachNoise = cylValueNoise(
+          wx,
+          wy,
+          wrapW,
+          Math.max(2, Math.round(wrapW / (HEX_SIZE * (35 / 48)))),
+          seed + 919
+        );
+        const beachWidth = HEX_SIZE * (4 / 48 + beachNoise * (9 / 48));
+        const beachBlend = 1 - smoothstep(beachWidth * 0.55, beachWidth, shoreDistance[idx]);
+        r = lerp(r, 190, beachBlend);
+        g = lerp(g, 174, beachBlend);
+        b = lerp(b, 140, beachBlend);
       }
 
       // Consistent Imhof directional hillshade (warm NW light, cool muted slate SE shadow!)
@@ -1033,9 +1187,7 @@ export function buildStylizedTerrainCache(
 
   // Build full composite canvas WITH crisp contours for ultra-fast,
   // shimmer-free zoomed-out overview rendering (single blit + mipmap selection!).
-  const compositeCanvas = document.createElement('canvas');
-  compositeCanvas.width = gw;
-  compositeCanvas.height = gh;
+  const compositeCanvas = createTerrainCanvas(gw, gh);
   const cctx = compositeCanvas.getContext('2d');
   if (cctx) {
     cctx.imageSmoothingEnabled = true;
@@ -1058,7 +1210,6 @@ export function buildStylizedTerrainCache(
 
   return {
     key,
-    tilesRef: state.tiles,
     wrapW,
     mapH,
     baseScale,
@@ -1077,7 +1228,7 @@ export function buildStylizedTerrainCache(
 // ---------- Drawing Helpers ----------
 
 function drawContourLayer(
-  ctx: CanvasRenderingContext2D,
+  ctx: TerrainCanvasContext,
   segs: readonly PolyLineSeg[],
   strokeStyle: string,
   lineWidth: number
@@ -1096,7 +1247,7 @@ function drawContourLayer(
 }
 
 function drawRidgeAccents(
-  ctx: CanvasRenderingContext2D,
+  ctx: TerrainCanvasContext,
   highlights: readonly RidgeAccent[],
   shadows: readonly RidgeAccent[],
   alphaScale: number

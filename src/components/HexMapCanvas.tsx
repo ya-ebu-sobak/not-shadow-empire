@@ -61,6 +61,23 @@ import type {
   Unit,
 } from '../game/types';
 
+interface TerrainWorkerResult {
+  key: string;
+  error?: string;
+  wrapW: number;
+  mapH: number;
+  baseScale: number;
+  mips: { bitmap: ImageBitmap; scale: number }[];
+  reliefOnlyMips: { bitmap: ImageBitmap; scale: number }[];
+  coastLines: StylizedTerrainCache['coastLines'];
+  shelfLines: StylizedTerrainCache['shelfLines'];
+  contourMinor: StylizedTerrainCache['contourMinor'];
+  contourMajor: StylizedTerrainCache['contourMajor'];
+  plateauRims: StylizedTerrainCache['plateauRims'];
+  ridgeHighlights: StylizedTerrainCache['ridgeHighlights'];
+  ridgeShadows: StylizedTerrainCache['ridgeShadows'];
+}
+
 interface HexMapCanvasProps {
   state: GameState;
   layer: MapLayerMode;
@@ -202,6 +219,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const prevUnitPosRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const animRafRef = useRef<number | null>(null);
   const terrainCacheRef = useRef<StylizedTerrainCache | null>(null);
+  const terrainWorkerRef = useRef<Worker | null>(null);
+  const terrainWorkerKeyRef = useRef<string | null>(null);
+  const terrainWorkerFailedRef = useRef(false);
   const forestCacheRef = useRef<ForestLayerCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
   const buildingLayoutCacheRef = useRef<
@@ -209,6 +229,22 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   >(new Map());
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
+
+  useEffect(
+    () => () => {
+      terrainWorkerRef.current?.terminate();
+      terrainWorkerRef.current = null;
+      terrainWorkerKeyRef.current = null;
+      const cache = terrainCacheRef.current;
+      terrainCacheRef.current = null;
+      if (cache) {
+        for (const mip of [...cache.mips, ...cache.reliefOnlyMips]) {
+          if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+        }
+      }
+    },
+    []
+  );
 
   const riverEdgeSet = useMemo(
     () => new Set(state.riverEdges ?? []),
@@ -432,16 +468,99 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours close)
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v3`;
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v4`;
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
-      terrainCache = buildStylizedTerrainCache(state, cacheKey);
-      terrainCacheRef.current = terrainCache;
+      if (typeof Worker !== 'undefined' && !terrainWorkerFailedRef.current) {
+        try {
+          let worker = terrainWorkerRef.current;
+          if (!worker) {
+            worker = new Worker(new URL('./terrainRaster.worker.ts', import.meta.url), { type: 'module' });
+            worker.onmessage = (event: MessageEvent<TerrainWorkerResult>) => {
+              const result = event.data;
+              if (result.key !== terrainWorkerKeyRef.current) {
+                for (const item of [...(result.mips ?? []), ...(result.reliefOnlyMips ?? [])]) {
+                  item.bitmap.close();
+                }
+                return;
+              }
+              if (result.error) {
+                terrainWorkerFailedRef.current = true;
+                terrainWorkerRef.current?.terminate();
+                terrainWorkerRef.current = null;
+                setRenderTick((tick) => tick + 1);
+                return;
+              }
+              const previous = terrainCacheRef.current;
+              if (previous) {
+                for (const mip of [...previous.mips, ...previous.reliefOnlyMips]) {
+                  if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+                }
+              }
+              terrainCacheRef.current = {
+                key: result.key,
+                wrapW: result.wrapW,
+                mapH: result.mapH,
+                baseScale: result.baseScale,
+                mips: result.mips.map(({ bitmap, scale }) => ({ canvas: bitmap, scale })),
+                reliefOnlyMips: result.reliefOnlyMips.map(({ bitmap, scale }) => ({ canvas: bitmap, scale })),
+                coastLines: result.coastLines,
+                shelfLines: result.shelfLines,
+                contourMinor: result.contourMinor,
+                contourMajor: result.contourMajor,
+                plateauRims: result.plateauRims,
+                ridgeHighlights: result.ridgeHighlights,
+                ridgeShadows: result.ridgeShadows,
+              };
+              setRenderTick((tick) => tick + 1);
+            };
+            worker.onerror = () => {
+              terrainWorkerFailedRef.current = true;
+              terrainWorkerRef.current?.terminate();
+              terrainWorkerRef.current = null;
+              setRenderTick((tick) => tick + 1);
+            };
+            terrainWorkerRef.current = worker;
+          }
+          if (terrainWorkerKeyRef.current !== cacheKey) {
+            terrainWorkerKeyRef.current = cacheKey;
+            const terrain = Uint8Array.from(state.tiles, (tile) => tile.terrain);
+            worker.postMessage(
+              {
+                key: cacheKey,
+                width: state.width,
+                height: state.height,
+                seed: state.config.seed,
+                terrain,
+              },
+              [terrain.buffer]
+            );
+          }
+        } catch {
+          terrainWorkerFailedRef.current = true;
+          terrainWorkerRef.current?.terminate();
+          terrainWorkerRef.current = null;
+          terrainWorkerKeyRef.current = null;
+        }
+      }
+      if (terrainWorkerFailedRef.current || typeof Worker === 'undefined') {
+        const previous = terrainCacheRef.current;
+        if (previous) {
+          for (const mip of [...previous.mips, ...previous.reliefOnlyMips]) {
+            if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+          }
+        }
+        terrainCache = buildStylizedTerrainCache(state, cacheKey);
+        terrainCacheRef.current = terrainCache;
+      }
     }
     const forestCache = syncForestLayerCache(forestCacheRef.current, state, terrainHash);
     forestCacheRef.current = forestCache;
 
-    drawStylizedTerrain(ctx, terrainCache, shifts, visMinWx, visMaxWx, cam.z * dp);
+    // Keep the previous raster visible while a replacement is being baked.
+    if (terrainCache) {
+      drawStylizedTerrain(ctx, terrainCache, shifts, visMinWx, visMaxWx, cam.z * dp);
+    }
 
     // 1.1 Batched Dynamic Overlays (fog, layer tints, reachable highlights, subtle hex grid)
     let hasFog = false;
@@ -538,28 +657,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.fillStyle = 'rgba(224, 138, 60, 0.34)';
       ctx.fill(reachPath);
     }
-    if (hasVisGrid) {
-      ctx.strokeStyle =
-        layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
-      ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
-      ctx.stroke(visGridPath);
-    }
-
-    // 1.2 Forest canopy layer: undergrowth, then per-tree shadows and crowns.
-    // Drawn after the hex grid (so grid lines never cut across trees) and before
-    // fog, rivers, roads, cities, units and all map labels/icons.
-    drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
-
-    if (hasFog) {
-      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
-      ctx.fill(fogPath);
-    }
-    if (hasFogGrid) {
-      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
-      ctx.lineWidth = 0.65;
-      ctx.stroke(fogGridPath);
-    }
-
     // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
     if (state.riverEdges && state.riverEdges.length > 0) {
       const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}`;
@@ -575,6 +672,26 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         riverCacheRef.current = riverNet;
       }
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
+    }
+
+    // Forest canopy overlaps rivers; draw the grid above both for legibility.
+    drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
+
+    if (hasVisGrid) {
+      ctx.strokeStyle =
+        layer === 'terrain' ? 'rgba(20, 28, 30, 0.25)' : 'rgba(16, 22, 26, 0.36)';
+      ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
+      ctx.stroke(visGridPath);
+    }
+
+    if (hasFog) {
+      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
+      ctx.fill(fogPath);
+    }
+    if (hasFogGrid) {
+      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
+      ctx.lineWidth = 0.65;
+      ctx.stroke(fogGridPath);
     }
 
     // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
