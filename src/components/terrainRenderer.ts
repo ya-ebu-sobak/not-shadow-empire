@@ -805,6 +805,8 @@ export function buildStylizedTerrainCache(
       let d = shoreDistance[idx];
       const right = row + (px + 1 < gw ? px + 1 : 0);
       d = Math.min(d, shoreDistance[right] + 1);
+      // The reverse scan has already visited the last column when x=0.
+      if (px === 0) d = Math.min(d, shoreDistance[row + gw - 1] + 1);
       if (py + 1 < gh) {
         d = Math.min(d, shoreDistance[down + px] + 1);
         d = Math.min(d, shoreDistance[down + (px > 0 ? px - 1 : gw - 1)] + diagCost);
