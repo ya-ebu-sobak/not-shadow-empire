@@ -37,7 +37,7 @@ import {
   findUntracedOutflows,
   recordActionEventIfChanged,
 } from './debugLog';
-import { advanceNeutralWorldTurn, applyEconomyTurn, createStarterStockpile } from './economy';
+import { advanceNeutralWorldTurn, applyEconomyTurn, computeFactionEconomy, createStarterStockpile } from './economy';
 import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
@@ -358,24 +358,171 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
   assert.equal(summary.driftCents, 0);
 
   // Salvaged steel with NO buyer stays unsold on warehouse shelf (pay-on-sale = 0 revenue!)
-  tile.ruins = { steel: 10, fuel: 0, rare: 0, water: 0, food: 0, hitech: 0, credits: 0, creditsCents: 0, maxTotal: 10 };
+  // Keep extra ruins (ancient credits) so the host ruins are not exhausted and the recycler stays active.
+  tile.ruins = { steel: 20, fuel: 0, rare: 0, water: 0, food: 0, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
   const summary2 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   const rec2 = state.assets.find((a) => a.id === 'rec-test')!;
+  assert.ok(rec2, 'recycler must remain active while ruins are not exhausted');
   assert.ok((summary2.produced.steel ?? 0) > 0, 'steel should be physically salvaged');
   assert.equal(rec2.lastRevenueCents, 0, 'unsold salvaged steel must earn 0 revenue until bought');
   assert.equal(summary2.driftCents, 0);
 
   // Salvaged food bought by citizens pays recycler exact market value
-  tile.ruins = { steel: 0, fuel: 0, rare: 0, water: 0, food: 10, hitech: 0, credits: 0, creditsCents: 0, maxTotal: 10 };
+  tile.ruins = { steel: 0, fuel: 0, rare: 0, water: 0, food: 20, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
   city.publicStock.derived.food = 0;
   city.privateStock.derived.food = 0;
   const foodPriceCents = getCityMarketPriceCents(city, 'food');
   const summary3 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   const rec3 = state.assets.find((a) => a.id === 'rec-test')!;
+  assert.ok(rec3, 'recycler must remain active while ruins are not exhausted');
   const salvagedFood = summary3.produced.food ?? 0;
   assert.ok(salvagedFood > 0);
   assert.equal(rec3.lastRevenueCents, Math.round(salvagedFood * foodPriceCents));
   assert.equal(summary3.driftCents, 0);
+});
+
+test('recycler auto-dismisses once host ruins are exhausted and conserves all money', () => {
+  const state = makeStartedTestState(75);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const tile = state.tiles[city.y * state.width + city.x];
+  state.villages = [];
+  city.pop = 10000;
+  city.civTier = 0;
+  city.privateEco.citizenCreditsCents = 100000;
+  city.privateEco.regionalPoolCents = 100000;
+  city.powerGridOutput = 20;
+  state.treasuryCents[faction] = 100000;
+  tile.ruins = {
+    steel: 0,
+    fuel: 0,
+    rare: 0,
+    water: 0,
+    food: 0,
+    hitech: 0,
+    credits: 10,
+    creditsCents: 1000,
+    maxTotal: 10,
+  };
+  state.assets = [
+    {
+      id: 'pg-for-rec-auto',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 20,
+      hardCap: 20,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'rec-auto-close',
+      cityId: city.id,
+      hexId: `${tile.x},${tile.y}`,
+      sector: 'recycler',
+      units: 10,
+      hardCap: 20,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 25000,
+      equityCents: { state: 500, privatePool: 300, citizens: 200 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const before = sumAllMoneyCents(state);
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  const after = sumAllMoneyCents(state);
+  assert.equal(state.assets.some((a) => a.id === 'rec-auto-close'), false, 'exhausted recycler must be dismissed');
+  assert.equal(summary.assetsClosed, 1);
+  assert.equal(summary.driftCents, 0);
+  // Only salvaged ancient credits enter the money supply; liquidation of cash/buffer is conservation-neutral.
+  assert.equal(after - before, summary.salvagedCreditsCents);
+});
+
+test('faction energy breakdown includes PropertyAsset producers and sinks', () => {
+  const state = makeStartedTestState(76);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
+  state.villages = [];
+  city.pop = 10000;
+  city.civTier = 0;
+  city.powerGridOutput = 20;
+  city.publicStock.raw.timber = 500;
+  city.publicStock.raw.water = 500;
+  city.publicStock.raw.coal = 500;
+  city.publicStock.derived.steel = 500;
+  city.privateStock.raw.timber = 0;
+  city.privateStock.raw.water = 0;
+  city.privateStock.raw.coal = 0;
+  city.privateEco.citizenCreditsCents = 100000;
+  city.privateEco.regionalPoolCents = 100000;
+  state.treasuryCents[faction] = 100000;
+  state.assets = [
+    {
+      id: 'pg-for-energy',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 10,
+      hardCap: 20,
+      builtTurn: 1,
+      cashCents: 500000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'wood-for-energy',
+      cityId: city.id,
+      hexId: null,
+      sector: 'wood_power',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 500000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'coal-for-energy',
+      cityId: city.id,
+      hexId: null,
+      sector: 'coal_power',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 500000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+    {
+      id: 'housing-for-energy',
+      cityId: city.id,
+      hexId: null,
+      sector: 'housing',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 500000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  const eco = computeFactionEconomy(state, faction);
+  const woodName = SECTOR_DEFS.wood_power.name;
+  const coalName = SECTOR_DEFS.coal_power.name;
+  const housingName = SECTOR_DEFS.housing.name;
+  assert.ok((eco.energySources.find((s) => s.label === woodName)?.amount ?? 0) > 0, 'wood_power must appear in energy sources');
+  assert.ok((eco.energySources.find((s) => s.label === coalName)?.amount ?? 0) > 0, 'coal_power must appear in energy sources');
+  assert.ok((eco.energySinks.find((s) => s.label === housingName)?.amount ?? 0) > 0, 'housing must appear in energy sinks');
+  assert.equal(eco.energyProduced, summary.energyProduced);
+  assert.equal(eco.energyRequired, Number(summary.energyRequired.toFixed(1)));
 });
 
 test('power_grid revenue scales with actually consumed energy and city.powerGridOutput', () => {

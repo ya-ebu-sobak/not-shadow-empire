@@ -4986,6 +4986,69 @@ export function computeFactionEconomy(
     });
   }
 
+  // Use per-city authoritative energy results recorded by runCityPropertyTurn so the
+  // Energy tooltip and scalar totals include PropertyAsset producers (wood_power,
+  // coal_power, nuclear, solar, etc.) instead of only legacy building estimates.
+  let finalEnergyProduced = Math.round(energyProduced);
+  let finalEnergyRequired = Math.round(energyRequired);
+  let finalEnergyRatio = Number(energyRatio.toFixed(2));
+  let finalPubEnergyProduced = Math.round(pubEnergyProduced);
+  let finalPrivEnergyProduced = Math.round(privEnergyProduced);
+  let finalPubEnergyRequired = Math.round(pubEnergyRequired);
+  let finalPrivEnergyRequired = Math.round(privEnergyRequired);
+  let finalPubEnergyRatio = Number(pubEnergyRatio.toFixed(2));
+  let finalPrivEnergyRatio = Number(privEnergyRatio.toFixed(2));
+  let finalPubBoughtPrivEnergy = Number(pubBoughtPrivEnergy.toFixed(1));
+  let finalPrivBoughtPubEnergy = Number(privBoughtPubEnergy.toFixed(1));
+  let finalEnergySources = toFlowDetails(energySourceMap);
+  let finalEnergySinks = toFlowDetails(energySinkMap);
+  if (ownedCities.length > 0 && ownedCities.every((c) => Boolean(c.lastEnergyFlowBreakdowns))) {
+    let sumProd = 0;
+    let sumReq = 0;
+    let sumPubProd = 0;
+    let sumPrivProd = 0;
+    let sumPubReq = 0;
+    let sumPrivReq = 0;
+    let sumPubAlloc = 0;
+    let sumPrivAlloc = 0;
+    const authSourceMap = new Map<string, number>();
+    const authSinkMap = new Map<string, number>();
+    for (const c of ownedCities) {
+      const e = c.lastEnergyFlowBreakdowns!;
+      sumProd += e.energyProduced;
+      sumReq += e.energyRequired;
+      sumPubProd += e.pubEnergyProduced;
+      sumPrivProd += e.privEnergyProduced;
+      sumPubReq += e.pubEnergyRequired;
+      sumPrivReq += e.privEnergyRequired;
+      sumPubAlloc += e.pubEnergyAllocated;
+      sumPrivAlloc += e.privEnergyAllocated;
+      for (const item of e.sources) addFlowDetail(authSourceMap, item.label, item.amount);
+      for (const item of e.sinks) addFlowDetail(authSinkMap, item.label, item.amount);
+    }
+    finalEnergyProduced = Number(sumProd.toFixed(1));
+    finalEnergyRequired = Number(sumReq.toFixed(1));
+    finalEnergyRatio = sumReq > 0 ? Number(Math.min(1, sumProd / sumReq).toFixed(2)) : 1;
+    finalPubEnergyProduced = Math.round(sumPubProd);
+    finalPrivEnergyProduced = Math.round(sumPrivProd);
+    finalPubEnergyRequired = Math.round(sumPubReq);
+    finalPrivEnergyRequired = Math.round(sumPrivReq);
+    finalPubEnergyRatio =
+      sumPubReq > 0 ? Number(Math.min(1, sumPubAlloc / sumPubReq).toFixed(2)) : 1;
+    finalPrivEnergyRatio =
+      sumPrivReq > 0 ? Number(Math.min(1, sumPrivAlloc / sumPrivReq).toFixed(2)) : 1;
+    const pubSurplus = Math.max(0, sumPubProd - sumPubReq);
+    const pubShortfall = Math.max(0, sumPubReq - sumPubProd);
+    const privSurplus = Math.max(0, sumPrivProd - sumPrivReq);
+    const privShortfall = Math.max(0, sumPrivReq - sumPrivProd);
+    finalPrivBoughtPubEnergy = Number(Math.min(privShortfall, pubSurplus).toFixed(1));
+    finalPubBoughtPrivEnergy = autoProcureEnergy
+      ? Number(Math.min(pubShortfall, privSurplus).toFixed(1))
+      : 0;
+    finalEnergySources = toFlowDetails(authSourceMap);
+    finalEnergySinks = toFlowDetails(authSinkMap);
+  }
+
   const ecoResult: EconomyBreakdown = {
     rawProduced,
     rawLostToLogistics,
@@ -5015,20 +5078,20 @@ export function computeFactionEconomy(
     villageTradeNetCredits: Number(villageTradeNetCredits.toFixed(1)),
     villageTradeSalesTax: Number(villageTradeSalesTax.toFixed(1)),
     villageTradeBreakdown,
-    energyProduced: Math.round(energyProduced),
-    energyRequired: Math.round(energyRequired),
-    energyRatio: Number(energyRatio.toFixed(2)),
-    pubEnergyProduced: Math.round(pubEnergyProduced),
-    privEnergyProduced: Math.round(privEnergyProduced),
-    pubEnergyRequired: Math.round(pubEnergyRequired),
-    privEnergyRequired: Math.round(privEnergyRequired),
-    pubEnergyRatio: Number(pubEnergyRatio.toFixed(2)),
-    privEnergyRatio: Number(privEnergyRatio.toFixed(2)),
-    pubBoughtPrivEnergy: Number(pubBoughtPrivEnergy.toFixed(1)),
-    privBoughtPubEnergy: Number(privBoughtPubEnergy.toFixed(1)),
+    energyProduced: finalEnergyProduced,
+    energyRequired: finalEnergyRequired,
+    energyRatio: finalEnergyRatio,
+    pubEnergyProduced: finalPubEnergyProduced,
+    privEnergyProduced: finalPrivEnergyProduced,
+    pubEnergyRequired: finalPubEnergyRequired,
+    privEnergyRequired: finalPrivEnergyRequired,
+    pubEnergyRatio: finalPubEnergyRatio,
+    privEnergyRatio: finalPrivEnergyRatio,
+    pubBoughtPrivEnergy: finalPubBoughtPrivEnergy,
+    privBoughtPubEnergy: finalPrivBoughtPubEnergy,
     autoProcureEnergy,
-    energySources: toFlowDetails(energySourceMap),
-    energySinks: toFlowDetails(energySinkMap),
+    energySources: finalEnergySources,
+    energySinks: finalEnergySinks,
     waterRatio: Number(waterRatio.toFixed(2)),
     populationTotal,
     housingCapTotal,

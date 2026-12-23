@@ -78,6 +78,7 @@ import type {
   AssetSector,
   AutoTradeRule,
   City,
+  CityEnergyFlowBreakdowns,
   CityResourceFlowBreakdowns,
   CivTier,
   EquityMap,
@@ -2161,7 +2162,14 @@ export function runCityPropertyTurn(
   let privEnergyReq = 0;
   let pubEnergyAlloc = 0;
   let privEnergyAlloc = 0;
+  const energySourceMap = new Map<string, number>();
+  const energySinkMap = new Map<string, number>();
+  const addEnergyFlow = (map: Map<string, number>, label: string, amount: number) => {
+    if (amount <= 1e-6) return;
+    map.set(label, (map.get(label) ?? 0) + amount);
+  };
   for (const a of cityAssets) {
+    const def = SECTOR_DEFS[a.sector];
     const eqTot = totalEquityCents(a.equityCents);
     const stateFrac = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
     const privFrac = 1 - stateFrac;
@@ -2169,14 +2177,19 @@ export function runCityPropertyTurn(
     const eNeed = neededEnergy.get(a.id) ?? 0;
     const eAlloc = allocatedEnergy.get(a.id) ?? 0;
     if (eProd > 0) {
-      pubEnergyProd += eProd * stateFrac;
-      privEnergyProd += eProd * privFrac;
+      const pubAmt = eProd * stateFrac;
+      const privAmt = eProd * privFrac;
+      pubEnergyProd += pubAmt;
+      privEnergyProd += privAmt;
+      addEnergyFlow(energySourceMap, def.name, pubAmt);
+      addEnergyFlow(energySourceMap, `${def.name} (частн.)`, privAmt);
     }
     if (eNeed > 0) {
       pubEnergyReq += eNeed * stateFrac;
       privEnergyReq += eNeed * privFrac;
       pubEnergyAlloc += eAlloc * stateFrac;
       privEnergyAlloc += eAlloc * privFrac;
+      addEnergyFlow(energySinkMap, def.name, eNeed);
     }
   }
   summary.pubEnergyProduced = Number(pubEnergyProd.toFixed(1));
@@ -2187,6 +2200,23 @@ export function runCityPropertyTurn(
   summary.privEnergyAllocated = Number(privEnergyAlloc.toFixed(1));
   summary.pubEnergyRatio = pubEnergyReq > 0 ? Math.min(1, pubEnergyAlloc / pubEnergyReq) : 1;
   summary.privEnergyRatio = privEnergyReq > 0 ? Math.min(1, privEnergyAlloc / privEnergyReq) : 1;
+  const toEnergyFlowDetails = (map: Map<string, number>): ResourceFlowDetail[] =>
+    [...map.entries()]
+      .map(([label, amount]) => ({ label, amount: Number(amount.toFixed(1)) }))
+      .filter((item) => item.amount > 0)
+      .sort((a, b) => b.amount - a.amount || a.label.localeCompare(b.label));
+  city.lastEnergyFlowBreakdowns = {
+    energyProduced: summary.energyProduced,
+    energyRequired: summary.energyRequired,
+    pubEnergyProduced: summary.pubEnergyProduced,
+    privEnergyProduced: summary.privEnergyProduced,
+    pubEnergyRequired: summary.pubEnergyRequired,
+    privEnergyRequired: summary.privEnergyRequired,
+    pubEnergyAllocated: summary.pubEnergyAllocated,
+    privEnergyAllocated: summary.privEnergyAllocated,
+    sources: toEnergyFlowDetails(energySourceMap),
+    sinks: toEnergyFlowDetails(energySinkMap),
+  } satisfies CityEnergyFlowBreakdowns;
 
   // Deduct opening-stock inputs physically from city warehouses right away.
   const assetById = new Map<string, PropertyAsset>(cityAssets.map((a) => [a.id, a]));
@@ -3342,7 +3372,16 @@ export function runCityPropertyTurn(
     // privately held part may be shrunk: state equity is protected in place
     // and does not lose book value when the private portion downsizes.
     let didDownsize = false;
-    if (lossDownsized && !PROTECTED_CORE_SECTORS.has(a.sector)) {
+    const recyclerRuinsExhausted =
+      a.sector === 'recycler' &&
+      getRuinsRemaining(getTileByHexId(state, a.hexId)) <= 1e-6;
+    if (recyclerRuinsExhausted) {
+      // Recyclers are dismissed automatically once their host ruins are fully salvaged.
+      // closeAssetAndLiquidate returns all remaining cash/buffer to owners with exact zero drift.
+      closeAssetAndLiquidate(state, a.id, ledger);
+      closedAssetIds.push(a.id);
+      summary.assetsClosed++;
+    } else if (lossDownsized && !PROTECTED_CORE_SECTORS.has(a.sector)) {
       const prevUnits = a.units;
       const totalEq = totalEquityCents(a.equityCents);
       const stateEq = Math.max(0, Math.trunc(a.equityCents.state ?? 0));
@@ -4502,9 +4541,14 @@ export function tradeAssetEquity(
 }
 
 /** Close an asset and liquidate remaining cash/buffer proportionally to owners. */
-export function closeAssetAndLiquidate(state: GameState, assetId: string): boolean {
+export function closeAssetAndLiquidate(
+  state: GameState,
+  assetId: string,
+  ledger?: MoneyTransferRecord[]
+): boolean {
   const asset = state.assets.find((a) => a.id === assetId);
   if (!asset) return false;
+  const transferLedger = ledger ?? state.lastTransferLedger;
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (city) {
     const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
@@ -4516,7 +4560,7 @@ export function closeAssetAndLiquidate(state: GameState, assetId: string): boole
         const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
         transfer(state, assetRef, wRef, split[owner], `close_liq:${asset.id}:${owner}`, {
           capToAvailable: true,
-          ledger: state.lastTransferLedger,
+          ledger: transferLedger,
         });
       }
     }
@@ -4526,7 +4570,7 @@ export function closeAssetAndLiquidate(state: GameState, assetId: string): boole
         const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
         transfer(state, bufRef, wRef, split[owner], `close_buf:${asset.id}:${owner}`, {
           capToAvailable: true,
-          ledger: state.lastTransferLedger,
+          ledger: transferLedger,
         });
       }
     }
