@@ -80,7 +80,7 @@ const TERRAIN_ELEV_PROXY: Record<TerrainType, number> = {
   3: 0.62, // Hills
   4: 0.88, // Mountains
   5: 0.28, // Desert
-  6: 1.00, // Impassable Ridges
+  6: 0.88, // Legacy ridge saves render as mountains
   7: 0.70, // Glacier
 };
 
@@ -191,13 +191,13 @@ function buildTributaryBranch(
     dirY /= nd;
   }
 
-  // Length tuned per biome: longer lush creeks in plains/forest, shorter crisp rills in ridges
+  // Length tuned per biome: longer lush creeks in plains/forest, shorter alpine streams in mountains
   const baseLenFactor =
     terrain === 1 || terrain === 2
       ? 0.30 + hashSeed(seed, salt + 2) * 0.28
       : terrain === 5
         ? 0.24 + hashSeed(seed, salt + 2) * 0.22
-        : terrain === 6
+        : terrain === 4 || terrain === 6
           ? 0.22 + hashSeed(seed, salt + 2) * 0.16
           : 0.26 + hashSeed(seed, salt + 2) * 0.24;
   const totalLen = HEX_SIZE * baseLenFactor;
@@ -337,7 +337,7 @@ export function buildRiverNetwork(
     const [x2, y2] = p2Str.split(',').map(Number);
     const tile1 = tiles[y1 * width + x1];
     const tile2 = tiles[y2 * width + x2];
-    if (!tile1 || !tile2) continue;
+    if (!tile1 || !tile2 || tile1.terrain === 7 || tile2.terrain === 7) continue;
 
     const dirs = DIRS_ODD_R[y1 & 1];
     let edgeIdx = -1;
