@@ -34,15 +34,6 @@ export interface PolyLineSeg {
   y2: number;
 }
 
-export interface RidgeAccent {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  strength: number; // 0..1
-  isAlpine: boolean;
-}
-
 type TerrainCanvas = HTMLCanvasElement | OffscreenCanvas | ImageBitmap;
 type TerrainCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
@@ -73,8 +64,6 @@ export interface StylizedTerrainCache {
   contourMinor: PolyLineSeg[];
   contourMajor: PolyLineSeg[];
   plateauRims: PolyLineSeg[];
-  ridgeHighlights: RidgeAccent[];
-  ridgeShadows: RidgeAccent[];
 }
 
 // ---------- Fast deterministic hashing & cylindrically periodic noise ----------
@@ -475,7 +464,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const pxToRef = 1 / rasterScale;
   const R = 48;
   const HW = Math.sqrt(3) * R;
-  const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 35, 10];
+  const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 54, 10];
 
   const hash = (x: number, y: number, s = 0): number => {
     let v = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(seed + s, 1274126177);
@@ -526,103 +515,36 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     return best;
   };
 
-  // Thirteen-probe biome/height fields on a 4-reference-pixel grid.
-  const S = 4;
-  const fgW = Math.ceil(refW / S) + 2;
-  const fgH = Math.ceil(refH / S) + 2;
-  const fieldCount = fgW * fgH;
-  const fields = new Float32Array(fieldCount * 8);
-  const amps = new Float32Array(fieldCount);
-  for (let gy = 0; gy < fgH; gy++) {
-    for (let gx = 0; gx < fgW; gx++) {
-      const sums = new Float32Array(8);
-      let amp = 0;
-      for (let k = 0; k < 13; k++) {
-        const d = k ? (k < 7 ? 9 : 17) : 0;
-        const a = k * 1.047 + (k > 6 ? 0.52 : 0);
-        const t = cellAt(gx * S + Math.cos(a) * d, gy * S + Math.sin(a) * d);
-        const type = Math.max(0, Math.min(7, t.type | 0));
-        sums[type]++;
-        amp += typeAmp[type];
-      }
-      const fi = gy * fgW + gx;
-      amps[fi] = amp / 13;
-      for (let t = 0; t < 8; t++) fields[t * fieldCount + fi] = sums[t] / 13;
-    }
-  }
-  const sampleField = (field: Float32Array, x: number, y: number): number => {
-    const u = Math.max(0, x / S), v = Math.max(0, y / S);
-    const ix = Math.min(fgW - 2, u | 0), iy = Math.min(fgH - 2, v | 0);
-    const fx = Math.min(1, u - ix), fy = Math.min(1, v - iy);
-    const p = iy * fgW + ix;
-    return (field[p] * (1 - fx) + field[p + 1] * fx) * (1 - fy) +
-      (field[p + fgW] * (1 - fx) + field[p + fgW + 1] * fx) * fy;
-  };
-
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
   const peakByHex = new Float32Array(width * height);
-  const ridgeAxis = new Float32Array(width * height * 2);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const dirs = DIRS_ODD_R[y & 1];
-      let ax = 0, ay = 0;
-      for (let d = 0; d < 6; d++) {
-        const nx = wrapX(x + dirs[d][0], width), ny = y + dirs[d][1];
-        if (ny < 0 || ny >= height || tiles[ny * width + nx].terrain !== 6) continue;
-        const [cx, cy] = hexCenter(x, y);
-        const [ncx, ncy] = hexCenter(nx, ny);
-        let dx = ncx - cx;
-        if (dx > refW * 0.5) dx -= refW;
-        if (dx < -refW * 0.5) dx += refW;
-        ax += dx;
-        ay += ncy - cy;
-      }
-      if (Math.hypot(ax, ay) < 1e-4) {
-        const angle = -0.58 + (hash(x * 73 + y * 139, 0, 71) - 0.5) * 0.65;
-        ax = Math.cos(angle);
-        ay = Math.sin(angle);
-      }
-      const len = Math.hypot(ax, ay) || 1;
-      ridgeAxis[idx * 2] = ax / len;
-      ridgeAxis[idx * 2 + 1] = ay / len;
-    }
-  }
-
   for (let py = 0; py < gh; py++) {
     const yRef = py * pxToRef;
     for (let px = 0; px < gw; px++) {
       const i = py * gw + px;
       const xRef = px * pxToRef;
-      const wx = xRef + (noise(xRef / 30, yRef / 30, 5) - 0.5) * 18;
-      const wy = yRef + (noise(xRef / 30, yRef / 30, 6) - 0.5) * 18;
-      const t = cellAt(wx, wy);
+      const wx = xRef;
+      const wy = yRef;
+      const t = cellAt(xRef, yRef);
       wet[i] = t.type === 0 ? 1 : 0;
       if (wet[i]) continue;
-      const amp = sampleField(amps, wx, wy);
+      const amp = typeAmp[Math.max(0, Math.min(7, t.type | 0))];
       let rv: number;
-      if (t.type === 6) {
-        const ti = t.r * width + t.q;
-        const dx = wx - t.cx, dy = wy - t.cy;
-        const along = dx * ridgeAxis[ti * 2] + dy * ridgeAxis[ti * 2 + 1];
-        const across = -dx * ridgeAxis[ti * 2 + 1] + dy * ridgeAxis[ti * 2];
-        rv = ridged((t.cx + along) / 58, (t.cy + across * 0.38) / 58);
-      } else if (t.type === 5) {
+      if (t.type === 5) {
         const phase = noise(wx / 180, wy / 70, 389) * 2.6;
         rv = 0.5 + 0.5 * Math.sin(wx * (Math.PI * 2 / 165) + wy * 0.085 + phase);
         rv = rv * rv * (3 - 2 * rv);
       } else {
         rv = ridged(wx / 58, wy / 58);
       }
-      const cone = t.type === 4
+      const cone = (t.type === 4 || t.type === 6)
         ? Math.max(0, 1 - Math.hypot(
             wx - t.cx - (hash(t.q, t.r, 40) - 0.5) * 26,
             wy - t.cy - (hash(t.q, t.r, 41) - 0.5) * 26
           ) / 36)
         : 0;
       H[i] = amp * rv + cone * cone * 22 * (0.5 + rv) + noise(xRef / 9, yRef / 9, 7) * 1.2;
-      if (t.type === 4) {
+      if (t.type === 4 || t.type === 6) {
         const ti = t.r * width + t.q;
         if (H[i] > peakByHex[ti]) peakByHex[ti] = H[i];
       }
@@ -744,14 +666,11 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       key, wrapW, mapH, baseScale: refScale * rasterScale,
       mips: [{ canvas, scale: 1 }], reliefOnlyMips: [{ canvas, scale: 1 }],
       coastLines: [], shelfLines: [], contourMinor: [], contourMajor: [],
-      plateauRims: [], ridgeHighlights: [], ridgeShadows: [],
+      plateauRims: [],
     };
   }
   const image = ctx.createImageData(gw, gh);
   const data = image.data;
-  const weightFields = Array.from({ length: 8 }, (_, t) =>
-    fields.subarray(t * fieldCount, (t + 1) * fieldCount)
-  );
   const color = (a: number[], b: number[], t: number): number[] => {
     const k = Math.max(0, Math.min(1, t));
     return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
@@ -776,28 +695,24 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) /
           Math.hypot(dxRef, dyRef, 1);
         const climate = noise(xr / 380, yr / 380, 3);
-        const wForest = sampleField(weightFields[2], xr, yr);
-        const wHills = sampleField(weightFields[3], xr, yr);
-        const wMountains = sampleField(weightFields[4], xr, yr);
-        const wDesert = sampleField(weightFields[5], xr, yr);
-        const wRidges = sampleField(weightFields[6], xr, yr);
-        const wGlacier = sampleField(weightFields[7], xr, yr);
-        let surrounding = color([112, 124, 82], [166, 145, 104], Math.max(0, Math.min(1, (0.5 - climate) * 9)));
-        surrounding = color(surrounding, [68, 82, 54], wForest * 0.9);
-        surrounding = color(surrounding, [206, 174, 116], wDesert * 0.88);
-        surrounding = color(surrounding, [188, 204, 210], wGlacier * 0.92);
-        const hillTint = [surrounding[0] * 1.13, surrounding[1] * 1.09, surrounding[2] * 1.01];
-        col = surrounding.map((v, n) => v * (1 - wHills) + hillTint[n] * wHills);
-        col = color(col, [112, 103, 100], wMountains * 0.85);
-        col = color(col, [126, 120, 112], wRidges * 0.85);
+        // Plains stay green; biome colors never bleed across hex boundaries.
+        switch (t.type) {
+          case 2: col = [68, 86, 57]; break;
+          case 3: col = [132, 143, 91]; break;
+          case 4:
+          case 6: col = [112, 103, 100]; break;
+          case 5: col = [206, 174, 116]; break;
+          case 7: col = [188, 204, 210]; break;
+          default: col = [119, 139, 86]; break;
+        }
         const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
-        col = color(col, [137, 132, 126], rock);
-        const glacierCrack = Math.abs(noise(xr / 24, yr / 5, 120) - 0.5);
-        if (wGlacier > 0.2 && glacierCrack < 0.018) col = color(col, [54, 104, 130], wGlacier * 0.75);
+        if (t.type === 3 || t.type === 4 || t.type === 6) {
+          col = color(col, [137, 132, 126], rock);
+        }
         const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
           (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
-        const snow = wMountains > 0.35 ? (Z[i] - SL[i] + jag) / 2.5 : 0;
-        col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), (climate - 0.64) * 12));
+        const snow = (t.type === 4 || t.type === 6) ? (Z[i] - SL[i] + jag) / 2.5 : 0;
+        col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), t.type === 7 ? (climate - 0.72) * 4 : 0));
         light = 1 + (dot - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
         light *= 1 - Math.max(0, Math.min(1, (shadow[i] - Z[i]) / 3)) * 0.3;
         light *= 0.95 + noise(xr / 3, yr / 3, 11) * 0.1;
@@ -826,7 +741,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
   return {
     key, wrapW, mapH, baseScale: refScale * rasterScale,
-    mips, reliefOnlyMips: buildMipPyramid(canvas),
+    mips, reliefOnlyMips: mips,
     coastLines: extractContours(landMask, gw, gh, 0.5, refScale * rasterScale),
     shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, refScale * rasterScale, landMask, 0.5, 1),
     contourMajor: extractContours(normalizedHeight, gw, gh, 0.55, refScale * rasterScale, landMask, 0.5, 1),
@@ -860,40 +775,6 @@ function drawContourLayer(
     ctx.lineTo(s.x2, s.y2);
   }
   ctx.stroke();
-}
-
-function drawRidgeAccents(
-  ctx: TerrainCanvasContext,
-  highlights: readonly RidgeAccent[],
-  shadows: readonly RidgeAccent[],
-  alphaScale: number
-): void {
-  if (alphaScale <= 0.01) return;
-  ctx.lineCap = 'round';
-
-  if (shadows.length > 0) {
-    ctx.strokeStyle = `rgba(48, 56, 66, ${(0.22 * alphaScale).toFixed(3)})`;
-    ctx.lineWidth = 1.05;
-    ctx.beginPath();
-    for (let i = 0; i < shadows.length; i++) {
-      const s = shadows[i];
-      ctx.moveTo(s.x1, s.y1);
-      ctx.lineTo(s.x2, s.y2);
-    }
-    ctx.stroke();
-  }
-
-  if (highlights.length > 0) {
-    ctx.strokeStyle = `rgba(222, 224, 218, ${(0.26 * alphaScale).toFixed(3)})`;
-    ctx.lineWidth = 0.95;
-    ctx.beginPath();
-    for (let i = 0; i < highlights.length; i++) {
-      const s = highlights[i];
-      ctx.moveTo(s.x1, s.y1);
-      ctx.lineTo(s.x2, s.y2);
-    }
-    ctx.stroke();
-  }
 }
 
 /**
@@ -973,7 +854,6 @@ export function drawStylizedTerrain(
     drawContourLayer(ctx, cache.plateauRims, 'rgba(72, 62, 46, 0.20)', 0.62 * contourScale);
     drawContourLayer(ctx, cache.contourMajor, 'rgba(46, 42, 36, 0.18)', 0.56 * contourScale);
     drawContourLayer(ctx, cache.coastLines, 'rgba(28, 42, 52, 0.46)', 0.80 * contourScale);
-    drawRidgeAccents(ctx, cache.ridgeHighlights, cache.ridgeShadows, 0.92);
     ctx.restore();
   }
   ctx.restore();
