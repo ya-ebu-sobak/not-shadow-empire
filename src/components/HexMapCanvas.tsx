@@ -468,7 +468,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours close)
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v4`;
+    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v5`;
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
       if (typeof Worker !== 'undefined' && !terrainWorkerFailedRef.current) {
