@@ -573,7 +573,10 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         if (ny < 0 || ny >= height || tiles[ny * width + nx].terrain !== 6) continue;
         const [cx, cy] = hexCenter(x, y);
         const [ncx, ncy] = hexCenter(nx, ny);
-        ax += wrapDeltaX(ncx - cx, wrapW);
+        let dx = ncx - cx;
+        if (dx > refW * 0.5) dx -= refW;
+        if (dx < -refW * 0.5) dx += refW;
+        ax += dx;
         ay += ncy - cy;
       }
       if (Math.hypot(ax, ay) < 1e-4) {
