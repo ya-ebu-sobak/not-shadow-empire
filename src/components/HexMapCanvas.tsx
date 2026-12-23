@@ -538,6 +538,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           }
         } catch {
           terrainWorkerFailedRef.current = true;
+          terrainWorkerRef.current?.terminate();
+          terrainWorkerRef.current = null;
+          terrainWorkerKeyRef.current = null;
         }
       }
       if (terrainWorkerFailedRef.current || typeof Worker === 'undefined') {
