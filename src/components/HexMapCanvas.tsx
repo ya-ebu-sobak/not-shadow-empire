@@ -501,7 +501,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               }
               terrainCacheRef.current = {
                 key: result.key,
-                tilesRef: latestTilesRef.current,
                 wrapW: result.wrapW,
                 mapH: result.mapH,
                 baseScale: result.baseScale,
