@@ -774,6 +774,50 @@ export function buildStylizedTerrainCache(
     }
   }
 
+  // Two-pass chamfer distance transform from the continuous shoreline. X wraps
+  // around the cylindrical planet; distances are converted back to world pixels.
+  const shoreDistance = new Float32Array(totalPx);
+  const DIST_INF = 1e6;
+  for (let i = 0; i < totalPx; i++) {
+    shoreDistance[i] = landField[i] <= 0.48 ? 0 : DIST_INF;
+  }
+  const diagCost = Math.SQRT2;
+  for (let py = 0; py < gh; py++) {
+    const row = py * gw;
+    const up = (py - 1) * gw;
+    for (let px = 0; px < gw; px++) {
+      const idx = row + px;
+      let d = shoreDistance[idx];
+      const left = row + (px > 0 ? px - 1 : gw - 1);
+      d = Math.min(d, shoreDistance[left] + 1);
+      if (py > 0) {
+        d = Math.min(d, shoreDistance[up + px] + 1);
+        d = Math.min(d, shoreDistance[up + (px > 0 ? px - 1 : gw - 1)] + diagCost);
+        d = Math.min(d, shoreDistance[up + (px + 1 < gw ? px + 1 : 0)] + diagCost);
+      }
+      shoreDistance[idx] = d;
+    }
+  }
+  for (let py = gh - 1; py >= 0; py--) {
+    const row = py * gw;
+    const down = (py + 1) * gw;
+    for (let px = gw - 1; px >= 0; px--) {
+      const idx = row + px;
+      let d = shoreDistance[idx];
+      const right = row + (px + 1 < gw ? px + 1 : 0);
+      d = Math.min(d, shoreDistance[right] + 1);
+      if (py + 1 < gh) {
+        d = Math.min(d, shoreDistance[down + px] + 1);
+        d = Math.min(d, shoreDistance[down + (px > 0 ? px - 1 : gw - 1)] + diagCost);
+        d = Math.min(d, shoreDistance[down + (px + 1 < gw ? px + 1 : 0)] + diagCost);
+      }
+      shoreDistance[idx] = d;
+    }
+  }
+  for (let i = 0; i < totalPx; i++) {
+    shoreDistance[i] = (shoreDistance[i] / baseScale);
+  }
+
   // --- Pass 2: Precompute Fast Box-Blurred Elevation for Soft Ambient Occlusion ---
   // (Smooth soft valley/slope occlusion without harsh dark crevices!)
   const aoElev = new Float32Array(totalPx);
@@ -999,17 +1043,20 @@ export function buildStylizedTerrainCache(
         b = lerp(b, 102, slopeRock * 0.26);
       }
 
-      // Soft warm sandy / pebbled beach ribbon right along the true organic coastline!
-      const coastalRim = smoothstep(0.62, 0.48, landRaw);
-      if (coastalRim > 0.01 && w7 < 0.45 && w6 < 0.35) {
-        const isRockyShore = clamp01(w3 + w4 * 1.4);
-        const sR = lerp(166, 124, isRockyShore);
-        const sG = lerp(152, 118, isRockyShore);
-        const sB = lerp(122, 104, isRockyShore);
-        const blend = coastalRim * (0.48 - 0.14 * isRockyShore);
-        r = lerp(r, sR, blend);
-        g = lerp(g, sG, blend);
-        b = lerp(b, sB, blend);
+      // Narrow sand ribbon (4..13 px at R=48), excluded from mountain and glacier shores.
+      const beachNoise = cylValueNoise(
+        wx,
+        wy,
+        wrapW,
+        Math.max(2, Math.round(wrapW / (HEX_SIZE * (35 / 48)))),
+        seed + 919
+      );
+      const beachWidth = HEX_SIZE * (4 / 48 + beachNoise * (9 / 48));
+      if (w4 + w6 < 0.25 && w7 < 0.15 && shoreDistance[idx] < beachWidth) {
+        const beachBlend = 1 - smoothstep(beachWidth * 0.55, beachWidth, shoreDistance[idx]);
+        r = lerp(r, 190, beachBlend);
+        g = lerp(g, 174, beachBlend);
+        b = lerp(b, 140, beachBlend);
       }
 
       // Consistent Imhof directional hillshade (warm NW light, cool muted slate SE shadow!)
