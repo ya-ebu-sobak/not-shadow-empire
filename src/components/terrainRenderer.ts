@@ -499,10 +499,11 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         // Feather only the biome colour across shared hex edges. Height and terrain
         // ownership stay locked to the owning hex, so mountains never spill onto plains.
         if (terrainType !== 0) {
-          let ddx = xRef - t.cx;
+          const t = cellAt(xr, yr);
+          let ddx = xr - t.cx;
           if (ddx > refW * 0.5) ddx -= refW;
           if (ddx < -refW * 0.5) ddx += refW;
-          const ddy = yRef - t.cy;
+          const ddy = yr - t.cy;
           const normals = [
             [1, 0], [0.5, -0.8660254], [-0.5, -0.8660254],
             [-1, 0], [-0.5, 0.8660254], [0.5, 0.8660254],
