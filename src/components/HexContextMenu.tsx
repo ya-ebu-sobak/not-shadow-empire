@@ -243,7 +243,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   if (forestSawmill && !hasBuildingType(forestSawmill)) specialBuilds.push(forestSawmill);
 
   const autoRoadPlan =
-    isOwned && !hasCity && tile.terrain !== 0 && tile.terrain !== 6
+    isOwned && !hasCity && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6
       ? findAutoRoadPlan(state, tile.x, tile.y, faction, defaultMaterial)
       : { pathTiles: [], neededTiles: [], cost: {} };
 

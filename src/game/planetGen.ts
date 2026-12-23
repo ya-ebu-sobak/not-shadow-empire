@@ -431,14 +431,14 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
               : 1
   );
 
-  // Impassable ridges
-  const ridgeCount = Math.max(2, Math.round([2, 4, 7][config.ruggedness] * scale));
-  for (let i = 0; i < ridgeCount; i++) {
+  // Impassable mountain chains
+  const mountainChainCount = Math.max(2, Math.round([2, 4, 7][config.ruggedness] * scale));
+  for (let i = 0; i < mountainChainCount; i++) {
     let x = Math.floor(r() * width);
     let y = Math.floor(r() * height);
     let d = Math.floor(r() * 6);
     for (let len = 5 + Math.floor(r() * 8); len > 0; len--) {
-      terrains[y * width + x] = 6;
+      terrains[y * width + x] = 4;
       const dir = DIRS_ODD_R[y & 1][d];
       const nx = wrapX(x + dir[0], width);
       const ny = y + dir[1];
@@ -459,7 +459,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         if (hexDistance(x, y, cx, cy, width) === 2 && k++ % 6 !== gap) {
-          terrains[y * width + x] = 6;
+          terrains[y * width + x] = 4;
         }
       }
     }
@@ -470,7 +470,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     terrains[cy * width + cx] = 1;
     const nbs = getNeighbors(cx, cy, width, height);
     for (const [nx, ny] of nbs) {
-      if (terrains[ny * width + nx] === 6 || terrains[ny * width + nx] === 0) {
+      if (terrains[ny * width + nx] === 4 || terrains[ny * width + nx] === 0) {
         terrains[ny * width + nx] = 1;
       }
     }
@@ -763,7 +763,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const k = hexKey(x, y);
     return (
       t.terrain !== 0 &&
-      t.terrain !== 6 &&
+      t.terrain !== 4 &&
       t.terrain !== 7 &&
       t.buildings.length === 0 &&
       !t.ruins &&
@@ -806,7 +806,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const k = hexKey(x, y);
     return (
       t.terrain !== 0 &&
-      t.terrain !== 6 &&
+      t.terrain !== 4 &&
       t.terrain !== 7 &&
       !t.deposit &&
       !t.ruins &&

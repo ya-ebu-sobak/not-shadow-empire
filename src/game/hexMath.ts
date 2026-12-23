@@ -227,7 +227,7 @@ export function findRoadPath(
   const endTile = tiles[to[1] * width + to[0]];
   if (!startTile || !endTile) return null;
   if (startTile.owner !== faction || endTile.owner !== faction) return null;
-  if (endTile.terrain === 0 || endTile.terrain === 6) return null;
+  if (endTile.terrain === 0 || endTile.terrain === 4 || endTile.terrain === 6) return null;
 
   const startKey = hexKey(from[0], from[1]);
   const endKey = hexKey(to[0], to[1]);
@@ -246,7 +246,7 @@ export function findRoadPath(
 
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
-      if (nt.terrain === 0 || nt.terrain === 6) continue;
+      if (nt.terrain === 0 || nt.terrain === 4 || nt.terrain === 6) continue;
       if (nt.owner !== faction) continue;
 
       // Prefer already built explicit road edges of at least this tier

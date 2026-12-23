@@ -41,7 +41,7 @@ interface GradeSpec {
  * natural palette, medium contrast, and proportional feature scale so the map
  * reads as a single printed wargame atlas rather than a collage.
  */
-const TERRAIN_GRADES: Record<Exclude<TerrainType, 0>, GradeSpec> = {
+const TERRAIN_GRADES: Record<Exclude<TerrainType, 0 | 6>, GradeSpec> = {
   // 1: Plains / Grassland — calm muted sage-olive & dry straw steppe
   1: {
     filter: 'brightness(0.76) saturate(0.84) contrast(1.04)',
@@ -115,21 +115,6 @@ const TERRAIN_GRADES: Record<Exclude<TerrainType, 0>, GradeSpec> = {
     scale: 0.38,
     offsetX: 97,
     offsetY: 53,
-    seamFeather: 0.14,
-  },
-  // 6: Ridges — impassable alpine granite crags with matte painted snow crests
-  6: {
-    filter: 'brightness(0.76) saturate(0.62) contrast(1.12)',
-    tintColor: 'rgb(64, 72, 82)',
-    tintAlpha: 0.28,
-    tintMode: 'multiply',
-    accentColor: 'rgb(196, 204, 212)',
-    accentAlpha: 0.08,
-    accentMode: 'soft-light',
-    paperWashAlpha: 0.05,
-    scale: 0.32,
-    offsetX: 149,
-    offsetY: 113,
     seamFeather: 0.14,
   },
   // 7: Glacier — muted overcast pale slate-blue & matte snow plateau
@@ -720,57 +705,6 @@ function bakeGradedCanvas(img: HTMLImageElement, grade: GradeSpec): HTMLCanvasEl
   return applyGradePassToCanvas(work, grade, true);
 }
 
-/**
- * Derives impassable snow-capped alpine ridges (terrain === 6) directly from
- * the hand-painted cartographic mountain texture so ridge geometry and rock
- * brushwork remain 100% consistent across the map:
- * - Lower slopes & steep valleys read as cool matte slate-granite.
- * - High sunlit crests receive restrained matte overcast snow caps matching
- *   the glacier biome palette (zero harsh glare).
- */
-function bakeSnowCappedRidgeCanvas(img: HTMLImageElement, grade: GradeSpec): HTMLCanvasElement {
-  const work = document.createElement('canvas');
-  work.width = BAKED_SIZE;
-  work.height = BAKED_SIZE;
-  const ctx = work.getContext('2d');
-  if (!ctx) return work;
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, BAKED_SIZE, BAKED_SIZE);
-  const frame = ctx.getImageData(0, 0, BAKED_SIZE, BAKED_SIZE);
-  const d = frame.data;
-
-  for (let i = 0; i < d.length; i += 4) {
-    const r = d[i];
-    const g = d[i + 1];
-    const b = d[i + 2];
-    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-
-    // Cool matte alpine slate rock base for sharp readable ridge contrast
-    const rockR = r * 0.62 + 8;
-    const rockG = g * 0.66 + 12;
-    const rockB = b * 0.78 + 20;
-
-    // Muted matte snow mask concentrated on upper NW-lit crests & ridge spines
-    const snowMask = smoothstep(0.46, 0.64, lum);
-    const snowShade = 0.86 + Math.min(0.14, Math.max(0, (lum - 0.46) * 0.5));
-    const snowR = 196 * snowShade;
-    const snowG = 206 * snowShade;
-    const snowB = 216 * snowShade;
-
-    const valleyCrush = lum < 0.24 ? 0.86 : 1.0;
-
-    d[i] = Math.min(255, Math.max(0, Math.round((rockR * (1 - snowMask) + snowR * snowMask) * valleyCrush)));
-    d[i + 1] = Math.min(255, Math.max(0, Math.round((rockG * (1 - snowMask) + snowG * snowMask) * valleyCrush)));
-    d[i + 2] = Math.min(255, Math.max(0, Math.round((rockB * (1 - snowMask) + snowB * snowMask) * valleyCrush)));
-  }
-
-  ctx.putImageData(frame, 0, 0);
-  applyAtlasPaperFinish(work, grade.paperWashAlpha, 4.2);
-  return makeSeamlessCanvas(work, grade.seamFeather);
-}
-
 export class SatelliteTerrainCache {
   private entries = new Map<TerrainType, SatelliteTextureEntry>();
   private patternCache = new WeakMap<
@@ -821,24 +755,16 @@ export class SatelliteTerrainCache {
                 ? bakeAntiRepeatDesertCanvas(img, grade)
                 : bakeGradedCanvas(img, grade);
 
-          this.entries.set(terrain, {
+          const entry: SatelliteTextureEntry = {
             canvas: baked,
             scale: grade.scale,
             offsetX: grade.offsetX ?? 0,
             offsetY: grade.offsetY ?? 0,
-          });
+          };
+          this.entries.set(terrain, entry);
 
-          // Derive impassable snow-capped alpine ridges (6) from the painted mountain texture.
-          if (terrain === 4) {
-            const ridgeGrade = TERRAIN_GRADES[6];
-            const ridgeBaked = bakeSnowCappedRidgeCanvas(img, ridgeGrade);
-            this.entries.set(6, {
-              canvas: ridgeBaked,
-              scale: ridgeGrade.scale,
-              offsetX: ridgeGrade.offsetX ?? 0,
-              offsetY: ridgeGrade.offsetY ?? 0,
-            });
-          }
+          // Legacy terrain ID 6 shares the exact mountain texture entry.
+          if (terrain === 4) this.entries.set(6, entry);
 
           this.patternCache = new WeakMap();
           this.version++;

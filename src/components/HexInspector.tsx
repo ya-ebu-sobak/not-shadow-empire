@@ -319,7 +319,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
     isOwnedByCurrent &&
     !city &&
     tile.terrain !== 0 &&
-    tile.terrain !== 6
+    tile.terrain !== 4 && tile.terrain !== 6
       ? findAutoRoadPlan(state, tile.x, tile.y, state.currentFaction, 'steel')
       : { pathTiles: [], neededTiles: [], cost: {} };
 
@@ -1300,7 +1300,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Road Construction Section */}
-          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
+          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6EDF3]">
                 <Route className="w-3.5 h-3.5 text-[#E08A3C]" />
@@ -1430,7 +1430,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* River / Coast Water Access (when no water deposit on hex) */}
-          {!city && tile.terrain !== 0 && tile.terrain !== 6 && (onRiver || onSea) && tile.deposit?.type !== 'water' && (
+          {!city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (onRiver || onSea) && tile.deposit?.type !== 'water' && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-[#E6EDF3]">
@@ -3012,13 +3012,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           })()}
 
           {/* Open-Map Construction moved to PropertyAssetsPanel */}
-          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
+          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
             <div className="p-4 text-[11px] text-[#8B98A8]">
               Открытие и расширение объектов на гексе выполняются через панель «Активы гекса» выше.
             </div>
           )}
 
-          {canAct && !isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 6 && (
+          {canAct && !isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
             <div className="p-4 text-xs text-[#8B98A8]">
               Чтобы строить здания и дороги на этом гексе, включите его в границы фракции: подведите сюда отряд.
             </div>
