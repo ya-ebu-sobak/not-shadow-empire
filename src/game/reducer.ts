@@ -121,6 +121,8 @@ import {
   isTilePassableForUnit,
 } from './movement';
 import {
+  applyCityPopDelta,
+  ensureCityClasses,
   ensureStateMoneyCents,
   fromCents,
   getWalletBalanceCents,
@@ -131,6 +133,7 @@ import {
   closeAssetAndLiquidate,
   expandAssetForOwner,
   openHexAssetForOwner,
+  setAssetStateLoadPct,
   tradeAssetEquity,
   completePendingAssetSteelOrders,
   cancelPendingAssetSteelOrder,
@@ -1229,7 +1232,11 @@ function moveUnitStepToTile(
       next.units = next.units.filter((u) => u.id !== militiaUnitId);
     }
     city.neutralArmy = undefined;
-    city.pop = Math.max(500, Math.round(city.pop * 0.85)) + disbandedMilitia;
+    const targetAfterLoss = Math.max(500, Math.round(city.pop * 0.85));
+    applyCityPopDelta(city, targetAfterLoss - city.pop);
+    if (disbandedMilitia > 0) {
+      applyCityPopDelta(city, disbandedMilitia, 'workers');
+    }
     city.policy = {
       ...city.policy,
       incomeTaxRate: 0,
@@ -1316,7 +1323,8 @@ function tryRecruitUnitInternal(
 
   const minSteps = Math.max(1, Math.ceil(model.minFormSize / model.step));
   const fullSteps = Math.max(minSteps, Math.round(model.fullSize / model.step));
-  const availPop = Math.max(0, city.pop - 500);
+  const workersAvailPop = Math.max(0, ensureCityClasses(city).workers.pop - 200);
+  const availPop = Math.min(Math.max(0, city.pop - 500), workersAvailPop);
 
   let chosenSteps = 0;
   let chosenReserveUsed = 0;
@@ -1381,7 +1389,7 @@ function tryRecruitUnitInternal(
   }
   // Recruitment credits pay local military production and training workers.
   payBuilderWages(next, faction, city.x, city.y, chosenCost.derived?.credits ?? 0, city.id, 'unit_recruit_wages');
-  city.pop = Math.max(500, city.pop - chosenFreshPop);
+  applyCityPopDelta(city, -chosenFreshPop, 'workers');
   city.builtUnitTurn = next.turn;
 
   const finalSize = chosenSteps * model.step;
@@ -2685,12 +2693,14 @@ function gameReducerCore(
         return next;
       }
 
+      const getFreeWorkers = (c: City) =>
+        Math.min(Math.max(0, c.pop - 500), Math.max(0, ensureCityClasses(c).workers.pop - 200));
       const ownedCities = next.cities
         .filter((c) => c.owner === faction)
-        .sort((a, b) => b.pop - a.pop);
-      const availPop = ownedCities.reduce((s, c) => s + Math.max(0, c.pop - 500), 0);
+        .sort((a, b) => getFreeWorkers(b) - getFreeWorkers(a));
+      const availPop = ownedCities.reduce((s, c) => s + getFreeWorkers(c), 0);
       if (availPop < addPop) {
-        next.log.push(`Недостаточно свободного населения (${availPop} < ${addPop})`);
+        next.log.push(`Недостаточно свободных рабочих (${availPop} < ${addPop})`);
         next.log = next.log.slice(-10);
         return next;
       }
@@ -2713,9 +2723,11 @@ function gameReducerCore(
       let leftPop = addPop;
       for (const c of ownedCities) {
         if (leftPop <= 0) break;
-        const take = Math.min(leftPop, Math.max(0, c.pop - 500));
-        c.pop -= take;
-        leftPop -= take;
+        const take = Math.min(leftPop, getFreeWorkers(c));
+        if (take > 0) {
+          applyCityPopDelta(c, -take, 'workers');
+          leftPop -= take;
+        }
       }
 
       const turnsLeft = getTrainingTurns(model);
@@ -2779,7 +2791,7 @@ function gameReducerCore(
         );
       }
       if (targetCity) {
-        targetCity.pop += order.popReserved;
+        applyCityPopDelta(targetCity, order.popReserved, 'workers');
       }
       next.trainingQueue.splice(idx, 1);
       syncFactionStockpilesFromCities(next, faction);
@@ -3506,12 +3518,14 @@ function gameReducerCore(
       const asset = next.assets.find((a) => a.id === action.assetId);
       const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      const res = tradeAssetEquity(next, action.assetId, 'privatePool', 'state', action.amountCents);
+      const fromOwner = action.fromOwner ?? 'elites';
+      const res = tradeAssetEquity(next, action.assetId, fromOwner, 'state', action.amountCents);
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось выкупить долю');
         next.log = next.log.slice(-10);
         return next;
       }
+      if (asset) asset.lastFundingSource = 'treasury';
       next.log.push(`Выкуплена доля в ${action.assetId}: ${fromCents(res.transferredCents ?? 0).toFixed(2)} Кр`);
       next.log = next.log.slice(-10);
       return next;
@@ -3521,14 +3535,26 @@ function gameReducerCore(
       const asset = next.assets.find((a) => a.id === action.assetId);
       const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      const res = tradeAssetEquity(next, action.assetId, 'state', 'privatePool', action.amountCents);
+      const toOwner = action.toOwner ?? 'elites';
+      const res = tradeAssetEquity(next, action.assetId, 'state', toOwner, action.amountCents);
       if (!res.ok) {
         next.log.push(res.reason ?? 'Не удалось продать долю');
         next.log = next.log.slice(-10);
         return next;
       }
+      if (asset) asset.lastFundingSource = `investPool:${toOwner}`;
       next.log.push(`Продана доля в ${action.assetId}: ${fromCents(res.transferredCents ?? 0).toFixed(2)} Кр`);
       next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'SET_ASSET_STATE_LOAD': {
+      const next = structuredClone(state);
+      const asset = next.assets.find((a) => a.id === action.assetId);
+      if (!asset) return state;
+      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
+      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
+      const res = setAssetStateLoadPct(next, action.assetId, action.stateLoadPct);
+      if (!res.ok) return state;
       return next;
     }
     case 'TOGGLE_PAUSE_ASSET': {

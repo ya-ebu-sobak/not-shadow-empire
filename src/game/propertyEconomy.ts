@@ -1,6 +1,8 @@
 import {
   ASSET_SECTOR_LIST,
   CIV_TIER_META,
+  CLASS_BASKET_MULT,
+  CLASS_WAGE_MULT,
   DEEP_EXTRACTOR_YIELD,
   DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS,
   DEFAULT_TAX_RATE_PCT,
@@ -42,6 +44,7 @@ import {
   getPhysicalResourceCategory,
   getPhysicalResourceName,
   getPhysicalResourceShort,
+  getSectorStaffingMix,
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
   unitCostCents,
@@ -57,20 +60,29 @@ import {
   tileHasSeaNeighbor,
 } from './hexMath';
 import {
+  applyCityPopDelta,
   creditFromRuinsCents,
+  ensureCityClasses,
   ensureStateMoneyCents,
   fromCents,
+  getOwnerDividendWallet,
   getOwnerWallet,
   getOwnershipShares,
   getWalletBalanceCents,
   makeEmptyEquity,
+  normalizeEquityMap,
+  privateEquityCents,
+  resetCityClassTurnTelemetry,
   scaleEquityProportionally,
   splitProportionalCents,
   sumAllMoneyCents,
   sumCityMoneyCents,
+  syncCityLegacyMirrors,
+  syncCityPopFromClasses,
   syncDisplayCreditsFromCents,
   totalEquityCents,
   transfer,
+  transferClassSavings,
   type WalletRef,
 } from './money';
 import type {
@@ -81,6 +93,7 @@ import type {
   CityEnergyFlowBreakdowns,
   CityResourceFlowBreakdowns,
   CivTier,
+  ClassMobilityEvent,
   EquityMap,
   FactionStockpile,
   GameState,
@@ -95,8 +108,233 @@ import type {
   RawResourceType,
   ResourceBreakdownItem,
   ResourceFlowDetail,
+  SocialClassKey,
   Village,
 } from './types';
+
+export const ALL_OWNERS: readonly OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
+export const ALL_CLASSES: readonly SocialClassKey[] = ['workers', 'specialists', 'elites'];
+
+export function isAssetStatic(asset: Pick<PropertyAsset, 'sector' | 'static'>): boolean {
+  return Boolean(asset.static || SECTOR_DEFS[asset.sector]?.static);
+}
+
+/**
+ * Computes effective utilization for an asset where manual `stateLoadPct` affects
+ * ONLY the state's equity share, while private shares run at `targetUtilization`.
+ */
+export function getAssetEffectiveLoadRatio(
+  asset: PropertyAsset,
+  isNeutral: boolean
+): {
+  effectiveRatio: number;
+  stateShare: number;
+  privateShare: number;
+  stateLoad: number;
+  privateLoad: number;
+} {
+  const eqTot = totalEquityCents(asset.equityCents);
+  const stateShare = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, asset.equityCents.state / eqTot));
+  const privateShare = Math.max(0, 1 - stateShare);
+  const stateLoad = Math.max(0, Math.min(1, (asset.stateLoadPct ?? 100) / 100));
+  const privateLoad = Math.max(0.1, Math.min(1, asset.targetUtilization ?? 1));
+  return {
+    effectiveRatio: stateShare * stateLoad + privateShare * privateLoad,
+    stateShare,
+    privateShare,
+    stateLoad,
+    privateLoad,
+  };
+}
+
+/** Manually set state share load (0..100, step 10). Affects only state's equity share. */
+export function setAssetStateLoadPct(
+  state: GameState,
+  assetId: string,
+  stateLoadPct: number
+): { ok: boolean; reason?: string; stateLoadPct?: number } {
+  const asset = (state.assets ?? []).find((a) => a.id === assetId && a.units > 0);
+  if (!asset) return { ok: false, reason: 'Актив не найден' };
+  const city = state.cities.find((c) => c.id === asset.cityId);
+  if (!city || city.owner < 0) return { ok: false, reason: 'У нейтрального города нет госдоли' };
+  if ((asset.equityCents.state ?? 0) <= 0) {
+    return { ok: false, reason: 'У государства нет доли в этом активе' };
+  }
+  const clamped = Math.max(0, Math.min(100, Math.round(stateLoadPct / 10) * 10));
+  asset.stateLoadPct = clamped;
+  return { ok: true, stateLoadPct: clamped };
+}
+
+/**
+ * Class mobility pass: promotes workers->specialists and specialists->elites on demand/wealth,
+ * demotes on prolonged unemployment/income drop. Transfers strictly proportional wallet cash
+ * so money conservation drift stays exactly 0.
+ */
+function runCityClassMobility(
+  state: GameState,
+  city: City,
+  openJobsByClass: Record<SocialClassKey, number>,
+  civTier: CivTier,
+  ledger?: MoneyTransferRecord[]
+): ClassMobilityEvent[] {
+  const classes = ensureCityClasses(city);
+  const events: ClassMobilityEvent[] = [];
+  const moveClass = (from: SocialClassKey, to: SocialClassKey, rawCount: number) => {
+    const src = classes[from];
+    const dst = classes[to];
+    const minKeep = from === 'workers' ? 200 : 10;
+    const count = Math.max(0, Math.min(Math.trunc(rawCount), Math.max(0, src.pop - minKeep)));
+    if (count <= 0 || src.pop <= 0) return;
+    const prevPop = src.pop;
+    const walletShare = Math.trunc((Math.max(0, src.walletCents) * count) / prevPop);
+    const paid =
+      walletShare > 0
+        ? transfer(
+            state,
+            { kind: 'classWallet', cityId: city.id, classKey: from },
+            { kind: 'classWallet', cityId: city.id, classKey: to },
+            walletShare,
+            `mobility:${from}->${to}`,
+            { capToAvailable: true, ledger }
+          )
+        : 0;
+    src.pop -= count;
+    dst.pop += count;
+    events.push({ from, to, count, transferredCashCents: paid });
+  };
+
+  const part = Math.max(0.05, WORKFORCE_PARTICIPATION);
+  const workerIncPer1k =
+    classes.workers.pop > 0
+      ? ((classes.workers.lastWagesCents + classes.workers.lastDividendsCents) * 1000) / classes.workers.pop
+      : 0;
+  const specIncPer1k =
+    classes.specialists.pop > 0
+      ? ((classes.specialists.lastWagesCents + classes.specialists.lastDividendsCents) * 1000) / classes.specialists.pop
+      : 0;
+  const specWealthPerCapita =
+    classes.specialists.pop > 0
+      ? (classes.specialists.walletCents + classes.specialists.investPoolCents) / classes.specialists.pop
+      : 0;
+
+  // Track unemployment / income-drop streaks before mobility
+  for (const ck of ALL_CLASSES) {
+    const cls = classes[ck];
+    const activePop = Math.max(1, Math.round(cls.pop * part));
+    const unempRatio = cls.unemployed / activePop;
+    cls.unemploymentStreak = unempRatio >= 0.25 ? (cls.unemploymentStreak ?? 0) + 1 : 0;
+    const incNow = cls.lastWagesCents + cls.lastDividendsCents;
+    const incPerCapita = cls.pop > 0 ? Math.round((incNow * 1000) / cls.pop) : 0;
+    const prevInc = cls.prevIncomePerCapitaCents ?? incPerCapita;
+    cls.incomeDropStreak = prevInc > 0 && incPerCapita < prevInc * 0.85 ? (cls.incomeDropStreak ?? 0) + 1 : 0;
+    cls.prevIncomePerCapitaCents = Math.round(prevInc * 0.6 + incPerCapita * 0.4);
+  }
+
+  // Upward: Worker -> Specialist (open specialist jobs, education/civTier, positive worker income)
+  if (openJobsByClass.specialists > 0 && civTier >= 1 && workerIncPer1k >= 400) {
+    const eduMult = 0.6 + civTier * 0.25;
+    const capByPop = Math.floor(classes.workers.pop * 0.03 * eduMult);
+    const capByJobs = Math.ceil(openJobsByClass.specialists / part);
+    const k = Math.min(capByPop, capByJobs);
+    if (k > 0) moveClass('workers', 'specialists', k);
+  }
+
+  // Upward: Specialist -> Elite (accumulated capital + income)
+  if (specWealthPerCapita >= 200 && specIncPer1k >= 1200) {
+    const k = Math.floor(classes.specialists.pop * 0.012);
+    if (k > 0) moveClass('specialists', 'elites', k);
+  }
+
+  // Downward: Elite -> Specialist on prolonged unemployment or falling income
+  if (classes.elites.unemploymentStreak >= 2 || classes.elites.incomeDropStreak >= 2) {
+    const k = Math.floor(classes.elites.pop * 0.04);
+    if (k > 0) moveClass('elites', 'specialists', k);
+  }
+
+  // Downward: Specialist -> Worker on prolonged unemployment or falling income
+  if (classes.specialists.unemploymentStreak >= 2 || classes.specialists.incomeDropStreak >= 2) {
+    const k = Math.floor(classes.specialists.pop * 0.035);
+    if (k > 0) moveClass('specialists', 'workers', k);
+  }
+
+  city.lastClassMobility = events;
+  syncCityPopFromClasses(city);
+  syncCityLegacyMirrors(city);
+  return events;
+}
+
+/** Initialize or resize city.classes headcounts from actual starting assets (+12% reserve). */
+export function initializeCityClassesFromAssets(state: GameState, city: City): void {
+  const classes = ensureCityClasses(city);
+  const totalPop = Math.max(500, Math.round(city.pop));
+  const assets = (state.assets ?? []).filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
+
+  let reqWorkers = 0;
+  let reqSpecialists = 0;
+  let reqElites = 0;
+  for (const a of assets) {
+    const def = SECTOR_DEFS[a.sector];
+    const mix = getSectorStaffingMix(a.sector);
+    const needed = a.units * def.workersPerUnit;
+    reqWorkers += needed * mix.workers;
+    reqSpecialists += needed * mix.specialists;
+    reqElites += needed * mix.elites;
+  }
+
+  // Reserve 12% headroom above asset staffing demand so starting cities have breathing room.
+  const reserveMult = 1.12;
+  const part = Math.max(0.05, WORKFORCE_PARTICIPATION);
+  const totalReq = reqWorkers + reqSpecialists + reqElites;
+
+  let workersPop: number;
+  let specPop: number;
+  let elitesPop: number;
+
+  if (totalReq > 0) {
+    const scaledSpec = Math.round((reqSpecialists * reserveMult) / part);
+    const scaledElites = Math.round((reqElites * reserveMult) / part);
+    const maxNonWorker = Math.round(totalPop * 0.45);
+    const rawNonWorker = scaledSpec + scaledElites;
+    if (rawNonWorker > maxNonWorker && rawNonWorker > 0) {
+      const clamp = maxNonWorker / rawNonWorker;
+      specPop = Math.max(Math.round(totalPop * 0.08), Math.round(scaledSpec * clamp));
+      elitesPop = Math.max(Math.round(totalPop * 0.02), Math.round(scaledElites * clamp));
+    } else {
+      // Ensure viable specialist/elite floor so housing and capital pools function from Turn 1.
+      specPop = Math.max(Math.round(totalPop * 0.12), Math.min(Math.round(totalPop * 0.35), scaledSpec));
+      elitesPop = Math.max(Math.round(totalPop * 0.03), Math.min(Math.round(totalPop * 0.12), scaledElites));
+    }
+    workersPop = Math.max(100, totalPop - specPop - elitesPop);
+    if (workersPop + specPop + elitesPop !== totalPop) {
+      specPop = Math.max(0, totalPop - workersPop - elitesPop);
+    }
+  } else {
+    elitesPop = Math.round(totalPop * 0.05);
+    specPop = Math.round(totalPop * 0.20);
+    workersPop = Math.max(0, totalPop - specPop - elitesPop);
+  }
+
+  classes.workers.pop = workersPop;
+  classes.specialists.pop = specPop;
+  classes.elites.pop = elitesPop;
+
+  // Redistribute initial liquid cash across the 3 classes proportionally to population & wealth tier.
+  const totalWallet =
+    classes.workers.walletCents + classes.specialists.walletCents + classes.elites.walletCents;
+  const wWeight = workersPop * 1.0;
+  const sWeight = specPop * 1.6;
+  const eWeight = elitesPop * 2.8;
+  const wSum = Math.max(1, wWeight + sWeight + eWeight);
+  const wWallet = Math.round((totalWallet * wWeight) / wSum);
+  const sWallet = Math.round((totalWallet * sWeight) / wSum);
+  const eWallet = Math.max(0, totalWallet - wWallet - sWallet);
+  classes.workers.walletCents = wWallet;
+  classes.specialists.walletCents = sWallet;
+  classes.elites.walletCents = eWallet;
+
+  syncCityPopFromClasses(city);
+  syncCityLegacyMirrors(city);
+}
 
 
 // Sectors that are never shrunk or closed by loss-driven downsizing.
@@ -1104,12 +1342,16 @@ export function createPropertyAsset(
     equityCents: EquityMap;
     cashCents?: number;
     resource?: RawResourceType;
+    static?: boolean;
+    stateLoadPct?: number;
+    lastFundingSource?: string;
   }
 ): PropertyAsset {
   if (!Array.isArray(state.assets)) state.assets = [];
   if (!Number.isInteger(state.nextAssetId)) state.nextAssetId = 1;
   const id = `asset-${state.nextAssetId++}`;
   const maxU = params.hardCap ?? MAX_ASSET_UNITS;
+  const isStatic = Boolean(params.static || SECTOR_DEFS[params.sector]?.static);
   const asset: PropertyAsset = {
     id,
     cityId: params.cityId,
@@ -1118,14 +1360,13 @@ export function createPropertyAsset(
     units: Math.max(1, Math.min(maxU, Math.trunc(params.units))),
     hardCap: params.hardCap,
     cashCents: Math.trunc(params.cashCents ?? 0),
-    equityCents: {
-      state: Math.max(0, Math.trunc(params.equityCents.state)),
-      privatePool: Math.max(0, Math.trunc(params.equityCents.privatePool)),
-      citizens: Math.max(0, Math.trunc(params.equityCents.citizens)),
-    },
+    equityCents: normalizeEquityMap(params.equityCents),
     investmentBufferCents: 0,
     resource: params.resource,
     builtTurn: state.turn ?? 1,
+    ...(isStatic ? { static: true } : {}),
+    ...(params.stateLoadPct !== undefined ? { stateLoadPct: Math.max(0, Math.min(100, Math.round(params.stateLoadPct / 10) * 10)) } : {}),
+    ...(params.lastFundingSource ? { lastFundingSource: params.lastFundingSource } : {}),
   };
   state.assets.push(asset);
   return asset;
@@ -1656,11 +1897,15 @@ export function runCityPropertyTurn(
     (a) => a.cityId === city.id && a.units > 0 && !a.paused
   );
 
-  // Guard: neutral cities MUST have state equity === 0
+  // Reset per-class turn flow telemetry and ensure classes exist
+  const cityClasses = ensureCityClasses(city);
+  resetCityClassTurnTelemetry(city);
+
+  // Guard: neutral cities MUST have state equity === 0 (legacy state equity folds into elites)
   if (isNeutral) {
     for (const a of cityAssets) {
       if (a.equityCents.state > 0) {
-        a.equityCents.privatePool += a.equityCents.state;
+        a.equityCents.elites += a.equityCents.state;
         a.equityCents.state = 0;
       }
     }
@@ -1773,8 +2018,15 @@ export function runCityPropertyTurn(
       util = Math.min(1, Number((util + 0.25).toFixed(2)));
     }
     a.targetUtilization = util;
+    const loadInfo = getAssetEffectiveLoadRatio(a, isNeutral);
     const rawNeed = a.units * def.workersPerUnit;
-    const targetNeed = util >= 0.999 ? rawNeed : Math.min(rawNeed, Math.ceil(rawNeed * util));
+    const effRatio = Math.max(0, Math.min(1, loadInfo.effectiveRatio));
+    const targetNeed =
+      effRatio >= 0.999
+        ? rawNeed
+        : effRatio <= 0.0001
+          ? 0
+          : Math.min(rawNeed, Math.round(rawNeed * effRatio));
     neededWorkers.set(a.id, targetNeed);
     allocatedWorkers.set(a.id, 0);
     targetWorkersByAsset.set(a.id, targetNeed);
@@ -2415,7 +2667,7 @@ export function runCityPropertyTurn(
         if (credOutCents > 0) {
           const sourceHexId = a.hexId ?? hexKey(tile.x, tile.y);
           const credSplit = splitProportionalCents(credOutCents, a.equityCents);
-          for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+          for (const owner of ALL_OWNERS) {
             const shareCents = credSplit[owner];
             if (shareCents <= 0) continue;
             const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
@@ -2764,27 +3016,74 @@ export function runCityPropertyTurn(
     return { qtySettled: actualQty, paidCents: totalPaid };
   };
 
-  // --- STEP 3b: Phase A — Real Non-Asset Buyers (Citizens Retail, Village Trade, Urban/Defense Services) ---
-  // Allow citizens to spend up to 75% of current cash on vital retail + services
-  const citizenRetailCap = Math.round(Math.max(0, getWalletBalanceCents(state, citizensRef)) * 0.75);
-  let citizenSpent = 0;
+  // --- STEP 3b: Phase A — 3-Class Differentiated Consumption Baskets + Smooth Linear Extra Spend ---
+  // Each class first pays its base basket (proportionally compressed if wallet < baseCost),
+  // then spends a smooth linear share (remainingWallet * spendRate) on extra demand.
+  const classWalletRef = (ck: SocialClassKey): WalletRef => ({
+    kind: 'classWallet',
+    cityId: city.id,
+    classKey: ck,
+  });
+
+  const classPopK: Record<SocialClassKey, number> = {
+    workers: cityClasses.workers.pop / 1000,
+    specialists: cityClasses.specialists.pop / 1000,
+    elites: cityClasses.elites.pop / 1000,
+  };
+  const classBaseWeights = (rk: PhysicalResourceKey): Record<SocialClassKey, number> => {
+    const w = classPopK.workers * (rk === 'food' ? CLASS_BASKET_MULT.workers.food : rk === 'water' ? CLASS_BASKET_MULT.workers.water : rk === 'fuel' ? CLASS_BASKET_MULT.workers.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.workers.hitechPer1k : CLASS_BASKET_MULT.workers.heat);
+    const s = classPopK.specialists * (rk === 'food' ? CLASS_BASKET_MULT.specialists.food : rk === 'water' ? CLASS_BASKET_MULT.specialists.water : rk === 'fuel' ? CLASS_BASKET_MULT.specialists.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.specialists.hitechPer1k : CLASS_BASKET_MULT.specialists.heat);
+    const e = classPopK.elites * (rk === 'food' ? CLASS_BASKET_MULT.elites.food : rk === 'water' ? CLASS_BASKET_MULT.elites.water : rk === 'fuel' ? CLASS_BASKET_MULT.elites.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.elites.hitechPer1k : CLASS_BASKET_MULT.elites.heat);
+    return { workers: Math.max(0, w), specialists: Math.max(0, s), elites: Math.max(0, e) };
+  };
+
+  // Precompute each class's proportional base-basket compression ratio so shortfalls scale smoothly.
+  const classBaseScale: Record<SocialClassKey, number> = { workers: 1, specialists: 1, elites: 1 };
+  const classExtraBudgetCents: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+  for (const ck of ALL_CLASSES) {
+    const cls = cityClasses[ck];
+    const pk = classPopK[ck];
+    const b = CLASS_BASKET_MULT[ck];
+    const estCostCents =
+      Math.round(pk * 2.0 * b.food * getCityMarketPriceCents(city, 'food')) +
+      Math.round(pk * 1.0 * b.water * getCityMarketPriceCents(city, 'water')) +
+      Math.round(pk * tMeta.fuelPer1k * b.fuel * getCityMarketPriceCents(city, 'fuel')) +
+      Math.round(pk * b.hitechPer1k * getCityMarketPriceCents(city, 'hitech'));
+    const avail = Math.max(0, Math.trunc(cls.walletCents));
+    classBaseScale[ck] = estCostCents > 0 ? Math.min(1, avail / estCostCents) : 1;
+  }
+
   const buyCitizenGood = (rk: PhysicalResourceKey, qty: number, label: string) => {
-    if (qty <= 1e-6 || citizenSpent >= citizenRetailCap) return 0;
-    const res = settleResourceSale({
-      buyer: citizensRef,
-      resource: rk,
-      qty,
-      unitPriceCents: getCityMarketPriceCents(city, rk),
-      reasonPrefix: 'retail',
-      deductPhysical: true,
-      usePubOfferLimit: true,
-      maxBuyerSpendCents: citizenRetailCap - citizenSpent,
-      breakdownLabel: label,
-      breakdownDetail: city.name,
-    });
-    citizenSpent += res.paidCents;
-    summary.citizenRetailCents += res.paidCents;
-    return res.qtySettled;
+    if (qty <= 1e-6) return 0;
+    const cw = classBaseWeights(rk);
+    const cwSum = cw.workers + cw.specialists + cw.elites;
+    let totalSettled = 0;
+    for (const ck of ALL_CLASSES) {
+      const share = cwSum > 0 ? cw[ck] / cwSum : ck === 'workers' ? 1 : 0;
+      const clsQty = qty * share;
+      if (clsQty <= 1e-6) continue;
+      const wRef = classWalletRef(ck);
+      const cls = cityClasses[ck];
+      const avail = Math.max(0, Math.trunc(cls.walletCents));
+      const maxSpend = Math.min(avail, Math.round(avail * Math.max(0.1, classBaseScale[ck])));
+      if (maxSpend <= 0) continue;
+      const res = settleResourceSale({
+        buyer: wRef,
+        resource: rk,
+        qty: clsQty,
+        unitPriceCents: getCityMarketPriceCents(city, rk),
+        reasonPrefix: `retail_base:${ck}`,
+        deductPhysical: true,
+        usePubOfferLimit: true,
+        maxBuyerSpendCents: maxSpend,
+        breakdownLabel: `${label} (${ck})`,
+        breakdownDetail: city.name,
+      });
+      cls.lastBaseConsumptionCents += res.paidCents;
+      summary.citizenRetailCents += res.paidCents;
+      totalSettled += res.qtySettled;
+    }
+    return totalSettled;
   };
 
   // Emergency life support (food/water) bypasses the public sale limit when
@@ -2818,22 +3117,23 @@ export function runCityPropertyTurn(
         remaining = Math.max(0, remaining - statePurchase.qtySettled);
       }
       if (remaining > 1e-6 && getStockpilePhysicalValue(city.privateStock, rk) <= 1e-6) {
-        // Total private deficit: let citizens pay state producers directly first
+        // Total private deficit: let workers pay state producers directly first
         // (preserving pay-on-sale revenue for state-owned farms/recyclers),
         // then ration any still-unaffordable remainder from publicStock.
-        if (citizenSpent < citizenRetailCap) {
+        const workersAvail = Math.max(0, getWalletBalanceCents(state, classWalletRef('workers')));
+        if (workersAvail > 0) {
           const citEmergency = settleResourceSale({
-            buyer: citizensRef,
+            buyer: classWalletRef('workers'),
             resource: rk,
             qty: remaining,
             unitPriceCents: getCityMarketPriceCents(city, rk),
             reasonPrefix: 'retail_essential',
             deductPhysical: true,
-            maxBuyerSpendCents: citizenRetailCap - citizenSpent,
+            maxBuyerSpendCents: workersAvail,
             breakdownLabel: citizenLabel,
             breakdownDetail: city.name,
           });
-          citizenSpent += citEmergency.paidCents;
+          cityClasses.workers.lastBaseConsumptionCents += citEmergency.paidCents;
           summary.citizenRetailCents += citEmergency.paidCents;
           delivered += citEmergency.qtySettled;
           remaining = Math.max(0, remaining - citEmergency.qtySettled);
@@ -2915,25 +3215,75 @@ export function runCityPropertyTurn(
   summary.waterPhysicalDeficit = waterPhysicalShortfall > waterNeed * 0.01 ? waterPhysicalShortfall : 0;
   summary.waterAffordabilityDeficit = waterAffordabilityShortfall > waterNeed * 0.01 ? waterAffordabilityShortfall : 0;
 
-  // Urban & Defense Service Assets (paid by citizens / state / privatePool based on actual demand!)
+  // Urban & Defense Service Assets
+  // HOUSING is bound STRICTLY to specialists (workers and elites are excluded!).
   const payServiceAsset = (a: PropertyAsset, targetCents: number, primary: 'citizens' | 'state' | 'pool') => {
     if (targetCents <= 0) return;
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     let paid = 0;
-    if (primary === 'citizens') {
-      const shareCit = Math.round(
-        targetCents *
-          (a.sector === 'housing' ||
-          a.sector === 'entertainment_hub' ||
-          a.sector === 'heating_plant' ||
-          a.sector === 'recycler'
-            ? 1
-            : 0.45)
-      );
-      paid += transfer(state, citizensRef, assetRef, shareCit, `service:${a.sector}:citizens`, {
+    if (a.sector === 'housing') {
+      const specRef = classWalletRef('specialists');
+      const paidSpec = transfer(state, specRef, assetRef, targetCents, 'service:housing:specialists', {
         capToAvailable: true,
         ledger,
       });
+      cityClasses.specialists.lastBaseConsumptionCents += paidSpec;
+      paid += paidSpec;
+      creditAssetRev(a.id, paid);
+      return;
+    }
+    if (primary === 'citizens') {
+      const isPureService = a.sector === 'entertainment_hub' || a.sector === 'heating_plant' || a.sector === 'recycler';
+      const totalShareCit = Math.round(targetCents * (isPureService ? 1 : 0.45));
+      const wMult =
+        a.sector === 'hospital'
+          ? CLASS_BASKET_MULT.workers.hospitalMult
+          : a.sector === 'security_hq'
+            ? CLASS_BASKET_MULT.workers.securityMult
+            : a.sector === 'entertainment_hub'
+              ? CLASS_BASKET_MULT.workers.entertainmentMult
+              : CLASS_BASKET_MULT.workers.heat;
+      const sMult =
+        a.sector === 'hospital'
+          ? CLASS_BASKET_MULT.specialists.hospitalMult
+          : a.sector === 'security_hq'
+            ? CLASS_BASKET_MULT.specialists.securityMult
+            : a.sector === 'entertainment_hub'
+              ? CLASS_BASKET_MULT.specialists.entertainmentMult
+              : CLASS_BASKET_MULT.specialists.heat;
+      const eMult =
+        a.sector === 'hospital'
+          ? CLASS_BASKET_MULT.elites.hospitalMult
+          : a.sector === 'security_hq'
+            ? CLASS_BASKET_MULT.elites.securityMult
+            : a.sector === 'entertainment_hub'
+              ? CLASS_BASKET_MULT.elites.entertainmentMult
+              : CLASS_BASKET_MULT.elites.heat;
+      const ww = classPopK.workers * wMult;
+      const sw = classPopK.specialists * sMult;
+      const ew = classPopK.elites * eMult;
+      const sumW = ww + sw + ew;
+      if (sumW > 0) {
+        const candidates: { ck: SocialClassKey; w: number }[] = [
+          { ck: 'workers', w: ww },
+          { ck: 'specialists', w: sw },
+          { ck: 'elites', w: ew },
+        ];
+        const weights = candidates.filter((x) => x.w > 0);
+        let remCit = totalShareCit;
+        for (let i = 0; i < weights.length; i++) {
+          const { ck, w } = weights[i];
+          const share = i === weights.length - 1 ? remCit : Math.min(remCit, Math.round((totalShareCit * w) / sumW));
+          if (share <= 0) continue;
+          const p = transfer(state, classWalletRef(ck), assetRef, share, `service:${a.sector}:${ck}`, {
+            capToAvailable: true,
+            ledger,
+          });
+          cityClasses[ck].lastBaseConsumptionCents += p;
+          paid += p;
+          remCit = Math.max(0, remCit - share);
+        }
+      }
       const rem = targetCents - paid;
       if (rem > 0 && stateRef && (a.sector === 'hospital' || a.sector === 'security_hq')) {
         paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
@@ -2943,7 +3293,7 @@ export function runCityPropertyTurn(
       }
       const rem2 = targetCents - paid;
       if (rem2 > 0) {
-        paid += transfer(state, privatePoolRef, assetRef, rem2, `service:${a.sector}:pool`, {
+        paid += transfer(state, privatePoolRef, assetRef, rem2, `service:${a.sector}:elitesPool`, {
           capToAvailable: true,
           ledger,
         });
@@ -2957,13 +3307,13 @@ export function runCityPropertyTurn(
       }
       const rem = targetCents - paid;
       if (rem > 0) {
-        paid += transfer(state, privatePoolRef, assetRef, rem, `service:${a.sector}:pool`, {
+        paid += transfer(state, privatePoolRef, assetRef, rem, `service:${a.sector}:elitesPool`, {
           capToAvailable: true,
           ledger,
         });
       }
     } else {
-      paid += transfer(state, privatePoolRef, assetRef, targetCents, `service:${a.sector}:pool`, {
+      paid += transfer(state, privatePoolRef, assetRef, targetCents, `service:${a.sector}:elitesPool`, {
         capToAvailable: true,
         ledger,
       });
@@ -3033,6 +3383,45 @@ export function runCityPropertyTurn(
   const fuelDelivered = fuelNeed > 1e-4 ? buyEssentialGood('fuel', fuelNeed, 'Жители (топливо)', 'Госснабжение жителей (топливо)') : 0;
   if (fuelNeed > 1e-4 && fuelDelivered < fuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (fuelNeed - fuelDelivered);
+  }
+  // Base HiTech demand from specialists & elites
+  const hitechBaseNeed =
+    classPopK.specialists * CLASS_BASKET_MULT.specialists.hitechPer1k +
+    classPopK.elites * CLASS_BASKET_MULT.elites.hitechPer1k;
+  if (hitechBaseNeed > 1e-4) {
+    buyCitizenGood('hitech', hitechBaseNeed, 'Базовый спрос (HiTech)');
+  }
+
+  // Smooth linear extra spending ABOVE base basket: remainingWallet * spendRate (no fixed turns-of-cover threshold!)
+  for (const ck of ALL_CLASSES) {
+    const cls = cityClasses[ck];
+    const remWallet = Math.max(0, Math.trunc(cls.walletCents));
+    const extraBudget = Math.floor(remWallet * Math.max(0, Math.min(0.9, cls.spendRate)));
+    classExtraBudgetCents[ck] = extraBudget;
+    if (extraBudget < 50) continue;
+    const goods = CLASS_BASKET_MULT[ck].extraGoods;
+    for (const g of goods) {
+      const allocCents = Math.floor(extraBudget * g.weight);
+      if (allocCents <= 0) continue;
+      const unitPrice = getCityMarketPriceCents(city, g.resource);
+      if (unitPrice <= 0) continue;
+      const qtyWant = allocCents / unitPrice;
+      if (qtyWant <= 0.05) continue;
+      const res = settleResourceSale({
+        buyer: classWalletRef(ck),
+        resource: g.resource,
+        qty: qtyWant,
+        unitPriceCents: unitPrice,
+        reasonPrefix: `retail_extra:${ck}`,
+        deductPhysical: true,
+        usePubOfferLimit: true,
+        maxBuyerSpendCents: allocCents,
+        breakdownLabel: `Доп. спрос (${ck})`,
+        breakdownDetail: city.name,
+      });
+      cls.lastExtraConsumptionCents += res.paidCents;
+      summary.citizenRetailCents += res.paidCents;
+    }
   }
 
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
@@ -3160,7 +3549,7 @@ export function runCityPropertyTurn(
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     const callShares = splitProportionalCents(deficitCents, a.equityCents);
     let injected = 0;
-    for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+    for (const owner of ALL_OWNERS) {
       const ask = callShares[owner];
       if (ask <= 0) continue;
       const wRef = getOwnerWallet(city, owner);
@@ -3171,6 +3560,7 @@ export function runCityPropertyTurn(
       });
       if (paid > 0) {
         a.equityCents[owner] += paid;
+        a.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
         injected += paid;
       }
     }
@@ -3319,14 +3709,35 @@ export function runCityPropertyTurn(
       lossDownsized = true;
     }
 
-    const wagesPaidCents = transfer(state, assetRef, citizensRef, wagesDueCents, `wages:${a.sector}`, {
+    const mix = getSectorStaffingMix(a.sector);
+    const wageWeights: Record<SocialClassKey, number> = {
+      workers: mix.workers * CLASS_WAGE_MULT.workers,
+      specialists: mix.specialists * CLASS_WAGE_MULT.specialists,
+      elites: mix.elites * CLASS_WAGE_MULT.elites,
+    };
+    const wSum = Math.max(1e-6, wageWeights.workers + wageWeights.specialists + wageWeights.elites);
+    let wagesPaidCents = 0;
+    let remWage = wagesDueCents;
+    for (let ci = 0; ci < ALL_CLASSES.length; ci++) {
+      const ck = ALL_CLASSES[ci];
+      const ask =
+        ci === ALL_CLASSES.length - 1
+          ? remWage
+          : Math.min(remWage, Math.round((wagesDueCents * wageWeights[ck]) / wSum));
+      if (ask <= 0) continue;
+      remWage -= ask;
+      const paidW = transfer(state, assetRef, classWalletRef(ck), ask, `wages:${a.sector}:${ck}`, {
+        capToAvailable: true,
+        ledger,
+      });
+      wagesPaidCents += paidW;
+      cityClasses[ck].lastWagesCents += paidW;
+    }
+    const upkeepPaidCents = transfer(state, assetRef, classWalletRef('workers'), upkeepDueCents, `upkeep:${a.sector}`, {
       capToAvailable: true,
       ledger,
     });
-    const upkeepPaidCents = transfer(state, assetRef, citizensRef, upkeepDueCents, `upkeep:${a.sector}`, {
-      capToAvailable: true,
-      ledger,
-    });
+    cityClasses.workers.lastWagesCents += upkeepPaidCents;
     const taxPaidCents =
       stateRef && taxDueCents > 0
         ? transfer(state, assetRef, stateRef, taxDueCents, `tax:${a.sector}`, {
@@ -3348,22 +3759,28 @@ export function runCityPropertyTurn(
     let dividendPaidCents = 0;
     if (dividendPoolCents > 0) {
       const divSplit = splitProportionalCents(dividendPoolCents, a.equityCents);
-      for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+      for (const owner of ALL_OWNERS) {
         const shareCents = divSplit[owner];
         if (shareCents <= 0) continue;
-        const wRef = getOwnerWallet(city, owner);
+        // Private dividends credit class wallet; fixed savings + profit reinvest move to investPool below.
+        const wRef = getOwnerDividendWallet(city, owner);
         if (!wRef) {
-          dividendPaidCents += transfer(state, assetRef, privatePoolRef, shareCents, `dividend:${a.id}:pool`, {
+          const paid = transfer(state, assetRef, classWalletRef('elites'), shareCents, `dividend:${a.id}:elites`, {
             capToAvailable: true,
             ledger,
           });
+          dividendPaidCents += paid;
+          cityClasses.elites.lastDividendsCents += paid;
         } else {
           const paid = transfer(state, assetRef, wRef, shareCents, `dividend:${a.id}:${owner}`, {
             capToAvailable: true,
             ledger,
           });
           dividendPaidCents += paid;
-          if (owner === 'citizens') citizenGrossIncomeCents += paid;
+          if (owner !== 'state') {
+            cityClasses[owner].lastDividendsCents += paid;
+            citizenGrossIncomeCents += paid;
+          }
         }
       }
     }
@@ -3397,12 +3814,9 @@ export function runCityPropertyTurn(
         if (stateEq > 0) {
           const remainingPrivateRatio =
             privateUnits > 1e-9 ? Math.max(0, privateUnits - step) / privateUnits : 0;
-          a.equityCents.privatePool = Math.round(
-            a.equityCents.privatePool * remainingPrivateRatio
-          );
-          a.equityCents.citizens = Math.round(
-            a.equityCents.citizens * remainingPrivateRatio
-          );
+          a.equityCents.workers = Math.round(a.equityCents.workers * remainingPrivateRatio);
+          a.equityCents.specialists = Math.round(a.equityCents.specialists * remainingPrivateRatio);
+          a.equityCents.elites = Math.round(a.equityCents.elites * remainingPrivateRatio);
         } else {
           a.equityCents = scaleEquityProportionally(a.equityCents, nextUnits, prevUnits);
         }
@@ -3418,7 +3832,7 @@ export function runCityPropertyTurn(
         const remCash = Math.max(0, a.cashCents);
         if (remCash > 0) {
           const liq = splitProportionalCents(remCash, a.equityCents);
-          for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+          for (const owner of ALL_OWNERS) {
             const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
             transfer(state, assetRef, wRef, liq[owner], `liquidate:${a.id}:${owner}`, {
               capToAvailable: true,
@@ -3430,7 +3844,7 @@ export function runCityPropertyTurn(
         if (remBuf > 0) {
           const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
           const liq = splitProportionalCents(remBuf, a.equityCents);
-          for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+          for (const owner of ALL_OWNERS) {
             const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
             transfer(state, bufRef, wRef, liq[owner], `liquidate_buf:${a.id}:${owner}`, {
               capToAvailable: true,
@@ -3479,20 +3893,51 @@ export function runCityPropertyTurn(
     state.assets = state.assets.filter((a) => !closedSet.has(a.id));
   }
 
-  // --- STEP 5b: Income Tax & Policy Subsidies (connected to city.policy!) ---
-  if (!isNeutral && stateRef) {
-    const incomeTaxRate = Math.max(0, Math.min(20, city.policy?.incomeTaxRate ?? 0));
-    if (incomeTaxRate > 0 && citizenGrossIncomeCents > 0) {
-      const incomeTaxDueCents = Math.round((citizenGrossIncomeCents * incomeTaxRate) / 100);
-      summary.incomeTaxCents = transfer(state, citizensRef, stateRef, incomeTaxDueCents, 'income_tax', {
-        capToAvailable: true,
-        ledger,
-      });
+  // --- STEP 5b: Per-Class Income Tax, Savings Transfer, Profit Reinvest & Policy Subsidies ---
+  let totalClassTaxCents = 0;
+  for (const ck of ALL_CLASSES) {
+    const cls = cityClasses[ck];
+    const grossInflow = cls.lastWagesCents + cls.lastDividendsCents;
+    let taxPaid = 0;
+    if (!isNeutral && stateRef && grossInflow > 0) {
+      const rate = Math.max(0, Math.min(40, cls.taxRate));
+      const due = Math.round((grossInflow * rate) / 100);
+      if (due > 0) {
+        taxPaid = transfer(state, classWalletRef(ck), stateRef, due, `income_tax:${ck}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        cls.lastTaxPaidCents += taxPaid;
+        totalClassTaxCents += taxPaid;
+      }
     }
+    const netInflow = Math.max(0, grossInflow - taxPaid);
+    if (netInflow > 0) {
+      transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger);
+    }
+    // Reinvest an extra slice of equity dividend profits directly into the class investPool.
+    if (cls.lastDividendsCents > 0) {
+      const reinvestShare = ck === 'elites' ? 0.25 : ck === 'specialists' ? 0.12 : 0.05;
+      const reinvestAsk = Math.round(cls.lastDividendsCents * reinvestShare);
+      if (reinvestAsk > 0) {
+        const paid = transfer(
+          state,
+          classWalletRef(ck),
+          { kind: 'investPool', cityId: city.id, classKey: ck },
+          reinvestAsk,
+          `reinvest:${ck}`,
+          { capToAvailable: true, ledger }
+        );
+        cls.lastSavingsTransferCents += paid;
+      }
+    }
+  }
+  summary.incomeTaxCents = totalClassTaxCents;
+  if (!isNeutral && stateRef) {
     const subsidyPerTurn = Math.max(0, city.policy?.subsidyPerTurn ?? 0);
     if (subsidyPerTurn > 0) {
       const subsidyDueCents = Math.round(subsidyPerTurn * 100);
-      summary.subsidyCents = transfer(state, stateRef, citizensRef, subsidyDueCents, 'policy_subsidy', {
+      summary.subsidyCents = transfer(state, stateRef, classWalletRef('workers'), subsidyDueCents, 'policy_subsidy', {
         capToAvailable: true,
         ledger,
       });
@@ -3628,7 +4073,42 @@ export function runCityPropertyTurn(
     migrationIn: 0,
     netChange: births - deaths,
   };
-  city.pop = Math.max(500, city.pop + births - deaths);
+  const nextCityPop = Math.max(500, city.pop + births - deaths);
+  applyCityPopDelta(city, nextCityPop - city.pop);
+  // Pre-compute class employment & open jobs so mobility reacts to this turn's labor market.
+  const preClassEmp: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+  const preClassNeed: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+  for (const a of cityAssets) {
+    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+    const wNeed = neededWorkers.get(a.id) ?? 0;
+    const mix = getSectorStaffingMix(a.sector);
+    for (const ck of ALL_CLASSES) {
+      preClassEmp[ck] += wAlloc * mix[ck];
+      preClassNeed[ck] += wNeed * mix[ck];
+    }
+  }
+  const openJobsByClass: Record<SocialClassKey, number> = {
+    workers: 0,
+    specialists: 0,
+    elites: 0,
+  };
+  for (const ck of ALL_CLASSES) {
+    const cls = cityClasses[ck];
+    const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
+    const emp = Math.min(activePop, Math.round(preClassEmp[ck]));
+    cls.employed = emp;
+    cls.unemployed = Math.max(0, activePop - emp);
+    openJobsByClass[ck] = Math.max(0, Math.round(preClassNeed[ck]) - emp);
+  }
+  runCityClassMobility(state, city, openJobsByClass, civTier, ledger);
+  // Re-sync employment against post-mobility class sizes.
+  for (const ck of ALL_CLASSES) {
+    const cls = cityClasses[ck];
+    const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
+    const emp = Math.min(activePop, Math.round(preClassEmp[ck]));
+    cls.employed = emp;
+    cls.unemployed = Math.max(0, activePop - emp);
+  }
   const plantHeatSuppliedTotal = [...heatingPlants, ...heatRecyclers].reduce(
     (sum, a) => sum + (assetHeatSupplied.get(a.id) ?? 0),
     0
@@ -3810,7 +4290,7 @@ export function runCityPropertyTurn(
   city.privateEco.lastWagesPaidPrivate = fromCents(summary.totalWagesCents);
   city.privateEco.lastPrivateRevenue = fromCents(summary.totalRevenueCents);
   city.privateEco.privateBuildingsCount = state.assets.filter(
-    (a) => a.cityId === city.id && a.units > 0 && a.equityCents.privatePool > 0
+    (a) => a.cityId === city.id && a.units > 0 && privateEquityCents(a.equityCents) > 0
   ).length;
 
   const moneyAfter = isNeutral ? sumCityMoneyCents(state, city.id) : sumAllMoneyCents(state);
@@ -3899,6 +4379,8 @@ function isAssetOverproducing(state: GameState, city: City, asset: PropertyAsset
 
 function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
   if (asset.paused || asset.units <= 0) return false;
+  if (isAssetStatic(asset)) return false;
+  if ((asset.lossStreak ?? 0) >= 3) return false;
   const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
   if (asset.units >= hardCap) return false;
   if (asset.lastDividendCents === 0) return false;
@@ -3929,13 +4411,13 @@ function returnInvestmentBufferCents(
   const available = Math.max(0, getWalletBalanceCents(state, bufRef));
   const wanted = Math.min(Math.max(0, Math.trunc(amountCents)), available);
   if (wanted <= 0) return 0;
-  const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
+  const elitesPoolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: 'elites' };
   const split = splitProportionalCents(wanted, asset.equityCents);
   let returned = 0;
-  for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
+  for (const owner of ALL_OWNERS) {
     const share = split[owner];
     if (share <= 0) continue;
-    const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
+    const wRef = getOwnerWallet(city, owner) ?? elitesPoolRef;
     returned += transfer(state, bufRef, wRef, share, `${reasonPrefix}:${asset.id}:${owner}`, {
       capToAvailable: true,
       ledger,
@@ -3943,7 +4425,7 @@ function returnInvestmentBufferCents(
   }
   const remainder = wanted - returned;
   if (remainder > 0) {
-    returned += transfer(state, bufRef, privatePoolRef, remainder, `${reasonPrefix}:${asset.id}:privatePool`, {
+    returned += transfer(state, bufRef, elitesPoolRef, remainder, `${reasonPrefix}:${asset.id}:elites`, {
       capToAvailable: true,
       ledger,
     });
@@ -3952,8 +4434,9 @@ function returnInvestmentBufferCents(
 }
 
 /**
- * Shared payback-driven investment allocator for privatePool (and AI state treasury).
- * Prevents dumping all cash into a single hex and compares expanding vs opening a new hex.
+ * Unified payback-driven investment allocator for state treasury and all 3 social classes.
+ * For each investor: opens a new asset (100% own equity), expands an eligible non-static asset,
+ * or buys an equity share from another owner. Records funding source on touched assets.
  */
 function runCityPaybackInvestment(
   state: GameState,
@@ -3970,11 +4453,11 @@ function runCityPaybackInvestment(
   let openedCount = 0;
 
   const isNeutral = city.owner < 0;
-  const citizensRef = { kind: 'citizens' as const, cityId: city.id };
-  const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
+  const workersWalletRef: WalletRef = { kind: 'classWallet', cityId: city.id, classKey: 'workers' };
   const cityAssets = state.assets.filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
   const openJobsTotal = opts.openJobsTotal ?? city.privateEco.openJobs ?? 0;
   const curTurn = state.turn ?? 1;
+  const fundingTag = (owner: OwnerKey) => (owner === 'state' ? 'treasury' : `investPool:${owner}`);
 
   const isPowerOrLogistics = (s: AssetSector) =>
     s === 'power_grid' ||
@@ -4022,7 +4505,6 @@ function runCityPaybackInvestment(
   ];
   const cityCivTier = city.civTier ?? computeAssetCityCivTier(state, city);
 
-  // Collect candidate missing core sectors to open (not just expanding existing ones)
   const openCandidates: Array<{
     sector: AssetSector;
     tile: HexTile | null;
@@ -4034,6 +4516,7 @@ function runCityPaybackInvestment(
 
   for (const sector of CORE_MISSING_SECTORS) {
     if (hasSector(sector)) continue;
+    if (SECTOR_DEFS[sector]?.static) continue;
     if ((sector === 'water' || sector === 'glacier_water' || sector === 'wind_water') && hasAnyWater) {
       continue;
     }
@@ -4047,18 +4530,12 @@ function runCityPaybackInvestment(
     const activeDeficit = isActiveDeficitSector(sector);
     const powerOrLogi = isPowerOrLogistics(sector);
 
-    // Block blind building when workforce has open jobs (except power_grid, logistics, active deficit)
     if (openJobsTotal > 0 && !powerOrLogi && !activeDeficit) continue;
-
-    // Hysteresis cooldown after closing/downsizing unprofitable assets (bypassed only on active vital deficit)
     const cooldownUntil = city.privateSectorCooldownUntil?.[sector] ?? 0;
     if (cooldownUntil > curTurn && !activeDeficit) continue;
-
-    // Never open production of a resource with high stock cover (> 15 turns)
     if (def.outputResource && getCityResourceTurnsCover(state, city, def.outputResource) > 15) {
       continue;
     }
-    // Don't open wood_power without an active energy deficit
     if (sector === 'wood_power' && !activeDeficit) continue;
 
     let tile: HexTile | null = null;
@@ -4074,7 +4551,6 @@ function runCityPaybackInvestment(
     const preview = computeCityPropertyPreview(state, city, sector, tile, null);
     if (!preview.site.valid) continue;
     const isVital = def.priority === 1;
-    // Prevent opening unprofitable sectors (e.g. timber / wood_power straight into a loss)
     if (preview.expectedNetPerUnitCents <= 0 && !activeDeficit && !powerOrLogi) continue;
     const payback = preview.paybackTurns ?? (isVital ? PAYBACK_MAX_TURNS : 999);
     if (!isVital && payback > PAYBACK_MAX_TURNS) continue;
@@ -4089,7 +4565,6 @@ function runCityPaybackInvestment(
   }
   openCandidates.sort((x, y) => x.payback - y.payback);
 
-  // Rank existing assets by shortest payback (using same formula as UI preview)
   const candidates: Array<{
     asset: PropertyAsset;
     payback: number;
@@ -4126,7 +4601,7 @@ function runCityPaybackInvestment(
       if (getWalletBalanceCents(state, payer) < oc.openSpec.totalCents) continue;
       const matCheck = checkAssetMaterialCost(city, owner, oc.sector, oc.openSpec.starterUnits, true);
       if (!matCheck.ok) continue;
-      const paid = transfer(state, payer, citizensRef, oc.openSpec.totalCents, `open_core:${oc.sector}`, {
+      const paid = transfer(state, payer, workersWalletRef, oc.openSpec.totalCents, `open_core:${oc.sector}:${owner}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
@@ -4142,6 +4617,7 @@ function runCityPaybackInvestment(
           hardCap: oc.hardCap,
           equityCents: eq,
           cashCents: 0,
+          lastFundingSource: fundingTag(owner),
         });
         openCandidates.splice(i, 1);
         return { spentCents: paid, opened: true };
@@ -4153,8 +4629,9 @@ function runCityPaybackInvestment(
   const convertBufferToUnits = (
     a: PropertyAsset,
     reserveRatio: number,
-    materialOwner: 'privatePool' | 'state'
+    materialOwner: OwnerKey
   ): void => {
+    if (isAssetStatic(a)) return;
     const cap = a.hardCap ?? MAX_ASSET_UNITS;
     const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
     let stepsAdded = 0;
@@ -4162,13 +4639,14 @@ function runCityPaybackInvestment(
       const stepCost = unitCostCents(a.sector, a.units, reserveRatio);
       if (a.investmentBufferCents < stepCost) break;
       if (!checkAssetMaterialCost(city, materialOwner, a.sector, 1, false, undefined, city.x, city.y, a.units, reserveRatio).ok) break;
-      const paid = transfer(state, bufRef, citizensRef, stepCost, `expand:${a.id}`, {
+      const paid = transfer(state, bufRef, workersWalletRef, stepCost, `expand:${a.id}:${materialOwner}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
       if (paid < stepCost) break;
       consumeAssetMaterialCost(city, materialOwner, a.sector, 1, false, undefined, city.x, city.y, a.units, reserveRatio);
       a.units += 1;
+      a.lastFundingSource = fundingTag(materialOwner);
       stepsAdded++;
       expandedCount++;
     }
@@ -4177,45 +4655,95 @@ function runCityPaybackInvestment(
   const fundAssetBuffer = (
     a: PropertyAsset,
     reserveRatio: number,
-    owner: 'privatePool' | 'state',
+    owner: OwnerKey,
     budgetCents: number,
     reasonPrefix: string
   ): number => {
+    if (isAssetStatic(a) || (a.lossStreak ?? 0) >= 3) return 0;
     const cap = a.hardCap ?? MAX_ASSET_UNITS;
     if (a.units >= cap) return 0;
-    // Spend the existing buffer first, then only top up room below the hard buffer cap.
     convertBufferToUnits(a, reserveRatio, owner);
     if (a.units >= cap) return 0;
     const bufferCap = getAssetInvestmentBufferCapCents(state, a);
     const room = Math.max(0, bufferCap - a.investmentBufferCents);
     const alloc = Math.min(Math.max(0, Math.trunc(budgetCents)), room);
     if (alloc <= 0) return 0;
-    const payerRef = owner === 'state'
-      ? { kind: 'state' as const, faction: city.owner }
-      : privatePoolRef;
+    const payerRef = getOwnerWallet(city, owner);
+    if (!payerRef) return 0;
     const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
-    const transferred = transfer(state, payerRef, bufRef, alloc, `${reasonPrefix}:${a.id}`, {
+    const transferred = transfer(state, payerRef, bufRef, alloc, `${reasonPrefix}:${a.id}:${owner}`, {
       capToAvailable: true,
       ledger: opts.ledger,
     });
     if (transferred > 0) {
       a.equityCents[owner] += transferred;
+      a.lastFundingSource = fundingTag(owner);
       convertBufferToUnits(a, reserveRatio, owner);
     }
     return transferred;
   };
 
-  // --- Private Pool investments (willingness scaled by city.privateEco.privateConfidence) ---
+  const tryBuyEquityShareForOwner = (
+    owner: OwnerKey,
+    budgetCents: number
+  ): number => {
+    if (budgetCents < 500) return 0;
+    // Pick most profitable non-static asset where another owner holds equity.
+    const buyTargets = cityAssets
+      .filter(
+        (a) =>
+          !isAssetStatic(a) &&
+          (a.lossStreak ?? 0) === 0 &&
+          (a.lastDividendCents ?? 0) > 0 &&
+          !isAssetOverproducing(state, city, a)
+      )
+      .sort((x, y) => (y.lastDividendCents ?? 0) - (x.lastDividendCents ?? 0));
+    for (const a of buyTargets) {
+      for (const seller of ALL_OWNERS) {
+        if (seller === owner) continue;
+        if (isNeutral && seller === 'state') continue;
+        if (seller === 'state' && owner !== 'state') continue; // private classes don't raid state equity
+        const sellerEq = a.equityCents[seller] ?? 0;
+        if (sellerEq < 500) continue;
+        const ask = Math.min(budgetCents, Math.floor(sellerEq * 0.25));
+        if (ask < 300) continue;
+        const res = tradeAssetEquity(state, a.id, seller, owner, ask);
+        if (res.ok && (res.transferredCents ?? 0) > 0) {
+          a.lastFundingSource = fundingTag(owner);
+          return res.transferredCents!;
+        }
+      }
+    }
+    return 0;
+  };
+
   const confidence = Math.max(0, Math.min(100, city.privateEco.privateConfidence ?? 65));
   const confidenceShare = Math.min(0.6, 0.15 + (confidence / 100) * 0.45);
-  const poolAvail = Math.max(0, getWalletBalanceCents(state, privatePoolRef) - 5000);
-  const maxPoolSpendThisTurn = Math.floor(poolAvail * confidenceShare);
-  if (maxPoolSpendThisTurn >= 200) {
-    let remainingBudget = maxPoolSpendThisTurn;
+  const investors: OwnerKey[] = opts.allowStateInvestment && !isNeutral
+    ? ['elites', 'specialists', 'workers', 'state']
+    : ['elites', 'specialists', 'workers'];
 
-    // First allow privatePool to open one missing core sector if affordable
+  for (const owner of investors) {
+    const payer = getOwnerWallet(city, owner);
+    if (!payer) continue;
+    const reserveFloor =
+      owner === 'state'
+        ? 25000
+        : owner === 'elites'
+          ? 5000
+          : owner === 'specialists'
+            ? 2000
+            : 1000;
+    const spendShare = owner === 'state' ? 0.25 : confidenceShare;
+    const avail = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
+    const maxBudget = Math.floor(avail * spendShare);
+    if (maxBudget < 200) continue;
+
+    let remainingBudget = maxBudget;
+
+    // 1) Open a missing core sector with 100% own equity
     if (openCandidates.length > 0) {
-      const resOpen = tryOpenSectorForOwner('privatePool', remainingBudget);
+      const resOpen = tryOpenSectorForOwner(owner, remainingBudget);
       if (resOpen.opened) {
         remainingBudget -= resOpen.spentCents;
         investedCents += resOpen.spentCents;
@@ -4223,16 +4751,14 @@ function runCityPaybackInvestment(
       }
     }
 
-    // Distribute remaining investment budget across top expansion candidates (max 40% to any single hex)
-    const perAssetCap = Math.max(500, Math.floor(maxPoolSpendThisTurn * 0.4));
-    for (const cand of top) {
+    // 2) Expand eligible existing assets (or open a new hex if cheaper per compareExpandVsOpen)
+    const perAssetCap = Math.max(500, Math.floor(maxBudget * (owner === 'state' ? 1.0 : 0.4)));
+    for (const cand of owner === 'state' ? top.slice(0, 1) : top) {
       if (remainingBudget <= 0) break;
       const a = cand.asset;
       const tile = getTileByHexId(state, a.hexId);
-
-      // Check expansion vs opening a new hex (using the EXACT same compareExpandVsOpen rule!)
       const def = SECTOR_DEFS[a.sector];
-      if (!def.isUrban && tile) {
+      if (owner !== 'state' && !def.isUrban && tile) {
         const comp = compareExpandVsOpen(
           a.sector,
           a.units,
@@ -4243,26 +4769,25 @@ function runCityPaybackInvestment(
           const newHex = findCandidateHexForSector(state, city, a.sector);
           if (newHex) {
             const openSpec = hexOpenTotalCostCents(a.sector, newHex.dist);
-            const matOk = checkAssetMaterialCost(city, 'privatePool', a.sector, openSpec.starterUnits, true).ok;
+            const matOk = checkAssetMaterialCost(city, owner, a.sector, openSpec.starterUnits, true).ok;
             if (remainingBudget >= openSpec.totalCents && matOk) {
-              const paid = transfer(state, privatePoolRef, citizensRef, openSpec.totalCents, `open_hex:${a.sector}`, {
+              const paid = transfer(state, payer, workersWalletRef, openSpec.totalCents, `open_hex:${a.sector}:${owner}`, {
                 capToAvailable: true,
                 ledger: opts.ledger,
               });
               if (paid >= openSpec.totalCents) {
-                consumeAssetMaterialCost(city, 'privatePool', a.sector, openSpec.starterUnits, true);
+                consumeAssetMaterialCost(city, owner, a.sector, openSpec.starterUnits, true);
+                const eq = makeEmptyEquity();
+                eq[owner] = paid;
                 createPropertyAsset(state, {
                   cityId: city.id,
                   hexId: hexKey(newHex.tile.x, newHex.tile.y),
                   sector: a.sector,
                   units: openSpec.starterUnits,
                   hardCap: newHex.hardCap,
-                  equityCents: {
-                    state: 0,
-                    privatePool: paid,
-                    citizens: 0,
-                  },
+                  equityCents: eq,
                   cashCents: 0,
+                  lastFundingSource: fundingTag(owner),
                 });
                 remainingBudget -= paid;
                 investedCents += paid;
@@ -4274,48 +4799,29 @@ function runCityPaybackInvestment(
         }
       }
 
-      // Fund asset's investmentBufferCents (increases privatePool's equity!)
       const transferred = fundAssetBuffer(
         a,
         cand.reserveRatio,
-        'privatePool',
+        owner,
         Math.min(remainingBudget, perAssetCap, cand.nextCost * INVEST_MAX_STEP_UNITS),
-        'invest'
+        owner === 'state' ? 'state_invest' : 'invest'
       );
       if (transferred > 0) {
         remainingBudget -= transferred;
         investedCents += transferred;
       }
     }
-  }
 
-  // Optional AI state investment into missing core sectors or high-payback assets (non-neutral only)
-  if (opts.allowStateInvestment && !isNeutral) {
-    const stateRef = { kind: 'state' as const, faction: city.owner };
-    const stateAvail = Math.max(0, getWalletBalanceCents(state, stateRef) - 25000);
-    let stateBudget = Math.floor(stateAvail * 0.25);
-    if (stateBudget >= 1000 && openCandidates.length > 0) {
-      const resOpen = tryOpenSectorForOwner('state', stateBudget);
-      if (resOpen.opened) {
-        stateBudget -= resOpen.spentCents;
-        investedCents += resOpen.spentCents;
-        openedCount++;
+    // 3) If budget remains, buy equity share in a profitable asset from another owner
+    if (remainingBudget >= 500 && owner !== 'workers') {
+      const bought = tryBuyEquityShareForOwner(owner, Math.floor(remainingBudget * 0.5));
+      if (bought > 0) {
+        remainingBudget -= bought;
+        investedCents += bought;
       }
     }
-    if (stateBudget >= 1000 && top.length > 0) {
-      const paid = fundAssetBuffer(
-        top[0].asset,
-        top[0].reserveRatio,
-        'state',
-        Math.min(stateBudget, top[0].nextCost * INVEST_MAX_STEP_UNITS),
-        'state_invest'
-      );
-      if (paid > 0) investedCents += paid;
-    }
   }
 
-  // Return idle buffer money above the hard cap (and from ineligible assets) to owners
-  // so credits stay in circulation instead of being parked indefinitely.
   for (const a of cityAssets) {
     const eligible = isAssetEligibleForInvestment(state, city, a);
     const maxBuffer = eligible ? getAssetInvestmentBufferCapCents(state, a) : 0;
@@ -4413,8 +4919,8 @@ export function openHexAssetForOwner(
       costCents: cost.totalCents,
     }, matCheck.cost);
   }
-  const citizensRef = { kind: 'citizens' as const, cityId: city.id };
-  const paid = transfer(state, payer, citizensRef, cost.totalCents, `open_asset:${sector}`, {
+  const workersWalletRef: WalletRef = { kind: 'classWallet', cityId: city.id, classKey: 'workers' };
+  const paid = transfer(state, payer, workersWalletRef, cost.totalCents, `open_asset:${sector}:${owner}`, {
     capToAvailable: true,
     ledger: state.lastTransferLedger,
   });
@@ -4430,6 +4936,7 @@ export function openHexAssetForOwner(
     equityCents: equity,
     cashCents: 0,
     resource,
+    lastFundingSource: owner === 'state' ? 'treasury' : `investPool:${owner}`,
   });
   const roadPlan = owner === 'state' && city.owner >= 0
     ? findAutoRoadPlan(state, tile.x, tile.y, city.owner, 'timber')
@@ -4450,7 +4957,7 @@ export function expandAssetForOwner(
   if ((state.pendingAssetOrders ?? []).some((order) => order.assetId === assetId && order.kind === 'expand')) {
     return { ok: true, waitingForDelivery: true, reason: 'Расширение уже ожидает доставку стали' };
   }
-  if (asset.sector === 'power_grid') return { ok: false, reason: 'Древний генератор нельзя улучшать или расширять' };
+  if (isAssetStatic(asset)) return { ok: false, reason: 'Статичный объект нельзя улучшать или расширять' };
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (!city) return { ok: false, reason: 'Город не найден' };
   if (owner === 'state' && city.owner < 0) {
@@ -4490,13 +4997,13 @@ export function expandAssetForOwner(
   }
   const materialResult = consumeAssetMaterialCost(city, owner, asset.sector, actualAdd, false, state, assetX, assetY, asset.units, rRatio);
   if (!materialResult.ok) return { ok: false, reason: materialResult.reason ?? 'Не удалось зарезервировать материалы' };
-  const citizensRef = { kind: 'citizens' as const, cityId: city.id };
-  const paid = transfer(state, payer, citizensRef, costCents, `expand_asset:${asset.id}`, {
+  const workersWalletRef: WalletRef = { kind: 'classWallet', cityId: city.id, classKey: 'workers' };
+  const paid = transfer(state, payer, workersWalletRef, costCents, `expand_asset:${asset.id}:${owner}`, {
     capToAvailable: true,
     ledger: state.lastTransferLedger,
   });
   if (paid !== costCents) {
-    if (paid > 0) transfer(state, citizensRef, payer, paid, 'expand_asset_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
+    if (paid > 0) transfer(state, workersWalletRef, payer, paid, 'expand_asset_rollback', { capToAvailable: true, ledger: state.lastTransferLedger });
     const stock = getOwnerMaterialStock(city, owner);
     if (materialResult.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', materialResult.cost.steel);
     if (materialResult.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', materialResult.cost.timber);
@@ -4505,6 +5012,7 @@ export function expandAssetForOwner(
   }
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
+  asset.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
   return { ok: true, costCents: paid, addedUnits: actualAdd, materials: materialResult.cost };
 }
 
@@ -4551,13 +5059,13 @@ export function closeAssetAndLiquidate(
   const transferLedger = ledger ?? state.lastTransferLedger;
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (city) {
-    const privatePoolRef = { kind: 'privatePool' as const, cityId: city.id };
+    const elitesPoolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: 'elites' };
     const assetRef = { kind: 'asset' as const, assetId: asset.id };
     const bufRef = { kind: 'assetBuffer' as const, assetId: asset.id };
     if (asset.cashCents > 0) {
       const split = splitProportionalCents(asset.cashCents, asset.equityCents);
-      for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
-        const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
+      for (const owner of ALL_OWNERS) {
+        const wRef = getOwnerWallet(city, owner) ?? elitesPoolRef;
         transfer(state, assetRef, wRef, split[owner], `close_liq:${asset.id}:${owner}`, {
           capToAvailable: true,
           ledger: transferLedger,
@@ -4566,8 +5074,8 @@ export function closeAssetAndLiquidate(
     }
     if (asset.investmentBufferCents > 0) {
       const split = splitProportionalCents(asset.investmentBufferCents, asset.equityCents);
-      for (const owner of ['state', 'privatePool', 'citizens'] as OwnerKey[]) {
-        const wRef = getOwnerWallet(city, owner) ?? privatePoolRef;
+      for (const owner of ALL_OWNERS) {
+        const wRef = getOwnerWallet(city, owner) ?? elitesPoolRef;
         transfer(state, bufRef, wRef, split[owner], `close_buf:${asset.id}:${owner}`, {
           capToAvailable: true,
           ledger: transferLedger,
@@ -4642,9 +5150,9 @@ export function getTotalEquityValueCentsForCity(state: GameState, cityId: string
   const out = makeEmptyEquity();
   for (const a of state.assets ?? []) {
     if (a.cityId !== cityId || a.units <= 0) continue;
-    out.state += a.equityCents.state;
-    out.privatePool += a.equityCents.privatePool;
-    out.citizens += a.equityCents.citizens;
+    for (const owner of ALL_OWNERS) {
+      out[owner] += a.equityCents[owner] ?? 0;
+    }
   }
   return out;
 }
@@ -4734,13 +5242,19 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       const equity: EquityMap = isNeutral
         ? {
             state: 0,
-            privatePool: Math.round(bookVal * 0.7),
-            citizens: bookVal - Math.round(bookVal * 0.7),
+            elites: Math.round(bookVal * 0.65),
+            specialists: Math.round(bookVal * 0.25),
+            workers: bookVal - Math.round(bookVal * 0.65) - Math.round(bookVal * 0.25),
           }
         : {
             state: Math.round(bookVal * 0.75),
-            privatePool: Math.round(bookVal * 0.15),
-            citizens: bookVal - Math.round(bookVal * 0.75) - Math.round(bookVal * 0.15),
+            elites: Math.round(bookVal * 0.14),
+            specialists: Math.round(bookVal * 0.08),
+            workers:
+              bookVal -
+              Math.round(bookVal * 0.75) -
+              Math.round(bookVal * 0.14) -
+              Math.round(bookVal * 0.08),
           };
       createPropertyAsset(state, {
         cityId: city.id,
@@ -4768,13 +5282,19 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         const equity: EquityMap = isPriv
           ? {
               state: 0,
-              privatePool: Math.round(bookVal * 0.8),
-              citizens: bookVal - Math.round(bookVal * 0.8),
+              elites: Math.round(bookVal * 0.7),
+              specialists: Math.round(bookVal * 0.2),
+              workers: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
             }
           : {
               state: Math.round(bookVal * 0.7),
-              privatePool: Math.round(bookVal * 0.2),
-              citizens: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
+              elites: Math.round(bookVal * 0.18),
+              specialists: Math.round(bookVal * 0.08),
+              workers:
+                bookVal -
+                Math.round(bookVal * 0.7) -
+                Math.round(bookVal * 0.18) -
+                Math.round(bookVal * 0.08),
             };
         createPropertyAsset(state, {
           cityId: city.id,
@@ -4810,13 +5330,19 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         const equity: EquityMap = privOwned
           ? {
               state: 0,
-              privatePool: Math.round(bookVal * 0.8),
-              citizens: bookVal - Math.round(bookVal * 0.8),
+              elites: Math.round(bookVal * 0.7),
+              specialists: Math.round(bookVal * 0.2),
+              workers: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
             }
           : {
               state: Math.round(bookVal * 0.7),
-              privatePool: Math.round(bookVal * 0.2),
-              citizens: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
+              elites: Math.round(bookVal * 0.18),
+              specialists: Math.round(bookVal * 0.08),
+              workers:
+                bookVal -
+                Math.round(bookVal * 0.7) -
+                Math.round(bookVal * 0.18) -
+                Math.round(bookVal * 0.08),
             };
         return createPropertyAsset(state, {
           cityId: city.id,
@@ -5071,6 +5597,7 @@ export function balanceCityStartingEconomy(
   };
 
   const expandAsset = (asset: PropertyAsset, neededOutput: number, outputPerUnit: number): boolean => {
+    if (isAssetStatic(asset)) return false;
     if (neededOutput <= 1e-4 || outputPerUnit <= 1e-6) return false;
     const desiredAdd = Math.max(1, Math.ceil(neededOutput / outputPerUnit));
     const cap = asset.hardCap ?? MAX_ASSET_UNITS;
@@ -5090,9 +5617,9 @@ export function balanceCityStartingEconomy(
       getReserveRatioForAsset(state, asset)
     );
     const addedEquity = splitProportionalCents(addedBookValue, asset.equityCents);
-    asset.equityCents.state += addedEquity.state;
-    asset.equityCents.privatePool += addedEquity.privatePool;
-    asset.equityCents.citizens += addedEquity.citizens;
+    for (const owner of ALL_OWNERS) {
+      asset.equityCents[owner] += addedEquity[owner];
+    }
     asset.units = prevUnits + addedUnits;
     asset.cashCents = Math.max(asset.cashCents, calcCash(city, asset.sector, asset.units));
     return true;
@@ -5138,13 +5665,19 @@ export function balanceCityStartingEconomy(
     const equity: EquityMap = usePriv
       ? {
           state: 0,
-          privatePool: Math.round(bookVal * 0.8),
-          citizens: bookVal - Math.round(bookVal * 0.8),
+          elites: Math.round(bookVal * 0.7),
+          specialists: Math.round(bookVal * 0.2),
+          workers: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
         }
       : {
           state: Math.round(bookVal * 0.7),
-          privatePool: Math.round(bookVal * 0.2),
-          citizens: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
+          elites: Math.round(bookVal * 0.18),
+          specialists: Math.round(bookVal * 0.08),
+          workers:
+            bookVal -
+            Math.round(bookVal * 0.7) -
+            Math.round(bookVal * 0.18) -
+            Math.round(bookVal * 0.08),
         };
     return createPropertyAsset(state, {
       cityId: city.id,
@@ -5369,6 +5902,9 @@ export function balanceCityStartingEconomy(
     }
   }
 
+  // Size starting social classes from finalized starting assets (+12% reserve).
+  initializeCityClassesFromAssets(state, city);
+
   return {
     iterations,
     changed: anyChange,
@@ -5417,7 +5953,9 @@ export function computeAssetTurnFlows(
   const def = SECTOR_DEFS[asset.sector];
   const city = state.cities.find((c) => c.id === asset.cityId);
   const tile = getTileByHexId(state, asset.hexId);
-  const units = unitsOverride ?? asset.units;
+  const baseUnits = unitsOverride ?? asset.units;
+  const loadMult = getAssetEffectiveLoadRatio(asset, city ? city.owner < 0 : false).effectiveRatio;
+  const units = unitsOverride !== undefined ? baseUnits : baseUnits * loadMult;
   const paused = !options?.ignorePaused && Boolean(asset.paused);
 
   const site = city

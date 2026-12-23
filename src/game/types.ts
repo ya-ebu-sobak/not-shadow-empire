@@ -112,13 +112,56 @@ export type AssetSector =
  */
 export type AssetPriority = 1 | 2 | 3 | 4 | 5;
 
-export type OwnerKey = 'state' | 'privatePool' | 'citizens';
+export type SocialClassKey = 'workers' | 'specialists' | 'elites';
+
+export const SOCIAL_CLASS_KEYS: readonly SocialClassKey[] = ['workers', 'specialists', 'elites'];
+
+export type OwnerKey = 'state' | SocialClassKey;
+
+export const OWNER_KEYS: readonly OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
 
 /** Ownership capital ledger in integer cents. Ownership shares are NEVER stored separately. */
 export interface EquityMap {
   state: number;
-  privatePool: number;
-  citizens: number;
+  workers: number;
+  specialists: number;
+  elites: number;
+}
+
+export interface SocialClassState {
+  pop: number;
+  /** Liquid living & consumer demand balance in integer cents. */
+  walletCents: number;
+  /** Capital investment balance (build, expand, equity buyout, loss_call) in integer cents. */
+  investPoolCents: number;
+  /** Fixed fraction (0..1) of gross inflows immediately transferred to investPool. */
+  savingsRate: number;
+  /** Income tax rate (0..40, percent). */
+  taxRate: number;
+  /** Smooth linear share (0..1) of remaining wallet spent on extra demand above base basket. */
+  spendRate: number;
+  employed: number;
+  unemployed: number;
+  // Last-turn telemetry (integer cents)
+  lastWagesCents: number;
+  lastDividendsCents: number;
+  lastTaxPaidCents: number;
+  lastSavingsTransferCents: number;
+  lastBaseConsumptionCents: number;
+  lastExtraConsumptionCents: number;
+  // Mobility hysteresis counters
+  unemploymentStreak: number;
+  incomeDropStreak: number;
+  prevIncomePerCapitaCents?: number;
+}
+
+export type CityClasses = Record<SocialClassKey, SocialClassState>;
+
+export interface ClassMobilityEvent {
+  from: SocialClassKey;
+  to: SocialClassKey;
+  count: number;
+  transferredCashCents: number;
 }
 
 export interface PropertyAsset {
@@ -152,6 +195,12 @@ export interface PropertyAsset {
   lastLisEff?: number;
   lastLossDownsize?: boolean;
   lastPaybackTurns?: number | null;
+  /** Static relic asset that cannot be auto-expanded or manually upgraded (e.g. power_grid). */
+  static?: boolean;
+  /** Manual state-share utilization percentage (0..100, step 10, default 100). Affects only state share. */
+  stateLoadPct?: number;
+  /** Source wallet that funded the most recent build/expansion/loss_call. */
+  lastFundingSource?: string;
   /** Dynamic target utilization (0.1..1.0) lowered when asset is unprofitable & heavily overstocked. */
   targetUtilization?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
@@ -518,6 +567,10 @@ export interface City {
   privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
   policy: RegionPolicy;
   privateEco: CityPrivateEconomy;
+  /** Authoritative 3-class population, wallet, and investment pool state. */
+  classes?: CityClasses;
+  /** Mobility transitions executed during the most recent turn. */
+  lastClassMobility?: ClassMobilityEvent[];
   builtUnitTurn: number;
   builtBuildingTurn: number;
   buildings: Record<CityBuildingType, number>;
@@ -1082,7 +1135,21 @@ export interface GameState {
   winner: number | null;
 }
 
-export type WalletId = 'treasury' | 'citizens' | 'privatePool' | 'asset' | 'assetBuffer' | 'village' | 'ruins' | 'external';
+export type WalletId =
+  | 'treasury'
+  | 'citizens'
+  | 'privatePool'
+  | 'workersWallet'
+  | 'specialistsWallet'
+  | 'elitesWallet'
+  | 'workersPool'
+  | 'specialistsPool'
+  | 'elitesPool'
+  | 'asset'
+  | 'assetBuffer'
+  | 'village'
+  | 'ruins'
+  | 'external';
 
 export type MoneyFlowStage =
   | 'prep'
@@ -1156,6 +1223,36 @@ export interface DebugResourceSnapshot {
   turnsCover: number | null;
 }
 
+export interface DebugClassSnapshot {
+  classKey: SocialClassKey;
+  pop: number;
+  employed: number;
+  unemployed: number;
+  wallet: number;
+  investPool: number;
+  wages: number;
+  dividends: number;
+  taxPaid: number;
+  savingsTransfer: number;
+  baseConsumption: number;
+  extraConsumption: number;
+  savingsRate: number;
+  taxRate: number;
+  spendRate: number;
+}
+
+export interface DebugMarketPriceSnapshot {
+  price: number;
+  basePrice: number;
+  pctOfBase: number;
+}
+
+export interface DebugFundingEvent {
+  reason: string;
+  source: string;
+  amount: number;
+}
+
 export interface DebugCitySummary {
   cityId: string;
   cityName: string;
@@ -1186,6 +1283,10 @@ export interface DebugCitySummary {
   foodAffordabilityDeficit?: number;
   militiaPersonnel?: number;
   militiaWages?: number;
+  classes?: Record<SocialClassKey, DebugClassSnapshot>;
+  classMobility?: ClassMobilityEvent[];
+  marketPrices?: Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>>;
+  fundingEvents?: DebugFundingEvent[];
   issues: string[];
 }
 
@@ -1203,6 +1304,12 @@ export interface DebugTurnLogEntry {
     treasury: WalletAudit | null;
     citizens: WalletAudit;
     privatePool: WalletAudit;
+    workersWallet?: WalletAudit;
+    specialistsWallet?: WalletAudit;
+    elitesWallet?: WalletAudit;
+    workersPool?: WalletAudit;
+    specialistsPool?: WalletAudit;
+    elitesPool?: WalletAudit;
   };
   flowLines: MoneyFlowLine[];
   stageDrifts: DebugStageDrift[];
@@ -1233,6 +1340,11 @@ export interface DebugTurnLogEntry {
   privateWorkforceUsed: number;
   unemployedTotal: number;
   openJobsTotal: number;
+  classes?: Record<SocialClassKey, DebugClassSnapshot>;
+  classMobility?: ClassMobilityEvent[];
+  marketPrices?: Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>>;
+  fundingEvents?: DebugFundingEvent[];
+  ownershipSharesByClass?: Record<OwnerKey, number>;
   cities: DebugCitySummary[];
   anomalies: DebugAnomaly[];
 }
@@ -1341,8 +1453,9 @@ export type GameAction =
   | { type: 'CANCEL_CARGO_SHIPMENT'; shipmentId: string }
   | { type: 'OPEN_HEX_ASSET'; x: number; y: number; sector: AssetSector; resource?: RawResourceType }
   | { type: 'EXPAND_ASSET'; assetId: string; units: number }
-  | { type: 'BUY_ASSET_SHARES'; assetId: string; amountCents: number }
-  | { type: 'SELL_ASSET_SHARES'; assetId: string; amountCents: number }
+  | { type: 'BUY_ASSET_SHARES'; assetId: string; amountCents: number; fromOwner?: OwnerKey }
+  | { type: 'SELL_ASSET_SHARES'; assetId: string; amountCents: number; toOwner?: OwnerKey }
+  | { type: 'SET_ASSET_STATE_LOAD'; assetId: string; stateLoadPct: number }
   | { type: 'TOGGLE_PAUSE_ASSET'; assetId: string }
   | { type: 'CLOSE_ASSET'; assetId: string }
   | { type: 'CLEAR_DEBUG_LOG' }

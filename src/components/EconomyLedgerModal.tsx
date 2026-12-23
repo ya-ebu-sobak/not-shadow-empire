@@ -7,6 +7,7 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
+  SOCIAL_CLASS_LABELS,
   WAREHOUSE_BASE_PUBLIC_CAP,
   getCityResourceMarketPrice,
   getPhysicalResourceName,
@@ -17,6 +18,7 @@ import {
   getStockpilePhysicalValue,
 } from '../game/constants';
 import { formatPop } from '../game/economy';
+import { ensureCityClasses, formatCreditsFromCents } from '../game/money';
 import {
   getCityInboundInTransit,
   getCityOutboundInTransit,
@@ -1842,7 +1844,40 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Активы</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{assets.length}</div></div>
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{transferLedger.length}</div></div>
               </div>
-              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State equity</th><th className="text-right px-2 py-2">Private equity</th><th className="text-right px-3 py-2">Citizens equity</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{assets.filter(a => cities.some(c => c.id === a.cityId)).map(a => <tr key={a.id}><td className="px-3 py-1.5">{a.id}</td><td className="px-2 py-1.5">{a.sector}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.privatePool}</td><td className="px-3 py-1.5 text-right font-mono-tabular">{a.equityCents.citizens}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-[#141A21] text-[#8B98A8]">
+                    <tr>
+                      <th className="text-left px-3 py-2">Класс</th>
+                      <th className="text-right px-3 py-2">Численность</th>
+                      <th className="text-right px-3 py-2">Кошелёк (Кр)</th>
+                      <th className="text-right px-3 py-2">Капитал (Кр)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#2A3441]">
+                    {(['workers', 'specialists', 'elites'] as const).map((ck) => {
+                      let pop = 0;
+                      let walletCents = 0;
+                      let poolCents = 0;
+                      for (const c of cities) {
+                        const cls = ensureCityClasses(c)[ck];
+                        pop += cls.pop;
+                        walletCents += cls.walletCents;
+                        poolCents += cls.investPoolCents;
+                      }
+                      return (
+                        <tr key={ck}>
+                          <td className="px-3 py-1.5 text-[#E6EDF3]">{SOCIAL_CLASS_LABELS[ck]}</td>
+                          <td className="px-3 py-1.5 text-right font-mono-tabular text-[#E6EDF3]">{formatPop(pop)}</td>
+                          <td className="px-3 py-1.5 text-right font-mono-tabular text-[#4ADE80]">{formatCreditsFromCents(walletCents)}</td>
+                          <td className="px-3 py-1.5 text-right font-mono-tabular text-[#FBBF24]">{formatCreditsFromCents(poolCents)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-3 py-2">Elites</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{assets.filter(a => cities.some(c => c.id === a.cityId)).map(a => <tr key={a.id}><td className="px-3 py-1.5">{a.id}</td><td className="px-2 py-1.5">{a.sector}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-3 py-1.5 text-right font-mono-tabular">{a.equityCents.elites}</td></tr>)}</tbody></table></div>
               <div className="border border-[#2A3441] rounded overflow-x-auto max-h-72 overflow-y-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8] sticky top-0"><tr><th className="text-left px-3 py-2">Ход</th><th className="text-left px-2 py-2">Откуда</th><th className="text-left px-2 py-2">Куда</th><th className="text-right px-2 py-2">Amount cents</th><th className="text-left px-3 py-2">Причина</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{transferLedger.map((t, i) => <tr key={i}><td className="px-3 py-1.5">{t.turn}</td><td className="px-2 py-1.5">{t.from}</td><td className="px-2 py-1.5">{t.to}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{t.amountCents}</td><td className="px-3 py-1.5">{t.reason}</td></tr>)}</tbody></table></div>
             </div>
           )}

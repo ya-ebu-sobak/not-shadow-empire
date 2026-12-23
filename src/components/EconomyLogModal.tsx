@@ -428,7 +428,99 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.lastTransferLedger?.length ?? 0}</div></div>
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">PropertyAsset</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.assets?.length ?? 0}</div></div>
               </div>
-              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State equity</th><th className="text-right px-2 py-2">Private equity</th><th className="text-right px-3 py-2">Citizens equity</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.privatePool}</td><td className="px-3 py-2 text-right font-mono-tabular">{a.equityCents.citizens}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Гос %</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-2 py-2">Elites</th><th className="text-left px-3 py-2">Источник</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}{a.static ? ' (stat)' : ''}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.stateLoadPct ?? 100}%</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.elites}</td><td className="px-3 py-2 text-[#8B98A8]">{a.lastFundingSource ?? '—'}</td></tr>)}</tbody></table></div>
+              {activeEntry && (
+                <div className="space-y-3">
+                  {activeEntry.cities.some((c) => c.classes) && (
+                    <div className="border border-[#2A3441] rounded overflow-x-auto">
+                      <div className="bg-[#141A21] px-3 py-1.5 text-xs font-semibold text-[#E6EDF3] border-b border-[#2A3441]">
+                        Классы населения (ход {activeEntry.turn} · {activeEntry.subjectName})
+                      </div>
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#0F151D] text-[#8B98A8]">
+                          <tr>
+                            <th className="text-left px-2 py-1.5">Город / Класс</th>
+                            <th className="text-right px-2 py-1.5">Чел.</th>
+                            <th className="text-right px-2 py-1.5">Зан/Безр</th>
+                            <th className="text-right px-2 py-1.5">Кошелёк</th>
+                            <th className="text-right px-2 py-1.5">Капитал</th>
+                            <th className="text-right px-2 py-1.5">З/п</th>
+                            <th className="text-right px-2 py-1.5">Див.</th>
+                            <th className="text-right px-2 py-1.5">Налог</th>
+                            <th className="text-right px-2 py-1.5">Сберег.</th>
+                            <th className="text-right px-2 py-1.5">База</th>
+                            <th className="text-right px-2 py-1.5">Доп.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#2A3441] font-mono-tabular">
+                          {activeEntry.cities.flatMap((c) =>
+                            c.classes
+                              ? (['workers', 'specialists', 'elites'] as const).map((ck) => {
+                                  const s = c.classes![ck];
+                                  return (
+                                    <tr key={`${c.cityId}:${ck}`}>
+                                      <td className="px-2 py-1 font-sans text-[#E6EDF3]">{c.cityName} · {ck}</td>
+                                      <td className="px-2 py-1 text-right">{s.pop}</td>
+                                      <td className="px-2 py-1 text-right text-[#8B98A8]">{s.employed}/{s.unemployed}</td>
+                                      <td className="px-2 py-1 text-right text-[#4ADE80]">{fmt(s.wallet)}</td>
+                                      <td className="px-2 py-1 text-right text-[#FBBF24]">{fmt(s.investPool)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.wages)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.dividends)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.taxPaid)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.savingsTransfer)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.baseConsumption)}</td>
+                                      <td className="px-2 py-1 text-right">{fmt(s.extraConsumption)}</td>
+                                    </tr>
+                                  );
+                                })
+                              : []
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {activeEntry.cities.some((c) => (c.classMobility?.length ?? 0) > 0) && (
+                    <div className="border border-[#2A3441] rounded p-2.5 bg-[#141A21] text-xs space-y-1">
+                      <div className="font-semibold text-[#E6EDF3]">Социальная мобильность</div>
+                      {activeEntry.cities.flatMap((c) =>
+                        (c.classMobility ?? []).map((ev, i) => (
+                          <div key={`${c.cityId}:${i}`} className="font-mono-tabular text-[#94A3B8]">
+                            {c.cityName}: {ev.from} → {ev.to} · {ev.count} чел. · перенос {fmt(ev.transferredCashCents / 100)} Кр
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                  {activeEntry.marketPrices && Object.keys(activeEntry.marketPrices).length > 0 && (
+                    <div className="border border-[#2A3441] rounded overflow-x-auto">
+                      <div className="bg-[#141A21] px-3 py-1.5 text-xs font-semibold text-[#E6EDF3] border-b border-[#2A3441]">
+                        Рыночные цены и % от базовой (пол 50%)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-px bg-[#2A3441] text-[11px] font-mono-tabular">
+                        {(Object.entries(activeEntry.marketPrices) as Array<[PhysicalResourceKey, { price: number; basePrice: number; pctOfBase: number }]>).map(([rk, mp]) => (
+                          <div key={rk} className="bg-[#0F151D] px-2 py-1.5 flex items-center justify-between gap-1">
+                            <span className="font-sans text-[#94A3B8] truncate">{getPhysicalResourceName(rk)}</span>
+                            <span className={mp.pctOfBase <= 55 ? 'text-[#F59E0B]' : mp.pctOfBase >= 130 ? 'text-[#EF4444]' : 'text-[#E6EDF3]'}>
+                              {fmt(mp.price)} ({mp.pctOfBase}%)
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {activeEntry.fundingEvents && activeEntry.fundingEvents.length > 0 && (
+                    <div className="border border-[#2A3441] rounded p-2.5 bg-[#141A21] text-xs space-y-1 max-h-40 overflow-y-auto">
+                      <div className="font-semibold text-[#E6EDF3]">Источники финансирования (стройки / расширения / loss_call)</div>
+                      {activeEntry.fundingEvents.map((fe, idx) => (
+                        <div key={idx} className="flex justify-between gap-2 font-mono-tabular text-[#94A3B8]">
+                          <span className="truncate">{fe.reason}</span>
+                          <span className="shrink-0 text-[#CBD5E1]">{fe.source} · {fmt(fe.amount)} Кр</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="border border-[#2A3441] rounded overflow-x-auto max-h-72 overflow-y-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8] sticky top-0"><tr><th className="text-left px-3 py-2">Ход</th><th className="text-left px-2 py-2">Откуда</th><th className="text-left px-2 py-2">Куда</th><th className="text-right px-2 py-2">Amount cents</th><th className="text-left px-3 py-2">Reason</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.lastTransferLedger ?? []).map((t, i) => <tr key={i}><td className="px-3 py-1.5">{t.turn}</td><td className="px-2 py-1.5">{t.from}</td><td className="px-2 py-1.5">{t.to}</td><td className="px-2 py-1.5 text-right font-mono-tabular">{t.amountCents}</td><td className="px-3 py-1.5">{t.reason}</td></tr>)}</tbody></table></div>
             </div>
           )}

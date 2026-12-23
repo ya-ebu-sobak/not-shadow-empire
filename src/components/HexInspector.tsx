@@ -2473,6 +2473,38 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       </span>
                     </div>
 
+                    {city.classes && (
+                      <div className="bg-[#141A21] border border-[#2A3441] rounded overflow-hidden">
+                        <table className="w-full text-[11px]">
+                          <thead className="bg-[#0F151D] text-[#8B98A8] border-b border-[#2A3441]">
+                            <tr>
+                              <th className="text-left px-2 py-1 font-normal">Класс</th>
+                              <th className="text-right px-2 py-1 font-normal">Чел.</th>
+                              <th className="text-right px-2 py-1 font-normal">Кошелёк</th>
+                              <th className="text-right px-2 py-1 font-normal">Капитал</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#2A3441] font-mono-tabular">
+                            {([
+                              ['workers', 'Рабочие'],
+                              ['specialists', 'Специалисты'],
+                              ['elites', 'Элита'],
+                            ] as const).map(([ck, label]) => {
+                              const cls = city.classes![ck];
+                              return (
+                                <tr key={ck}>
+                                  <td className="px-2 py-1 font-sans text-[#E6EDF3]">{label}</td>
+                                  <td className="px-2 py-1 text-right text-[#E6EDF3]">{formatPop(cls.pop)}</td>
+                                  <td className="px-2 py-1 text-right text-[#4ADE80]">{(cls.walletCents / 100).toFixed(1)}</td>
+                                  <td className="px-2 py-1 text-right text-[#FBBF24]">{(cls.investPoolCents / 100).toFixed(1)}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                       <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1.5">
                         <div className="text-[#8B98A8]">Гос. занятость</div>

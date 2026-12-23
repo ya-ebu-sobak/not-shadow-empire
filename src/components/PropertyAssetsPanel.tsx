@@ -32,6 +32,7 @@ import {
   formatAssetSectorFlow,
   getAssetOperationalIssues,
   getReserveRatioForAsset,
+  isAssetStatic,
   type AssetTurnFlows,
 } from '../game/propertyEconomy';
 import type {
@@ -453,16 +454,25 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
               : null;
 
           const statePct = Math.round(shares.state * 100);
-          const poolPct = Math.round(shares.privatePool * 100);
-          const citPct = Math.max(0, 100 - statePct - poolPct);
+          const workersPct = Math.round(shares.workers * 100);
+          const specPct = Math.round(shares.specialists * 100);
+          const elitesPct = Math.max(0, 100 - statePct - workersPct - specPct);
+          const buyFromOwner =
+            asset.equityCents.elites > 0
+              ? 'elites'
+              : asset.equityCents.specialists > 0
+                ? 'specialists'
+                : 'workers';
           const buyChunkCents = Math.min(
-            asset.equityCents.privatePool,
+            asset.equityCents[buyFromOwner],
             Math.max(1000, Math.round(totalEq * 0.1))
           );
           const sellChunkCents = Math.min(
             asset.equityCents.state,
             Math.max(1000, Math.round(totalEq * 0.1))
           );
+          const isStatic = isAssetStatic(asset);
+          const stateLoadPct = Math.max(0, Math.min(100, Math.round((asset.stateLoadPct ?? 100) / 10) * 10));
           const maxWorkers = asset.units * def.workersPerUnit;
           const workingWorkers = asset.paused ? 0 : (asset.lastWorkersAllocated ?? 0);
           const issues = getAssetOperationalIssues(state, asset, logistics);
@@ -552,17 +562,19 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 </div>
               )}
 
-              {/* Equity ownership bar */}
+              {/* Equity ownership bar (4 classes: state / workers / specialists / elites) */}
               <div className="space-y-0.5">
                 <div className="h-1.5 w-full rounded bg-[#0B0F14] overflow-hidden flex">
                   <div className="bg-[#3B82F6]" style={{ width: `${statePct}%` }} />
-                  <div className="bg-[#F59E0B]" style={{ width: `${poolPct}%` }} />
-                  <div className="bg-[#22C55E]" style={{ width: `${citPct}%` }} />
+                  <div className="bg-[#22C55E]" style={{ width: `${workersPct}%` }} />
+                  <div className="bg-[#38BDF8]" style={{ width: `${specPct}%` }} />
+                  <div className="bg-[#F59E0B]" style={{ width: `${elitesPct}%` }} />
                 </div>
-                <div className="flex justify-between text-[10px] text-[#94A3B8] font-mono">
+                <div className="flex justify-between text-[10px] text-[#94A3B8] font-mono tabular-nums">
                   <span className="text-[#60A5FA]">Гос {statePct}%</span>
-                  <span className="text-[#FBBF24]">Частн {poolPct}%</span>
-                  <span className="text-[#4ADE80]">Гражд {citPct}%</span>
+                  <span className="text-[#4ADE80]">Раб {workersPct}%</span>
+                  <span className="text-[#38BDF8]">Спец {specPct}%</span>
+                  <span className="text-[#FBBF24]">Элит {elitesPct}%</span>
                 </div>
               </div>
 
@@ -618,6 +630,11 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       Выпуск:{' '}
                       <span className="text-[#4ADE80]">{(asset.lastOutput ?? 0).toFixed(1)} ед./ход</span>
                     </div>
+                    {asset.lastFundingSource && (
+                      <div className="col-span-2 text-[9.5px] text-[#64748B]">
+                        Источник: <span className="text-[#CBD5E1]">{asset.lastFundingSource}</span>
+                      </div>
+                    )}
                     <div>
                       ЗП/Сод:{' '}
                       <span className="text-[#F87171]">
@@ -659,7 +676,10 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     >
                       {asset.units} / {capText}
                     </span>
-                    {asset.sector !== 'power_grid' && (
+                    {isStatic && (
+                      <span className="text-[9.5px] font-mono text-[#94A3B8]">Статичный</span>
+                    )}
+                    {!isStatic && (
                       <div className="flex items-center gap-1">
                         <span
                           className="inline-flex"
@@ -704,6 +724,42 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                       </div>
                     )}
                   </div>
+                  {!isNeutral && asset.equityCents.state > 0 && (
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[#94A3B8]">
+                      <span>Загрузка госдоли:</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={stateLoadPct <= 0}
+                          onClick={() =>
+                            onDispatch({
+                              type: 'SET_ASSET_STATE_LOAD',
+                              assetId: asset.id,
+                              stateLoadPct: Math.max(0, stateLoadPct - 10),
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] disabled:opacity-35 text-[#CBD5E1]"
+                        >
+                          −10%
+                        </button>
+                        <span className="w-9 text-center text-[#60A5FA]">{stateLoadPct}%</span>
+                        <button
+                          type="button"
+                          disabled={stateLoadPct >= 100}
+                          onClick={() =>
+                            onDispatch({
+                              type: 'SET_ASSET_STATE_LOAD',
+                              assetId: asset.id,
+                              stateLoadPct: Math.min(100, stateLoadPct + 10),
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] disabled:opacity-35 text-[#CBD5E1]"
+                        >
+                          +10%
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex items-center gap-1">
                     {!isNeutral && buyChunkCents > 0 && (
                       <button
@@ -713,6 +769,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                             type: 'BUY_ASSET_SHARES',
                             assetId: asset.id,
                             amountCents: buyChunkCents,
+                            fromOwner: buyFromOwner,
                           })
                         }
                         className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[10px] text-[#60A5FA] font-mono"

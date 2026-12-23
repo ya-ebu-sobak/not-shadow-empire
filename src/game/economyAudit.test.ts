@@ -18,12 +18,15 @@ import {
 import { computeUnitReach } from './movement';
 import {
   balanceCityStartingEconomy,
+  computeAssetTurnFlows,
   computeCityFullDemandBalance,
   computeProtectedReserve,
+  expandAssetForOwner,
   getTreasuryPropertyFlowForecast,
   isAssetOperatingLoss,
   openHexAssetForOwner,
   runCityPropertyTurn,
+  setAssetStateLoadPct,
 } from './propertyEconomy';
 import {
   buildLedgerFlowLines,
@@ -38,7 +41,13 @@ import {
   recordActionEventIfChanged,
 } from './debugLog';
 import { advanceNeutralWorldTurn, applyEconomyTurn, computeFactionEconomy, createStarterStockpile } from './economy';
-import { sumAllMoneyCents, syncDisplayCreditsFromCents, toCents } from './money';
+import {
+  ensureCityClasses,
+  sumAllMoneyCents,
+  syncCityLegacyMirrors,
+  syncDisplayCreditsFromCents,
+  toCents,
+} from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
 import { hexDistance } from './hexMath';
@@ -160,7 +169,7 @@ test('regional subsidy transfers treasury funds directly to citizens', () => {
   const subsidy = ledger.find((entry) => entry.reason === 'policy_subsidy');
   assert.ok(subsidy, 'expected a policy subsidy transfer');
   assert.equal(subsidy.from, `state:${faction}`);
-  assert.equal(subsidy.to, `citizens:${city.id}`);
+  assert.equal(subsidy.to, `wallet:workers:${city.id}`);
   assert.equal(subsidy.amountCents, 10000);
 });
 
@@ -233,7 +242,11 @@ test('MARKET_TRADE_RESOURCE transfers integer cents and survives applyEconomyTur
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.treasuryCents[faction] = 100000;
-  city.privateEco.regionalPoolCents = 50000;
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.investPoolCents = 50000;
+  syncCityLegacyMirrors(city);
   city.privateStock.raw.iron = 50;
   city.publicStock.raw.iron = 10;
   syncDisplayCreditsFromCents(state);
@@ -286,7 +299,11 @@ test('CRAFT_ARTISANAL_AMMO moves wages from treasury to citizens strictly in cen
     .sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop)[0];
   state.treasuryCents[faction] = 20000;
   city.publicStock.derived.steel = 100;
-  city.privateEco.citizenCreditsCents = 1000;
+  const cls = ensureCityClasses(city);
+  cls.workers.walletCents = 1000;
+  cls.specialists.walletCents = 0;
+  cls.elites.walletCents = 0;
+  syncCityLegacyMirrors(city);
   syncDisplayCreditsFromCents(state);
   const worldBefore = sumAllMoneyCents(state);
 
@@ -334,7 +351,7 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'rec-test',
@@ -346,7 +363,7 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -415,7 +432,7 @@ test('recycler auto-dismisses once host ruins are exhausted and conserves all mo
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'rec-auto-close',
@@ -427,7 +444,7 @@ test('recycler auto-dismisses once host ruins are exhausted and conserves all mo
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 25000,
-      equityCents: { state: 500, privatePool: 300, citizens: 200 },
+      equityCents: { state: 500, workers: 200, specialists: 0, elites: 300 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -472,7 +489,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
       builtTurn: 1,
       cashCents: 500000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'wood-for-energy',
@@ -484,7 +501,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
       builtTurn: 1,
       cashCents: 500000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'coal-for-energy',
@@ -496,7 +513,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
       builtTurn: 1,
       cashCents: 500000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'housing-for-energy',
@@ -508,7 +525,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
       builtTurn: 1,
       cashCents: 500000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -548,7 +565,7 @@ test('power_grid revenue scales with actually consumed energy and city.powerGrid
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
-        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+        equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
       },
       {
         id: 'housing-consumer',
@@ -560,7 +577,7 @@ test('power_grid revenue scales with actually consumed energy and city.powerGrid
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
-        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+        equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
       },
     ];
     syncDisplayCreditsFromCents(s);
@@ -610,7 +627,7 @@ test('recordActionEventIfChanged tracks asset wallets without false leak flags o
     builtTurn: 1,
     cashCents: 5000,
     investmentBufferCents: 2000,
-    equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+    equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
   });
   const wBefore = captureFactionWallets(state, faction);
   const sBefore = captureFactionPhysicalStocks(state, faction);
@@ -630,11 +647,13 @@ test('finalizeFactionTurnAudit attributes ruins credits to privatePool and citiz
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   const before = captureFactionWallets(state, faction);
-  city.privateEco.regionalPoolCents += 300;
-  city.privateEco.citizenCreditsCents += 200;
+  const cls = ensureCityClasses(city);
+  cls.elites.investPoolCents += 300;
+  cls.workers.walletCents += 200;
+  syncCityLegacyMirrors(city);
   const slice: MoneyTransferRecord[] = [
-    { turn: state.turn, from: 'ruins:3,4', to: `privatePool:${city.id}`, amountCents: 300, reason: 'ruins_credits:rec1:privatePool' },
-    { turn: state.turn, from: 'ruins:3,4', to: `citizens:${city.id}`, amountCents: 200, reason: 'ruins_credits:rec1:citizens' },
+    { turn: state.turn, from: 'ruins:3,4', to: `investPool:elites:${city.id}`, amountCents: 300, reason: 'ruins_credits:rec1:privatePool' },
+    { turn: state.turn, from: 'ruins:3,4', to: `wallet:workers:${city.id}`, amountCents: 200, reason: 'ruins_credits:rec1:citizens' },
   ];
   const sink = createTurnAuditSink();
   finalizeFactionTurnAudit(state, faction, before, sink, null, slice);
@@ -704,7 +723,7 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'iron-mine-1',
@@ -716,7 +735,7 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
     },
     {
       id: 'steel-mill-1',
@@ -728,7 +747,7 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -870,7 +889,7 @@ test('villages buy only from private warehouse stock and pay private sellers', (
   assert.ok(villageBuys.length > 0);
   for (const entry of villageBuys) {
     assert.ok(
-      entry.to.startsWith('privatePool:') || entry.to.startsWith('asset:'),
+      entry.to.startsWith('investPool:') || entry.to.startsWith('privatePool:') || entry.to.startsWith('asset:'),
       `village purchase must pay a private seller, got ${entry.to} (${entry.reason})`
     );
   }
@@ -914,8 +933,14 @@ test('regression #1: annexing a neutral city records annexedCitiesDelta without 
   state.debugLog = createEmptyDebugLog();
   const faction = state.currentFaction;
   const neutral = state.cities.find((c) => c.owner === -1)!;
-  neutral.privateEco.citizenCreditsCents = 627358;
-  neutral.privateEco.regionalPoolCents = 8361;
+  const nCls = ensureCityClasses(neutral);
+  nCls.workers.walletCents = 627358;
+  nCls.specialists.walletCents = 0;
+  nCls.elites.walletCents = 0;
+  nCls.workers.investPoolCents = 0;
+  nCls.specialists.investPoolCents = 0;
+  nCls.elites.investPoolCents = 8361;
+  syncCityLegacyMirrors(neutral);
   neutral.privateStock.raw.iron = 40;
   neutral.privateStock.derived.food = 120;
   const existingNeutralCash = state.assets
@@ -934,7 +959,7 @@ test('regression #1: annexing a neutral city records annexedCitiesDelta without 
     builtTurn: 1,
     cashCents: 15000,
     investmentBufferCents: 5000,
-    equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
   });
 
   const walletsBefore = captureFactionWallets(state, faction);
@@ -985,11 +1010,16 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   stateAfford.debugLog = createEmptyDebugLog();
   const cityA = stateAfford.cities.find((c) => c.owner === stateAfford.currentFaction)!;
   cityA.pop = 20000;
-  cityA.publicStock.derived.food = 1000;
+  cityA.publicStock.derived.food = 0;
   cityA.privateStock.derived.food = 500;
   cityA.publicStock.raw.water = 1000;
   cityA.privateStock.raw.water = 500;
-  cityA.privateEco.citizenCreditsCents = 0; // citizens cannot pay for food/water
+  stateAfford.treasuryCents[stateAfford.currentFaction] = 0; // disable state emergency supply so affordability shortage bites
+  const clsA = ensureCityClasses(cityA);
+  clsA.workers.walletCents = 0;
+  clsA.specialists.walletCents = 0;
+  clsA.elites.walletCents = 0;
+  syncCityLegacyMirrors(cityA); // citizens cannot pay for food/water
   stateAfford.assets = []; // isolate from wages
   const sumA = runCityPropertyTurn(stateAfford, cityA, { allowAIExpansion: false });
   assert.equal(cityA.demographics.starvationDeaths, 0, 'physical food surplus must not cause starvationDeaths');
@@ -1006,7 +1036,11 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   cityW.privateStock.derived.food = 500;
   cityW.publicStock.raw.water = 0;
   cityW.privateStock.raw.water = 0;
-  cityW.privateEco.citizenCreditsCents = 500000;
+  const clsW = ensureCityClasses(cityW);
+  clsW.workers.walletCents = 300000;
+  clsW.specialists.walletCents = 150000;
+  clsW.elites.walletCents = 50000;
+  syncCityLegacyMirrors(cityW);
   stateWater.assets = [];
   const sumW = runCityPropertyTurn(stateWater, cityW, { allowAIExpansion: false });
   assert.equal(cityW.demographics.starvationDeaths, 0);
@@ -1059,7 +1093,7 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
         builtTurn: 1,
         cashCents: 20000,
         investmentBufferCents: 0,
-        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+        equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
       },
       {
         id: 'sm-pub',
@@ -1071,7 +1105,7 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
-        equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+        equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
       },
       {
         id: 'sm-priv',
@@ -1083,7 +1117,7 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
-        equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+        equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
       },
     ];
     return applyEconomyTurn(s, f);
@@ -1123,7 +1157,7 @@ test('regression #4: employment counters update live from active non-paused Prop
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'priv-h1',
@@ -1135,7 +1169,7 @@ test('regression #4: employment counters update live from active non-paused Prop
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
     },
     {
       id: 'priv-paused',
@@ -1148,7 +1182,7 @@ test('regression #4: employment counters update live from active non-paused Prop
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
     },
     {
       id: 'neu-h1',
@@ -1160,7 +1194,7 @@ test('regression #4: employment counters update live from active non-paused Prop
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 0, privatePool: 1000, citizens: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
     },
   ];
   const expectedPub = 10 * SECTOR_DEFS.housing.workersPerUnit;
@@ -1228,13 +1262,23 @@ function prepareLossTestAsset(
   state.villages = [];
   city.pop = 30000;
   city.powerGridOutput = 0;
-  city.privateEco.regionalPoolCents = 5_000_000;
-  city.privateEco.citizenCreditsCents = 5_000_000;
+  const cls = ensureCityClasses(city);
+  cls.workers.walletCents = 5_000_000;
+  cls.specialists.walletCents = 2_000_000;
+  cls.elites.walletCents = 2_000_000;
+  cls.workers.investPoolCents = 2_000_000;
+  cls.specialists.investPoolCents = 2_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
   state.treasuryCents[faction] = 5_000_000;
   city.publicStock.raw.iron = 0;
   city.publicStock.raw.coal = 0;
   city.privateStock.raw.iron = 0;
   city.privateStock.raw.coal = 0;
+  const privEquityCents = 1_000_000 - stateEquityCents;
+  const elitesEquityCents = Math.round(privEquityCents * 0.5);
+  const specialistsEquityCents = Math.round(privEquityCents * 0.2);
+  const workersEquityCents = privEquityCents - elitesEquityCents - specialistsEquityCents;
   state.assets = [{
     id,
     cityId: city.id,
@@ -1247,8 +1291,9 @@ function prepareLossTestAsset(
     investmentBufferCents: 0,
     equityCents: {
       state: stateEquityCents,
-      privatePool: Math.round((1_000_000 - stateEquityCents) * 0.5),
-      citizens: 1_000_000 - stateEquityCents - Math.round((1_000_000 - stateEquityCents) * 0.5),
+      workers: workersEquityCents,
+      specialists: specialistsEquityCents,
+      elites: elitesEquityCents,
     },
   }];
   return { city, asset: state.assets[0] };
@@ -1256,35 +1301,42 @@ function prepareLossTestAsset(
 
 test('fully funded loss_call on consecutive turns still downsizes an ordinary loss-making asset', () => {
   const state = makeStartedTestState(712);
+  state.turn = 10; // past builtTurn + 4 grace period
   const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 30, 'loss-covered-mill');
 
-  runCityPropertyTurn(state, city, { allowAIExpansion: false });
-  const firstTurnLossCalls = (state.lastTransferLedger ?? []).filter(
-    (t) => t.reason.startsWith('loss_call:loss-covered-mill:')
-  );
+  const ledger1: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledger1 });
+  const firstTurnLossCalls = ledger1.filter((t) => t.reason.startsWith('loss_call:loss-covered-mill:'));
   assert.ok(firstTurnLossCalls.reduce((sum, t) => sum + t.amountCents, 0) > 0);
   assert.equal(asset.lastLossDownsize, false, 'one observed loss turn must not downsize');
 
-  state.lastTransferLedger = [];
-  runCityPropertyTurn(state, city, { allowAIExpansion: false });
-  const secondTurnLossCalls = (state.lastTransferLedger ?? []).filter(
-    (t) => t.reason.startsWith('loss_call:loss-covered-mill:')
-  );
+  const ledger2: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledger2 });
+  const secondTurnLossCalls = ledger2.filter((t) => t.reason.startsWith('loss_call:loss-covered-mill:'));
   assert.ok(secondTurnLossCalls.reduce((sum, t) => sum + t.amountCents, 0) > 0);
-  assert.ok(asset.units < 30, 'consecutive operating losses must reduce units even when loss_call is fully paid');
+  assert.equal(asset.lastLossDownsize, false, 'solvent asset uses 3-turn hysteresis before downsizing');
+
+  const ledger3: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledger3 });
+  const thirdTurnLossCalls = ledger3.filter((t) => t.reason.startsWith('loss_call:loss-covered-mill:'));
+  assert.ok(thirdTurnLossCalls.reduce((sum, t) => sum + t.amountCents, 0) > 0);
+  assert.ok(asset.units < 30, '3 consecutive operating losses past grace must reduce units even when loss_call is fully paid');
   assert.equal(asset.lastLossDownsize, true);
 });
 
 test('protected core asset at starterUnits is not downsized and does not set anyLossDownsized', () => {
   const state = makeStartedTestState(713);
+  state.turn = 10;
   const starterUnits = SECTOR_DEFS.housing.starterUnits;
   const { city, asset } = prepareLossTestAsset(state, 'housing', starterUnits, 'protected-housing');
 
   runCityPropertyTurn(state, city, { allowAIExpansion: false });
-  state.lastTransferLedger = [];
-  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  const ledger2: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledger2 });
+  const ledger3: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledger3 });
   assert.ok(
-    (state.lastTransferLedger ?? []).some((t) => t.reason.startsWith('loss_call:protected-housing:')),
+    ledger3.some((t) => t.reason.startsWith('loss_call:protected-housing:')),
     'the protected asset must have its operating deficit fully funded through loss_call'
   );
 
@@ -1312,7 +1364,9 @@ test('operating loss includes input, energy and logistics costs beyond wages, up
 
 test('loss downsizing protects basic urban/infrastructure sectors and state-owned assets only', () => {
   const ordinaryState = makeStartedTestState(720);
+  ordinaryState.turn = 10;
   const ordinary = prepareLossTestAsset(ordinaryState, 'steel_mill', 30, 'ordinary-mill');
+  runCityPropertyTurn(ordinaryState, ordinary.city, { allowAIExpansion: false });
   runCityPropertyTurn(ordinaryState, ordinary.city, { allowAIExpansion: false });
   runCityPropertyTurn(ordinaryState, ordinary.city, { allowAIExpansion: false });
   assert.ok(ordinary.asset.units < 30, 'private ordinary loss-making asset must still downsize');
@@ -1331,7 +1385,9 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
   for (let i = 0; i < protectedSectors.length; i++) {
     const sector = protectedSectors[i];
     const state = makeStartedTestState(721 + i);
+    state.turn = 10;
     const prepared = prepareLossTestAsset(state, sector, 30, `protected-${sector}`);
+    runCityPropertyTurn(state, prepared.city, { allowAIExpansion: false });
     runCityPropertyTurn(state, prepared.city, { allowAIExpansion: false });
     const summary = runCityPropertyTurn(state, prepared.city, { allowAIExpansion: false });
     assert.equal(prepared.asset.units, 30, `${sector} must not be downsized by losses`);
@@ -1340,7 +1396,9 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
   }
 
   const stateOwnedState = makeStartedTestState(730);
+  stateOwnedState.turn = 10;
   const stateOwned = prepareLossTestAsset(stateOwnedState, 'steel_mill', 30, 'state-owned-mill', 1_000_000);
+  runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
   runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
   const summary = runCityPropertyTurn(stateOwnedState, stateOwned.city, { allowAIExpansion: false });
   assert.equal(stateOwned.asset.units, 30, 'fully state-owned asset must not be downsized by losses');
@@ -1348,9 +1406,11 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
   assert.equal(summary.anyLossDownsized, false);
 
   const partialState = makeStartedTestState(732);
+  partialState.turn = 10;
   const partial = prepareLossTestAsset(partialState, 'steel_mill', 30, 'partial-state-mill', 50_000);
   partialState.treasuryCents[partialState.currentFaction] = 0; // isolate downsizing from state loss_call injections
   const stateEquityBefore = partial.asset.equityCents.state;
+  runCityPropertyTurn(partialState, partial.city, { allowAIExpansion: false });
   runCityPropertyTurn(partialState, partial.city, { allowAIExpansion: false });
   runCityPropertyTurn(partialState, partial.city, { allowAIExpansion: false });
   assert.ok(partial.asset.units < 30, 'private portion of a mixed-ownership asset must still downsize');
@@ -1419,8 +1479,12 @@ function prepareHeatingTestState(
     hitech_fab: isTier3 ? 1 : 0,
     power_grid: 2,
   };
-  city.privateEco.citizenCreditsCents = 5_000_000;
-  city.privateEco.regionalPoolCents = 5_000_000;
+  const hCls = ensureCityClasses(city);
+  hCls.workers.walletCents = 2_500_000;
+  hCls.specialists.walletCents = 1_500_000;
+  hCls.elites.walletCents = 1_000_000;
+  hCls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
   state.treasuryCents[faction] = 5_000_000;
   city.publicStock.raw.coal = 100;
   city.publicStock.raw.timber = 100;
@@ -1439,7 +1503,7 @@ function prepareHeatingTestState(
       builtTurn: 1,
       cashCents: 20000,
       investmentBufferCents: 0,
-      equityCents: { state: 500, privatePool: 500, citizens: 0 },
+      equityCents: { state: 500, workers: 0, specialists: 0, elites: 500 },
     },
     {
       id: 'heat-plant',
@@ -1451,7 +1515,7 @@ function prepareHeatingTestState(
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 500, privatePool: 500, citizens: 0 },
+      equityCents: { state: 500, workers: 0, specialists: 0, elites: 500 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -1489,14 +1553,14 @@ test('heating_plant supplies city heat, is paid by citizens only for delivered h
 
   const citizenPayments = ledger.filter(
     (t) =>
-      t.reason === 'service:heating_plant:citizens' &&
-      t.from === `citizens:${city.id}` &&
+      t.reason.startsWith('service:heating_plant:') &&
+      t.from.startsWith('wallet:') &&
       t.to === `asset:${plant.id}`
   );
-  assert.equal(citizenPayments.length, 1);
+  assert.ok(citizenPayments.length >= 1);
   const paidTotal = citizenPayments.reduce((sum, t) => sum + t.amountCents, 0);
   const expectedPayment = Math.round((heatNeed * tariff) / heatOut);
-  assert.ok(Math.abs(paidTotal - expectedPayment) <= 1);
+  assert.ok(Math.abs(paidTotal - expectedPayment) <= 2, `paid ${paidTotal} vs expected ${expectedPayment}`);
   assert.ok(paidTotal < 60 * tariff, 'plant must not be paid for unused installed capacity');
   assert.equal(plant.lastRevenueCents, paidTotal);
   assert.equal(
@@ -1604,7 +1668,7 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
     {
       id: 'rec-w-test',
@@ -1616,7 +1680,7 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
       builtTurn: 1,
       cashCents: 50000,
       investmentBufferCents: 0,
-      equityCents: { state: 1000, privatePool: 0, citizens: 0 },
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
     },
   ];
   syncDisplayCreditsFromCents(state);
@@ -1655,8 +1719,12 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
       hitech_fab: 0,
       power_grid: 2,
     };
-    city.privateEco.citizenCreditsCents = 5_000_000;
-    city.privateEco.regionalPoolCents = 5_000_000;
+    const rhCls = ensureCityClasses(city);
+    rhCls.workers.walletCents = 2_500_000;
+    rhCls.specialists.walletCents = 1_500_000;
+    rhCls.elites.walletCents = 1_000_000;
+    rhCls.elites.investPoolCents = 5_000_000;
+    syncCityLegacyMirrors(city);
     state.treasuryCents[faction] = 5_000_000;
     city.publicStock.raw.coal = 100;
     city.publicStock.raw.timber = 100;
@@ -1690,7 +1758,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
         builtTurn: 1,
         cashCents: 20000,
         investmentBufferCents: 0,
-        equityCents: { state: 500, privatePool: 500, citizens: 0 },
+        equityCents: { state: 500, workers: 0, specialists: 0, elites: 500 },
       },
       {
         id: 'rh-rec',
@@ -1702,7 +1770,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
         builtTurn: 1,
         cashCents: 50000,
         investmentBufferCents: 0,
-        equityCents: { state: 500, privatePool: 500, citizens: 0 },
+        equityCents: { state: 500, workers: 0, specialists: 0, elites: 500 },
       },
     ];
     syncDisplayCreditsFromCents(state);
@@ -1723,7 +1791,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   assert.equal(withFuel.city.publicStock.raw.timber, 100, 'recycler heat must run before burning timber');
   assert.equal(withFuel.city.publicStock.raw.oil, 100, 'heating must never burn oil');
   assert.ok(
-    ledgerWithFuel.some((t) => t.reason === 'service:recycler:citizens'),
+    ledgerWithFuel.some((t) => t.reason.startsWith('service:recycler:') && t.from.startsWith('wallet:')),
     'citizens must pay recycler only for delivered heat'
   );
 
@@ -1739,7 +1807,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   assert.ok(noFuel.city.publicStock.raw.coal < 100, 'fallback heating must burn coal');
   assert.equal(noFuel.city.publicStock.raw.oil, 100, 'fallback heating must never burn oil');
   assert.ok(
-    !ledgerNoFuel.some((t) => t.reason === 'service:recycler:citizens'),
+    !ledgerNoFuel.some((t) => t.reason.startsWith('service:recycler:') && t.from.startsWith('wallet:')),
     'recycler must not charge for heat when ruin fuel is empty'
   );
 });
@@ -1859,3 +1927,307 @@ test('starting borders match preview (radius 1), all starter units spawn in capi
     );
   }
 });
+
+test('3-class economy: starting class sizing sums to city.pop with all classes active and zero drift over turns', () => {
+  let state = makeStartedTestState(515);
+  state.config.debugLogEnabled = true;
+  state.debugLog = createEmptyDebugLog();
+
+  for (const city of state.cities) {
+    const cls = ensureCityClasses(city);
+    assert.ok(cls.workers.pop > 0, `${city.id}: expected workers > 0`);
+    assert.ok(cls.specialists.pop > 0, `${city.id}: expected specialists > 0`);
+    assert.ok(cls.elites.pop > 0, `${city.id}: expected elites > 0`);
+    assert.equal(
+      cls.workers.pop + cls.specialists.pop + cls.elites.pop,
+      city.pop,
+      `${city.id}: class pops must sum exactly to city.pop`
+    );
+    assert.equal(
+      city.privateEco.citizenCreditsCents,
+      cls.workers.walletCents + cls.specialists.walletCents + cls.elites.walletCents,
+      `${city.id}: legacy citizenCreditsCents mirror must equal sum of 3 class wallets`
+    );
+    assert.equal(
+      city.privateEco.regionalPoolCents,
+      cls.elites.investPoolCents,
+      `${city.id}: legacy regionalPoolCents mirror must equal elites investPoolCents`
+    );
+  }
+
+  for (let t = 0; t < 4; t++) {
+    const worldBefore = sumAllMoneyCents(state);
+    const prevEntries = state.debugLog?.turnEntries.length ?? 0;
+    state = gameReducer(state, { type: 'END_TURN' });
+    const newEntries = (state.debugLog?.turnEntries ?? []).slice(prevEntries);
+    let ruinsCents = 0;
+    for (const entry of newEntries) {
+      assert.equal(entry.internalBalanceDrift, 0, `turn ${t + 1}: drift must be 0 for ${entry.subjectName}`);
+      for (const fl of entry.flowLines) {
+        if (fl.from === 'ruins') ruinsCents += Math.round(fl.amount * 100);
+      }
+    }
+    assert.equal(sumAllMoneyCents(state) - worldBefore - ruinsCents, 0, `turn ${t + 1}: world money drift must be 0`);
+  }
+});
+
+test('3-class economy: housing consumption is billed strictly to specialists', () => {
+  const state = makeStartedTestState(616);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  city.pop = 15000;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 10000;
+  cls.specialists.pop = 4000;
+  cls.elites.pop = 1000;
+  cls.workers.walletCents = 2_000_000;
+  cls.specialists.walletCents = 2_000_000;
+  cls.elites.walletCents = 2_000_000;
+  cls.elites.investPoolCents = 1_000_000;
+  syncCityLegacyMirrors(city);
+  state.treasuryCents[faction] = 1_000_000;
+  state.assets = [
+    {
+      id: 'pg-housing-test',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 20,
+      hardCap: 20,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
+    },
+    {
+      id: 'housing-spec-only',
+      cityId: city.id,
+      hexId: null,
+      sector: 'housing',
+      units: 30,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+  assert.equal(summary.driftCents, 0);
+
+  const specPay = ledger.filter((t) => t.reason === 'service:housing:specialists');
+  const workerPay = ledger.filter((t) => t.reason === 'service:housing:workers');
+  const elitePay = ledger.filter((t) => t.reason === 'service:housing:elites');
+  assert.ok(specPay.length > 0 && specPay.reduce((s, t) => s + t.amountCents, 0) > 0, 'specialists must pay for housing');
+  assert.equal(workerPay.length, 0, 'workers must not be billed for housing');
+  assert.equal(elitePay.length, 0, 'elites must not be billed for housing');
+});
+
+test('3-class economy: static assets cannot be expanded and stateLoadPct scales only state equity share', () => {
+  const state = makeStartedTestState(717);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.treasuryCents[faction] = 5_000_000;
+  city.publicStock.derived.steel = 500;
+  city.publicStock.raw.iron = 500;
+  city.publicStock.raw.coal = 500;
+  state.assets = [
+    {
+      id: 'static-pg',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      static: true,
+      units: 10,
+      hardCap: 50,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
+    },
+    {
+      id: 'mixed-mill',
+      cityId: city.id,
+      hexId: null,
+      sector: 'steel_mill',
+      units: 20,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 500_000, workers: 0, specialists: 0, elites: 500_000 },
+      stateLoadPct: 100,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const expandStatic = expandAssetForOwner(state, 'static-pg', 5, 'state');
+  assert.equal(expandStatic.ok, false, 'static power_grid must reject expansion');
+
+  const mill = state.assets.find((a) => a.id === 'mixed-mill')!;
+  const flowsFull = computeAssetTurnFlows(state, mill);
+
+  const loadRes = setAssetStateLoadPct(state, 'mixed-mill', 0);
+  assert.equal(loadRes.ok, true);
+  assert.equal(mill.stateLoadPct, 0);
+
+  const flowsHalf = computeAssetTurnFlows(state, mill);
+  assert.ok((flowsFull.produced.steel ?? 0) > 0, 'baseline flow must produce steel');
+  assert.ok(
+    Math.abs((flowsHalf.produced.steel ?? 0) - (flowsFull.produced.steel ?? 0) * 0.5) < 0.01,
+    `50% state/50% private asset at stateLoadPct=0 must run at 50%: ${flowsHalf.produced.steel} vs ${flowsFull.produced.steel}`
+  );
+  assert.ok(
+    Math.abs((flowsHalf.consumed.iron ?? 0) - (flowsFull.consumed.iron ?? 0) * 0.5) < 0.01,
+    `iron consumption must scale proportionally with stateLoadPct: ${flowsHalf.consumed.iron} vs ${flowsFull.consumed.iron}`
+  );
+});
+
+test('3-class economy: social mobility transfers strictly proportional wallet cash with zero drift', () => {
+  const state = makeStartedTestState(818);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  city.pop = 20000;
+  city.civTier = 2;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 15000;
+  cls.workers.walletCents = 1_500_000;
+  cls.workers.unemploymentStreak = 0;
+  cls.specialists.pop = 4000;
+  cls.specialists.walletCents = 1_200_000;
+  cls.elites.pop = 1000;
+  cls.elites.walletCents = 1_000_000;
+  cls.workers.lastWagesCents = 500_000;
+  cls.specialists.lastWagesCents = 400_000;
+  cls.elites.lastWagesCents = 300_000;
+  syncCityLegacyMirrors(city);
+
+  // Create heavy specialist job demand via hospital & hitech_fab so workers->specialists triggers
+  state.assets = [
+    {
+      id: 'mob-pg',
+      cityId: city.id,
+      hexId: null,
+      sector: 'power_grid',
+      units: 30,
+      hardCap: 30,
+      builtTurn: 1,
+      cashCents: 20000,
+      investmentBufferCents: 0,
+      equityCents: { state: 1000, workers: 0, specialists: 0, elites: 0 },
+    },
+    {
+      id: 'mob-hosp',
+      cityId: city.id,
+      hexId: null,
+      sector: 'hospital',
+      units: 40,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
+    },
+    {
+      id: 'mob-ht',
+      cityId: city.id,
+      hexId: null,
+      sector: 'hitech_fab',
+      units: 40,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 50000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 1000 },
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+
+  const worldBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+  assert.equal(summary.driftCents, 0);
+  assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, worldBefore);
+
+  const mobilityEvents = city.lastClassMobility ?? [];
+  assert.ok(mobilityEvents.length > 0, 'expected social mobility event under specialist shortage');
+  for (const ev of mobilityEvents) {
+    assert.ok(ev.count > 0);
+    assert.ok(ev.transferredCashCents >= 0);
+  }
+  const mobLedger = ledger.filter((t) => t.reason.startsWith('mobility:'));
+  assert.equal(mobLedger.length, mobilityEvents.length, 'every mobility event must be recorded in the ledger');
+});
+
+test('3-class economy: TRAIN_RESERVE and CANCEL_TRAINING draw from and return strictly to workers', () => {
+  const state = makeStartedTestState(919);
+  const faction = state.currentFaction;
+  const city = state.cities
+    .filter((c) => c.owner === faction)
+    .sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop)[0];
+  const model = state.models.find((m) => m.faction === faction)!;
+  assert.ok(model, 'expected a unit model for current faction');
+  state.treasuryCents[faction] = 5_000_000;
+  city.publicStock.derived.steel = 500;
+  city.publicStock.derived.fuel = 500;
+  city.publicStock.derived.hitech = 500;
+  city.publicStock.derived.ammo = 500;
+  syncFactionStockpilesFromCities(state, faction);
+  syncDisplayCreditsFromCents(state);
+
+  const clsBefore = ensureCityClasses(city);
+  const workersBefore = clsBefore.workers.pop;
+  const specBefore = clsBefore.specialists.pop;
+  const elitesBefore = clsBefore.elites.pop;
+
+  const afterTrain = gameReducer(state, {
+    type: 'TRAIN_RESERVE',
+    modelId: model.id,
+    amount: model.step,
+  });
+  const trainOrder = afterTrain.trainingQueue[afterTrain.trainingQueue.length - 1];
+  assert.ok(trainOrder, `expected a new training order in queue (log: ${afterTrain.log.join(' | ')})`);
+  const cityAfterTrain = afterTrain.cities.find((c) => c.id === city.id)!;
+  const clsAfterTrain = ensureCityClasses(cityAfterTrain);
+  assert.equal(clsAfterTrain.workers.pop, workersBefore - trainOrder.popReserved);
+  assert.equal(clsAfterTrain.specialists.pop, specBefore);
+  assert.equal(clsAfterTrain.elites.pop, elitesBefore);
+
+  const afterCancel = gameReducer(afterTrain, {
+    type: 'CANCEL_TRAINING',
+    orderId: trainOrder.id,
+  });
+  const cityAfterCancel = afterCancel.cities.find((c) => c.id === city.id)!;
+  const clsAfterCancel = ensureCityClasses(cityAfterCancel);
+  assert.equal(clsAfterCancel.workers.pop, workersBefore);
+  assert.equal(clsAfterCancel.specialists.pop, specBefore);
+  assert.equal(clsAfterCancel.elites.pop, elitesBefore);
+});
+
+test('3-class economy: shadow-colony-ecolog captures classes, marketPrices, ownershipSharesByClass, fundingEvents and zero drift', () => {
+  let state = makeStartedTestState(1010);
+  state.config.debugLogEnabled = true;
+  state.debugLog = createEmptyDebugLog();
+  state = gameReducer(state, { type: 'END_TURN' });
+
+  const entries = state.debugLog?.turnEntries ?? [];
+  assert.ok(entries.length > 0, 'expected ecolog entries after END_TURN');
+  const factionEntry = entries.find((e) => e.kind === 'faction')!;
+  assert.ok(factionEntry, 'expected a faction ecolog entry');
+  assert.equal(factionEntry.internalBalanceDrift, 0);
+  assert.ok(factionEntry.cities.length > 0, 'expected city summaries in faction ecolog entry');
+  const cityCls = factionEntry.cities[0].classes;
+  assert.ok(cityCls?.workers && cityCls?.specialists && cityCls?.elites, 'expected 3-class breakdown on city summary');
+  assert.ok(factionEntry.ownershipSharesByClass);
+  assert.ok(factionEntry.marketPrices && Object.keys(factionEntry.marketPrices).length > 0);
+  for (const snap of Object.values(factionEntry.marketPrices!)) {
+    if (!snap) continue;
+    assert.ok(snap.basePrice > 0);
+    assert.ok(snap.pctOfBase >= 49, `market price floor should be ~50% of base, got ${snap.pctOfBase}%`);
+  }
+  assert.ok(Array.isArray(factionEntry.fundingEvents));
+});
+

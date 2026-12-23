@@ -128,6 +128,7 @@ import {
   ensureStateMoneyCents,
   fromCents,
   getWalletBalanceCents,
+  privateEquityCents,
   syncDisplayCreditsFromCents,
   toCents,
   transfer,
@@ -5381,7 +5382,7 @@ function queuePrivateRoad(
       a.units > 0 &&
       a.hexId !== null &&
       a.cityId === city.id &&
-      (a.equityCents.privatePool > 0 || a.equityCents.citizens > 0)
+      privateEquityCents(a.equityCents) > 0
     ) {
       privateAssetHexes.add(a.hexId);
     }

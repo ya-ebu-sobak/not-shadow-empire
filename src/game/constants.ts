@@ -1922,9 +1922,153 @@ export interface SectorDef {
   steelPer10Units?: number;
   /** Optional electronics (hitech) cost per 10 units for player opening/expansion. */
   hitechPer10Units?: number;
+  /** True for static relic assets that cannot be expanded (e.g. ancient generator / power_grid). */
+  static?: boolean;
   /** Optional link back to legacy icon/meta names. */
   iconKey: HexBuildingType | CityBuildingType;
 }
+
+export interface ClassStaffingMix {
+  workers: number;
+  specialists: number;
+  elites: number;
+}
+
+/** Workforce class composition per sector (fractions sum to 1.0). */
+export const DEFAULT_SECTOR_STAFFING: ClassStaffingMix = {
+  workers: 0.78,
+  specialists: 0.17,
+  elites: 0.05,
+};
+
+export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffingMix>> = {
+  farm: { workers: 0.88, specialists: 0.09, elites: 0.03 },
+  timber: { workers: 0.88, specialists: 0.09, elites: 0.03 },
+  water: { workers: 0.82, specialists: 0.14, elites: 0.04 },
+  glacier_water: { workers: 0.76, specialists: 0.19, elites: 0.05 },
+  wind_water: { workers: 0.80, specialists: 0.16, elites: 0.04 },
+  iron: { workers: 0.84, specialists: 0.12, elites: 0.04 },
+  coal: { workers: 0.84, specialists: 0.12, elites: 0.04 },
+  oil: { workers: 0.74, specialists: 0.20, elites: 0.06 },
+  rare: { workers: 0.68, specialists: 0.24, elites: 0.08 },
+  uranium: { workers: 0.62, specialists: 0.28, elites: 0.10 },
+  deep_extractor: { workers: 0.66, specialists: 0.25, elites: 0.09 },
+  recycler: { workers: 0.82, specialists: 0.14, elites: 0.04 },
+  wood_power: { workers: 0.78, specialists: 0.17, elites: 0.05 },
+  coal_power: { workers: 0.74, specialists: 0.20, elites: 0.06 },
+  solar_panel: { workers: 0.56, specialists: 0.34, elites: 0.10 },
+  nuclear_plant: { workers: 0.38, specialists: 0.48, elites: 0.14 },
+  power_grid: { workers: 0.60, specialists: 0.30, elites: 0.10 },
+  steel_mill: { workers: 0.72, specialists: 0.21, elites: 0.07 },
+  refinery: { workers: 0.65, specialists: 0.26, elites: 0.09 },
+  biofuel_plant: { workers: 0.70, specialists: 0.22, elites: 0.08 },
+  ammo_plant: { workers: 0.68, specialists: 0.24, elites: 0.08 },
+  hitech_fab: { workers: 0.32, specialists: 0.52, elites: 0.16 },
+  truck_station: { workers: 0.78, specialists: 0.17, elites: 0.05 },
+  depot: { workers: 0.74, specialists: 0.20, elites: 0.06 },
+  city_logistics: { workers: 0.65, specialists: 0.27, elites: 0.08 },
+  warehouse: { workers: 0.80, specialists: 0.16, elites: 0.04 },
+  housing: { workers: 0.62, specialists: 0.30, elites: 0.08 },
+  hospital: { workers: 0.35, specialists: 0.52, elites: 0.13 },
+  security_hq: { workers: 0.58, specialists: 0.32, elites: 0.10 },
+  entertainment_hub: { workers: 0.55, specialists: 0.33, elites: 0.12 },
+  heating_plant: { workers: 0.68, specialists: 0.25, elites: 0.07 },
+  outpost: { workers: 0.70, specialists: 0.22, elites: 0.08 },
+};
+
+export function getSectorStaffingMix(sector: AssetSector): ClassStaffingMix {
+  return SECTOR_STAFFING_OVERRIDES[sector] ?? DEFAULT_SECTOR_STAFFING;
+}
+
+/** Relative wage multipliers per class (workers = 1.0 baseline). */
+export const CLASS_WAGE_MULT: Record<'workers' | 'specialists' | 'elites', number> = {
+  workers: 1.0,
+  specialists: 1.65,
+  elites: 2.8,
+};
+
+/** Differentiated per-1,000-headcount consumption multipliers relative to base pop demand. */
+export const CLASS_BASKET_MULT: Record<
+  'workers' | 'specialists' | 'elites',
+  {
+    food: number;
+    water: number;
+    heat: number;
+    fuel: number;
+    hitechPer1k: number;
+    usesHousing: boolean;
+    hospitalMult: number;
+    securityMult: number;
+    entertainmentMult: number;
+    extraGoods: Array<{ resource: PhysicalResourceKey; weight: number }>;
+  }
+> = {
+  workers: {
+    food: 1.0,
+    water: 1.0,
+    heat: 1.0,
+    fuel: 0.35,
+    hitechPer1k: 0,
+    usesHousing: false,
+    hospitalMult: 0.4,
+    securityMult: 0.4,
+    entertainmentMult: 0.3,
+    extraGoods: [
+      { resource: 'food', weight: 0.45 },
+      { resource: 'timber', weight: 0.25 },
+      { resource: 'water', weight: 0.15 },
+      { resource: 'fuel', weight: 0.15 },
+    ],
+  },
+  specialists: {
+    food: 1.25,
+    water: 1.25,
+    heat: 1.2,
+    fuel: 1.15,
+    hitechPer1k: 0.12,
+    usesHousing: true,
+    hospitalMult: 1.35,
+    securityMult: 1.25,
+    entertainmentMult: 1.4,
+    extraGoods: [
+      { resource: 'hitech', weight: 0.35 },
+      { resource: 'fuel', weight: 0.25 },
+      { resource: 'food', weight: 0.22 },
+      { resource: 'steel', weight: 0.18 },
+    ],
+  },
+  elites: {
+    food: 2.6,
+    water: 2.4,
+    heat: 2.2,
+    fuel: 3.0,
+    hitechPer1k: 0.45,
+    usesHousing: false,
+    hospitalMult: 3.2,
+    securityMult: 3.0,
+    entertainmentMult: 3.6,
+    extraGoods: [
+      { resource: 'hitech', weight: 0.40 },
+      { resource: 'fuel', weight: 0.25 },
+      { resource: 'rare', weight: 0.15 },
+      { resource: 'food', weight: 0.12 },
+      { resource: 'steel', weight: 0.08 },
+    ],
+  },
+};
+
+export const SOCIAL_CLASS_LABELS: Record<'workers' | 'specialists' | 'elites', string> = {
+  workers: 'Рабочие',
+  specialists: 'Специалисты',
+  elites: 'Элиты',
+};
+
+export const OWNER_LABELS: Record<'state' | 'workers' | 'specialists' | 'elites', string> = {
+  state: 'Гос.',
+  workers: 'Раб.',
+  specialists: 'Спец.',
+  elites: 'Элит.',
+};
 
 
 /** Multiplier applied to recycler water output without accelerating ruin depletion. */
@@ -2178,6 +2322,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 10,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
+    static: true,
     iconKey: 'power_grid',
   },
   wood_power: {

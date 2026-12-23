@@ -1,5 +1,13 @@
 import type { City, GameState, MoneyTransferRecord, NeutralCityArmy } from './types';
-import { CENTS_PER_CREDIT, fromCents, getWalletBalanceCents, transfer } from './money';
+import {
+  CENTS_PER_CREDIT,
+  applyCityPopDelta,
+  ensureCityClasses,
+  fromCents,
+  getWalletBalanceCents,
+  syncCityLegacyMirrors,
+  transfer,
+} from './money';
 
 /**
  * Abstract, city-bound private militia. It deliberately is not a player/raider
@@ -57,37 +65,38 @@ export function advanceNeutralCityArmies(
   for (const city of cities) {
     if (city.owner !== -1 || !city.privateEco || !city.privateStock?.derived) continue;
     const army = ensureArmy(city);
+    const classes = ensureCityClasses(city);
+    const workersPop = Math.max(0, Math.floor(classes.workers.pop));
     const pop = Math.max(0, Math.floor(city.pop));
-    const workers = Math.max(0, city.privateEco?.availableWorkers ?? pop * 0.2);
+    const workers = Math.max(0, city.privateEco?.availableWorkers ?? workersPop * 0.2);
 
-    const poolRef = { kind: 'privatePool' as const, cityId: city.id };
-    const citizensRef = { kind: 'citizens' as const, cityId: city.id };
+    const poolRef = { kind: 'investPool' as const, cityId: city.id, classKey: 'elites' as const };
+    const workersWalletRef = { kind: 'classWallet' as const, cityId: city.id, classKey: 'workers' as const };
 
     const getPoolCents = () =>
       state
         ? getWalletBalanceCents(state, poolRef)
-        : Math.max(0, Math.trunc(city.privateEco.regionalPoolCents ?? 0));
+        : Math.max(0, Math.trunc(classes.elites.investPoolCents ?? 0));
 
     const doTransfer = (amountCents: number, reason: string): number => {
       const req = Math.max(0, Math.trunc(amountCents));
       if (req === 0) return 0;
       if (state) {
-        const paid = transfer(state, poolRef, citizensRef, req, reason, {
+        const paid = transfer(state, poolRef, workersWalletRef, req, reason, {
           capToAvailable: true,
           ledger: onAudit ? undefined : ledger,
         });
         if (paid > 0 && onAudit) {
-          onAudit({ turn: state.turn, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+          onAudit({ turn: state.turn, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
         }
         return paid;
       }
-      const paid = Math.min(req, Math.max(0, Math.trunc(city.privateEco.regionalPoolCents ?? 0)));
-      city.privateEco.regionalPoolCents = Math.trunc(city.privateEco.regionalPoolCents ?? 0) - paid;
-      city.privateEco.citizenCreditsCents = Math.trunc(city.privateEco.citizenCreditsCents ?? 0) + paid;
-      city.privateEco.regionalPool = fromCents(city.privateEco.regionalPoolCents);
-      city.privateEco.citizenCredits = fromCents(city.privateEco.citizenCreditsCents);
-      if (paid > 0 && onAudit) onAudit({ turn: 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
-      else if (paid > 0 && ledger) ledger.push({ turn: 0, from: `privatePool:${city.id}`, to: `citizens:${city.id}`, amountCents: paid, reason });
+      const paid = Math.min(req, Math.max(0, Math.trunc(classes.elites.investPoolCents ?? 0)));
+      classes.elites.investPoolCents = Math.trunc(classes.elites.investPoolCents ?? 0) - paid;
+      classes.workers.walletCents = Math.trunc(classes.workers.walletCents ?? 0) + paid;
+      syncCityLegacyMirrors(city);
+      if (paid > 0 && onAudit) onAudit({ turn: 0, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
+      else if (paid > 0 && ledger) ledger.push({ turn: 0, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
       return paid;
     };
 
@@ -137,7 +146,7 @@ export function advanceNeutralCityArmies(
 
     // Grow slowly, only when the private pool and physical inputs can pay for it.
     const room = Math.max(0, army.targetPersonnel - army.personnel);
-    const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, pop, workers * 0.08));
+    const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, workersPop, workers * 0.08));
     if (fullyPaid && fullySupplied && recruit >= 1) {
       const reqCents = recruit * RECRUIT_CENTS_PER_PERSON;
       const ammo = recruit * RECRUIT_AMMO_PER_PERSON;
@@ -150,7 +159,7 @@ export function advanceNeutralCityArmies(
         doTransfer(reqCents, 'militia_recruit');
         city.privateStock.derived.ammo = Number((city.privateStock.derived.ammo - ammo).toFixed(2));
         city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
-        city.pop = Math.max(0, city.pop - Math.floor(recruit));
+        applyCityPopDelta(city, -Math.floor(recruit), 'workers');
         army.personnel += Math.floor(recruit);
 
       }
@@ -160,7 +169,7 @@ export function advanceNeutralCityArmies(
       const desertions = Math.max(1, Math.ceil(army.personnel * 0.02));
       const returned = Math.min(desertions, army.personnel);
       army.personnel -= returned;
-      city.pop += returned;
+      applyCityPopDelta(city, returned, 'workers');
     }
 
 

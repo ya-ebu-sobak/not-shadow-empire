@@ -32,7 +32,7 @@ import {
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
-import { fromCents, getWalletBalanceCents, toCents, transfer } from './money';
+import { applyCityPopDelta, fromCents, getWalletBalanceCents, toCents, totalEquityCents, transfer } from './money';
 import type {
   BuildMaterial,
   CargoShipment,
@@ -665,7 +665,7 @@ export function computeFactionLogistics(
       const power = Math.round(def.lisGenPerUnit * a.units);
       if (power <= 0) continue;
       const eqState = Math.max(0, a.equityCents?.state ?? 0);
-      const eqTotal = eqState + Math.max(0, a.equityCents?.privatePool ?? 0) + Math.max(0, a.equityCents?.citizens ?? 0);
+      const eqTotal = a.equityCents ? totalEquityCents(a.equityCents) : eqState;
       const isPub = eqTotal <= 0 || eqState / eqTotal >= 0.5;
       const stateShare = eqTotal > 0 ? eqState / eqTotal : 1;
       hubs.push({ x: hx, y: hy, power, ownership: isPub ? 'public' : 'private' });
@@ -920,7 +920,7 @@ export function computeFactionLogistics(
       const dem = def.lisDemandPerUnit * a.units;
       localDemand[tIdx] += dem;
       const eqState = Math.max(0, a.equityCents?.state ?? 0);
-      const eqTotal = eqState + Math.max(0, a.equityCents?.privatePool ?? 0) + Math.max(0, a.equityCents?.citizens ?? 0);
+      const eqTotal = a.equityCents ? totalEquityCents(a.equityCents) : eqState;
       const stateShare = eqTotal > 0 ? eqState / eqTotal : 1;
       pubLocalUsed += dem * stateShare;
       privLocalUsed += dem * (1 - stateShare);
@@ -1726,7 +1726,11 @@ export function reclaimTerritory(state: GameState): void {
       state.units = state.units.filter((u) => u.id !== militiaUnitId);
     }
     city.neutralArmy = undefined;
-    city.pop = Math.max(500, Math.round(city.pop * 0.85)) + disbandedMilitia;
+    const targetAfterLoss = Math.max(500, Math.round(city.pop * 0.85));
+    applyCityPopDelta(city, targetAfterLoss - city.pop);
+    if (disbandedMilitia > 0) {
+      applyCityPopDelta(city, disbandedMilitia, 'workers');
+    }
     city.owner = newOwner;
     city.pendingDemolishes = {};
     if (city.construction) {

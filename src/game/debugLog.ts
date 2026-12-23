@@ -1,14 +1,25 @@
 import {
   PHYSICAL_RESOURCE_KEYS,
+  getBaseMarketPriceCents,
+  getCityMarketPriceCents,
   getPhysicalResourceName,
   getStockpilePhysicalValue,
 } from './constants';
+import {
+  ensureCityClasses,
+  getCityTotalClassInvestPoolsCents,
+  getCityTotalClassWalletsCents,
+  getOwnershipShares,
+} from './money';
 import type {
   City,
   DebugActionEvent,
   DebugAnomaly,
   DebugCitySummary,
+  DebugClassSnapshot,
   DebugEconomyLog,
+  DebugFundingEvent,
+  DebugMarketPriceSnapshot,
   DebugResourceSnapshot,
   DebugStageDrift,
   DebugTurnLogEntry,
@@ -17,18 +28,27 @@ import type {
   MoneyFlowLine,
   MoneyFlowStage,
   PhysicalResourceKey,
+  SocialClassKey,
   WalletAudit,
   WalletId,
 } from './types';
 import type { CityTurnSummary } from './propertyEconomy';
+
+const CLASS_KEYS: readonly SocialClassKey[] = ['workers', 'specialists', 'elites'];
 
 export const MAX_DEBUG_TURN_ENTRIES = 200;
 export const MAX_DEBUG_ACTION_EVENTS = 500;
 
 export const WALLET_LABELS: Record<WalletId, string> = {
   treasury: 'Казна',
-  citizens: 'Граждане',
-  privatePool: 'Частный пул',
+  citizens: 'Граждане (все)',
+  privatePool: 'Частный пул (элита)',
+  workersWallet: 'Кошелёк: рабочие',
+  specialistsWallet: 'Кошелёк: специалисты',
+  elitesWallet: 'Кошелёк: элита',
+  workersPool: 'Капитал: рабочие',
+  specialistsPool: 'Капитал: специалисты',
+  elitesPool: 'Капитал: элита',
   asset: 'Касса актива',
   assetBuffer: 'Инвестрезерв актива',
   village: 'Деревня',
@@ -57,6 +77,7 @@ export interface WalletSnapshot {
   treasury: number;
   citizens: number;
   privatePool: number;
+  totalInvestPools?: number;
   assets?: number;
   assetBuffers?: number;
 }
@@ -64,6 +85,7 @@ export interface WalletSnapshot {
 export interface CityWalletSnapshot {
   citizens: number;
   privatePool: number;
+  totalInvestPools?: number;
   assets?: number;
   assetBuffers?: number;
 }
@@ -73,6 +95,7 @@ export interface WorldOwnershipCitySnapshot {
   owner: number;
   citizens: number;
   privatePool: number;
+  totalInvestPools?: number;
   assets: number;
   assetBuffers: number;
   stocks: Record<PhysicalResourceKey, number>;
@@ -240,12 +263,15 @@ export function ensureDebugLog(state: GameState): DebugEconomyLog {
 export function captureFactionWallets(state: GameState, faction: number): WalletSnapshot {
   let citizens = 0;
   let privatePool = 0;
+  let totalInvestPools = 0;
   const ownedCityIds = new Set<string>();
   for (const c of state.cities) {
     if (c.owner !== faction) continue;
     ownedCityIds.add(c.id);
-    citizens += Math.trunc(c.privateEco?.citizenCreditsCents ?? 0);
-    privatePool += Math.trunc(c.privateEco?.regionalPoolCents ?? 0);
+    const cls = ensureCityClasses(c);
+    citizens += getCityTotalClassWalletsCents(c);
+    privatePool += Math.trunc(cls.elites.investPoolCents);
+    totalInvestPools += getCityTotalClassInvestPoolsCents(c);
   }
   let assets = 0;
   let assetBuffers = 0;
@@ -255,7 +281,7 @@ export function captureFactionWallets(state: GameState, faction: number): Wallet
     assetBuffers += Math.trunc(a.investmentBufferCents ?? 0);
   }
   const treasury = Math.trunc(state.treasuryCents?.[faction] ?? Math.round((state.stockpiles[faction]?.derived?.credits ?? 0) * 100));
-  return { treasury, citizens, privatePool, assets, assetBuffers };
+  return { treasury, citizens, privatePool, totalInvestPools, assets, assetBuffers };
 }
 
 export function captureCityWallets(city: City, state?: GameState): CityWalletSnapshot {
@@ -268,9 +294,11 @@ export function captureCityWallets(city: City, state?: GameState): CityWalletSna
       assetBuffers += Math.trunc(a.investmentBufferCents ?? 0);
     }
   }
+  const cls = ensureCityClasses(city);
   return {
-    citizens: Math.trunc(city.privateEco?.citizenCreditsCents ?? 0),
-    privatePool: Math.trunc(city.privateEco?.regionalPoolCents ?? 0),
+    citizens: getCityTotalClassWalletsCents(city),
+    privatePool: Math.trunc(cls.elites.investPoolCents),
+    totalInvestPools: getCityTotalClassInvestPoolsCents(city),
     ...(state ? { assets, assetBuffers } : {}),
   };
 }
@@ -313,12 +341,14 @@ export function captureWorldCityOwnership(state: GameState): WorldOwnershipSnaps
           getStockpilePhysicalValue(c.privateStock, key)
       );
     }
+    const cls = ensureCityClasses(c);
     const aTot = assetTotalsByCity.get(c.id);
     byCityId.set(c.id, {
       cityName: c.name,
       owner: c.owner,
-      citizens: Math.trunc(c.privateEco?.citizenCreditsCents ?? 0),
-      privatePool: Math.trunc(c.privateEco?.regionalPoolCents ?? 0),
+      citizens: getCityTotalClassWalletsCents(c),
+      privatePool: Math.trunc(cls.elites.investPoolCents),
+      totalInvestPools: getCityTotalClassInvestPoolsCents(c),
       assets: aTot?.assets ?? 0,
       assetBuffers: aTot?.assetBuffers ?? 0,
       stocks,
@@ -348,8 +378,8 @@ export function buildLedgerFlowLines(
   const walletId = (key: string): WalletId => {
     if (!relevantWalletKeys.has(key)) return 'external';
     if (key.startsWith('state:')) return 'treasury';
-    if (key.startsWith('citizens:')) return 'citizens';
-    if (key.startsWith('privatePool:')) return 'privatePool';
+    if (key.startsWith('wallet:workers:') || key.startsWith('wallet:specialists:') || key.startsWith('wallet:elites:') || key.startsWith('citizens:')) return 'citizens';
+    if (key.startsWith('investPool:workers:') || key.startsWith('investPool:specialists:') || key.startsWith('investPool:elites:') || key.startsWith('privatePool:')) return 'privatePool';
     if (key.startsWith('asset:')) return 'asset';
     if (key.startsWith('assetBuffer:')) return 'assetBuffer';
     if (key.startsWith('village:')) return 'village';
@@ -439,6 +469,10 @@ function factionLedgerWalletKeys(
     ownedCityIds.add(city.id);
     keys.add(`citizens:${city.id}`);
     keys.add(`privatePool:${city.id}`);
+    for (const ck of CLASS_KEYS) {
+      keys.add(`wallet:${ck}:${city.id}`);
+      keys.add(`investPool:${ck}:${city.id}`);
+    }
   }
   for (const asset of state.assets ?? []) {
     if (!ownedCityIds.has(asset.cityId)) continue;
@@ -454,6 +488,10 @@ function cityLedgerWalletKeys(
   ledger: GameState['lastTransferLedger'] = state.lastTransferLedger
 ): Set<string> {
   const keys = new Set([`citizens:${cityId}`, `privatePool:${cityId}`]);
+  for (const ck of CLASS_KEYS) {
+    keys.add(`wallet:${ck}:${cityId}`);
+    keys.add(`investPool:${ck}:${cityId}`);
+  }
   for (const asset of state.assets ?? []) {
     if (asset.cityId !== cityId) continue;
     keys.add(`asset:${asset.id}`);
@@ -1005,8 +1043,105 @@ function buildCitySummary(
     foodAffordabilityDeficit: r1(foodAffordabilityDeficit),
     militiaPersonnel: city.neutralArmy?.personnel,
     militiaWages: city.neutralArmy?.lastWages,
+    classes: (() => {
+      const cls = ensureCityClasses(city);
+      const out = {} as Record<SocialClassKey, DebugClassSnapshot>;
+      for (const ck of CLASS_KEYS) {
+        const s = cls[ck];
+        out[ck] = {
+          classKey: ck,
+          pop: s.pop,
+          employed: s.employed,
+          unemployed: s.unemployed,
+          wallet: r2(s.walletCents / 100),
+          investPool: r2(s.investPoolCents / 100),
+          wages: r2(s.lastWagesCents / 100),
+          dividends: r2(s.lastDividendsCents / 100),
+          taxPaid: r2(s.lastTaxPaidCents / 100),
+          savingsTransfer: r2(s.lastSavingsTransferCents / 100),
+          baseConsumption: r2(s.lastBaseConsumptionCents / 100),
+          extraConsumption: r2(s.lastExtraConsumptionCents / 100),
+          savingsRate: s.savingsRate,
+          taxRate: s.taxRate,
+          spendRate: s.spendRate,
+        };
+      }
+      return out;
+    })(),
+    classMobility: (city.lastClassMobility ?? []).map((ev) => ({
+      from: ev.from,
+      to: ev.to,
+      count: ev.count,
+      transferredCashCents: Math.trunc(ev.transferredCashCents),
+    })),
     issues,
   };
+}
+
+function buildMarketPriceSnapshots(cities: City[]): Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>> {
+  const out: Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>> = {};
+  if (cities.length === 0) return out;
+  const primary = cities[0];
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    const baseCents = Math.max(1, getBaseMarketPriceCents(rk));
+    const priceCents = getCityMarketPriceCents(primary, rk);
+    out[rk] = {
+      price: r2(priceCents / 100),
+      basePrice: r2(baseCents / 100),
+      pctOfBase: Math.round((priceCents / baseCents) * 100),
+    };
+  }
+  return out;
+}
+
+function buildOwnershipSharesByClass(state: GameState, cityIds: Set<string>) {
+  let stateSum = 0;
+  let workersSum = 0;
+  let specialistsSum = 0;
+  let elitesSum = 0;
+  let count = 0;
+  for (const a of state.assets ?? []) {
+    if (!cityIds.has(a.cityId) || a.units <= 0) continue;
+    const sh = getOwnershipShares(a.equityCents);
+    stateSum += sh.state;
+    workersSum += sh.workers;
+    specialistsSum += sh.specialists;
+    elitesSum += sh.elites;
+    count++;
+  }
+  if (count === 0) return { state: 0, workers: 0, specialists: 0, elites: 0 };
+  return {
+    state: r2((stateSum / count) * 100),
+    workers: r2((workersSum / count) * 100),
+    specialists: r2((specialistsSum / count) * 100),
+    elites: r2((elitesSum / count) * 100),
+  };
+}
+
+function extractFundingEvents(
+  ledger: GameState['lastTransferLedger'],
+  cityIds: Set<string>
+): DebugFundingEvent[] {
+  const out: DebugFundingEvent[] = [];
+  for (const t of ledger ?? []) {
+    const isFunding = /^(open_core|open_hex|open_asset|expand|invest|state_invest|loss_call):/i.test(t.reason);
+    if (!isFunding) continue;
+    const belongs =
+      [...cityIds].some((cid) => t.from.includes(cid) || t.to.includes(cid) || t.reason.includes(cid)) ||
+      t.from.startsWith('state:');
+    if (!belongs) continue;
+    const source = t.from.startsWith('state:')
+      ? 'treasury'
+      : t.from.startsWith('investPool:')
+        ? t.from.split(':').slice(0, 2).join(':')
+        : t.from;
+    out.push({
+      reason: t.reason,
+      source,
+      amount: r2(t.amountCents / 100),
+    });
+  }
+  return out;
 }
 
 function pushTurnEntry(log: DebugEconomyLog, entry: DebugTurnLogEntry): void {
@@ -1037,7 +1172,9 @@ export function finalizeFactionTurnAudit(
   const auditLines = ledgerLines.length > 0 ? ledgerLines : sink.flowLines;
   const treasuryAudit = buildWalletAudit(before.treasury, after.treasury, auditLines, 'treasury');
   const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditLines, 'citizens');
-  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, auditLines, 'privatePool');
+  const poolBefore = before.totalInvestPools ?? before.privatePool;
+  const poolAfter = after.totalInvestPools ?? after.privatePool;
+  const poolAudit = buildWalletAudit(poolBefore, poolAfter, auditLines, 'privatePool');
 
   const { externalIn, externalOut } = computeExternalSummary(auditLines);
   const ruinsInCents = auditLines
@@ -1051,7 +1188,7 @@ export function finalizeFactionTurnAudit(
   const totalDeltaCents =
     (after.treasury - before.treasury) +
     (after.citizens - before.citizens) +
-    (after.privatePool - before.privatePool) +
+    (poolAfter - poolBefore) +
     ((after.assets ?? 0) - (before.assets ?? 0)) +
     ((after.assetBuffers ?? 0) - (before.assetBuffers ?? 0));
   const externalNetCents = Math.round(externalIn * 100) - Math.round(externalOut * 100) + ruinsInCents + villageNetCents;
@@ -1066,6 +1203,7 @@ export function finalizeFactionTurnAudit(
   const stalledProjects = state.tiles.reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === faction && Boolean(p.stalledReason)).length, 0) + ownedCities.filter((c) => c.construction?.stalledReason).length;
 
   const cities = ownedCities.map((c) => buildCitySummary(c, eco));
+  const ownedCityIdSet = new Set(ownedCities.map((c) => c.id));
   const workforceAvailable = cities.reduce((s, c) => s + c.availableWorkers, 0);
   const publicWorkforceUsed = cities.reduce((s, c) => s + c.publicWorkers, 0);
   const privateWorkforceUsed = cities.reduce((s, c) => s + c.privateWorkers, 0);
@@ -1093,6 +1231,9 @@ export function finalizeFactionTurnAudit(
     treasuryPayRatio: sink.monetary?.treasuryPayRatio ?? 1,
     collectScale: sink.monetary?.minCollectScale ?? 1,
     resources: buildResourceSnapshotsForCities(ownedCities, eco, sink.overflowEvents),
+    marketPrices: buildMarketPriceSnapshots(ownedCities),
+    fundingEvents: extractFundingEvents(activeLedger, ownedCityIdSet),
+    ownershipSharesByClass: buildOwnershipSharesByClass(state, ownedCityIdSet),
     energyRatio: eco?.energyRatio ?? 1,
     pubEnergyRatio: eco?.pubEnergyRatio ?? 1,
     privEnergyRatio: eco?.privEnergyRatio ?? 1,
@@ -1256,7 +1397,10 @@ export function finalizeNeutralCityTurnAudit(
   const ledgerCityLines = buildLedgerFlowLines(activeLedger, cityLedgerWalletKeys(state, city.id, activeLedger));
   const auditCityLines = ledgerCityLines.length > 0 ? ledgerCityLines : cityLines;
   const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditCityLines, 'citizens');
-  const poolAudit = buildWalletAudit(before.privatePool, after.privatePool, auditCityLines, 'privatePool');
+  const poolBefore = before.totalInvestPools ?? before.privatePool;
+  const poolAfterEco = afterEconomy.totalInvestPools ?? afterEconomy.privatePool;
+  const poolAfter = after.totalInvestPools ?? after.privatePool;
+  const poolAudit = buildWalletAudit(poolBefore, poolAfter, auditCityLines, 'privatePool');
   const { externalIn, externalOut } = computeExternalSummary(auditCityLines);
   const ruinsInCents = auditCityLines
     .filter((ln) => ln.from === 'ruins' && ln.to !== 'ruins')
@@ -1268,7 +1412,7 @@ export function finalizeNeutralCityTurnAudit(
   }, 0);
   const totalDeltaCents =
     (after.citizens - before.citizens) +
-    (after.privatePool - before.privatePool) +
+    (poolAfter - poolBefore) +
     ((after.assets ?? 0) - (before.assets ?? 0)) +
     ((after.assetBuffers ?? 0) - (before.assetBuffers ?? 0));
   const externalNetCents = Math.round(externalIn * 100) - Math.round(externalOut * 100) + ruinsInCents + villageNetCents;
@@ -1283,9 +1427,9 @@ export function finalizeNeutralCityTurnAudit(
   const milPoolFlow = sumLinesForWallet(militiaLines, 'privatePool');
 
   const ecCitDelta = (afterEconomy.citizens - before.citizens) / 100;
-  const ecPoolDelta = (afterEconomy.privatePool - before.privatePool) / 100;
+  const ecPoolDelta = (poolAfterEco - poolBefore) / 100;
   const milCitDelta = (after.citizens - afterEconomy.citizens) / 100;
-  const milPoolDelta = (after.privatePool - afterEconomy.privatePool) / 100;
+  const milPoolDelta = (poolAfter - poolAfterEco) / 100;
 
   const ecCitLogged = r1(ecCitFlow.inflows - ecCitFlow.outflows);
   const ecPoolLogged = r1(ecPoolFlow.inflows - ecPoolFlow.outflows);
@@ -1395,6 +1539,9 @@ export function finalizeNeutralCityTurnAudit(
     treasuryPayRatio: 1,
     collectScale: cityMon?.collectScale ?? 1,
     resources: buildResourceSnapshotsForCities([city], eco, cityOverflows, city.id),
+    marketPrices: buildMarketPriceSnapshots([city]),
+    fundingEvents: extractFundingEvents(ledgerSlice ?? state.lastTransferLedger, new Set([city.id])),
+    ownershipSharesByClass: buildOwnershipSharesByClass(state, new Set([city.id])),
     energyRatio: citySummary
       ? Number(citySummary.energyRatio.toFixed(2))
       : eco?.privEnergyRatio ?? 1,
@@ -1680,8 +1827,8 @@ export function buildDebugLogCsv(state: GameState): string {
       .join(';');
   });
   const assetHeaders = [
-    'ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ресурс', 'Ед.', 'Пауза',
-    'Cash cents', 'Investment buffer cents', 'State equity cents', 'Private pool equity cents', 'Citizens equity cents',
+    'ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ресурс', 'Ед.', 'Пауза', 'Статичный', 'Загрузка гос%', 'Источник',
+    'Cash cents', 'Investment buffer cents', 'State equity cents', 'Workers equity cents', 'Specialists equity cents', 'Elites equity cents',
     'Output', 'Input ratio', 'LIS efficiency',
     'Revenue cents', 'Wages cents', 'Upkeep cents', 'Tax cents', 'Dividend cents', 'Payback turns', 'Loss downsize',
   ];
@@ -1690,8 +1837,8 @@ export function buildDebugLogCsv(state: GameState): string {
   const padCsvRow = (cells: Array<string | number | null | undefined>) =>
     [...cells, ...Array(Math.max(0, csvWidth - cells.length)).fill('')].map(csvCell).join(';');
   const assetRows = (state.assets ?? []).map((a) => padCsvRow([
-    'ASSET', state.turn, a.id, a.cityId, a.sector, a.resource ?? '', a.units, a.paused ? 1 : 0,
-    a.cashCents, a.investmentBufferCents, a.equityCents.state, a.equityCents.privatePool, a.equityCents.citizens,
+    'ASSET', state.turn, a.id, a.cityId, a.sector, a.resource ?? '', a.units, a.paused ? 1 : 0, a.static ? 1 : 0, a.stateLoadPct ?? 100, a.lastFundingSource ?? '',
+    a.cashCents, a.investmentBufferCents, a.equityCents.state, a.equityCents.workers, a.equityCents.specialists, a.equityCents.elites,
     a.lastOutput ?? '', a.lastInputRatio ?? '', a.lastLisEff ?? '',
     a.lastRevenueCents ?? '', a.lastWagesCents ?? '', a.lastUpkeepCents ?? '',
     a.lastTaxCents ?? '', a.lastDividendCents ?? '', a.lastPaybackTurns ?? '', a.lastLossDownsize ? 1 : 0,
