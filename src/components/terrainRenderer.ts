@@ -27,14 +27,14 @@ const LX = LIGHT_X / LIGHT_LEN;
 const LY = LIGHT_Y / LIGHT_LEN;
 const LZ = LIGHT_Z / LIGHT_LEN;
 
-interface PolyLineSeg {
+export interface PolyLineSeg {
   x1: number;
   y1: number;
   x2: number;
   y2: number;
 }
 
-interface RidgeAccent {
+export interface RidgeAccent {
   x1: number;
   y1: number;
   x2: number;
@@ -46,6 +46,13 @@ interface RidgeAccent {
 type TerrainCanvas = HTMLCanvasElement | OffscreenCanvas | ImageBitmap;
 type TerrainCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
+interface TerrainBakeState {
+  width: number;
+  height: number;
+  config: { seed: number };
+  tiles: ReadonlyArray<{ terrain: number }>;
+}
+
 interface TerrainMipLevel {
   canvas: TerrainCanvas;
   scale: number;
@@ -53,7 +60,6 @@ interface TerrainMipLevel {
 
 export interface StylizedTerrainCache {
   key: string;
-  tilesRef: GameState['tiles'];
   wrapW: number;
   mapH: number;
   baseScale: number;
@@ -335,7 +341,7 @@ interface TileRangeInfo {
   isPlateauHint: boolean;
 }
 
-function precomputeTileRangeInfo(state: GameState): TileRangeInfo[] {
+function precomputeTileRangeInfo(state: TerrainBakeState): TileRangeInfo[] {
   const { width, height, tiles } = state;
   const info: TileRangeInfo[] = new Array(width * height);
 
@@ -444,7 +450,7 @@ function buildMipPyramid(source: HTMLCanvasElement | OffscreenCanvas): TerrainMi
  * the current planet map. Completely preserves `state.tiles` gameplay data.
  */
 export function buildStylizedTerrainCache(
-  state: GameState,
+  state: TerrainBakeState,
   key: string
 ): StylizedTerrainCache {
   const { width, height, tiles } = state;
@@ -455,7 +461,16 @@ export function buildStylizedTerrainCache(
   // Choose base raster resolution intelligently from map architecture:
   // ~1.1-1.35x world pixels gives silky smooth heightfield & slopes (<200ms bake),
   // while vector contours stay razor sharp at ANY zoom!
-  const baseScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
+  const preferredScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
+  // Keep worker/offscreen raster allocations below conservative browser canvas limits.
+  const maxCanvasDimension = 8192;
+  const maxCanvasPixels = 24_000_000;
+  const baseScale = Math.min(
+    preferredScale,
+    maxCanvasDimension / wrapW,
+    maxCanvasDimension / mapH,
+    Math.sqrt(maxCanvasPixels / (wrapW * mapH))
+  );
   const gw = Math.max(2, Math.ceil(wrapW * baseScale));
   const gh = Math.max(2, Math.ceil(mapH * baseScale));
   const invS = 1 / baseScale;
@@ -743,7 +758,6 @@ export function buildStylizedTerrainCache(
   const snowWeightSum = new Float32Array(totalPx);
   const snowSupportR = kernelR * 1.45;
   const snowSupportR2 = snowSupportR * snowSupportR;
-  const snowPixelRadius = Math.ceil(snowSupportR * baseScale);
   for (let ti = 0; ti < hexTerr.length; ti++) {
     const peak = mountainPeak[ti];
     if (peak <= 0) continue;
@@ -879,7 +893,6 @@ export function buildStylizedTerrainCache(
   if (!rctx) {
     return {
       key,
-      tilesRef: state.tiles,
       wrapW,
       mapH,
       baseScale,
@@ -1184,7 +1197,6 @@ export function buildStylizedTerrainCache(
 
   return {
     key,
-    tilesRef: state.tiles,
     wrapW,
     mapH,
     baseScale,
