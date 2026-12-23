@@ -43,8 +43,11 @@ interface RidgeAccent {
   isAlpine: boolean;
 }
 
+type TerrainCanvas = HTMLCanvasElement | OffscreenCanvas | ImageBitmap;
+type TerrainCanvasContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
 interface TerrainMipLevel {
-  canvas: HTMLCanvasElement;
+  canvas: TerrainCanvas;
   scale: number;
 }
 
@@ -399,9 +402,19 @@ function precomputeTileRangeInfo(state: GameState): TileRangeInfo[] {
   return info;
 }
 
-// ---------- Mipmap Pyramid Builder ----------
+// ---------- Canvas / Mipmap Helpers ----------
 
-function buildMipPyramid(source: HTMLCanvasElement): TerrainMipLevel[] {
+function createTerrainCanvas(width: number, height: number): HTMLCanvasElement | OffscreenCanvas {
+  if (typeof OffscreenCanvas !== 'undefined' && typeof document === 'undefined') {
+    return new OffscreenCanvas(width, height);
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
+function buildMipPyramid(source: HTMLCanvasElement | OffscreenCanvas): TerrainMipLevel[] {
   const mips: TerrainMipLevel[] = [{ canvas: source, scale: 1 }];
   let prev = source;
   let scale = 1;
@@ -410,9 +423,7 @@ function buildMipPyramid(source: HTMLCanvasElement): TerrainMipLevel[] {
     const nw = Math.max(1, Math.round(prev.width * 0.5));
     const nh = Math.max(1, Math.round(prev.height * 0.5));
     if (nw < 128 || nh < 64) break;
-    const c = document.createElement('canvas');
-    c.width = nw;
-    c.height = nh;
+    const c = createTerrainCanvas(nw, nh);
     const ctx = c.getContext('2d');
     if (!ctx) break;
     ctx.imageSmoothingEnabled = true;
@@ -753,9 +764,7 @@ export function buildStylizedTerrainCache(
   }
 
   // --- Pass 3: Compose Unified Shaded Relief Raster (NW Illumination + Imhof Color Split) ---
-  const reliefCanvas = document.createElement('canvas');
-  reliefCanvas.width = gw;
-  reliefCanvas.height = gh;
+  const reliefCanvas = createTerrainCanvas(gw, gh);
   const rctx = reliefCanvas.getContext('2d');
   if (!rctx) {
     return {
@@ -1033,9 +1042,7 @@ export function buildStylizedTerrainCache(
 
   // Build full composite canvas WITH crisp contours for ultra-fast,
   // shimmer-free zoomed-out overview rendering (single blit + mipmap selection!).
-  const compositeCanvas = document.createElement('canvas');
-  compositeCanvas.width = gw;
-  compositeCanvas.height = gh;
+  const compositeCanvas = createTerrainCanvas(gw, gh);
   const cctx = compositeCanvas.getContext('2d');
   if (cctx) {
     cctx.imageSmoothingEnabled = true;
@@ -1077,7 +1084,7 @@ export function buildStylizedTerrainCache(
 // ---------- Drawing Helpers ----------
 
 function drawContourLayer(
-  ctx: CanvasRenderingContext2D,
+  ctx: TerrainCanvasContext,
   segs: readonly PolyLineSeg[],
   strokeStyle: string,
   lineWidth: number
@@ -1096,7 +1103,7 @@ function drawContourLayer(
 }
 
 function drawRidgeAccents(
-  ctx: CanvasRenderingContext2D,
+  ctx: TerrainCanvasContext,
   highlights: readonly RidgeAccent[],
   shadows: readonly RidgeAccent[],
   alphaScale: number
