@@ -1,4 +1,4 @@
-import { HEX_SIZE, hexCenter, wrapWorldWidth } from '../game/hexMath';
+import { DIRS_ODD_R, HEX_SIZE, hexCenter, wrapWorldWidth, wrapX } from '../game/hexMath';
 import type { TerrainType } from '../game/types';
 
 /**
@@ -494,6 +494,48 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
           case 5: col = [206, 174, 116]; break;
           case 7: col = [188, 204, 210]; break;
           default: col = [119, 139, 86]; break;
+        }
+
+        // Feather only the biome colour across shared hex edges. Height and terrain
+        // ownership stay locked to the owning hex, so mountains never spill onto plains.
+        if (terrainType !== 0) {
+          const ddx = xRef - t.cx;
+          const ddy = yRef - t.cy;
+          const normals = [
+            [1, 0], [0.5, -0.8660254], [-0.5, -0.8660254],
+            [-1, 0], [-0.5, 0.8660254], [0.5, 0.8660254],
+          ];
+          let edge = 0;
+          let edgeDistance = -Infinity;
+          for (let e = 0; e < 6; e++) {
+            const projection = ddx * normals[e][0] + ddy * normals[e][1];
+            if (projection > edgeDistance) {
+              edgeDistance = projection;
+              edge = e;
+            }
+          }
+          const blend = 0.5 + 0.5 * smoothstep(0, 8, Math.sqrt(3) * R * 0.5 - edgeDistance);
+          if (blend < 0.999) {
+            const [ndx, ndy] = DIRS_ODD_R[t.r & 1][edge];
+            const nx = wrapX(t.q + ndx, width);
+            const ny = t.r + ndy;
+            if (ny >= 0 && ny < height) {
+              const neighborType = tiles[ny * width + nx]?.terrain ?? 0;
+              if (neighborType !== 0 && neighborType !== terrainType) {
+                let neighborColor: number[];
+                switch (neighborType) {
+                  case 2: neighborColor = [68, 86, 57]; break;
+                  case 3: neighborColor = [132, 143, 91]; break;
+                  case 4:
+                  case 6: neighborColor = [112, 103, 100]; break;
+                  case 5: neighborColor = [206, 174, 116]; break;
+                  case 7: neighborColor = [188, 204, 210]; break;
+                  default: neighborColor = [119, 139, 86]; break;
+                }
+                col = color(neighborColor, col, blend);
+              }
+            }
+          }
         }
         const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
         if (terrainType === 3 || terrainType === 4 || terrainType === 6) {
