@@ -608,6 +608,10 @@ export function buildStylizedTerrainCache(
             dirXSum += rangeInfo[ti].dirX * kStrong * 1.4;
             dirYSum += rangeInfo[ti].dirY * kStrong * 1.4;
             dirWSum += kStrong * 1.4;
+            if (kStrong > peakTileWeight) {
+              peakTileWeight = kStrong;
+              peakTileIdx = ti;
+            }
           } else if (terr === 7) w7 += kStrong;
         }
       }
