@@ -1,5 +1,5 @@
 import { buildStylizedTerrainCache } from './terrainRenderer';
-import type { PolyLineSeg, RidgeAccent } from './terrainRenderer';
+import type { PolyLineSeg } from './terrainRenderer';
 
 interface TerrainWorkerRequest {
   key: string;
@@ -21,8 +21,6 @@ interface TerrainWorkerResponse {
   contourMinor: PolyLineSeg[];
   contourMajor: PolyLineSeg[];
   plateauRims: PolyLineSeg[];
-  ridgeHighlights: RidgeAccent[];
-  ridgeShadows: RidgeAccent[];
 }
 
 const workerScope = self as unknown as {
@@ -47,10 +45,7 @@ workerScope.onmessage = (event) => {
       throw new Error('Terrain worker expected OffscreenCanvas output');
     };
     const mips = cache.mips.map(({ canvas, scale }) => ({ bitmap: toBitmap(canvas), scale }));
-    const reliefOnlyMips = cache.reliefOnlyMips.map(({ canvas, scale }) => ({
-      bitmap: toBitmap(canvas),
-      scale,
-    }));
+    const reliefOnlyMips = mips;
     const response: TerrainWorkerResponse = {
       key: cache.key,
       wrapW: cache.wrapW,
@@ -63,12 +58,9 @@ workerScope.onmessage = (event) => {
       contourMinor: cache.contourMinor,
       contourMajor: cache.contourMajor,
       plateauRims: cache.plateauRims,
-      ridgeHighlights: cache.ridgeHighlights,
-      ridgeShadows: cache.ridgeShadows,
     };
     const transfer = [
-      ...mips.map((entry) => entry.bitmap),
-      ...reliefOnlyMips.map((entry) => entry.bitmap),
+      ...new Set(mips.map((entry) => entry.bitmap)),
     ];
     workerScope.postMessage(response, transfer);
   } catch (error) {
