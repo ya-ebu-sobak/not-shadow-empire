@@ -7,7 +7,7 @@ import type { TerrainType } from '../game/types';
  * Replaces repeating raster/satellite JPEGs with a unified, cylindrically
  * seamless physical relief engine derived strictly from the existing hex
  * gameplay data (`state.tiles`):
- *  - Continuous smoothed biome weight fields (no straight hex-edge seams)
+ *  - Hex-locked biome colors and terrain height (no cross-hex bleed)
  *  - Unified NW-lit heightfield with elongated, range-aligned mountain spines,
  *    soft rounded crests, broad rolling hills, elevated flat plateaus, foothills,
  *    muted dunes, rocky transitions, and terraced ocean bathymetry
