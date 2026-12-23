@@ -1,4 +1,4 @@
-import { DIRS_ODD_R, HEX_SIZE, SQRT3, hexCenter, wrapWorldWidth, wrapX } from '../game/hexMath';
+import { HEX_SIZE, hexCenter, wrapWorldWidth } from '../game/hexMath';
 import type { TerrainType } from '../game/types';
 
 /**
@@ -66,21 +66,6 @@ export interface StylizedTerrainCache {
   plateauRims: PolyLineSeg[];
 }
 
-// ---------- Fast deterministic hashing & cylindrically periodic noise ----------
-
-function hashInt(n: number, seed: number): number {
-  let h = Math.imul(n ^ seed, 0x27d4eb2d);
-  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
-  h = h ^ (h >>> 13);
-  return (h >>> 0) / 4294967296;
-}
-
-function hash2DPeriodic(ix: number, iy: number, periodX: number, seed: number): number {
-  const px = ((ix % periodX) + periodX) % periodX;
-  const h = Math.imul(px, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
-  return hashInt(h, 0x9e3779b9);
-}
-
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
@@ -88,124 +73,6 @@ function clamp01(v: number): number {
 function smoothstep(e0: number, e1: number, x: number): number {
   const t = clamp01((x - e0) / (e1 - e0));
   return t * t * (3 - 2 * t);
-}
-
-function lerp(a: number, b: number, t: number): number {
-  return a + (b - a) * t;
-}
-
-/**
- * Smooth value noise that wraps seamlessly in X across `wrapW` world units.
- * `periodsX` must be a positive integer for exact cylindrical wrapping.
- */
-function cylValueNoise(
-  wx: number,
-  wy: number,
-  wrapW: number,
-  periodsX: number,
-  seed: number
-): number {
-  const u = (wx / wrapW) * periodsX;
-  const cellSize = wrapW / periodsX;
-  const v = wy / cellSize;
-
-  const x0 = Math.floor(u);
-  const y0 = Math.floor(v);
-  const fx = u - x0;
-  const fy = v - y0;
-  const sx = fx * fx * (3 - 2 * fx);
-  const sy = fy * fy * (3 - 2 * fy);
-
-  const n00 = hash2DPeriodic(x0, y0, periodsX, seed);
-  const n10 = hash2DPeriodic(x0 + 1, y0, periodsX, seed);
-  const n01 = hash2DPeriodic(x0, y0 + 1, periodsX, seed);
-  const n11 = hash2DPeriodic(x0 + 1, y0 + 1, periodsX, seed);
-
-  const nx0 = n00 + (n10 - n00) * sx;
-  const nx1 = n01 + (n11 - n01) * sx;
-  return nx0 + (nx1 - nx0) * sy;
-}
-
-function cylFbm(
-  wx: number,
-  wy: number,
-  wrapW: number,
-  basePeriodsX: number,
-  octaves: number,
-  seed: number
-): number {
-  let sum = 0;
-  let amp = 0.5;
-  let norm = 0;
-  let px = Math.max(2, Math.round(basePeriodsX));
-  for (let o = 0; o < octaves; o++) {
-    sum += cylValueNoise(wx, wy, wrapW, px, seed + o * 1013) * amp;
-    norm += amp;
-    amp *= 0.5;
-    px *= 2;
-  }
-  return sum / norm;
-}
-
-/**
- * Soft rounded ridged noise (NOT razor-sharp!) used for broad, natural
- * mountain ranges and elongated ridges without splintered rock shards.
- * `softness` prevents sharp crease pinches (typical 0.04..0.12).
- */
-function cylSoftRidge(
-  wx: number,
-  wy: number,
-  wrapW: number,
-  periodsX: number,
-  softness: number,
-  seed: number
-): number {
-  const n = cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(periodsX)), seed) * 2 - 1;
-  const r = 1 - Math.sqrt(n * n + softness);
-  const maxR = 1 - Math.sqrt(softness);
-  return clamp01(r / maxR);
-}
-
-/**
- * Directional elongated ridge noise: compresses sampling along the perpendicular
- * axis to the local mountain range spine `(dirX, dirY)` so ridges stretch
- * organically along connected mountain hex chains!
- */
-function directionalRidge(
-  wx: number,
-  wy: number,
-  dirX: number,
-  dirY: number,
-  wrapW: number,
-  approxHexCount: number,
-  seed: number
-): number {
-  const freqBase = Math.max(4, Math.round(approxHexCount * 1.05));
-  const freqBroad = Math.max(3, Math.round(approxHexCount * 0.58));
-  const px = -dirY;
-  const py = dirX;
-
-  // Elongated broad primary cordillera spine aligned along (dirX, dirY)
-  const broadSpan = HEX_SIZE * 0.65;
-  const bC = cylSoftRidge(wx, wy, wrapW, freqBroad, 0.085, seed + 17);
-  const bF = cylSoftRidge(wx + dirX * broadSpan, wy + dirY * broadSpan, wrapW, freqBroad, 0.085, seed + 17);
-  const bB = cylSoftRidge(wx - dirX * broadSpan, wy - dirY * broadSpan, wrapW, freqBroad, 0.085, seed + 17);
-  const broadSpine = bC * 0.44 + (bF + bB) * 0.28;
-
-  // Secondary sculpted ridge crests giving readable mountain shapes without rocky noise
-  const span = HEX_SIZE * 0.44;
-  const rCenter = cylSoftRidge(wx, wy, wrapW, freqBase, 0.06, seed);
-  const rFwd = cylSoftRidge(wx + dirX * span, wy + dirY * span, wrapW, freqBase, 0.06, seed);
-  const rBack = cylSoftRidge(wx - dirX * span, wy - dirY * span, wrapW, freqBase, 0.06, seed);
-  const elongatedMain = rCenter * 0.46 + (rFwd + rBack) * 0.27;
-
-  // Soft transverse spur ridges branching gently down toward foothills
-  const spurSpan = HEX_SIZE * 0.32;
-  const sCenter = cylSoftRidge(wx + px * spurSpan, wy + py * spurSpan, wrapW, Math.round(freqBase * 1.55), 0.09, seed + 409);
-  const sOther = cylSoftRidge(wx - px * spurSpan, wy - py * spurSpan, wrapW, Math.round(freqBase * 1.55), 0.09, seed + 409);
-  const spurs = (sCenter + sOther) * 0.5;
-
-  return clamp01(broadSpine * 0.42 + elongatedMain * 0.40 + spurs * 0.18);
 }
 
 // ---------- Marching-Squares Contour Extractor (Resolution-Independent Lines!) ----------
@@ -315,86 +182,6 @@ function extractContours(
   }
 
   return segs;
-}
-
-// ---------- Range Connectivity Axis Precomputation ----------
-
-interface TileRangeInfo {
-  dirX: number;
-  dirY: number;
-  isMassif: boolean;
-  hasNeighborMountain: boolean;
-  ridgeNeighbors: number;
-  hillNeighbors: number;
-  isFoothill: boolean;
-  isPlateauHint: boolean;
-}
-
-function precomputeTileRangeInfo(state: TerrainBakeState): TileRangeInfo[] {
-  const { width, height, tiles } = state;
-  const info: TileRangeInfo[] = new Array(width * height);
-
-  for (let y = 0; y < height; y++) {
-    const dirs = DIRS_ODD_R[y & 1];
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      const t = tiles[idx].terrain;
-      let sumCos2 = 0;
-      let sumSin2 = 0;
-      let mCount = 0;
-      let rCount = 0;
-      let hCount = 0;
-      let pCount = 0;
-
-      for (let d = 0; d < 6; d++) {
-        const nx = wrapX(x + dirs[d][0], width);
-        const ny = y + dirs[d][1];
-        if (ny < 0 || ny >= height) continue;
-        const nt = tiles[ny * width + nx].terrain;
-        if (nt === 4 || nt === 6) {
-          mCount++;
-          if (nt === 6) rCount++;
-          // Double-angle average finds the undirected line axis of the mountain chain!
-          const [cx1, cy1] = hexCenter(x, y);
-          const [rawCx2, cy2] = hexCenter(nx, ny);
-          let dx = rawCx2 - cx1;
-          const wrapW = wrapWorldWidth(width);
-          if (dx > wrapW * 0.5) dx -= wrapW;
-          if (dx < -wrapW * 0.5) dx += wrapW;
-          const dy = cy2 - cy1;
-          const ang = Math.atan2(dy, dx);
-          const wt = nt === 6 ? 1.5 : 1.0;
-          sumCos2 += Math.cos(ang * 2) * wt;
-          sumSin2 += Math.sin(ang * 2) * wt;
-        } else if (nt === 3) {
-          hCount++;
-        } else if (nt === 1 || nt === 5) {
-          pCount++;
-        }
-      }
-
-      // Default subtle continental range strike (~NE-SW) if isolated mountain
-      const fallbackAng = -0.58 + (hashInt(x * 73 + y * 139, state.config.seed) - 0.5) * 0.65;
-      const mag = Math.hypot(sumCos2, sumSin2);
-      const axisAng = mag > 0.2 ? 0.5 * Math.atan2(sumSin2, sumCos2) : fallbackAng;
-
-      info[idx] = {
-        dirX: Math.cos(axisAng),
-        dirY: Math.sin(axisAng),
-        isMassif: t === 6,
-        hasNeighborMountain: mCount > 0,
-        ridgeNeighbors: rCount,
-        hillNeighbors: hCount,
-        isFoothill: t === 3 && mCount > 0,
-        isPlateauHint:
-          t === 3 &&
-          mCount === 0 &&
-          (hCount >= 3 || (hCount >= 2 && pCount >= 2)) &&
-          hashInt(x * 313 + y * 97, state.config.seed + 71) > 0.48,
-      };
-    }
-  }
-  return info;
 }
 
 // ---------- Canvas / Mipmap Helpers ----------
@@ -745,7 +532,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     coastLines: extractContours(landMask, gw, gh, 0.5, refScale * rasterScale),
     shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, refScale * rasterScale, landMask, 0.5, 1),
     contourMajor: extractContours(normalizedHeight, gw, gh, 0.55, refScale * rasterScale, landMask, 0.5, 1),
-    plateauRims: [], ridgeHighlights: [], ridgeShadows: [],
+    plateauRims: [],
   };
 }
 
