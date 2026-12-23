@@ -571,14 +571,26 @@ function drawContourLayer(
  * Selects the optimal mip level matching `effectiveScale = cam.z * dpr`
  * so zoomed-out views never shimmer/alias and panning remains silky smooth.
  */
-function pickMip(mips: readonly TerrainMipLevel[], effectiveScale: number, baseScale: number): TerrainMipLevel {
+function pickMipBlend(
+  mips: readonly TerrainMipLevel[],
+  effectiveScale: number,
+  baseScale: number
+): { lower: TerrainMipLevel; upper: TerrainMipLevel | null; upperAlpha: number } {
   const ratio = effectiveScale / baseScale;
+  if (mips.length < 2 || ratio >= mips[1].scale * 1.18) {
+    return { lower: mips[0], upper: null, upperAlpha: 0 };
+  }
   for (let i = mips.length - 1; i >= 1; i--) {
-    if (ratio <= mips[i].scale * 1.18) {
-      return mips[i];
+    const coarse = mips[i];
+    const fine = mips[i - 1];
+    const start = coarse.scale * 1.18;
+    const end = fine.scale * 1.18;
+    if (ratio <= end) {
+      const alpha = clamp01((ratio - start) / Math.max(1e-6, end - start));
+      return { lower: coarse, upper: fine, upperAlpha: alpha };
     }
   }
-  return mips[0];
+  return { lower: mips[mips.length - 1], upper: null, upperAlpha: 0 };
 }
 
 /**
@@ -602,13 +614,19 @@ export function drawStylizedTerrain(
   const liveBlend = smoothstep(baseScale * 0.95, baseScale * 1.28, effectiveScale);
 
   if (liveBlend <= 0.01) {
-    const mip = pickMip(cache.mips, effectiveScale, baseScale);
+    const mip = pickMipBlend(cache.mips, effectiveScale, baseScale);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     for (const shiftX of shifts) {
       if (shiftX + wrapW < visMinWx || shiftX > visMaxWx) continue;
-      ctx.drawImage(mip.canvas, shiftX, 0, wrapW, mapH);
+      ctx.globalAlpha = 1;
+      ctx.drawImage(mip.lower.canvas, shiftX, 0, wrapW, mapH);
+      if (mip.upper && mip.upperAlpha > 0.001) {
+        ctx.globalAlpha = mip.upperAlpha;
+        ctx.drawImage(mip.upper.canvas, shiftX, 0, wrapW, mapH);
+      }
     }
+    ctx.globalAlpha = 1;
     return;
   }
 
