@@ -630,28 +630,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.fillStyle = 'rgba(224, 138, 60, 0.34)';
       ctx.fill(reachPath);
     }
-    if (hasVisGrid) {
-      ctx.strokeStyle =
-        layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
-      ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
-      ctx.stroke(visGridPath);
-    }
-
-    // 1.2 Forest canopy layer: undergrowth, then per-tree shadows and crowns.
-    // Drawn after the hex grid (so grid lines never cut across trees) and before
-    // fog, rivers, roads, cities, units and all map labels/icons.
-    drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
-
-    if (hasFog) {
-      ctx.fillStyle = 'rgba(12, 18, 24, 0.56)';
-      ctx.fill(fogPath);
-    }
-    if (hasFogGrid) {
-      ctx.strokeStyle = 'rgba(18, 26, 30, 0.24)';
-      ctx.lineWidth = 0.65;
-      ctx.stroke(fogGridPath);
-    }
-
     // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
     if (state.riverEdges && state.riverEdges.length > 0) {
       const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}`;
@@ -668,6 +646,19 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
     }
+
+
+    // Forest canopy overlaps rivers; draw the grid above both for legibility.
+    drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
+
+    if (hasVisGrid) {
+      ctx.strokeStyle =
+        layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
+      ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
+      ctx.stroke(visGridPath);
+    }
+
+
 
     // 1.65 White-and-Red Dashed Perimeter around Impassable Mountains (terrain === 6)
     // Drawn strictly along outer edges separating impassable ridges from non-ridge hexes,
