@@ -513,9 +513,9 @@ export function buildStylizedTerrainCache(
   // Per-hex peak elevations drive a locally interpolated snow line (no global cutoff).
   const mountainPeak = new Float32Array(width * height);
 
-  // Hex interpolation kernel radius (~1.62 * HEX_SIZE blends seamlessly across hex edges
-  // without blurring single-hex strategic identity!)
-  const kernelR = HEX_SIZE * 1.68;
+  // Compact interpolation keeps biome boundaries continuous without washing out
+  // the shape of individual hills and mountain chains.
+  const kernelR = HEX_SIZE * 1.30;
   const kernelR2 = kernelR * kernelR;
   const rowStep = HEX_SIZE * 1.5;
   const colStep = HEX_SIZE * SQRT3;
@@ -706,11 +706,17 @@ export function buildStylizedTerrainCache(
         let hillWave = 0;
         if (w3 > 0.005) {
           const hillDomeRaw = cylFbm(wx, wy, wrapW, Math.max(6, Math.round(width * 0.72)), 2, seed + 613);
-          hillWave = smoothstep(0.18, 0.86, hillDomeRaw * 0.78 + rollNoise * 0.22);
+          const hillRidgeRaw = cylSoftRidge(
+            wx, wy, wrapW, Math.max(8, Math.round(width * 1.35)), 0.10, seed + 617
+          );
+          hillWave = clamp01(
+            smoothstep(0.18, 0.86, hillDomeRaw * 0.78 + rollNoise * 0.22) * 0.72 +
+            hillRidgeRaw * 0.28
+          );
           const platStrength = clamp01(plateauHintSum * invW * 1.9);
           // Plateau bench: smooth stepped top so elevated flat areas read clearly against rolling slopes
           const plateauElev = smoothstep(0.30, 0.50, hillWave) * 0.16 + 0.16 + (macroNoise - 0.5) * 0.02;
-          const rollingHillElev = 0.15 + hillWave * 0.23 + (macroNoise - 0.5) * 0.03;
+          const rollingHillElev = 0.15 + hillWave * 0.29 + (macroNoise - 0.5) * 0.035;
           hillElev = lerp(rollingHillElev, plateauElev, platStrength);
           plateauField[idx] = platStrength * smoothstep(0.28, 0.62, w3);
         }
@@ -722,10 +728,12 @@ export function buildStylizedTerrainCache(
           mtnMass > 0.04
             ? directionalRidge(wx, wy, dirX, dirY, wrapW, width, seed + 811)
             : 0;
-        // Broad continuous shoulder lifts mountain skirts smoothly from adjacent foothills/hills
+        const sharpRidgeProfile = Math.pow(ridgeProfile, 1.32);
+        // Distinct shoulder and crest levels make connected ranges read as terrain,
+        // rather than as a softly tinted biome patch.
         const mtnShoulder = smoothstep(0.05, 0.62, mtnMass);
-        const mtnElev = 0.24 + mtnShoulder * 0.30 + mtnShoulder * ridgeProfile * 0.34;
-        const ridgeElev = 0.34 + smoothstep(0.06, 0.66, w6 + w4 * 0.55) * 0.38 + ridgeProfile * 0.36;
+        const mtnElev = 0.22 + mtnShoulder * 0.34 + mtnShoulder * sharpRidgeProfile * 0.48;
+        const ridgeElev = 0.36 + smoothstep(0.06, 0.66, w6 + w4 * 0.55) * 0.42 + sharpRidgeProfile * 0.40;
 
         // Glaciers: calm elevated polar ice sheet with gentle broad pressure folds
         const glacierElev = 0.20 + smoothstep(0.22, 0.72, macroNoise) * 0.14 + (rollNoise - 0.5) * 0.035;
@@ -921,7 +929,7 @@ export function buildStylizedTerrainCache(
   // `shadeStrength` is strictly in world-space units (NOT multiplied by baseScale)
   // so small, medium, and large maps share identical soft directional relief!
   const gStep = Math.max(1, Math.round(baseScale * 1.5));
-  const shadeStrength = 44.0;
+  const shadeStrength = 68.0;
 
   const ridgeHighlights: RidgeAccent[] = [];
   const ridgeShadows: RidgeAccent[] = [];
@@ -1109,17 +1117,17 @@ export function buildStylizedTerrainCache(
       const shadeAmt = Math.max(0, 0.5 - rawHill) * 2 * relWeight;   // SE shadowed slopes
 
       // Subtle warm highlight toward muted ivory-ochre (never blown-out white!)
-      r = lerp(r, 240, sunAmt * 0.28);
-      g = lerp(g, 232, sunAmt * 0.25);
-      b = lerp(b, 206, sunAmt * 0.17);
+      r = lerp(r, 240, sunAmt * 0.34);
+      g = lerp(g, 232, sunAmt * 0.30);
+      b = lerp(b, 206, sunAmt * 0.21);
 
       // Subtle cool slate shadow (readability without harsh black crevices!)
       const coolShR = lerp(48, 62, w7 + w6 * 0.5);
       const coolShG = lerp(56, 74, w7 + w6 * 0.5);
       const coolShB = lerp(66, 90, w7 + w6 * 0.5);
-      r = lerp(r, coolShR, shadeAmt * 0.42);
-      g = lerp(g, coolShG, shadeAmt * 0.39);
-      b = lerp(b, coolShB, shadeAmt * 0.32);
+      r = lerp(r, coolShR, shadeAmt * 0.52);
+      g = lerp(g, coolShG, shadeAmt * 0.47);
+      b = lerp(b, coolShB, shadeAmt * 0.39);
 
       // Soft ambient occlusion settles valleys & mountain bases gently
       const aoFactor = lerp(0.82, 1.0, ao);
