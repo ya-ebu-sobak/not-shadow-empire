@@ -1,4 +1,4 @@
-import { DIRS_ODD_R, HEX_SIZE, hexCenter, wrapWorldWidth, wrapX } from '../game/hexMath';
+import { HEX_SIZE, hexCenter, wrapWorldWidth } from '../game/hexMath';
 import type { TerrainType } from '../game/types';
 
 /**
@@ -302,6 +302,38 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     return best;
   };
 
+  // Сглаженные поля: [амплитуда, R, G, B, доля гор, доля холмов/гор, доля пустыни]
+  const typeColor = [[0, 0, 0], [119, 139, 86], [68, 86, 57], [132, 143, 91], [112, 103, 100], [206, 174, 116], [112, 103, 100], [188, 204, 210]];
+  const STEP = 4, CH = 7;
+  const fw = Math.ceil(refW / STEP) + 2, fh = Math.ceil(refH / STEP) + 2;
+  const F = new Float32Array(fw * fh * CH);
+  for (let j = 0; j < fh; j++) {
+    for (let k = 0; k < fw; k++) {
+      const o = (j * fw + k) * CH;
+      let land = 0;
+      for (let n = 0; n < 13; n++) {
+        const d = n ? (n < 7 ? 9 : 17) : 0, a = n * 1.047 + (n > 6 ? 0.52 : 0);
+        const t = cellAt(k * STEP + Math.cos(a) * d, j * STEP + Math.sin(a) * d).type;
+        if (t === 0) continue;
+        land++;
+        F[o] += typeAmp[t];
+        for (let c = 0; c < 3; c++) F[o + 1 + c] += typeColor[t][c];
+        if (t === 4 || t === 6) F[o + 4]++;
+        if (t === 3 || t === 4 || t === 6) F[o + 5]++;
+        if (t === 5) F[o + 6]++;
+      }
+      F[o] /= 13;
+      for (let c = 1; c < CH; c++) F[o + c] /= land || 1;
+    }
+  }
+  const field = (x: number, y: number, c: number): number => {
+    const u = Math.max(0, x) / STEP, v = Math.max(0, y) / STEP;
+    const a = Math.min(fw - 2, u | 0), b = Math.min(fh - 2, v | 0);
+    const f = Math.min(1, u - a), g = Math.min(1, v - b), q = (b * fw + a) * CH + c;
+    return (F[q] * (1 - f) + F[q + CH] * f) * (1 - g) + (F[q + fw * CH] * (1 - f) + F[q + fw * CH + CH] * f) * g;
+  };
+  const MT = new Float32Array(total);
+
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
   const terrainAt = new Uint8Array(total);
@@ -311,20 +343,21 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     for (let px = 0; px < gw; px++) {
       const i = py * gw + px;
       const xRef = px * pxToRef;
-      const wx = xRef;
-      const wy = yRef;
-      const t = cellAt(xRef, yRef);
+      const wx = xRef + (noise(xRef / 30, yRef / 30, 5) - 0.5) * 18;
+      const wy = yRef + (noise(xRef / 30, yRef / 30, 6) - 0.5) * 18;
+      const t = cellAt(wx, wy);
       terrainAt[i] = t.type;
       wet[i] = t.type === 0 ? 1 : 0;
       if (wet[i]) continue;
-      const amp = typeAmp[Math.max(0, Math.min(7, t.type | 0))];
-      let rv: number;
-      if (t.type === 5) {
+      const amp = field(wx, wy, 0);
+      MT[i] = field(wx, wy, 4);
+      let rv = ridged(wx / 58, wy / 58);
+      const desert = field(wx, wy, 6);
+      if (desert > 0) {
         const phase = noise(wx / 180, wy / 70, 389) * 2.6;
-        rv = 0.5 + 0.5 * Math.sin(wx * (Math.PI * 2 / 165) + wy * 0.085 + phase);
-        rv = rv * rv * (3 - 2 * rv);
-      } else {
-        rv = ridged(wx / 58, wy / 58);
+        let dune = 0.5 + 0.5 * Math.sin(wx * (Math.PI * 2 / 165) + wy * 0.085 + phase);
+        dune = dune * dune * (3 - 2 * dune);
+        rv += (dune - rv) * desert;
       }
       const cone = (t.type === 4 || t.type === 6)
         ? Math.max(0, 1 - Math.hypot(
@@ -485,74 +518,20 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) /
           Math.hypot(dxRef, dyRef, 1);
         const climate = noise(xr / 380, yr / 380, 3);
-        // Plains stay green; biome colors never bleed across hex boundaries.
-        switch (terrainType) {
-          case 2: col = [68, 86, 57]; break;
-          case 3: col = [132, 143, 91]; break;
-          case 4:
-          case 6: col = [112, 103, 100]; break;
-          case 5: col = [206, 174, 116]; break;
-          case 7: col = [188, 204, 210]; break;
-          default: col = [119, 139, 86]; break;
-        }
-
-        // Feather only the biome colour across shared hex edges. Height and terrain
-        // ownership stay locked to the owning hex, so mountains never spill onto plains.
-        if (terrainType !== 0) {
-          const t = cellAt(xr, yr);
-          let ddx = xr - t.cx;
-          if (ddx > refW * 0.5) ddx -= refW;
-          if (ddx < -refW * 0.5) ddx += refW;
-          const ddy = yr - t.cy;
-          const normals = [
-            [1, 0], [0.5, -0.8660254], [-0.5, -0.8660254],
-            [-1, 0], [-0.5, 0.8660254], [0.5, 0.8660254],
-          ];
-          let edge = 0;
-          let edgeDistance = -Infinity;
-          for (let e = 0; e < 6; e++) {
-            const projection = ddx * normals[e][0] + ddy * normals[e][1];
-            if (projection > edgeDistance) {
-              edgeDistance = projection;
-              edge = e;
-            }
-          }
-          const blend = 0.5 + 0.5 * smoothstep(0, 8, Math.sqrt(3) * R * 0.5 - edgeDistance);
-          if (blend < 0.999) {
-            const [ndx, ndy] = DIRS_ODD_R[t.r & 1][edge];
-            const nx = wrapX(t.q + ndx, width);
-            const ny = t.r + ndy;
-            if (ny >= 0 && ny < height) {
-              const neighborType = tiles[ny * width + nx]?.terrain ?? 0;
-              if (neighborType !== 0 && neighborType !== terrainType) {
-                let neighborColor: number[];
-                switch (neighborType) {
-                  case 2: neighborColor = [68, 86, 57]; break;
-                  case 3: neighborColor = [132, 143, 91]; break;
-                  case 4:
-                  case 6: neighborColor = [112, 103, 100]; break;
-                  case 5: neighborColor = [206, 174, 116]; break;
-                  case 7: neighborColor = [188, 204, 210]; break;
-                  default: neighborColor = [119, 139, 86]; break;
-                }
-                col = color(neighborColor, col, blend);
-              }
-            }
-          }
-        }
+        const fx = xr + (noise(xr / 30, yr / 30, 5) - 0.5) * 18;
+        const fy = yr + (noise(xr / 30, yr / 30, 6) - 0.5) * 18;
+        col = [field(fx, fy, 1), field(fx, fy, 2), field(fx, fy, 3)];
         const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
-        if (terrainType === 3 || terrainType === 4 || terrainType === 6) {
-          col = color(col, [137, 132, 126], rock);
-        }
+        col = color(col, [137, 132, 126], Math.max(0, Math.min(1, rock)) * field(fx, fy, 5));
         const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
           (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
-        const snow = (terrainType === 4 || terrainType === 6) ? (Z[i] - SL[i] + jag) / 2.5 : 0;
+        const snow = MT[i] > 0.35 ? (Z[i] - SL[i] + jag) / 2.5 : 0;
         col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), terrainType === 7 ? (climate - 0.72) * 4 : 0));
         light = 1 + (dot - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
         light *= 1 - Math.max(0, Math.min(1, (shadow[i] - Z[i]) / 3)) * 0.3;
         light *= 0.95 + noise(xr / 3, yr / 3, 11) * 0.1;
         const beach = 4 + noise(xr / 35, yr / 35, 14) * 9;
-        if (DW[i] * pxToRef < beach && terrainType !== 4 && terrainType !== 6 && terrainType !== 7) {
+        if (DW[i] * pxToRef < beach && MT[i] < 0.25 && terrainType !== 7) {
           const d = DW[i] * pxToRef;
           const t = Math.max(0, Math.min(1, (d - beach * 0.6) / (beach * 0.4)));
           col = color([206, 188, 140], col, t);
