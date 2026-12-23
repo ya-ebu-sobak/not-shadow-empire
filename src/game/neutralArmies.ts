@@ -1,4 +1,4 @@
-import type { City, GameState, MoneyTransferRecord, NeutralCityArmy } from './types';
+import type { City, GameState, MoneyTransferRecord, NeutralCityArmy, PhysicalResourceKey, SocialClassKey } from './types';
 import {
   CENTS_PER_CREDIT,
   applyCityPopDelta,
@@ -8,11 +8,24 @@ import {
   syncCityLegacyMirrors,
   transfer,
 } from './money';
+import {
+  PRIVATE_OWNER_ORDER,
+  addWarehouseQty,
+  consumeStock,
+  ensureCityWarehouse,
+  fromStockUnits,
+  getLiveOwnerKeys,
+  getWarehouseQty,
+  getWarehouseTotal,
+  splitStockUnits,
+  takeStockFromLiveKeys,
+  toStockUnits,
+} from './warehouse';
 
 /**
  * Abstract, city-bound private militia. It deliberately is not a player/raider
  * Unit: it cannot claim territory or borrow another city's logistics network.
- * All monetary flows strictly use integer-cent transfer(privatePool -> citizens).
+ * All monetary flows strictly use integer-cent transfers between live private pools and class wallets.
  */
 const FOOD_PER_1000 = 1.8;
 const AMMO_PER_1000 = 0.025;
@@ -44,16 +57,94 @@ function ensureArmy(city: City): NeutralCityArmy {
   return city.neutralArmy;
 }
 
-function takePrivateDerived(city: City, resource: 'food' | 'ammo', amount: number): number {
-  const available = Math.max(0, city.privateStock?.derived?.[resource] ?? 0);
-  const taken = Math.min(available, Math.max(0, amount));
-  city.privateStock.derived[resource] = Number((available - taken).toFixed(2));
-  return taken;
+function getLivePrivateKeys(city: City, state?: Pick<GameState, 'assets'>): SocialClassKey[] {
+  return PRIVATE_OWNER_ORDER.filter(
+    (k): k is SocialClassKey =>
+      k !== 'state' && getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
+  );
+}
+
+function getPrimaryClass(city: City): SocialClassKey {
+  const classes = ensureCityClasses(city);
+  if (classes.workers) return 'workers';
+  if (classes.specialists) return 'specialists';
+  if (classes.elites) return 'elites';
+  return 'workers';
+}
+
+function takePrivateWarehouse(
+  city: City,
+  state: GameState | undefined,
+  resource: PhysicalResourceKey,
+  amountDisplay: number,
+  reason: string
+): number {
+  ensureCityWarehouse(city);
+  const wantedUnits = toStockUnits(Math.max(0, amountDisplay));
+  if (wantedUnits <= 0) return 0;
+  if (state) {
+    const res = takeStockFromLiveKeys(state, city, resource, wantedUnits, {
+      includeState: false,
+      reason,
+      consume: true,
+    });
+    return fromStockUnits(res.takenUnits);
+  }
+  let remaining = wantedUnits;
+  let taken = 0;
+  for (const key of getLivePrivateKeys(city)) {
+    if (remaining <= 0) break;
+    const avail = getWarehouseQty(city, resource, key);
+    const take = Math.min(avail, remaining);
+    if (take <= 0) continue;
+    addWarehouseQty(city, resource, key, -take);
+    remaining -= take;
+    taken += take;
+  }
+  return fromStockUnits(taken);
+}
+
+function addPrivateWarehouseProportional(
+  city: City,
+  state: GameState | undefined,
+  resource: PhysicalResourceKey,
+  amountDisplay: number,
+  reason: string
+): number {
+  ensureCityWarehouse(city);
+  const totalUnits = toStockUnits(Math.max(0, amountDisplay));
+  if (totalUnits <= 0) return 0;
+  const keys = getLivePrivateKeys(city, state);
+  if (keys.length === 0) return 0;
+  const classes = ensureCityClasses(city);
+  const weights: Partial<Record<SocialClassKey, number>> = {};
+  for (const k of keys) weights[k] = Math.max(1, classes[k]?.pop ?? 1);
+  const split = splitStockUnits(totalUnits, weights, keys, keys);
+  let added = 0;
+  for (const k of keys) {
+    const units = split[k] ?? 0;
+    if (units <= 0) continue;
+    addWarehouseQty(city, resource, k, units);
+    added += units;
+  }
+  if (state && added > 0) {
+    if (!Array.isArray(state.stockLedger)) state.stockLedger = [];
+    state.stockLedger.push({
+      turn: state.turn,
+      cityId: city.id,
+      resource,
+      units: added,
+      fromOwner: 'workers',
+      reason,
+      paidCents: 0,
+    });
+  }
+  return fromStockUnits(added);
 }
 
 /**
  * One upkeep/recruitment pass per neutral-world turn. The militia is paid from
- * the city's private pool strictly to its citizens via transfer() — zero external sinks.
+ * live private investment pools to the primary class wallet strictly via transfers — zero sinks.
  */
 export function advanceNeutralCityArmies(
   cities: City[],
@@ -63,43 +154,90 @@ export function advanceNeutralCityArmies(
 ): void {
   if (state?.config.noEnemies) return;
   for (const city of cities) {
-    if (city.owner !== -1 || !city.privateEco || !city.privateStock?.derived) continue;
+    if (city.owner !== -1 || !city.privateEco) continue;
+    ensureCityWarehouse(city);
     const army = ensureArmy(city);
     const classes = ensureCityClasses(city);
-    const workersPop = Math.max(0, Math.floor(classes.workers.pop));
+    const primaryClass = getPrimaryClass(city);
+    const workersPop = Math.max(0, Math.floor(classes.workers?.pop ?? classes[primaryClass]?.pop ?? 0));
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? workersPop * 0.2);
+    const workersWalletRef = { kind: 'classWallet' as const, cityId: city.id, classKey: primaryClass };
 
-    const poolRef = { kind: 'investPool' as const, cityId: city.id, classKey: 'elites' as const };
-    const workersWalletRef = { kind: 'classWallet' as const, cityId: city.id, classKey: 'workers' as const };
-
-    const getPoolCents = () =>
-      state
-        ? getWalletBalanceCents(state, poolRef)
-        : Math.max(0, Math.trunc(classes.elites.investPoolCents ?? 0));
+    const getPoolCents = (): number => {
+      let total = 0;
+      for (const k of getLivePrivateKeys(city, state)) {
+        if (state) {
+          total += Math.max(
+            0,
+            Math.trunc(getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: k }))
+          );
+        } else {
+          total += Math.max(0, Math.trunc(classes[k]?.investPoolCents ?? 0));
+        }
+      }
+      return total;
+    };
 
     const doTransfer = (amountCents: number, reason: string): number => {
       const req = Math.max(0, Math.trunc(amountCents));
       if (req === 0) return 0;
+      const keys = getLivePrivateKeys(city, state);
+      if (keys.length === 0) return 0;
+      let remaining = req;
+      let paidTotal = 0;
       if (state) {
-        const paid = transfer(state, poolRef, workersWalletRef, req, reason, {
-          capToAvailable: true,
-          ledger: onAudit ? undefined : ledger,
-        });
-        if (paid > 0 && onAudit) {
-          onAudit({ turn: state.turn, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
+        for (const key of keys) {
+          if (remaining <= 0) break;
+          const poolRef = { kind: 'investPool' as const, cityId: city.id, classKey: key };
+          const avail = Math.max(0, Math.trunc(getWalletBalanceCents(state, poolRef)));
+          const ask = Math.min(remaining, avail);
+          if (ask <= 0) continue;
+          const paid = transfer(state, poolRef, workersWalletRef, ask, reason, {
+            capToAvailable: true,
+            ledger: onAudit ? undefined : ledger,
+          });
+          if (paid > 0) {
+            paidTotal += paid;
+            remaining -= paid;
+            if (onAudit) {
+              onAudit({
+                turn: state.turn,
+                from: `investPool:${key}:${city.id}`,
+                to: `wallet:${primaryClass}:${city.id}`,
+                amountCents: paid,
+                reason,
+              });
+            }
+          }
         }
-        return paid;
+        return paidTotal;
       }
-      const paid = Math.min(req, Math.max(0, Math.trunc(classes.elites.investPoolCents ?? 0)));
-      classes.elites.investPoolCents = Math.trunc(classes.elites.investPoolCents ?? 0) - paid;
-      classes.workers.walletCents = Math.trunc(classes.workers.walletCents ?? 0) + paid;
-      syncCityLegacyMirrors(city);
-      if (paid > 0 && onAudit) onAudit({ turn: 0, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
-      else if (paid > 0 && ledger) ledger.push({ turn: 0, from: `investPool:elites:${city.id}`, to: `wallet:workers:${city.id}`, amountCents: paid, reason });
-      return paid;
+      for (const key of keys) {
+        if (remaining <= 0) break;
+        const cls = classes[key];
+        if (!cls) continue;
+        const avail = Math.max(0, Math.trunc(cls.investPoolCents ?? 0));
+        const paid = Math.min(remaining, avail);
+        if (paid <= 0) continue;
+        cls.investPoolCents = Math.trunc(cls.investPoolCents ?? 0) - paid;
+        const dest = classes[primaryClass];
+        if (dest) dest.walletCents = Math.trunc(dest.walletCents ?? 0) + paid;
+        syncCityLegacyMirrors(city);
+        paidTotal += paid;
+        remaining -= paid;
+        const rec: MoneyTransferRecord = {
+          turn: 0,
+          from: `investPool:${key}:${city.id}`,
+          to: `wallet:${primaryClass}:${city.id}`,
+          amountCents: paid,
+          reason,
+        };
+        if (onAudit) onAudit(rec);
+        else if (ledger) ledger.push(rec);
+      }
+      return paidTotal;
     };
-
 
     // Wealth and available labour determine the sustainable garrison size.
     const wealthFactor = Math.min(1, getPoolCents() / 120000);
@@ -109,8 +247,8 @@ export function advanceNeutralCityArmies(
       Math.max(0, Math.min(populationCap, labourCap, pop * (0.006 + wealthFactor * 0.024)))
     );
 
-    const ammoStock = Math.max(0, city.privateStock.derived.ammo ?? 0);
-    const steelStock = Math.max(0, city.privateStock.derived.steel ?? 0);
+    const ammoStock = getWarehouseTotal(city, 'ammo', 'privateTotal');
+    const steelStock = getWarehouseTotal(city, 'steel', 'privateTotal');
     const expectedRecruit = Math.floor(
       Math.min(MAX_GROWTH_PER_TURN, Math.max(0, army.targetPersonnel - army.personnel), pop, workers * 0.08)
     );
@@ -121,15 +259,29 @@ export function advanceNeutralCityArmies(
       steelStock >= ARTISANAL_AMMO_STEEL_COST + ARTISANAL_AMMO_STEEL_RESERVE &&
       getPoolCents() >= ARTISANAL_AMMO_COST_CENTS
     ) {
-      city.privateStock.derived.steel = Number((steelStock - ARTISANAL_AMMO_STEEL_COST).toFixed(2));
-      city.privateStock.derived.ammo = Number((ammoStock + ARTISANAL_AMMO_OUTPUT).toFixed(2));
-      doTransfer(ARTISANAL_AMMO_COST_CENTS, 'militia_artisanal_ammo');
+      const steelTaken = takePrivateWarehouse(
+        city,
+        state,
+        'steel',
+        ARTISANAL_AMMO_STEEL_COST,
+        'militia_artisanal_ammo_input'
+      );
+      if (steelTaken > 0.01) {
+        addPrivateWarehouseProportional(
+          city,
+          state,
+          'ammo',
+          ARTISANAL_AMMO_OUTPUT,
+          'militia_artisanal_ammo_output'
+        );
+        doTransfer(ARTISANAL_AMMO_COST_CENTS, 'militia_artisanal_ammo');
+      }
     }
 
     const foodNeed = (army.personnel / 1000) * FOOD_PER_1000;
     const ammoNeed = (army.personnel / 1000) * AMMO_PER_1000;
-    const foodTaken = takePrivateDerived(city, 'food', foodNeed);
-    const ammoTaken = takePrivateDerived(city, 'ammo', ammoNeed);
+    const foodTaken = takePrivateWarehouse(city, state, 'food', foodNeed, 'militia_food');
+    const ammoTaken = takePrivateWarehouse(city, state, 'ammo', ammoNeed, 'militia_ammo');
     army.lastFoodUse = foodTaken;
     army.lastAmmoUse = ammoTaken;
 
@@ -144,7 +296,7 @@ export function advanceNeutralCityArmies(
     army.unpaidTurns = fullyPaid ? 0 : army.unpaidTurns + 1;
     army.shortageTurns = fullySupplied ? 0 : army.shortageTurns + 1;
 
-    // Grow slowly, only when the private pool and physical inputs can pay for it.
+    // Grow slowly, only when private pools and physical inputs can pay for it.
     const room = Math.max(0, army.targetPersonnel - army.personnel);
     const recruit = Math.floor(Math.min(MAX_GROWTH_PER_TURN, room, workersPop, workers * 0.08));
     if (fullyPaid && fullySupplied && recruit >= 1) {
@@ -153,15 +305,14 @@ export function advanceNeutralCityArmies(
       const steel = recruit * RECRUIT_STEEL_PER_PERSON;
       const hasInputs =
         getPoolCents() >= reqCents &&
-        (city.privateStock.derived.ammo ?? 0) >= ammo &&
-        (city.privateStock.derived.steel ?? 0) >= steel;
+        getWarehouseTotal(city, 'ammo', 'privateTotal') >= ammo &&
+        getWarehouseTotal(city, 'steel', 'privateTotal') >= steel;
       if (hasInputs) {
         doTransfer(reqCents, 'militia_recruit');
-        city.privateStock.derived.ammo = Number((city.privateStock.derived.ammo - ammo).toFixed(2));
-        city.privateStock.derived.steel = Number((city.privateStock.derived.steel - steel).toFixed(2));
+        takePrivateWarehouse(city, state, 'ammo', ammo, 'militia_recruit_ammo');
+        takePrivateWarehouse(city, state, 'steel', steel, 'militia_recruit_steel');
         applyCityPopDelta(city, -Math.floor(recruit), 'workers');
         army.personnel += Math.floor(recruit);
-
       }
     }
 
@@ -171,7 +322,5 @@ export function advanceNeutralCityArmies(
       army.personnel -= returned;
       applyCityPopDelta(city, returned, 'workers');
     }
-
-
   }
 }

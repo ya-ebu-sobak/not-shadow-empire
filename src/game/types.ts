@@ -274,6 +274,11 @@ export interface HexConstructionProject {
   requiredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
   reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
   deliveredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  /** Keyed material reserves: resource -> owner -> display units. */
+  reservedByOwner?: ReservedMaterialsByOwner;
+  deliveredByOwner?: ReservedMaterialsByOwner;
+  /** Owner whose wallet funded the project (defaults to state for public projects). */
+  ownerKey?: OwnerKey;
   waitingForMaterials?: boolean;
   stalledReason?: string;
   cost: ResourceCost;
@@ -294,6 +299,10 @@ export interface CityConstructionProject {
   requiredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
   reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
   deliveredMaterials?: Partial<Record<PhysicalResourceKey, number>>;
+  /** Keyed material reserves: resource -> owner -> display units. */
+  reservedByOwner?: ReservedMaterialsByOwner;
+  deliveredByOwner?: ReservedMaterialsByOwner;
+  ownerKey?: OwnerKey;
   materialsTotal?: number;
   materialsDelivered?: number;
   waitingForMaterials?: boolean;
@@ -447,6 +456,14 @@ export interface CargoShipment {
   lastTurnProgress?: number;
   unitPriceCredits?: number;
   prepaidCredits?: number;
+  /** Owner key whose warehouse stock was dispatched (legacy saves default via sector). */
+  sourceOwnerKey?: OwnerKey;
+  /** Owner key receiving the cargo on delivery. */
+  targetOwnerKey?: OwnerKey;
+  /** Owner key that paid for the shipment (for refunds). */
+  payerOwnerKey?: OwnerKey;
+  /** Per-owner prepaid contribution (for multi-pool refunds). */
+  prepaidByOwner?: Partial<Record<OwnerKey, number>>;
 }
 
 export interface PendingPropertyAssetOrder {
@@ -470,6 +487,14 @@ export interface PendingPropertyAssetOrder {
   localSteel: number;
   deliveredSteel: number;
   localHitech?: number;
+  /** Purchaser owner key (legacy saves migrate from `owner`). */
+  ownerKey?: OwnerKey;
+  /** Local materials already consumed from city warehouse keys: resource -> owner -> display units. */
+  localByOwner?: ReservedMaterialsByOwner;
+  /** Steel delivered by donor shipments, attributed to each source owner key. */
+  deliveredByOwner?: Partial<Record<OwnerKey, number>>;
+  /** Per-donor steel source records for paying the right seller owner on completion. */
+  steelSources?: { cityId: string; ownerKey: OwnerKey; amount: number; unitPriceCents: number }[];
   createdTurn: number;
   /** Starting unit count used when quoting scaled expansion material costs. */
   currentUnits?: number;
@@ -576,8 +601,12 @@ export interface City {
   builtUnitTurn: number;
   builtBuildingTurn: number;
   buildings: Record<CityBuildingType, number>;
-  publicStock: FactionStockpile;
-  privateStock: FactionStockpile;
+  /** Canonical owner-keyed city warehouse (integer STOCK_SCALE units). */
+  warehouse: WarehouseMap;
+  /** @deprecated legacy save shape; migrated into warehouse and never written by new logic. */
+  publicStock?: FactionStockpile;
+  /** @deprecated legacy save shape; migrated into warehouse and never written by new logic. */
+  privateStock?: FactionStockpile;
   publicCapacity?: number;
   privateCapacity?: number;
   overflowMode?: CityOverflowMode;
@@ -796,6 +825,30 @@ export interface CombatPreview {
 export interface FactionStockpile {
   raw: Record<RawResourceType, number>;
   derived: Record<DerivedResourceType, number>;
+}
+
+/** Canonical city warehouse stored in integer hundredths of a resource unit (STOCK_SCALE). */
+export type WarehouseMap = Record<PhysicalResourceKey, Record<OwnerKey, number>>;
+
+/** Per-resource, per-owner reserved quantities (display units) used by construction projects. */
+export type ReservedMaterialsByOwner = Partial<
+  Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>
+>;
+
+/** Auditable physical stock movement record (in integer stock units). */
+export interface StockTransferRecord {
+  turn: number;
+  cityId: string;
+  resource: PhysicalResourceKey;
+  units: number;
+  fromOwner: OwnerKey;
+  toOwner?: OwnerKey;
+  consumed?: boolean;
+  sink?: boolean;
+  reason: string;
+  assetIds?: string[];
+  paidCents: number;
+  internal?: boolean;
 }
 
 export interface RegionEconomySnapshot {
@@ -1115,6 +1168,8 @@ export interface GameState {
   nextAssetId: number;
   /** Last turn's exact integer-cent ledger for auditing. */
   lastTransferLedger?: MoneyTransferRecord[];
+  /** Physical stock movement audit trail (integer stock units). */
+  stockLedger?: StockTransferRecord[];
   /** Refusal reason from the most recent OPEN_HEX_ASSET action, if any. */
   lastAssetOpenError?: string | null;
   /** Last turn's global money conservation drift in integer cents (must always be 0). */

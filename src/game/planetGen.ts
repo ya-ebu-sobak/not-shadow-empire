@@ -4,8 +4,8 @@ import {
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
   WORKFORCE_PARTICIPATION,
-  makeEmptyStockpile,
 } from './constants';
+import { makeEmptyWarehouse, splitStockUnits, toStockUnits } from './warehouse';
 import {
   createRng,
   DIRS_ODD_R,
@@ -91,6 +91,35 @@ function makeInitialCity(
     : owner === -1
       ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22)))
       : 80;
+  const warehouseMap = makeEmptyWarehouse();
+  if (owner === -1) {
+    const neutralStock: Partial<Record<string, number>> = {
+      iron: 16 * neutralStockScale,
+      timber: Math.max(85, 90 * neutralStockScale),
+      water: 50 * neutralStockScale,
+      coal: 0,
+      oil: 10 * neutralStockScale,
+      rare: 0,
+      uranium: 0,
+      food: 65 * neutralStockScale,
+      fuel: 10 * neutralStockScale,
+      steel: Math.max(115, 105 * neutralStockScale),
+      ammo: 0,
+      hitech: 0,
+    };
+    // Initial neutral private stock is split across the three social class keys (no state key).
+    for (const [res, qty] of Object.entries(neutralStock)) {
+      if (!qty || qty <= 0) continue;
+      const split = splitStockUnits(toStockUnits(qty), { workers: 75, specialists: 20, elites: 5 }, [
+        'workers',
+        'specialists',
+        'elites',
+      ]);
+      warehouseMap[res as keyof typeof warehouseMap].workers = split.workers;
+      warehouseMap[res as keyof typeof warehouseMap].specialists = split.specialists;
+      warehouseMap[res as keyof typeof warehouseMap].elites = split.elites;
+    }
+  }
   return {
     id,
     name,
@@ -159,28 +188,7 @@ function makeInitialCity(
     builtUnitTurn: 0,
     builtBuildingTurn: 0,
     buildings: cityBuildings,
-    publicStock: makeEmptyStockpile(),
-    privateStock: owner === -1
-      ? {
-          raw: {
-            iron: Number((16 * neutralStockScale).toFixed(1)),
-            timber: Math.max(85, Number((90 * neutralStockScale).toFixed(1))),
-            water: Number((50 * neutralStockScale).toFixed(1)),
-            coal: 0,
-            oil: Number((10 * neutralStockScale).toFixed(1)),
-            rare: 0,
-            uranium: 0,
-          },
-          derived: {
-            food: Number((65 * neutralStockScale).toFixed(1)),
-            fuel: Number((10 * neutralStockScale).toFixed(1)),
-            steel: Math.max(115, Number((105 * neutralStockScale).toFixed(1))),
-            ammo: 0,
-            hitech: 0,
-            credits: 0,
-          },
-        }
-      : makeEmptyStockpile(),
+    warehouse: warehouseMap,
     overflowMode: 'block',
     autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
     avgConsumption: {},

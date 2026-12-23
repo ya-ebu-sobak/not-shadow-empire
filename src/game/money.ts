@@ -59,7 +59,17 @@ export function assertIntCents(value: number, label: string): number {
   return value;
 }
 
-export const OWNER_TIE_ORDER: readonly OwnerKey[] = ['state', 'elites', 'specialists', 'workers'];
+export const OWNER_TIE_ORDER: readonly OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
+
+/** Existing class keys present on city.classes (never invents missing classes). */
+export function getExistingClassKeys(city: { classes?: CityClasses }): SocialClassKey[] {
+  const out: SocialClassKey[] = [];
+  if (!city.classes) return out;
+  for (const k of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
+    if (city.classes[k]) out.push(k);
+  }
+  return out;
+}
 
 export function makeEmptyEquity(): EquityMap {
   return { state: 0, workers: 0, specialists: 0, elites: 0 };
@@ -146,12 +156,15 @@ export function privateEquityCents(equity: EquityMap): number {
   );
 }
 
-/** Pick the largest owner; tie-break deterministically: state -> elites -> specialists -> workers. */
-export function getLargestOwner(equity: EquityMap): OwnerKey {
-  let best: OwnerKey = 'state';
+/** Pick the largest owner; tie-break deterministically using explicit order. */
+export function getLargestOwner(
+  equity: EquityMap,
+  order: readonly OwnerKey[] = OWNER_TIE_ORDER
+): OwnerKey {
+  let best: OwnerKey = order[0] ?? 'state';
   let bestVal = -1;
-  for (const key of OWNER_TIE_ORDER) {
-    const val = Math.trunc(equity[key]);
+  for (const key of order) {
+    const val = Math.max(0, Math.trunc(equity[key] ?? 0));
     if (val > bestVal) {
       bestVal = val;
       best = key;
@@ -160,34 +173,95 @@ export function getLargestOwner(equity: EquityMap): OwnerKey {
   return best;
 }
 
+export interface SplitEquityOptions {
+  /** Keys allowed to receive a share (deterministic order). */
+  order?: readonly OwnerKey[];
+  /** Keys used when weights sum to zero (equal split). Defaults to `order` or ['state']. */
+  fallbackOrder?: readonly OwnerKey[];
+}
+
 /**
  * Deterministic proportional integer-cent split.
- * Floor each share; remainder (0..3 cents) goes to the largest owner
- * (tie-break: state, elites, specialists, workers).
+ * Floor each share; remainder goes to the largest owner (tie-break by explicit order).
+ * When equity sums to zero, splits equally over the explicit fallback keys (never hardcoded elites).
  */
-export function splitProportionalCents(totalCents: number, equity: EquityMap): EquityMap {
+export function splitProportionalCents(
+  totalCents: number,
+  equity: EquityMap,
+  opts?: SplitEquityOptions
+): EquityMap {
   const amount = Math.max(0, Math.trunc(totalCents));
   const out = makeEmptyEquity();
   if (amount === 0) return out;
-  const sum = totalEquityCents(equity);
+  const order = (opts?.order && opts.order.length > 0 ? opts.order : OWNER_TIE_ORDER).filter(
+    (k, i, arr) => arr.indexOf(k) === i
+  );
+  const allowed = new Set<OwnerKey>(order);
+  let sum = 0;
+  for (const k of order) sum += Math.max(0, Math.trunc(equity[k] ?? 0));
   if (sum <= 0) {
-    out.elites = amount;
+    const fbRaw = opts?.fallbackOrder && opts.fallbackOrder.length > 0
+      ? opts.fallbackOrder
+      : order;
+    const fb = fbRaw.filter((k, i, arr) => arr.indexOf(k) === i);
+    if (fb.length === 0) {
+      out.state = amount;
+      return out;
+    }
+    const base = Math.floor(amount / fb.length);
+    let rem = amount - base * fb.length;
+    for (const k of fb) {
+      out[k] = base;
+      if (rem > 0) {
+        out[k] += 1;
+        rem -= 1;
+      }
+    }
     return out;
   }
 
   const amtBig = BigInt(amount);
   const sumBig = BigInt(sum);
-  out.state = Number((amtBig * BigInt(Math.max(0, Math.trunc(equity.state)))) / sumBig);
-  out.workers = Number((amtBig * BigInt(Math.max(0, Math.trunc(equity.workers)))) / sumBig);
-  out.specialists = Number((amtBig * BigInt(Math.max(0, Math.trunc(equity.specialists)))) / sumBig);
-  out.elites = Number((amtBig * BigInt(Math.max(0, Math.trunc(equity.elites)))) / sumBig);
-
-  const rem = amount - (out.state + out.workers + out.specialists + out.elites);
+  let assigned = 0;
+  for (const k of order) {
+    const w = Math.max(0, Math.trunc(equity[k] ?? 0));
+    const share = w > 0 ? Number((amtBig * BigInt(w)) / sumBig) : 0;
+    if (k === 'state') out.state = share;
+    else if (k === 'workers') out.workers = share;
+    else if (k === 'specialists') out.specialists = share;
+    else out.elites = share;
+    assigned += share;
+  }
+  const rem = amount - assigned;
   if (rem > 0) {
-    const winner = getLargestOwner(equity);
+    const winner = getLargestOwner(equity, order);
     out[winner] += rem;
   }
+  void allowed;
   return out;
+}
+
+/** Split using live owner keys for a city (excludes state for neutral, no elites hardcode). */
+export function splitEquityCentsForCity(
+  city: Pick<City, 'owner'>,
+  amountCents: number,
+  equity: EquityMap,
+  liveOwnerKeys: readonly OwnerKey[],
+  opts?: { excludeState?: boolean }
+): EquityMap {
+  const includeState = city.owner >= 0 && !opts?.excludeState;
+  const order = OWNER_TIE_ORDER.filter(
+    (k) => (k !== 'state' || includeState) && (k === 'state' || liveOwnerKeys.includes(k))
+  );
+  const effectiveOrder = order.length > 0
+    ? order
+    : (includeState ? (['state'] as OwnerKey[]) : liveOwnerKeys.slice(0, 1));
+  const fallback = liveOwnerKeys.filter((k) => includeState || k !== 'state');
+  const fb = (fallback.length > 0 ? fallback : effectiveOrder) as OwnerKey[];
+  return splitProportionalCents(amountCents, equity, {
+    order: effectiveOrder,
+    fallbackOrder: fb,
+  });
 }
 
 /**
@@ -219,6 +293,9 @@ export function scaleEquityProportionally(
 /** Ensure city.classes exists, migrates legacy balances losslessly, and keeps mirrors in sync. */
 export function ensureCityClasses(city: City): CityClasses {
   const totalPop = Math.max(0, Math.round(city.pop ?? 0));
+  if (city.classes && Object.keys(city.classes).length === 0) {
+    city.classes = undefined;
+  }
   if (!city.classes) {
     // Default proportional split when migrating legacy saves without pre-start asset sizing.
     const elitesPop = totalPop > 0 ? Math.max(0, Math.round(totalPop * 0.05)) : 0;
@@ -248,42 +325,46 @@ export function ensureCityClasses(city: City): CityClasses {
 
     city.classes = { workers, specialists, elites };
   } else {
-    for (const k of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
-      const cls = city.classes[k] ?? makeEmptyClassState(k, 0);
+    for (const k of getExistingClassKeys(city)) {
+      const cls = city.classes[k];
+      if (!cls) continue;
       cls.pop = Math.max(0, Math.round(cls.pop ?? 0));
       cls.walletCents = Math.max(0, Math.trunc(cls.walletCents ?? 0));
       cls.investPoolCents = Math.max(0, Math.trunc(cls.investPoolCents ?? 0));
       cls.savingsRate = Number.isFinite(cls.savingsRate) ? cls.savingsRate : DEFAULT_CLASS_PARAMS[k].savingsRate;
       cls.taxRate = Number.isFinite(cls.taxRate) ? cls.taxRate : DEFAULT_CLASS_PARAMS[k].taxRate;
       cls.spendRate = Number.isFinite(cls.spendRate) ? cls.spendRate : DEFAULT_CLASS_PARAMS[k].spendRate;
-      city.classes[k] = cls;
     }
   }
   syncCityLegacyMirrors(city);
   return city.classes;
 }
 
-/** Sync legacy citizenCredits / regionalPool display mirrors strictly from city.classes. */
+/** Sync legacy citizenCredits / regionalPool display mirrors strictly from existing city classes. */
 export function syncCityLegacyMirrors(city: City): void {
   if (!city.classes || !city.privateEco) return;
-  const totalWallets =
-    Math.trunc(city.classes.workers.walletCents) +
-    Math.trunc(city.classes.specialists.walletCents) +
-    Math.trunc(city.classes.elites.walletCents);
-  const elitePool = Math.trunc(city.classes.elites.investPoolCents);
+  let totalWallets = 0;
+  let totalInvest = 0;
+  for (const k of getExistingClassKeys(city)) {
+    const cls = city.classes[k];
+    if (!cls) continue;
+    totalWallets += Math.trunc(cls.walletCents ?? 0);
+    totalInvest += Math.trunc(cls.investPoolCents ?? 0);
+  }
   city.privateEco.citizenCreditsCents = totalWallets;
-  city.privateEco.regionalPoolCents = elitePool;
+  city.privateEco.regionalPoolCents = totalInvest;
   city.privateEco.citizenCredits = fromCents(totalWallets);
-  city.privateEco.regionalPool = fromCents(elitePool);
+  city.privateEco.regionalPool = fromCents(totalInvest);
 }
 
-/** Sync city.pop strictly as the sum of the three class populations. */
+/** Sync city.pop strictly as the sum of existing class populations. */
 export function syncCityPopFromClasses(city: City): void {
   if (!city.classes) return;
-  city.pop =
-    Math.max(0, Math.round(city.classes.workers.pop)) +
-    Math.max(0, Math.round(city.classes.specialists.pop)) +
-    Math.max(0, Math.round(city.classes.elites.pop));
+  let pop = 0;
+  for (const k of getExistingClassKeys(city)) {
+    pop += Math.max(0, Math.round(city.classes[k]?.pop ?? 0));
+  }
+  city.pop = pop;
 }
 
 /** Adjust city.pop externally (e.g. births/deaths/migration) proportionally or into workers. */
@@ -292,33 +373,56 @@ export function applyCityPopDelta(city: City, delta: number, targetClass?: Socia
   const d = Math.round(delta);
   if (d === 0) return;
   if (targetClass) {
-    classes[targetClass].pop = Math.max(0, classes[targetClass].pop + d);
+    if (classes[targetClass]) {
+      classes[targetClass].pop = Math.max(0, classes[targetClass].pop + d);
+      syncCityPopFromClasses(city);
+      return;
+    }
+    // Target class absent: fall back to first existing class.
+    const fallback = getExistingClassKeys(city)[0];
+    if (fallback && classes[fallback]) classes[fallback].pop = Math.max(0, classes[fallback].pop + d);
     syncCityPopFromClasses(city);
     return;
   }
+  const existing = getExistingClassKeys(city);
   if (d > 0) {
-    // New arrivals/births enter workers by default (bottom of pyramid)
-    classes.workers.pop += d;
+    // New arrivals/births enter workers by default (bottom of pyramid), else first existing class.
+    const target = classes.workers ? 'workers' : existing[0];
+    if (target && classes[target]) classes[target].pop += d;
   } else {
     let rem = Math.abs(d);
-    const total = Math.max(1, classes.workers.pop + classes.specialists.pop + classes.elites.pop);
-    const wTake = Math.min(classes.workers.pop, Math.round((rem * classes.workers.pop) / total));
-    classes.workers.pop -= wTake;
+    const wPop = classes.workers?.pop ?? 0;
+    const sPop = classes.specialists?.pop ?? 0;
+    const ePop = classes.elites?.pop ?? 0;
+    const total = Math.max(1, wPop + sPop + ePop);
+    const wTake = Math.min(wPop, Math.round((rem * wPop) / total));
+    if (classes.workers) classes.workers.pop -= wTake;
     rem -= wTake;
-    const sTake = Math.min(classes.specialists.pop, Math.round((rem * classes.specialists.pop) / Math.max(1, classes.specialists.pop + classes.elites.pop)));
-    classes.specialists.pop -= sTake;
+    const sTake = Math.min(sPop, Math.round((rem * sPop) / Math.max(1, sPop + ePop)));
+    if (classes.specialists) classes.specialists.pop -= sTake;
     rem -= sTake;
-    const eTake = Math.min(classes.elites.pop, rem);
-    classes.elites.pop -= eTake;
+    const eTake = Math.min(ePop, rem);
+    if (classes.elites) classes.elites.pop -= eTake;
     rem -= eTake;
-    if (rem > 0) {
+    if (rem > 0 && classes.workers) {
       const extraW = Math.min(classes.workers.pop, rem);
       classes.workers.pop -= extraW;
       rem -= extraW;
     }
-    if (rem > 0) {
+    if (rem > 0 && classes.specialists) {
       const extraS = Math.min(classes.specialists.pop, rem);
       classes.specialists.pop -= extraS;
+      rem -= extraS;
+    }
+    if (rem > 0) {
+      for (const k of existing) {
+        const cls = classes[k];
+        if (!cls) continue;
+        const take = Math.min(cls.pop, rem);
+        cls.pop -= take;
+        rem -= take;
+        if (rem <= 0) break;
+      }
     }
   }
   syncCityPopFromClasses(city);
@@ -327,8 +431,9 @@ export function applyCityPopDelta(city: City, delta: number, targetClass?: Socia
 /** Reset per-class turn flow telemetry before a simulation pass. */
 export function resetCityClassTurnTelemetry(city: City): void {
   const classes = ensureCityClasses(city);
-  for (const k of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
+  for (const k of getExistingClassKeys(city)) {
     const cls = classes[k];
+    if (!cls) continue;
     cls.lastWagesCents = 0;
     cls.lastDividendsCents = 0;
     cls.lastTaxPaidCents = 0;
@@ -339,24 +444,20 @@ export function resetCityClassTurnTelemetry(city: City): void {
   city.lastClassMobility = [];
 }
 
-/** Total liquid cash across all 3 class wallets in integer cents. */
+/** Total liquid cash across all existing class wallets in integer cents. */
 export function getCityTotalClassWalletsCents(city: City): number {
   const classes = ensureCityClasses(city);
-  return (
-    Math.trunc(classes.workers.walletCents) +
-    Math.trunc(classes.specialists.walletCents) +
-    Math.trunc(classes.elites.walletCents)
-  );
+  let total = 0;
+  for (const k of getExistingClassKeys(city)) total += Math.trunc(classes[k]?.walletCents ?? 0);
+  return total;
 }
 
-/** Total investment capital across all 3 class investPools in integer cents. */
+/** Total investment capital across all existing class investPools in integer cents. */
 export function getCityTotalClassInvestPoolsCents(city: City): number {
   const classes = ensureCityClasses(city);
-  return (
-    Math.trunc(classes.workers.investPoolCents) +
-    Math.trunc(classes.specialists.investPoolCents) +
-    Math.trunc(classes.elites.investPoolCents)
-  );
+  let total = 0;
+  for (const k of getExistingClassKeys(city)) total += Math.trunc(classes[k]?.investPoolCents ?? 0);
+  return total;
 }
 
 export type WalletRef =
@@ -405,9 +506,6 @@ export function ensureStateMoneyCents(state: GameState): void {
     if (!Number.isInteger(state.treasuryCents[i])) {
       state.treasuryCents[i] = Math.max(0, Math.round(state.treasuryCents[i] ?? 0));
     }
-    if (state.stockpiles?.[i]?.derived) {
-      state.stockpiles[i].derived.credits = fromCents(state.treasuryCents[i]);
-    }
   }
   for (const tile of state.tiles ?? []) {
     if (tile.ruins) {
@@ -437,11 +535,7 @@ export function ensureStateMoneyCents(state: GameState): void {
 
 export function syncDisplayCreditsFromCents(state: GameState): void {
   for (let i = 0; i < state.players.length; i++) {
-    const cents = Math.trunc(state.treasuryCents[i] ?? 0);
-    state.treasuryCents[i] = cents;
-    if (state.stockpiles?.[i]?.derived) {
-      state.stockpiles[i].derived.credits = fromCents(cents);
-    }
+    state.treasuryCents[i] = Math.trunc(state.treasuryCents[i] ?? 0);
   }
   for (const city of state.cities) {
     ensureCityClasses(city);
@@ -457,12 +551,12 @@ export function getWalletBalanceCents(state: GameState, rawRef: WalletRef): numb
     case 'classWallet': {
       const c = getCityById(state, ref.cityId);
       if (!c) return 0;
-      return Math.trunc(ensureCityClasses(c)[ref.classKey].walletCents);
+      return Math.trunc(ensureCityClasses(c)[ref.classKey]?.walletCents ?? 0);
     }
     case 'investPool': {
       const c = getCityById(state, ref.cityId);
       if (!c) return 0;
-      return Math.trunc(ensureCityClasses(c)[ref.classKey].investPoolCents);
+      return Math.trunc(ensureCityClasses(c)[ref.classKey]?.investPoolCents ?? 0);
     }
     case 'asset': {
       const a = getAssetById(state, ref.assetId);
@@ -488,15 +582,13 @@ function addWalletBalanceCents(state: GameState, rawRef: WalletRef, deltaCents: 
     case 'state': {
       const next = Math.trunc(state.treasuryCents[ref.faction] ?? 0) + delta;
       state.treasuryCents[ref.faction] = next;
-      if (state.stockpiles?.[ref.faction]?.derived) {
-        state.stockpiles[ref.faction].derived.credits = fromCents(next);
-      }
       return;
     }
     case 'classWallet': {
       const c = getCityById(state, ref.cityId);
       if (!c) throw new Error(`Unknown city for classWallet: ${ref.cityId}`);
       const cls = ensureCityClasses(c)[ref.classKey];
+      if (!cls) return;
       cls.walletCents = Math.trunc(cls.walletCents) + delta;
       syncCityLegacyMirrors(c);
       return;
@@ -505,6 +597,7 @@ function addWalletBalanceCents(state: GameState, rawRef: WalletRef, deltaCents: 
       const c = getCityById(state, ref.cityId);
       if (!c) throw new Error(`Unknown city for investPool: ${ref.cityId}`);
       const cls = ensureCityClasses(c)[ref.classKey];
+      if (!cls) return;
       cls.investPoolCents = Math.trunc(cls.investPoolCents) + delta;
       syncCityLegacyMirrors(c);
       return;
@@ -639,9 +732,9 @@ export function sumAllMoneyCents(state: GameState): number {
   }
   for (const city of state.cities) {
     if (city.classes) {
-      for (const k of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
-        total += Math.trunc(city.classes[k].walletCents ?? 0);
-        total += Math.trunc(city.classes[k].investPoolCents ?? 0);
+      for (const k of getExistingClassKeys(city)) {
+        total += Math.trunc(city.classes[k]?.walletCents ?? 0);
+        total += Math.trunc(city.classes[k]?.investPoolCents ?? 0);
       }
     } else {
       total += Math.trunc(city.privateEco.citizenCreditsCents ?? 0);
@@ -664,9 +757,9 @@ export function sumCityMoneyCents(state: GameState, cityId: string): number {
   if (!city) return 0;
   const classes = ensureCityClasses(city);
   let total = 0;
-  for (const k of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
-    total += Math.trunc(classes[k].walletCents ?? 0);
-    total += Math.trunc(classes[k].investPoolCents ?? 0);
+  for (const k of getExistingClassKeys(city)) {
+    total += Math.trunc(classes[k]?.walletCents ?? 0);
+    total += Math.trunc(classes[k]?.investPoolCents ?? 0);
   }
   for (const asset of state.assets ?? []) {
     if (asset.cityId === cityId) {
@@ -706,6 +799,7 @@ export function transferClassSavings(
   reserveCents = 0
 ): number {
   const cls = ensureCityClasses(city)[classKey];
+  if (!cls) return 0;
   const effectiveRate = Math.max(
     0,
     Math.min(MAX_CLASS_SAVINGS_RATE[classKey], Math.min(1, cls.savingsRate))
