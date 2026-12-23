@@ -739,37 +739,44 @@ export function buildStylizedTerrainCache(
   // mountain/ridge hexes. The broad support avoids visible per-hex snow steps.
   const snowLineField = new Float32Array(totalPx);
   snowLineField.fill(1e3);
+  const snowPeakSum = new Float32Array(totalPx);
+  const snowWeightSum = new Float32Array(totalPx);
   const snowSupportR = kernelR * 1.45;
   const snowSupportR2 = snowSupportR * snowSupportR;
-  for (let py = 0; py < gh; py++) {
-    const wy = py * invS;
-    const approxRow = Math.round((wy - HEX_SIZE) / rowStep);
-    for (let px = 0; px < gw; px++) {
-      const wx = px * invS;
-      let peakSum = 0;
-      let peakWeight = 0;
-      for (let ry = Math.max(0, approxRow - 2); ry <= Math.min(height - 1, approxRow + 2); ry++) {
-        const cy = HEX_SIZE * 1.5 * ry + HEX_SIZE;
-        const approxCol = Math.round((wx - HEX_SIZE) / colStep - 0.5 * (ry & 1));
-        for (let cxOff = -2; cxOff <= 2; cxOff++) {
-          const rx = wrapX(approxCol + cxOff, width);
-          const ti = ry * width + rx;
-          if (hexTerr[ti] !== 4 && hexTerr[ti] !== 6) continue;
-          let dx = wx - hexCx[ti];
-          if (dx > wrapW * 0.5) dx -= wrapW;
-          else if (dx < -wrapW * 0.5) dx += wrapW;
-          const dy = wy - cy;
-          const d2 = dx * dx + dy * dy;
-          if (d2 >= snowSupportR2 || mountainPeak[ti] <= 0) continue;
-          const weight = 1 - Math.sqrt(d2) / snowSupportR;
-          const smoothWeight = weight * weight;
-          peakSum += mountainPeak[ti] * smoothWeight;
-          peakWeight += smoothWeight;
-        }
+  const snowPixelRadius = Math.ceil(snowSupportR * baseScale);
+  for (let ti = 0; ti < hexTerr.length; ti++) {
+    const peak = mountainPeak[ti];
+    if (peak <= 0) continue;
+    const row = Math.floor(ti / width);
+    const cx = hexCx[ti];
+    const cy = HEX_SIZE * 1.5 * row + HEX_SIZE;
+    const minY = Math.max(0, Math.floor((cy - snowSupportR) * baseScale));
+    const maxY = Math.min(gh - 1, Math.ceil((cy + snowSupportR) * baseScale));
+    const centerX = Math.round(cx * baseScale);
+    for (let py = minY; py <= maxY; py++) {
+      const dy = py * invS - cy;
+      const dy2 = dy * dy;
+      if (dy2 >= snowSupportR2) continue;
+      const dxLimit = Math.sqrt(snowSupportR2 - dy2);
+      const minDx = Math.floor(-dxLimit * baseScale);
+      const maxDx = Math.ceil(dxLimit * baseScale);
+      for (let ox = minDx; ox <= maxDx; ox++) {
+        let px = (centerX + ox) % gw;
+        if (px < 0) px += gw;
+        const dx = px * invS - cx;
+        const d2 = dx * dx + dy2;
+        if (d2 >= snowSupportR2) continue;
+        const weight = 1 - Math.sqrt(d2) / snowSupportR;
+        const smoothWeight = weight * weight;
+        const idx = py * gw + px;
+        snowPeakSum[idx] += peak * smoothWeight;
+        snowWeightSum[idx] += smoothWeight;
       }
-      if (peakWeight > 1e-5) {
-        snowLineField[py * gw + px] = (peakSum / peakWeight) * 0.66;
-      }
+    }
+  }
+  for (let i = 0; i < totalPx; i++) {
+    if (snowWeightSum[i] > 1e-5) {
+      snowLineField[i] = (snowPeakSum[i] / snowWeightSum[i]) * 0.66;
     }
   }
 
@@ -813,6 +820,15 @@ export function buildStylizedTerrainCache(
         d = Math.min(d, shoreDistance[down + (px + 1 < gw ? px + 1 : 0)] + diagCost);
       }
       shoreDistance[idx] = d;
+    }
+  }
+  // The reverse scan updates x=0 from the right edge after x=1..N-1
+  // have already been visited. Propagate that seam improvement across the row.
+  for (let py = 0; py < gh; py++) {
+    const row = py * gw;
+    for (let px = 1; px < gw; px++) {
+      const idx = row + px;
+      shoreDistance[idx] = Math.min(shoreDistance[idx], shoreDistance[idx - 1] + 1);
     }
   }
   for (let i = 0; i < totalPx; i++) {
@@ -1045,15 +1061,16 @@ export function buildStylizedTerrainCache(
       }
 
       // Narrow sand ribbon (4..13 px at R=48), excluded from mountain and glacier shores.
-      const beachNoise = cylValueNoise(
-        wx,
-        wy,
-        wrapW,
-        Math.max(2, Math.round(wrapW / (HEX_SIZE * (35 / 48)))),
-        seed + 919
-      );
-      const beachWidth = HEX_SIZE * (4 / 48 + beachNoise * (9 / 48));
-      if (w4 + w6 < 0.25 && w7 < 0.15 && shoreDistance[idx] < beachWidth) {
+      const maxBeachWidth = HEX_SIZE * (13 / 48);
+      if (w4 + w6 < 0.25 && w7 < 0.15 && shoreDistance[idx] < maxBeachWidth) {
+        const beachNoise = cylValueNoise(
+          wx,
+          wy,
+          wrapW,
+          Math.max(2, Math.round(wrapW / (HEX_SIZE * (35 / 48)))),
+          seed + 919
+        );
+        const beachWidth = HEX_SIZE * (4 / 48 + beachNoise * (9 / 48));
         const beachBlend = 1 - smoothstep(beachWidth * 0.55, beachWidth, shoreDistance[idx]);
         r = lerp(r, 190, beachBlend);
         g = lerp(g, 174, beachBlend);
