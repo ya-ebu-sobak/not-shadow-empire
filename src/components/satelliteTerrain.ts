@@ -755,15 +755,16 @@ export class SatelliteTerrainCache {
                 ? bakeAntiRepeatDesertCanvas(img, grade)
                 : bakeGradedCanvas(img, grade);
 
-          this.entries.set(terrain, {
+          const entry: SatelliteTextureEntry = {
             canvas: baked,
             scale: grade.scale,
             offsetX: grade.offsetX ?? 0,
             offsetY: grade.offsetY ?? 0,
-          });
+          };
+          this.entries.set(terrain, entry);
 
-          // Legacy terrain ID 6 reuses the ordinary mountain texture.
-          if (terrain === 4) this.entries.set(6, this.entries.get(4)!);
+          // Legacy terrain ID 6 shares the exact mountain texture entry.
+          if (terrain === 4) this.entries.set(6, entry);
 
           this.patternCache = new WeakMap();
           this.version++;
