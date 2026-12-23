@@ -1836,7 +1836,7 @@ export const TERRAIN_CONCEAL_MULT: Record<TerrainType, number> = {
   3: 1.25,
   4: 1.4,
   5: 0.75,
-  6: 1.3,
+  6: 1.4,
   7: 0.9,
 };
 
