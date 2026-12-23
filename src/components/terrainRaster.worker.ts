@@ -1,5 +1,5 @@
 import { buildStylizedTerrainCache } from './terrainRenderer';
-import type { GameState } from '../game/types';
+import type { PolyLineSeg, RidgeAccent } from './terrainRenderer';
 
 interface TerrainWorkerRequest {
   key: string;
@@ -16,31 +16,30 @@ interface TerrainWorkerResponse {
   baseScale: number;
   mips: { bitmap: ImageBitmap; scale: number }[];
   reliefOnlyMips: { bitmap: ImageBitmap; scale: number }[];
-  coastLines: unknown[];
-  shelfLines: unknown[];
-  contourMinor: unknown[];
-  contourMajor: unknown[];
-  plateauRims: unknown[];
-  ridgeHighlights: unknown[];
-  ridgeShadows: unknown[];
+  coastLines: PolyLineSeg[];
+  shelfLines: PolyLineSeg[];
+  contourMinor: PolyLineSeg[];
+  contourMajor: PolyLineSeg[];
+  plateauRims: PolyLineSeg[];
+  ridgeHighlights: RidgeAccent[];
+  ridgeShadows: RidgeAccent[];
 }
 
 const workerScope = self as unknown as {
   onmessage: ((event: MessageEvent<TerrainWorkerRequest>) => void) | null;
-  postMessage(message: unknown, transfer: Transferable[]): void;
+  postMessage(message: TerrainWorkerResponse | { key: string; error: string }, transfer: Transferable[]): void;
 };
 
 workerScope.onmessage = (event) => {
   const request = event.data;
   try {
     const tiles = Array.from(request.terrain, (terrain) => ({ terrain }));
-    // The terrain baker only reads dimensions, seed and tile terrain values.
     const state = {
       width: request.width,
       height: request.height,
       config: { seed: request.seed },
       tiles,
-    } as unknown as GameState;
+    };
     const cache = buildStylizedTerrainCache(state, request.key);
     const toBitmap = (canvas: HTMLCanvasElement | OffscreenCanvas | ImageBitmap): ImageBitmap => {
       if (canvas instanceof ImageBitmap) return canvas;
