@@ -276,7 +276,7 @@ export const TERRAIN_NAMES: Record<TerrainType, string> = {
   3: 'Холмы',
   4: 'Горы',
   5: 'Пустыня',
-  6: 'Хребты',
+  6: 'Горы',
   7: 'Ледник',
 };
 
@@ -287,7 +287,7 @@ export const TERRAIN_COLORS: Record<TerrainType, string> = {
   3: '#80795E', // Hills — rolling khaki-taupe upland
   4: '#78746A', // Mountains — weathered warm slate-granite
   5: '#A89472', // Desert — muted sand & dusty ochre
-  6: '#6A7078', // Ridges — alpine slate massifs with matte snow
+  6: '#78746A', // Legacy ridge saves use the mountain palette
   7: '#AAB8C2', // Glacier — muted overcast ice plateau
 };
 
@@ -296,7 +296,7 @@ export const TERRAIN_MOVE_COST: Record<TerrainType, number> = {
   1: 1,
   2: 2,
   3: 2,
-  4: 3,
+  4: 99,
   5: 1,
   6: 99,
   7: 2,
@@ -309,7 +309,7 @@ export const TERRAIN_DEFENSE: Record<TerrainType, number> = {
   3: 1.4,
   4: 1.65,
   5: 1,
-  6: 1,
+  6: 1.65,
   7: 1.15,
 };
 
