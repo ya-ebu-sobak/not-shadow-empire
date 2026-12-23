@@ -1,4 +1,4 @@
-export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7; // 0:Water, 1:Plains, 2:Forest, 3:Hills, 4:Mountains, 5:Desert, 6:Ridges, 7:Glacier
+export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7; // 6 is a legacy save value rendered and handled as Mountains
 
 export type RawResourceType =
   | 'iron'
