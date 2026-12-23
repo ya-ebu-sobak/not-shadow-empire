@@ -45,10 +45,11 @@ import type {
 } from '../game/types';
 import { CostLabel } from './CostLabel';
 
-function formatMatCost(steel: number, timber: number): string {
+function formatMatCost(steel: number, timber: number, hitech = 0): string {
   const parts: string[] = [];
   if (steel > 0) parts.push(`${steel} Ст`);
   if (timber > 0) parts.push(`${timber} Др`);
+  if (hitech > 0) parts.push(`${hitech} HT`);
   return parts.join(', ');
 }
 
@@ -440,8 +441,8 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
             asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
           const canExpand10 =
             add10 > 0 && treasuryCents >= nextCost10 && Boolean(matCheck10?.ok);
-          const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.timber) : '';
-          const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.timber) : '';
+          const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.timber, matCheck1.cost.hitech) : '';
+          const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.timber, matCheck10.cost.hitech) : '';
           const dist =
             !def.isUrban && regionCity
               ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width)
@@ -777,12 +778,14 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                     sector,
                     regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1
                   );
-                  const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber);
+                  const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber, matCheck.cost.hitech);
                   const creditsOk = treasuryCents >= openCostCents;
                   const steelHave = Math.trunc(regionCity?.publicStock.derived.steel ?? 0);
                   const timberHave = Math.trunc(regionCity?.publicStock.raw.timber ?? 0);
+                  const hitechHave = Math.trunc(regionCity?.publicStock.derived.hitech ?? 0);
                   const steelOk = steelHave >= matCheck.cost.steel;
                   const timberOk = timberHave >= matCheck.cost.timber;
+                  const hitechOk = hitechHave >= matCheck.cost.hitech;
                   const canAfford = creditsOk && matCheck.ok;
                   const reasonText = !creditsOk ? 'Недостаточно средств' : matCheck.reason ?? '';
                   return (
@@ -829,6 +832,16 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                               title={`Древесина: ${timberHave} / ${matCheck.cost.timber}`}
                             >
                               {matCheck.cost.timber} Др
+                            </span>
+                          )}
+                          {matCheck.cost.hitech > 0 && (
+                            <span
+                              className={
+                                hitechOk ? 'text-[#C084FC]' : 'text-[#F87171] underline font-semibold'
+                              }
+                              title={`Электроника Hi-Tech: ${hitechHave} / ${matCheck.cost.hitech}`}
+                            >
+                              {matCheck.cost.hitech} HT
                             </span>
                           )}
                           {payback && <span className="text-[#38BDF8]">{payback}х</span>}

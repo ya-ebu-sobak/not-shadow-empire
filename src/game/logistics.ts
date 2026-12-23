@@ -8,6 +8,7 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_LIST,
   ROAD_META,
+  SECTOR_DEFS,
   TERRAIN_MOVE_COST,
   WAREHOUSE_BASE_PRIVATE_CAP,
   WAREHOUSE_BASE_PUBLIC_CAP,
@@ -60,7 +61,30 @@ const ROAD_CAP: Record<RoadTier, number> = {
 const OFFROAD_ENTRY_CAP = 44;
 const MAX_OFFROAD_LOGISTICS_STEPS = 2;
 
-export function getCityPublicCapacity(state: Pick<GameState, 'tiles'>, city: City): number {
+export function getCityPublicCapacity(
+  state: Pick<GameState, 'tiles'> & Partial<Pick<GameState, 'assets'>>,
+  city: City
+): number {
+  const assets = state.assets ?? [];
+  if (assets.length > 0) {
+    let whUnits = 0;
+    let termUnits = 0;
+    let depotUnits = 0;
+    for (const a of assets) {
+      if (a.cityId !== city.id || a.units <= 0 || a.paused) continue;
+      if (a.sector === 'warehouse') whUnits += a.units;
+      else if (a.sector === 'city_logistics') termUnits += a.units;
+      else if (a.sector === 'depot') depotUnits += a.units;
+    }
+    return Math.round(
+      WAREHOUSE_BASE_PUBLIC_CAP +
+        (city.isCapital ? WAREHOUSE_CAPITAL_BONUS : 0) +
+        whUnits * (WAREHOUSE_BUILDING_CAP / 10) +
+        termUnits * (CITY_LOGISTICS_STORAGE_CAP / 10) +
+        depotUnits * (DEPOT_STORAGE_CAP / 10)
+    );
+  }
+
   const activeWarehouse =
     Math.max(0, (city.buildings.warehouse ?? 0) - (city.pausedBuildings?.warehouse ?? 0)) *
     getCityBuildingRate(city, 'warehouse');
@@ -269,7 +293,8 @@ export interface LogisticsRouteResult {
 }
 
 export function findLogisticsRoute(
-  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities' | 'roadEdges'>,
+  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities' | 'roadEdges'> &
+    Partial<Pick<GameState, 'assets'>>,
   from: [number, number],
   to: [number, number],
   faction: number
@@ -342,8 +367,20 @@ export function findLogisticsRoute(
   // City logistics & truck stations speed up dispatch/unloading up to 15%
   const startCity = state.cities.find((c) => c.x === from[0] && c.y === from[1] && c.owner === faction);
   const endCity = state.cities.find((c) => c.x === to[0] && c.y === to[1] && c.owner === faction);
-  const logiLevels =
-    (startCity?.buildings.city_logistics ?? 0) + (endCity?.buildings.city_logistics ?? 0);
+  const getCityLogiLevels = (c?: City): number => {
+    if (!c) return 0;
+    if ((state.assets?.length ?? 0) > 0) {
+      let units = 0;
+      for (const a of state.assets!) {
+        if (a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused) {
+          units += a.units;
+        }
+      }
+      return units / 10;
+    }
+    return c.buildings.city_logistics ?? 0;
+  };
+  const logiLevels = getCityLogiLevels(startCity) + getCityLogiLevels(endCity);
   const speedMult = Math.max(0.8, 1 - Math.min(0.2, logiLevels * 0.05));
   const adjustedTime = Number((totalTravelTime * speedMult).toFixed(2));
   const turns = Math.max(1, Math.ceil(adjustedTime));
@@ -604,30 +641,63 @@ export function computeFactionLogistics(
   let pubGenerated = 0;
   let privGenerated = 0;
 
-  for (const c of cities) {
-    if (c.owner !== faction) continue;
-    const activeLogistics =
-      Math.max(0, c.buildings.city_logistics - (c.pausedBuildings?.city_logistics ?? 0)) *
-      getCityBuildingRate(c, 'city_logistics');
-    const power = Math.round(activeLogistics * 80);
-    if (power > 0) {
-      hubs.push({ x: c.x, y: c.y, power, ownership: 'public' });
-      pubGenerated += power;
-    }
-  }
+  const allAssets = state.assets ?? [];
+  const useAssets = allAssets.length > 0;
+  const cityById = new Map<string, (typeof cities)[number]>();
+  for (const c of cities) cityById.set(c.id, c);
 
-  for (const t of tiles) {
-    if (t.owner !== faction) continue;
-    for (const b of t.buildings) {
-      const rate = getHexBuildingRate(b);
-      if (rate <= 0) continue;
-      const def = HEX_BUILDING_DEFS[b.type];
-      if (def.lisGen) {
-        const power = Math.round(def.lisGen * getHexLevelOutputMult(b.level) * rate);
-        if (power > 0) {
-          hubs.push({ x: t.x, y: t.y, power, ownership: b.ownership });
-          if (b.ownership === 'private') privGenerated += power;
-          else pubGenerated += power;
+  if (useAssets) {
+    for (const a of allAssets) {
+      if (a.units <= 0 || a.paused) continue;
+      const def = SECTOR_DEFS[a.sector];
+      if (!def || def.lisGenPerUnit <= 0) continue;
+      const ownerCity = cityById.get(a.cityId);
+      if (!ownerCity || ownerCity.owner !== faction) continue;
+      let hx = ownerCity.x;
+      let hy = ownerCity.y;
+      if (a.hexId) {
+        const [ax, ay] = a.hexId.split(',').map(Number);
+        const at = tiles[ay * width + ax];
+        if (!at || at.owner !== faction) continue;
+        hx = ax;
+        hy = ay;
+      }
+      const power = Math.round(def.lisGenPerUnit * a.units);
+      if (power <= 0) continue;
+      const eqState = Math.max(0, a.equityCents?.state ?? 0);
+      const eqTotal = eqState + Math.max(0, a.equityCents?.privatePool ?? 0) + Math.max(0, a.equityCents?.citizens ?? 0);
+      const isPub = eqTotal <= 0 || eqState / eqTotal >= 0.5;
+      const stateShare = eqTotal > 0 ? eqState / eqTotal : 1;
+      hubs.push({ x: hx, y: hy, power, ownership: isPub ? 'public' : 'private' });
+      pubGenerated += power * stateShare;
+      privGenerated += power * (1 - stateShare);
+    }
+  } else {
+    for (const c of cities) {
+      if (c.owner !== faction) continue;
+      const activeLogistics =
+        Math.max(0, c.buildings.city_logistics - (c.pausedBuildings?.city_logistics ?? 0)) *
+        getCityBuildingRate(c, 'city_logistics');
+      const power = Math.round(activeLogistics * 80);
+      if (power > 0) {
+        hubs.push({ x: c.x, y: c.y, power, ownership: 'public' });
+        pubGenerated += power;
+      }
+    }
+
+    for (const t of tiles) {
+      if (t.owner !== faction) continue;
+      for (const b of t.buildings) {
+        const rate = getHexBuildingRate(b);
+        if (rate <= 0) continue;
+        const def = HEX_BUILDING_DEFS[b.type];
+        if (def.lisGen) {
+          const power = Math.round(def.lisGen * getHexLevelOutputMult(b.level) * rate);
+          if (power > 0) {
+            hubs.push({ x: t.x, y: t.y, power, ownership: b.ownership });
+            if (b.ownership === 'private') privGenerated += power;
+            else pubGenerated += power;
+          }
         }
       }
     }
@@ -731,7 +801,12 @@ export function computeFactionLogistics(
 
   if (capital) {
     const capIdx = capital.y * width + capital.x;
-    const capPower = 110 + capital.buildings.city_logistics * 65;
+    const capLogiLevel = useAssets
+      ? allAssets
+          .filter((a) => a.cityId === capital.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused)
+          .reduce((s, a) => s + a.units, 0) / 10
+      : capital.buildings.city_logistics;
+    const capPower = 110 + capLogiLevel * 65;
     storageDelivery[capIdx] = capPower;
     connectedToCapital.add(hexKey(capital.x, capital.y));
     const relayedHubs = new Set<number>([capIdx]);
@@ -761,23 +836,44 @@ export function computeFactionLogistics(
           const nCity = cityAt.get(hexKey(nx, ny));
           if (nCity && nCity.owner === faction) {
             relayedHubs.add(nIdx);
-            const activeLogistics =
-              Math.max(
-                0,
-                nCity.buildings.city_logistics - (nCity.pausedBuildings?.city_logistics ?? 0)
-              ) * getCityBuildingRate(nCity, 'city_logistics');
-            nextFlow = Math.max(nextFlow, Math.round(75 + activeLogistics * 55));
+            let activeLogisticsPower = 0;
+            if (useAssets) {
+              for (const a of allAssets) {
+                if (a.cityId !== nCity.id || a.hexId !== null || a.units <= 0 || a.paused) continue;
+                const def = SECTOR_DEFS[a.sector];
+                if (def.lisGenPerUnit > 0) activeLogisticsPower += def.lisGenPerUnit * a.units;
+              }
+            } else {
+              const activeLogistics =
+                Math.max(
+                  0,
+                  nCity.buildings.city_logistics - (nCity.pausedBuildings?.city_logistics ?? 0)
+                ) * getCityBuildingRate(nCity, 'city_logistics');
+              activeLogisticsPower = activeLogistics * 55;
+            }
+            nextFlow = Math.max(nextFlow, Math.round(75 + activeLogisticsPower));
           } else {
             let maxRelay = 0;
-            for (const b of toTile.buildings) {
-              const rate = getHexBuildingRate(b);
-              if (rate <= 0) continue;
-              const bDef = HEX_BUILDING_DEFS[b.type];
-              if (bDef.lisGen) {
-                maxRelay = Math.max(
-                  maxRelay,
-                  Math.round(bDef.lisGen * getHexLevelOutputMult(b.level) * rate)
-                );
+            if (useAssets) {
+              const toKey = hexKey(toTile.x, toTile.y);
+              for (const a of allAssets) {
+                if (a.hexId !== toKey || a.units <= 0 || a.paused) continue;
+                const def = SECTOR_DEFS[a.sector];
+                if (def.lisGenPerUnit > 0) {
+                  maxRelay = Math.max(maxRelay, Math.round(def.lisGenPerUnit * a.units));
+                }
+              }
+            } else {
+              for (const b of toTile.buildings) {
+                const rate = getHexBuildingRate(b);
+                if (rate <= 0) continue;
+                const bDef = HEX_BUILDING_DEFS[b.type];
+                if (bDef.lisGen) {
+                  maxRelay = Math.max(
+                    maxRelay,
+                    Math.round(bDef.lisGen * getHexLevelOutputMult(b.level) * rate)
+                  );
+                }
               }
             }
             if (maxRelay > 0) {
@@ -812,17 +908,36 @@ export function computeFactionLogistics(
   const localDemand = new Float64Array(width * height);
   let pubLocalUsed = 0;
   let privLocalUsed = 0;
-  for (let i = 0; i < tiles.length; i++) {
-    const t = tiles[i];
-    if (t.owner === faction) {
-      for (const b of t.buildings) {
-        const rate = getHexBuildingRate(b);
-        if (rate <= 0) continue;
-        const def = HEX_BUILDING_DEFS[b.type];
-        const dem = def.lisDemand * b.level * rate;
-        localDemand[i] += dem;
-        if (b.ownership === 'private') privLocalUsed += dem;
-        else pubLocalUsed += dem;
+  if (useAssets) {
+    for (const a of allAssets) {
+      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      const def = SECTOR_DEFS[a.sector];
+      if (!def || def.lisDemandPerUnit <= 0) continue;
+      const [ax, ay] = a.hexId.split(',').map(Number);
+      const tIdx = ay * width + ax;
+      const t = tiles[tIdx];
+      if (!t || t.owner !== faction) continue;
+      const dem = def.lisDemandPerUnit * a.units;
+      localDemand[tIdx] += dem;
+      const eqState = Math.max(0, a.equityCents?.state ?? 0);
+      const eqTotal = eqState + Math.max(0, a.equityCents?.privatePool ?? 0) + Math.max(0, a.equityCents?.citizens ?? 0);
+      const stateShare = eqTotal > 0 ? eqState / eqTotal : 1;
+      pubLocalUsed += dem * stateShare;
+      privLocalUsed += dem * (1 - stateShare);
+    }
+  } else {
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (t.owner === faction) {
+        for (const b of t.buildings) {
+          const rate = getHexBuildingRate(b);
+          if (rate <= 0) continue;
+          const def = HEX_BUILDING_DEFS[b.type];
+          const dem = def.lisDemand * b.level * rate;
+          localDemand[i] += dem;
+          if (b.ownership === 'private') privLocalUsed += dem;
+          else pubLocalUsed += dem;
+        }
       }
     }
   }
@@ -927,7 +1042,12 @@ export function computeFactionLogistics(
   // 5. Collect Supply Nodes (Cities, HQs, Depots, Outposts) & Supply Zones
   const supplyNodes: SupplyNodeInfo[] = [];
   for (const c of ownedCities) {
-    const extraRange = c.buildings.city_logistics >= 2 ? 1 : 0;
+    const cityLogiLevel = useAssets
+      ? allAssets
+          .filter((a) => a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused)
+          .reduce((s, a) => s + a.units, 0) / 10
+      : c.buildings.city_logistics;
+    const extraRange = cityLogiLevel >= 2 ? 1 : 0;
     supplyNodes.push({
       id: c.id,
       kind: 'city',
@@ -938,32 +1058,64 @@ export function computeFactionLogistics(
       range: 4 + extraRange,
     });
   }
-  for (const t of tiles) {
-    if (t.owner !== faction) continue;
-    const tk = hexKey(t.x, t.y);
-    const connected = connectedToAnyCity.has(tk);
-    for (const b of t.buildings) {
-      if (getHexBuildingRate(b) <= 0) continue;
-      if (b.type === 'depot') {
+  if (useAssets) {
+    for (const a of allAssets) {
+      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      if (a.sector !== 'depot' && a.sector !== 'outpost') continue;
+      const [ax, ay] = a.hexId.split(',').map(Number);
+      const t = tiles[ay * width + ax];
+      if (!t || t.owner !== faction) continue;
+      const connected = connectedToAnyCity.has(a.hexId);
+      if (a.sector === 'depot') {
         supplyNodes.push({
-          id: b.id,
+          id: a.id,
           kind: 'depot',
-          x: t.x,
-          y: t.y,
-          name: `Склад (${t.x},${t.y})`,
+          x: ax,
+          y: ay,
+          name: `Склад (${ax},${ay})`,
           connectedToNetwork: connected,
-          range: 3 + b.level,
+          range: 3 + Math.max(1, Math.round(a.units / 10)),
         });
-      } else if (b.type === 'outpost') {
+      } else {
         supplyNodes.push({
-          id: b.id,
+          id: a.id,
           kind: 'outpost',
-          x: t.x,
-          y: t.y,
-          name: `Форпост (${t.x},${t.y})`,
+          x: ax,
+          y: ay,
+          name: `Форпост (${ax},${ay})`,
           connectedToNetwork: connected,
           range: 2,
         });
+      }
+    }
+  } else {
+    for (const t of tiles) {
+      if (t.owner !== faction) continue;
+      const tk = hexKey(t.x, t.y);
+      const connected = connectedToAnyCity.has(tk);
+      for (const b of t.buildings) {
+        if (getHexBuildingRate(b) <= 0) continue;
+        if (b.type === 'depot') {
+          supplyNodes.push({
+            id: b.id,
+            kind: 'depot',
+            x: t.x,
+            y: t.y,
+            name: `Склад (${t.x},${t.y})`,
+            connectedToNetwork: connected,
+            range: 3 + b.level,
+          });
+        } else if (b.type === 'outpost') {
+          supplyNodes.push({
+            id: b.id,
+            kind: 'outpost',
+            x: t.x,
+            y: t.y,
+            name: `Форпост (${t.x},${t.y})`,
+            connectedToNetwork: connected,
+            range: 2,
+          });
+        }
       }
     }
   }
@@ -1002,11 +1154,20 @@ export function computeFactionLogistics(
     }
 
     if (t.owner === faction) {
-      for (const b of t.buildings) {
-        if (getHexBuildingRate(b) <= 0) continue;
-        const def = HEX_BUILDING_DEFS[b.type];
-        if (def.lisDemand > 0 && avail <= 0) {
-          disconnectedCount++;
+      if (useAssets) {
+        if (avail <= 0) {
+          for (const a of allAssets) {
+            if (a.hexId !== k || a.units <= 0 || a.paused) continue;
+            if (SECTOR_DEFS[a.sector].lisDemandPerUnit > 0) disconnectedCount++;
+          }
+        }
+      } else {
+        for (const b of t.buildings) {
+          if (getHexBuildingRate(b) <= 0) continue;
+          const def = HEX_BUILDING_DEFS[b.type];
+          if (def.lisDemand > 0 && avail <= 0) {
+            disconnectedCount++;
+          }
         }
       }
     }
@@ -1533,8 +1694,16 @@ export function reclaimTerritory(state: GameState): void {
   // Projects on captured hexes become assets of the new territorial owner.
   // Rebind their logistics references and return old-faction shipments to their
   // source warehouses, so cargo cannot remain stranded on a project that changed hands.
+  const allReclaimAssets = state.assets ?? [];
+  const hasActiveOutpostAt = (t: HexTile) => {
+    if (allReclaimAssets.length > 0) {
+      const tk = hexKey(t.x, t.y);
+      return allReclaimAssets.some((a) => a.hexId === tk && a.sector === 'outpost' && a.units > 0 && !a.paused);
+    }
+    return t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
+  };
   for (const t of tiles) {
-    if (t.owner >= 0 && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
+    if (t.owner >= 0 && hasActiveOutpostAt(t)) {
       for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
         const nt = tiles[ny * width + nx];
         if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
@@ -1681,15 +1850,29 @@ export function findAutoRoadPlan(
       bfsQueue.push([c.x, c.y]);
     }
   }
-  for (const t of tiles) {
-    if (
-      t.owner === faction &&
-      t.buildings.some((b) => getHexBuildingRate(b) > 0 && HEX_BUILDING_DEFS[b.type].lisGen)
-    ) {
-      const tk = hexKey(t.x, t.y);
-      if (!chainSet.has(tk)) {
-        chainSet.add(tk);
-        bfsQueue.push([t.x, t.y]);
+  if ((state.assets ?? []).length > 0) {
+    for (const a of state.assets) {
+      if (!a.hexId || a.units <= 0 || a.paused) continue;
+      if (SECTOR_DEFS[a.sector].lisGenPerUnit <= 0) continue;
+      const [ax, ay] = a.hexId.split(',').map(Number);
+      const t = tiles[ay * width + ax];
+      if (!t || t.owner !== faction) continue;
+      if (!chainSet.has(a.hexId)) {
+        chainSet.add(a.hexId);
+        bfsQueue.push([ax, ay]);
+      }
+    }
+  } else {
+    for (const t of tiles) {
+      if (
+        t.owner === faction &&
+        t.buildings.some((b) => getHexBuildingRate(b) > 0 && HEX_BUILDING_DEFS[b.type].lisGen)
+      ) {
+        const tk = hexKey(t.x, t.y);
+        if (!chainSet.has(tk)) {
+          chainSet.add(tk);
+          bfsQueue.push([t.x, t.y]);
+        }
       }
     }
   }

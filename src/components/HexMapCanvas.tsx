@@ -1028,7 +1028,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       if (visibleProjs.length === 0) continue;
       const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const logi = logistics.hexes[k];
-      const hasBuildings = tile.buildings.length > 0;
+      const hasBuildings = tile.buildings.length > 0 || state.assets.some((a) => a.hexId === k && a.units > 0);
       const onCity = cityKeys.has(k);
 
       for (const shiftX of shifts) {
@@ -1136,6 +1136,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         if (
           tile.road === 0 &&
           tile.buildings.length === 0 &&
+          !state.assets.some((a) => a.hexId === k && a.units > 0) &&
           !state.cities.some((c) => c.x === tile.x && c.y === tile.y)
         ) {
           continue;

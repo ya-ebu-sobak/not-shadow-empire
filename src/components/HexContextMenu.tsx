@@ -219,9 +219,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   const waterSrc = getWaterPumpSource(state, tile, riverSet);
   const ruinsRem = ruinsTotal(tile.ruins);
 
+  const currentHexKey = hexKey(tile.x, tile.y);
   const hasBuildingType = (bt: HexBuildingType) =>
     tile.buildings.some((b) => b.type === bt) ||
-    tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt);
+    tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt) ||
+    state.assets.some((a) => {
+      const sec = HEX_BUILDING_ASSET_SECTOR[bt];
+      return Boolean(sec) && a.hexId === currentHexKey && a.sector === sec && a.units > 0;
+    });
 
   const depositExtractor = tile.deposit ? RAW_RESOURCE_META[tile.deposit.type].extractor : null;
   const forestSawmill: HexBuildingType | null = tile.terrain === 2 ? 'sawmill' : null;
@@ -260,6 +265,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     creditsHaveCents: number;
     steelHave: number;
     timberHave: number;
+    hitechHave: number;
   } => {
     const sector = HEX_BUILDING_ASSET_SECTOR[building];
     if (!sector) {
@@ -269,6 +275,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         creditsHaveCents: 0,
         steelHave: 0,
         timberHave: 0,
+        hitechHave: 0,
       };
     }
     const ownerCity =
@@ -282,26 +289,35 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         creditsHaveCents: 0,
         steelHave: 0,
         timberHave: 0,
+        hitechHave: 0,
       };
     }
     const wallet = getOwnerWallet(ownerCity, 'state');
     const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
     const steelHave = Math.trunc(ownerCity.publicStock.derived.steel ?? 0);
     const timberHave = Math.trunc(ownerCity.publicStock.raw.timber ?? 0);
+    const hitechHave = Math.trunc(ownerCity.publicStock.derived.hitech ?? 0);
+    const isUrban = SECTOR_DEFS[sector].isUrban;
     if (
       state.assets.some(
-        (a) => a.hexId === hexKey(tile.x, tile.y) && a.sector === sector && a.units > 0
+        (a) =>
+          (isUrban
+            ? a.cityId === ownerCity.id && a.hexId === null
+            : a.hexId === hexKey(tile.x, tile.y)) &&
+          a.sector === sector &&
+          a.units > 0
       )
     ) {
       return {
         ok: false,
-        reason: 'Актив этого сектора уже открыт на гексе',
+        reason: isUrban ? 'Городской актив этого сектора уже открыт' : 'Актив этого сектора уже открыт на гексе',
         creditsHaveCents,
         steelHave,
         timberHave,
+        hitechHave,
       };
     }
-    const site = evaluateAssetSite(state, ownerCity, sector, tile, riverSet, resource);
+    const site = evaluateAssetSite(state, ownerCity, sector, isUrban ? null : tile, riverSet, resource);
     const openCost = hexOpenTotalCostCents(sector, site.distFromCity);
     const materials = checkAssetMaterialCost(
       ownerCity,
@@ -322,6 +338,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         creditsHaveCents,
         steelHave,
         timberHave,
+        hitechHave,
       };
     }
     const creditsOk = Boolean(wallet) && creditsHaveCents >= openCost.totalCents;
@@ -334,6 +351,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         creditsHaveCents,
         steelHave,
         timberHave,
+        hitechHave,
       };
     }
     return {
@@ -344,6 +362,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       creditsHaveCents,
       steelHave,
       timberHave,
+      hitechHave,
     };
   };
 
@@ -370,6 +389,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     creditsHaveCents: number,
     steelHave: number,
     timberHave: number,
+    hitechHave: number,
     fallbackReason?: string
   ) => {
     if (!openCost) {
@@ -378,8 +398,10 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     const creditsOk = creditsHaveCents >= openCost.totalCents;
     const steelCost = materials?.cost.steel ?? 0;
     const timberCost = materials?.cost.timber ?? 0;
+    const hitechCost = materials?.cost.hitech ?? 0;
     const steelOk = steelHave >= steelCost;
     const timberOk = timberHave >= timberCost;
+    const hitechOk = hitechHave >= hitechCost;
     return (
       <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono-tabular">
         <span className="text-[#8B98A8] shrink-0">Цена:</span>
@@ -405,6 +427,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             Др −{timberCost}
           </span>
         )}
+        {hitechCost > 0 && (
+          <span
+            className={hitechOk ? 'text-[#C084FC]' : 'text-[#F87171] underline font-semibold'}
+            title={`Электроника Hi-Tech: ${hitechHave} / ${hitechCost}`}
+          >
+            HT −{hitechCost}
+          </span>
+        )}
       </div>
     );
   };
@@ -419,6 +449,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     creditsHaveCents,
     steelHave,
     timberHave,
+    hitechHave,
     highlight,
     showRoadPlan,
     onClick,
@@ -432,6 +463,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     creditsHaveCents: number;
     steelHave: number;
     timberHave: number;
+    hitechHave: number;
     highlight?: boolean;
     showRoadPlan?: boolean;
     onClick: () => void;
@@ -460,7 +492,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           </span>
         </div>
         <div className="text-[10px] text-[#22C55E]">{formatAssetSectorFlow(sector)}</div>
-        {renderAssetCostLine(openCost, materials, creditsHaveCents, steelHave, timberHave, reason)}
+        {renderAssetCostLine(openCost, materials, creditsHaveCents, steelHave, timberHave, hitechHave, reason)}
         {!ok && reason && openCost && <div className="text-[10px] text-[#F59E0B]">{reason}</div>}
         {showRoadPlan && autoRoadPlan.neededTiles.length > 0 && (
           <div className="flex items-center gap-1 flex-wrap text-[10px] text-[#94A3B8]">
@@ -485,6 +517,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     const creditsHaveCents = wallet ? getWalletBalanceCents(state, wallet) : 0;
     const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
     const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
+    const hitechHave = Math.trunc(city.publicStock.derived.hitech ?? 0);
 
     if (existing) {
       const reserveRatio = getReserveRatioForAsset(state, existing);
@@ -508,6 +541,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         : materials.reason;
       const steelCost = materials.cost.steel ?? 0;
       const timberCost = materials.cost.timber ?? 0;
+      const hitechCost = materials.cost.hitech ?? 0;
       return (
         <div key={cbKey} className="rounded border border-[#2A3441] bg-[#141A21] overflow-hidden">
           <button
@@ -565,6 +599,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
                   Др −{timberCost}
                 </span>
               )}
+              {hitechCost > 0 && (
+                <span
+                  className={hitechHave >= hitechCost ? 'text-[#C084FC]' : 'text-[#F87171] underline font-semibold'}
+                  title={`Электроника Hi-Tech: ${hitechHave} / ${hitechCost}`}
+                >
+                  HT −{hitechCost}
+                </span>
+              )}
             </div>
             {!ok && reason && <div className="text-[10px] text-[#F59E0B]">{reason}</div>}
           </button>
@@ -603,6 +645,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           creditsHaveCents,
           steelHave,
           timberHave,
+          hitechHave,
           onClick: () => {
             if (!ok) {
               pendingOpenRef.current = false;
@@ -709,6 +752,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       const creditsHave = wallet ? getWalletBalanceCents(state, wallet) : 0;
       const steelHave = Math.trunc(city.publicStock.derived.steel ?? 0);
       const timberHave = Math.trunc(city.publicStock.raw.timber ?? 0);
+      const hitechHave = Math.trunc(city.publicStock.derived.hitech ?? 0);
       const alreadyOpen = state.assets.some(
         (a) => a.cityId === city.id && a.hexId === null && a.sector === sector && a.units > 0
       );
@@ -733,6 +777,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             creditsHaveCents: creditsHave,
             steelHave,
             timberHave,
+            hitechHave,
             highlight: sector === 'hitech_fab',
             onClick: () => {
               if (!ok) {
@@ -784,6 +829,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             creditsHaveCents: status.creditsHaveCents,
             steelHave: status.steelHave,
             timberHave: status.timberHave,
+            hitechHave: status.hitechHave,
             highlight: entry.highlight,
             showRoadPlan,
             onClick: () => openAssetForBuilding(bType, isDeep ? deepResource : undefined),

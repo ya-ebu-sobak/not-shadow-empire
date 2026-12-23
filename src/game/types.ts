@@ -418,6 +418,7 @@ export interface PendingPropertyAssetOrder {
   requiredSteel: number;
   localSteel: number;
   deliveredSteel: number;
+  localHitech?: number;
   createdTurn: number;
   /** Starting unit count used when quoting scaled expansion material costs. */
   currentUnits?: number;
@@ -1275,25 +1276,12 @@ export type GameAction =
   | { type: 'START_GAME' }
   | { type: 'RESET_TO_SETUP' }
   | {
-      type: 'BUILD_HEX';
-      x: number;
-      y: number;
-      building: HexBuildingType;
-      resource?: RawResourceType;
-      material?: BuildMaterial;
-    }
-  | { type: 'UPGRADE_HEX'; x: number; y: number; buildingId: string; material?: BuildMaterial }
-  | {
       type: 'CANCEL_HEX_PROJECT';
       x: number;
       y: number;
       projectKind: 'building' | 'road';
       projectId?: string;
     }
-  | { type: 'TOGGLE_PAUSE_HEX'; x: number; y: number; buildingId: string }
-  | { type: 'SET_HEX_PRODUCTION'; x: number; y: number; buildingId: string; delta: -10 | 10 }
-  | { type: 'DEMOLISH_HEX'; x: number; y: number; buildingId: string }
-  | { type: 'CANCEL_DEMOLISH_HEX'; x: number; y: number; buildingId: string }
   | { type: 'BUILD_ROAD'; x: number; y: number; tier: RoadTier; material?: BuildMaterial; connectTo?: [number, number][] }
   | { type: 'BUILD_ROAD_PATH'; path: [number, number][]; tier: RoadTier; material?: BuildMaterial }
   | { type: 'BUILD_CITY'; cityId: string; building: CityBuildingType; material?: BuildMaterial }

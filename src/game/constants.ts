@@ -1920,6 +1920,8 @@ export interface SectorDef {
   serviceTariffCentsPerUnit?: number;
   /** Optional physical resource cost per 10 units for player opening/expansion. */
   steelPer10Units?: number;
+  /** Optional electronics (hitech) cost per 10 units for player opening/expansion. */
+  hitechPer10Units?: number;
   /** Optional link back to legacy icon/meta names. */
   iconKey: HexBuildingType | CityBuildingType;
 }
@@ -2279,7 +2281,8 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     inputsPerUnit: {},
     upkeepCentsPerUnit: 12,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 0.95),
-    steelPer10Units: 320,
+    steelPer10Units: 160,
+    hitechPer10Units: 160,
     iconKey: 'solar_panel',
   },
   city_logistics: {
@@ -2571,7 +2574,8 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 2.4,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 90,
-    steelPer10Units: 800,
+    steelPer10Units: 400,
+    hitechPer10Units: 400,
     iconKey: 'deep_extractor',
   },
   recycler: {
@@ -3071,11 +3075,12 @@ export function hexOpenTotalCostCents(
 export interface AssetMaterialCost {
   steel: number;
   timber: number;
+  hitech: number;
 }
 
 /**
- * Compute required physical materials (steel / timber) to open or expand `units` of a sector.
- * Derived from `SECTOR_DEFS[sector].steelPer10Units` and scaled by the exact same
+ * Compute required physical materials (steel / timber / electronics) to open or expand `units` of a sector.
+ * Derived from `SECTOR_DEFS[sector].steelPer10Units` and `hitechPer10Units` and scaled by the exact same
  * growth & depletion multiplier as credits. Opening from scratch applies `ASSET_OPEN_STEEL_MULT`
  * (plus +20% foundation surcharge for non-urban hexes).
  */
@@ -3087,18 +3092,20 @@ export function computeAssetMaterialCost(
   reserveRatio = 1
 ): AssetMaterialCost {
   const count = Math.max(0, Math.trunc(units));
-  if (count <= 0) return { steel: 0, timber: 0 };
+  if (count <= 0) return { steel: 0, timber: 0, hitech: 0 };
   const def = SECTOR_DEFS[sector];
   const steelRate = Math.max(0, def.steelPer10Units ?? 0);
-  if (steelRate <= 0) return { steel: 0, timber: 0 };
+  const hitechRate = Math.max(0, def.hitechPer10Units ?? 0);
+  if (steelRate <= 0 && hitechRate <= 0) return { steel: 0, timber: 0, hitech: 0 };
   const openMult = isOpening ? ASSET_OPEN_STEEL_MULT : 1.0;
   const foundationMult = isOpening && !def.isUrban ? 1.2 : 1.0;
   let scaledUnits = 0;
   for (let i = 0; i < count; i++) {
     scaledUnits += assetCostScaleFactor(sector, currentUnits + i, reserveRatio);
   }
-  const steel = Math.max(1, Math.ceil((steelRate * scaledUnits * openMult * foundationMult) / 10));
-  return { steel, timber: 0 };
+  const steel = steelRate > 0 ? Math.max(1, Math.ceil((steelRate * scaledUnits * openMult * foundationMult) / 10)) : 0;
+  const hitech = hitechRate > 0 ? Math.max(1, Math.ceil((hitechRate * scaledUnits * openMult * foundationMult) / 10)) : 0;
+  return { steel, timber: 0, hitech };
 }
 
 /** Effective cost per starter unit to open a new hex (used for expansion vs new hex comparison). */

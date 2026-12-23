@@ -87,7 +87,6 @@ import {
   formatPop,
   getActiveCityBuildings,
   getCityBuildingPreview,
-  getHexBuildingPreview,
   getPrivateStockpile,
   getVillageTradePartnerMap,
   getWaterPumpSource,
@@ -95,7 +94,6 @@ import {
   isBuildingUnlocked,
   resolveBuildingMaterial,
   resolveCostWithProcurement,
-  resolveHexBuildWithRoad,
   resolveRoadMaterial,
   ruinsTotal,
 } from '../game/economy';
@@ -119,7 +117,7 @@ import {
   getRaiderSupplyCap,
   getRaiderSupplyFrac,
 } from '../game/raiders';
-import { validateBuildOnHex, validateBuildRoad } from '../game/reducer';
+import { validateBuildRoad } from '../game/reducer';
 import { getReserveAmount } from '../game/reserves';
 import {
   PriceSparkline,
@@ -156,23 +154,6 @@ interface HexInspectorProps {
   onDispatch: (action: GameAction) => void;
   onStartRoadDrag?: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
 }
-
-const INFRA_BUILD_LIST: HexBuildingType[] = [
-  'farm',
-  'wind_catcher',
-  'truck_station',
-  'depot',
-  'wood_power',
-  'coal_power',
-  'nuclear_plant',
-  'solar_panel',
-  'steel_mill',
-  'ammo_plant',
-  'refinery',
-  'biofuel_plant',
-  'outpost',
-  'deep_extractor',
-];
 
 const RICHNESS_LABELS = ['', 'Скудное (×0.45)', 'Обычное (×1.0)', 'Богатое (×2.1)'];
 
@@ -235,7 +216,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const needsNeutralEco = Boolean(
     inspectedTile &&
       inspectedTile.owner === -1 &&
-      inspectedTile.buildings.length > 0 &&
+      (inspectedTile.buildings.length > 0 ||
+        state.assets.some((a) => a.hexId === hexKey(inspectedTile.x, inspectedTile.y) && a.units > 0)) &&
       inspectedRegionCity?.owner === -1
   );
   const neutralEco = useMemo(
@@ -330,9 +312,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const onSea = tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height);
   const waterPumpSrc = getWaterPumpSource(state, tile, riverSet);
   const ruinsRem = ruinsTotal(tile.ruins);
-  const hasBuildingType = (bt: HexBuildingType) =>
-    tile.buildings.some((b) => b.type === bt) ||
-    tile.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt);
+  const hasRecyclerAsset = state.assets.some((a) => a.hexId === k && a.sector === 'recycler' && a.units > 0);
 
   const autoRoadPlan =
     canAct &&
@@ -1396,7 +1376,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Ruins Deposit & Recycler on open map (for cities, displayed inside Info tab) */}
-          {!city && tile.ruins && (ruinsRem > 0 || tile.buildings.some((b) => b.type === 'recycler')) && (
+          {!city && tile.ruins && (ruinsRem > 0 || hasRecyclerAsset || tile.buildings.some((b) => b.type === 'recycler')) && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -1782,7 +1762,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     </div>
                   </div>
                   {/* City Ruins Info inside City Info tab */}
-                  {tile.ruins && (ruinsRem > 0 || tile.buildings.some((b) => b.type === 'recycler')) && (
+                  {tile.ruins && (ruinsRem > 0 || hasRecyclerAsset || tile.buildings.some((b) => b.type === 'recycler')) && (
                     <div className="pt-3 border-t border-[#2A3441] space-y-2">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2">

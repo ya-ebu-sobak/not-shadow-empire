@@ -84,11 +84,19 @@ export function getTerrainDefenseMult(state: GameState, tile: HexTile): number {
   return mult;
 }
 
+function hasActiveOutpostOnTile(state: Pick<GameState, 'assets'>, tile: HexTile): boolean {
+  const assets = state.assets ?? [];
+  if (assets.length > 0) {
+    const key = hexKey(tile.x, tile.y);
+    return assets.some((a) => a.hexId === key && a.sector === 'outpost' && a.units > 0 && !a.paused);
+  }
+  return tile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
+}
+
 export function getFortDefenseMult(state: GameState, tile: HexTile): number {
   const hasCity = state.cities.some((c) => c.x === tile.x && c.y === tile.y);
   if (hasCity) return 1.3;
-  const hasOutpost = tile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
-  if (hasOutpost) return 1.25;
+  if (hasActiveOutpostOnTile(state, tile)) return 1.25;
   return 1;
 }
 
@@ -138,10 +146,7 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
       score += 20;
     }
     if (tile.owner === viewerFaction) score += 0.5;
-    if (
-      tile.owner === viewerFaction &&
-      tile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)
-    ) {
+    if (tile.owner === viewerFaction && hasActiveOutpostOnTile(state, tile)) {
       score += 3;
     }
   }
@@ -153,7 +158,7 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
   for (const t of state.tiles) {
     if (
       t.owner === viewerFaction &&
-      t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0) &&
+      hasActiveOutpostOnTile(state, t) &&
       hexDistance(t.x, t.y, tx, ty, state.width) <= 3
     ) {
       score += 2;
@@ -330,9 +335,7 @@ export function resolveCombat(
   const terrainMult = defTile ? getTerrainDefenseMult(state, defTile) : 1;
   const fortMult = defTile ? getFortDefenseMult(state, defTile) : 1;
   const hasCity = state.cities.some((c) => c.x === def.x && c.y === def.y);
-  const hasOutpost = defTile
-    ? defTile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)
-    : false;
+  const hasOutpost = defTile ? hasActiveOutpostOnTile(state, defTile) : false;
   const fortBreakPenalty = hasCity ? 0.15 : hasOutpost ? 0.1 : 0;
   const terrainBreakPenalty = !defTile
     ? 0
@@ -1051,7 +1054,7 @@ export function computeCombatPreview(
   }
   if (hasPenalty) warnings.push('Укреплённый гекс: штраф до прорыва (×0.35)');
   if (defTile && state.cities.some((c) => c.x === def.x && c.y === def.y)) warnings.push('Город (+30% защиты)');
-  else if (defTile?.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
+  else if (defTile && hasActiveOutpostOnTile(state, defTile)) {
     warnings.push('Форпост (+25% защиты)');
   }
   const defInSupply =

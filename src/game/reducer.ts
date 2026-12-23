@@ -5,27 +5,23 @@ import {
   CITY_BUILDING_DEFS,
   FACTION_COLORS,
   FACTION_NAMES,
-  HEX_BUILDING_DEFS,
   HQ_LIMIT,
   HQ_MAX_ATTACHED,
   HQ_SURCHARGE,
   MAX_HEX_LEVEL,
   MORALE_CFG,
   PHYSICAL_RESOURCE_KEYS,
-  PRIVATE_POOL_BUILD_COST,
   RAW_RESOURCE_META,
   READINESS_CFG,
   ROAD_META,
   STAGES_AT_FULL_AP,
   STATE_VERSION,
-  TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
   addStockpilePhysicalValue,
   getCityPhysicalMarketPrice,
   getCityResourceMarketPrice,
-  getHexBuildingInvestedCost,
   getHexBuildingRate,
   getMaterialBuildSpec,
   getPhysicalResourceCategory,
@@ -65,16 +61,11 @@ import {
   createEmptyPrivateStockpile,
   createStarterStockpile,
   getPrivateStockpile,
-  getWaterPumpSource,
   isAutoProcureEnabled,
-  isBuildingUnlocked,
   refundCost,
   resolveBuildingMaterial,
   resolveCostWithProcurement,
-  resolveHexBuildWithRoad,
   resolveRoadMaterial,
-  resolveUpgradeMaterial,
-  ruinsTotal,
 } from './economy';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, planetName, setRoadEdgeTier } from './hexMath';
 import {
@@ -145,14 +136,13 @@ import {
   cancelPendingAssetSteelOrder,
 } from './propertyEconomy';
 import type {
+  AssetSector,
   BuildMaterial,
   City,
   DerivedResourceType,
   GameAction,
   GameState,
-  HexBuildingType,
   HexTile,
-  HexUpgradeLevel,
   LogisticsSnapshot,
   PhysicalResourceKey,
   PlanetConfig,
@@ -437,88 +427,6 @@ export function startGameState(state: GameState): GameState {
   return next;
 }
 
-export function validateBuildOnHex(
-  state: GameState,
-  tile: HexTile,
-  buildingType: HexBuildingType,
-  faction: number,
-  resource?: RawResourceType,
-  material: BuildMaterial = 'steel'
-): { ok: boolean; reason?: string } {
-  if (!isBuildingUnlocked(state, faction, buildingType)) {
-    return { ok: false, reason: 'Требуется исследование' };
-  }
-  if (tile.owner !== faction) {
-    return { ok: false, reason: 'Гекс вне вашей территории' };
-  }
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) {
-    return { ok: false, reason: 'Непроходимый ландшафт' };
-  }
-  const hasCity = state.cities.some((c) => c.x === tile.x && c.y === tile.y);
-  if (hasCity && buildingType === 'outpost') {
-    return { ok: false, reason: 'Форпост строится только вне города' };
-  }
-  const hasSameType =
-    tile.buildings.some((b) => b.type === buildingType) ||
-    tile.buildingProjects.some(
-      (p) => p.kind === 'building' && p.buildingType === buildingType
-    );
-  if (hasSameType) {
-    return { ok: false, reason: 'Здание этого типа на гексе уже есть или строится' };
-  }
-
-  const def = HEX_BUILDING_DEFS[buildingType];
-  if (def.requiresRuins) {
-    if (ruinsTotal(tile.ruins) <= 0) {
-      return { ok: false, reason: 'Требуются неразобранные руины' };
-    }
-  } else if (def.requiresForest) {
-    if (tile.terrain !== 2) {
-      return { ok: false, reason: 'Лесопилка строится только в лесу' };
-    }
-  } else if (buildingType === 'water_pump') {
-    if (!getWaterPumpSource(state, tile)) {
-      return { ok: false, reason: 'Требуется скважина H₂O, река или берег моря' };
-    }
-  } else if (buildingType === 'glacier_water_pump') {
-    if (tile.terrain !== 7) {
-      return { ok: false, reason: 'Требуется ледник (полярный гекс)' };
-    }
-  } else if (buildingType === 'deep_extractor') {
-    if (!resource || resource === 'timber') {
-      return { ok: false, reason: 'Выберите допустимый ресурс' };
-    }
-  } else if (def.depositRequired) {
-    if (!tile.deposit || tile.deposit.type !== def.depositRequired) {
-      return { ok: false, reason: 'Требуется профильное месторождение' };
-    }
-    if (tile.deposit.reserves <= 0) {
-      return { ok: false, reason: 'Месторождение истощено' };
-    }
-  } else if (buildingType === 'farm') {
-    if (TERRAIN_FERTILITY[tile.terrain] <= 0) {
-      return { ok: false, reason: 'Фермы нельзя строить в горах' };
-    }
-  }
-
-  const resolved = resolveHexBuildWithRoad(state, tile, def, material, faction);
-  const minCredits =
-    Math.min(
-      getMaterialBuildSpec(def, 'steel').cost.derived?.credits ?? 0,
-      getMaterialBuildSpec(def, 'timber').cost.derived?.credits ?? 0
-    ) + (resolved.roadPlan.cost.derived?.credits ?? 0);
-  if ((state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6 < minCredits) {
-    return { ok: false, reason: 'Недостаточно кредитов' };
-  }
-  if (!resolved.affordable && (resolved.totalCost.derived?.credits ?? 0) > (state.stockpiles[faction]?.derived?.credits ?? 0) + 1e-6) {
-    if (resolved.roadPlan.neededTiles.length > 0) {
-      return { ok: false, reason: 'Недостаточно кредитов на автодорогу' };
-    }
-    return { ok: false, reason: 'Недостаточно кредитов' };
-  }
-  return { ok: true };
-}
-
 export function validateBuildRoad(
   state: GameState,
   tile: HexTile,
@@ -562,9 +470,24 @@ export function computeVisibility(state: GameState, viewerFaction: number): Set<
   for (const u of state.units) {
     if (u.owner === viewerFaction) sources.push({ x: u.x, y: u.y, r: 3 });
   }
+  const useAssets = (state.assets?.length ?? 0) > 0;
+  const activeAssetHexes = new Map<string, boolean>();
+  if (useAssets) {
+    for (const a of state.assets) {
+      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      const isOutpost = a.sector === 'outpost';
+      activeAssetHexes.set(a.hexId, (activeAssetHexes.get(a.hexId) ?? false) || isOutpost);
+    }
+  }
   for (const t of state.tiles) {
-    if (t.owner === viewerFaction && (t.buildings.length > 0 || t.road > 0)) {
-      const hasOutpost = t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
+    if (t.owner !== viewerFaction) continue;
+    const tk = hexKey(t.x, t.y);
+    const hasAsset = useAssets && activeAssetHexes.has(tk);
+    const hasLegacyBld = !useAssets && t.buildings.length > 0;
+    if (hasAsset || hasLegacyBld || t.road > 0) {
+      const hasOutpost = useAssets
+        ? (activeAssetHexes.get(tk) ?? false)
+        : t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
       sources.push({ x: t.x, y: t.y, r: hasOutpost ? 3 : 2 });
     }
   }
@@ -1941,100 +1864,105 @@ function runBasicAI(state: GameState, faction: number): void {
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   if (ownedCities.length === 0) return;
 
-  // 1. Economic building construction
-  const depositBuildingType = (t: HexTile): HexBuildingType =>
+  // 1. Economic asset opening via PropertyAssets (conservation-safe transfers)
+  const depositSector = (t: HexTile): AssetSector =>
     t.deposit!.type === 'iron'
-      ? 'iron_mine'
+      ? 'iron'
       : t.deposit!.type === 'water'
-        ? 'water_pump'
+        ? 'water'
         : t.deposit!.type === 'coal'
-          ? 'coal_mine'
+          ? 'coal'
           : t.deposit!.type === 'oil'
-            ? 'oil_derrick'
+            ? 'oil'
             : t.deposit!.type === 'rare'
-              ? 'rare_mine'
-              : 'uranium_mine';
+              ? 'rare'
+              : 'uranium';
+
+  const queueAiRoadPlan = (roadPlan?: ReturnType<typeof findAutoRoadPlan>) => {
+    if (!roadPlan || roadPlan.neededTiles.length === 0) return;
+    for (const roadTile of roadPlan.neededTiles) {
+      if (roadTile.roadProject || roadTile.owner !== faction) continue;
+      const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
+      const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
+      const resolvedRoad = getRoadBuildSpec(1, 'timber');
+      const roadRes = reserveProjectMaterialsInSectorCity(
+        state,
+        faction,
+        resolvedRoad.cost,
+        roadTile.x,
+        roadTile.y,
+        roadTile.regionCityId ?? undefined,
+        false
+      );
+      if (!roadRes.ok) break;
+      const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+      const roadRegionId = payBuilderWages(
+        state,
+        faction,
+        roadTile.x,
+        roadTile.y,
+        roadCredits,
+        roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined,
+        'road_wages'
+      );
+      roadTile.roadProject = {
+        id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + state.turn,
+        faction,
+        kind: 'road',
+        targetRoad: 1,
+        material: resolvedRoad.material,
+        regionCityId: roadRegionId,
+        supplyCityId: roadRes.supplyCityId ?? roadRegionId,
+        turnsDone: 0,
+        turnsTotal: resolvedRoad.buildTurns,
+        materialsTotal: computeCostMaterialWeight(resolvedRoad.cost),
+        materialsDelivered: 0,
+        requiredMaterials: roadRes.requiredMaterials,
+        reservedMaterials: roadRes.reservedMaterials,
+        deliveredMaterials: roadRes.deliveredMaterials,
+        cost: resolvedRoad.cost,
+        roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
+      };
+    }
+  };
+
+  const hasSectorAtTile = (t: HexTile, sector: AssetSector): boolean => {
+    const tk = hexKey(t.x, t.y);
+    return state.assets.some((a) => a.hexId === tk && a.sector === sector && a.units > 0);
+  };
+
+  const getOwnerCityForTile = (t: HexTile): City | undefined =>
+    ownedCities.find((c) => c.id === t.regionCityId) ?? ownedCities[0];
 
   const depositTile = state.tiles.find((t) => {
     if (t.owner !== faction || !t.deposit || t.deposit.reserves <= 0) {
       return false;
     }
-    const bt = depositBuildingType(t);
-    if (
-      t.buildings.some((b) => b.type === bt) ||
-      t.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === bt)
-    ) {
-      return false;
-    }
-    const plan = findAutoRoadPlan(state, t.x, t.y, faction, 'steel');
-    return canAffordCost(sp, addResourceCosts(HEX_BUILDING_DEFS[bt].cost, plan.cost));
+    return !hasSectorAtTile(t, depositSector(t));
   });
 
   if (depositTile && depositTile.deposit) {
-    const bt = depositBuildingType(depositTile);
-    const plan = findAutoRoadPlan(state, depositTile.x, depositTile.y, faction, 'steel');
-    const totalCost = addResourceCosts(HEX_BUILDING_DEFS[bt].cost, plan.cost);
-    if (applyProcurementCost(state, faction, totalCost, depositTile.x, depositTile.y, depositTile.regionCityId ?? undefined)) {
-      payBuilderWages(state, faction, depositTile.x, depositTile.y, totalCost.derived?.credits ?? 0, depositTile.regionCityId ?? undefined, 'ai_build_wages');
-      depositTile.buildings.push({
-        id: `ai-${depositTile.x}-${depositTile.y}-${state.turn}-${depositTile.buildings.length}`,
-        type: bt,
-        level: 1,
-        builtTurn: state.turn,
-        ownership: 'public',
-      });
-      if (!state.roadEdges) state.roadEdges = {};
-      for (const rt of plan.neededTiles) {
-        if (rt.owner !== faction) continue;
-        const pIdx = plan.pathTiles.indexOf(rt);
-        const prevT = pIdx > 0 ? plan.pathTiles[pIdx - 1] : undefined;
-        rt.road = Math.max(1, rt.road) as RoadTier;
-        if (prevT) {
-          setRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, rt.x, rt.y, 1);
-          prevT.road = Math.max(1, prevT.road) as RoadTier;
-        }
-        rt.roadProject = null;
+    const city = getOwnerCityForTile(depositTile);
+    if (city) {
+      const res = openHexAssetForOwner(state, city, depositTile, depositSector(depositTile), 'state');
+      if (res.ok && !res.waitingForDelivery) {
+        queueAiRoadPlan(res.roadPlan);
+        reclaimTerritory(state);
       }
-      reclaimTerritory(state);
     }
   } else {
     const forestTile = state.tiles.find((t) => {
-      if (
-        t.owner !== faction ||
-        t.terrain !== 2 ||
-        t.buildings.some((b) => b.type === 'sawmill') ||
-        t.buildingProjects.some((p) => p.kind === 'building' && p.buildingType === 'sawmill')
-      ) {
-        return false;
-      }
-      const plan = findAutoRoadPlan(state, t.x, t.y, faction, 'steel');
-      return canAffordCost(sp, addResourceCosts(HEX_BUILDING_DEFS.sawmill.cost, plan.cost));
+      if (t.owner !== faction || t.terrain !== 2) return false;
+      return !hasSectorAtTile(t, 'timber');
     });
     if (forestTile) {
-      const plan = findAutoRoadPlan(state, forestTile.x, forestTile.y, faction, 'steel');
-      const totalCost = addResourceCosts(HEX_BUILDING_DEFS.sawmill.cost, plan.cost);
-      if (applyProcurementCost(state, faction, totalCost, forestTile.x, forestTile.y, forestTile.regionCityId ?? undefined)) {
-        payBuilderWages(state, faction, forestTile.x, forestTile.y, totalCost.derived?.credits ?? 0, forestTile.regionCityId ?? undefined, 'ai_build_wages');
-        forestTile.buildings.push({
-          id: `ai-${forestTile.x}-${forestTile.y}-${state.turn}-${forestTile.buildings.length}`,
-          type: 'sawmill',
-          level: 1,
-          builtTurn: state.turn,
-          ownership: 'public',
-        });
-        if (!state.roadEdges) state.roadEdges = {};
-        for (const rt of plan.neededTiles) {
-          if (rt.owner !== faction) continue;
-          const pIdx = plan.pathTiles.indexOf(rt);
-          const prevT = pIdx > 0 ? plan.pathTiles[pIdx - 1] : undefined;
-          rt.road = Math.max(1, rt.road) as RoadTier;
-          if (prevT) {
-            setRoadEdgeTier(state.roadEdges, prevT.x, prevT.y, rt.x, rt.y, 1);
-            prevT.road = Math.max(1, prevT.road) as RoadTier;
-          }
-          rt.roadProject = null;
+      const city = getOwnerCityForTile(forestTile);
+      if (city) {
+        const res = openHexAssetForOwner(state, city, forestTile, 'timber', 'state');
+        if (res.ok && !res.waitingForDelivery) {
+          queueAiRoadPlan(res.roadPlan);
+          reclaimTerritory(state);
         }
-        reclaimTerritory(state);
       }
     }
   }
@@ -2212,10 +2140,6 @@ const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
 
 function describeEconomicAction(action: GameAction): string {
   switch (action.type) {
-    case 'BUILD_HEX':
-      return `Стройка: ${HEX_BUILDING_DEFS[action.building]?.name ?? action.building} [${action.x},${action.y}]`;
-    case 'UPGRADE_HEX':
-      return `Улучшение здания [${action.x},${action.y}]`;
     case 'CANCEL_HEX_PROJECT':
       return `Отмена проекта (${action.projectKind}) [${action.x},${action.y}]`;
     case 'BUILD_ROAD':
@@ -2322,14 +2246,6 @@ function gameReducerCore(
     case 'RESET_TO_SETUP': {
       return createSetupState(state.config);
     }
-    case 'BUILD_HEX': {
-      // Legacy hex construction disabled; all construction goes through PropertyAsset actions.
-      return state;
-    }
-    case 'UPGRADE_HEX': {
-      // Legacy hex upgrade disabled; expand assets via EXPAND_ASSET.
-      return state;
-    }
     case 'CANCEL_HEX_PROJECT': {
       const next = structuredClone(state);
       const faction = next.currentFaction;
@@ -2377,51 +2293,6 @@ function gameReducerCore(
         tile.roadProject = null;
         next.log.push(`Прокладка дороги отменена (${tile.x}, ${tile.y})`);
       }
-      next.log = next.log.slice(-10);
-      return next;
-    }
-    case 'TOGGLE_PAUSE_HEX': {
-      const next = structuredClone(state);
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== next.currentFaction) return state;
-      const b = tile.buildings.find((item) => item.id === action.buildingId);
-      if (!b || b.ownership !== 'public') return state;
-      b.paused = !b.paused;
-      if (!b.paused && (b.productionPct ?? 100) <= 0) {
-        b.productionPct = 100;
-      }
-      return next;
-    }
-    case 'SET_HEX_PRODUCTION': {
-      const next = structuredClone(state);
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== next.currentFaction) return state;
-      const b = tile.buildings.find((item) => item.id === action.buildingId);
-      if (!b || b.ownership !== 'public') return state;
-      const curPct = b.paused ? 0 : (b.productionPct ?? 100);
-      const nextPct = Math.max(0, Math.min(100, curPct + action.delta));
-      if (nextPct <= 0) {
-        b.paused = true;
-        b.productionPct = 0;
-      } else {
-        b.paused = false;
-        b.productionPct = nextPct;
-      }
-      return next;
-    }
-    case 'DEMOLISH_HEX': {
-      // Legacy hex demolish disabled; close assets via CLOSE_ASSET.
-      return state;
-    }
-    case 'CANCEL_DEMOLISH_HEX': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile || tile.owner !== faction) return state;
-      const b = tile.buildings.find((item) => item.id === action.buildingId);
-      if (!b || b.ownership !== 'public' || !b.demolishPending) return state;
-      b.demolishPending = false;
-      next.log.push(`Снос отменён: ${HEX_BUILDING_DEFS[b.type].name} (${tile.x}, ${tile.y})`);
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3548,6 +3419,7 @@ function gameReducerCore(
       }
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
+      const hitechNote = res.materials?.hitech ? `, −${res.materials.hitech} электроники` : '';
       const roadPlan = res.roadPlan;
       let roadProjectsQueued = 0;
       let roadProjectsBlocked = false;
@@ -3583,7 +3455,7 @@ function gameReducerCore(
       const roadWarning = roadProjectsBlocked
         ? '; автодорога проложена частично: не хватило кредитов для следующего участка'
         : '';
-      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${roadNote}${roadWarning}`);
+      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${hitechNote}${roadNote}${roadWarning}`);
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3624,7 +3496,8 @@ function gameReducerCore(
       const added = res.addedUnits ?? 0;
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
       const timberNote = res.materials?.timber ? `, −${res.materials.timber} древесины` : '';
-      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote}${timberNote})`);
+      const hitechNote = res.materials?.hitech ? `, −${res.materials.hitech} электроники` : '';
+      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote}${timberNote}${hitechNote})`);
       next.log = next.log.slice(-10);
       return next;
     }

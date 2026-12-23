@@ -459,6 +459,7 @@ function isValidRaiderSpawnTile(
   if (tile.owner !== -1 || tile.regionCityId !== null) return false;
   if (occupied.has(hk) || cityKeys.has(hk)) return false;
   if (tile.buildings.length > 0 || tile.buildingProjects.length > 0) return false;
+  if ((state.assets ?? []).some((a) => a.hexId === hk && a.units > 0)) return false;
 
   const hasOpenNeutralNeighbor = getNeighbors(tile.x, tile.y, state.width, state.height).some(
     ([nx, ny]) => {

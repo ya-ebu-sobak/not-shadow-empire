@@ -488,6 +488,7 @@ export function checkAssetMaterialCost(
   const stock = getOwnerMaterialStock(city, owner);
   const localSteel = Math.max(0, getStockpilePhysicalValue(stock, 'steel'));
   const availTimber = Math.max(0, getStockpilePhysicalValue(stock, 'timber'));
+  const availHitech = Math.max(0, getStockpilePhysicalValue(stock, 'hitech'));
   const donors = state && city.owner >= 0
     ? findAssetSteelDonors(state, city, owner, targetX, targetY, Math.max(0, cost.steel - localSteel))
     : [];
@@ -500,11 +501,14 @@ export function checkAssetMaterialCost(
   if (availTimber + 1e-6 < cost.timber) {
     missing.push(`дерево ${Math.floor(availTimber)}/${cost.timber}`);
   }
+  if (availHitech + 1e-6 < cost.hitech) {
+    missing.push(`электроника ${Math.floor(availHitech)}/${cost.hitech}`);
+  }
   if (missing.length > 0) {
     return {
       ok: false,
       cost,
-      avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber },
+      avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber, hitech: availHitech },
       remoteSteel,
       reason: `Недостаточно материалов: ${missing.join(', ')}`,
     };
@@ -512,7 +516,7 @@ export function checkAssetMaterialCost(
   return {
     ok: true,
     cost,
-    avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber },
+    avail: { steel: Number(availSteel.toFixed(2)), timber: availTimber, hitech: availHitech },
     remoteSteel,
   };
 }
@@ -549,6 +553,7 @@ export function consumeAssetMaterialCost(
   const stock = getOwnerMaterialStock(city, owner);
   if (check.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', -check.cost.steel);
   if (check.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -check.cost.timber);
+  if (check.cost.hitech > 0) addStockpilePhysicalValue(stock, 'hitech', -check.cost.hitech);
   return { ok: true, cost: check.cost };
 }
 
@@ -575,6 +580,10 @@ function queueAssetSteelOrder(
 ): { ok: boolean; reason?: string; waitingForDelivery?: boolean; materials?: AssetMaterialCost; costCents?: number; addedUnits?: number } {
   const stock = getOwnerMaterialStock(city, owner);
   const localSteel = Math.min(materialCost.steel, Math.max(0, getStockpilePhysicalValue(stock, 'steel')));
+  const localHitech = Math.max(0, getStockpilePhysicalValue(stock, 'hitech'));
+  if (localHitech + 1e-6 < materialCost.hitech) {
+    return { ok: false, reason: `Недостаточно электроники: доступно ${Math.floor(localHitech)}/${materialCost.hitech}` };
+  }
   const missingSteel = Number((materialCost.steel - localSteel).toFixed(2));
   const donors = findAssetSteelDonors(state, city, owner, params.x, params.y, missingSteel);
   const donorTotal = Number(donors.reduce((sum, donor) => sum + donor.amount, 0).toFixed(2));
@@ -641,12 +650,14 @@ function queueAssetSteelOrder(
 
   if (localSteel > 0) addStockpilePhysicalValue(stock, 'steel', -localSteel);
   if (materialCost.timber > 0) addStockpilePhysicalValue(stock, 'timber', -materialCost.timber);
+  if (materialCost.hitech > 0) addStockpilePhysicalValue(stock, 'hitech', -materialCost.hitech);
   const order: PendingPropertyAssetOrder = {
     id: orderId, faction: city.owner, cityId: city.id, owner, kind: params.kind,
     assetId: params.assetId, sector: params.sector, units: params.units, resource: params.resource,
     hexId: params.hexId, x: params.x, y: params.y, hardCap: params.hardCap,
     costCents: params.costCents, paidCents: 0, procurementCents, requiredSteel: materialCost.steel,
-    localSteel, deliveredSteel: 0, createdTurn: state.turn,
+    localSteel, deliveredSteel: 0, localHitech: materialCost.hitech > 0 ? materialCost.hitech : undefined,
+    createdTurn: state.turn,
     currentUnits: params.currentUnits,
     reserveRatio: params.reserveRatio,
     roadPlan: params.kind === 'open' && owner === 'state' && city.owner >= 0
@@ -687,14 +698,16 @@ export function cancelPendingAssetSteelOrder(state: GameState, orderId: string, 
     if (order.localSteel > 0) addStockpilePhysicalValue(ownerStock, 'steel', order.localSteel);
     // Steel delivered by public-sector donor shipments always returns to public stock.
     if (order.deliveredSteel > 0) addStockpilePhysicalValue(friendlyCity.publicStock, 'steel', order.deliveredSteel);
-    const timber = computeAssetMaterialCost(
+    const matRefund = computeAssetMaterialCost(
       order.sector,
       order.units,
       order.kind === 'open',
       order.currentUnits ?? 0,
       order.reserveRatio ?? 1
-    ).timber;
-    if (timber > 0) addStockpilePhysicalValue(ownerStock, 'timber', timber);
+    );
+    if (matRefund.timber > 0) addStockpilePhysicalValue(ownerStock, 'timber', matRefund.timber);
+    const hitechRefund = order.localHitech ?? 0;
+    if (hitechRefund > 0) addStockpilePhysicalValue(ownerStock, 'hitech', hitechRefund);
   }
 
   if (originalCity && order.paidCents > 0) {
@@ -1703,6 +1716,10 @@ export function runCityPropertyTurn(
   const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
   const fuelNeed = popK * tMeta.fuelPer1k;
 
+  const woodPowerTimberDemand = cityAssets.reduce((sum, a) => {
+    const perUnit = SECTOR_DEFS[a.sector].inputsPerUnit.timber ?? 0;
+    return perUnit > 0 ? sum + a.units * perUnit : sum;
+  }, 0);
   const getEstDemandPerTurn = (rk: PhysicalResourceKey): number => {
     const prevCons = city.marketStats?.[rk]?.localCons ?? 0;
     const avgCons = city.avgConsumption?.[rk] ?? 0;
@@ -1711,7 +1728,7 @@ export function runCityPropertyTurn(
     else if (rk === 'water') popBase = waterNeed;
     else if (rk === 'fuel') popBase = fuelNeed;
     else if (rk === 'coal') popBase = civTier >= 1 ? heatNeed / 2 : 0;
-    else if (rk === 'timber') popBase = heatNeed;
+    else if (rk === 'timber') popBase = heatNeed + woodPowerTimberDemand;
     return Math.max(popBase, avgCons, prevCons);
   };
   const getOpeningTurnsCover = (rk: PhysicalResourceKey): number => {
@@ -1801,7 +1818,7 @@ export function runCityPropertyTurn(
     if (targetNeed <= 0) continue;
 
     if (
-      a.sector === 'power_grid' ||
+      def.energyProdPerUnit > 0 ||
       a.sector === 'city_logistics' ||
       a.sector === 'truck_station' ||
       a.sector === 'depot' ||
@@ -1980,7 +1997,12 @@ export function runCityPropertyTurn(
       const rk = resKey as PhysicalResourceKey;
       const need = a.units * perUnit * laborRatio;
       const avail = availableInputs[rk] ?? 0;
-      if (need > 0) fuelRatio = Math.min(fuelRatio, avail / need);
+      if (need > 0) {
+        if (avail < need) {
+          summary.deficits[rk] = (summary.deficits[rk] ?? 0) + (need - avail);
+        }
+        fuelRatio = Math.min(fuelRatio, avail / need);
+      }
     }
     fuelRatio = Math.max(0, Math.min(1, fuelRatio));
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
@@ -1998,6 +2020,7 @@ export function runCityPropertyTurn(
       prod = (city.powerGridOutput / 10) * a.units * laborRatio;
     }
     assetEnergyProd.set(a.id, prod);
+    assetOutputQty.set(a.id, prod);
     energyPool += prod;
   }
   summary.energyProduced = Number(energyPool.toFixed(1));
@@ -2382,11 +2405,11 @@ export function runCityPropertyTurn(
       output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
       if (isNeutral) output = capNeutralOutput(outResource, output);
       if (outResource === 'timber') {
-        // Keep a modest local reserve without filling warehouses with unsold wood.
+        // Keep a local reserve covering heating and wood-fired power plants without filling warehouses with unsold wood.
         const timberInStock =
           getStockpilePhysicalValue(city.publicStock, 'timber') +
           getStockpilePhysicalValue(city.privateStock, 'timber');
-        const timberStockTarget = Math.max(40, heatNeed * 2);
+        const timberStockTarget = Math.max(40, (heatNeed + woodPowerTimberDemand) * 2);
         output = Math.min(output, Math.max(0, timberStockTarget - timberInStock));
       }
       if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
@@ -2409,7 +2432,9 @@ export function runCityPropertyTurn(
         addUnsoldOutput(outResource, a.id, output, split.privateAmount, split.publicAmount);
       }
     }
-    assetOutputQty.set(a.id, output);
+    if (def.energyProdPerUnit <= 0) {
+      assetOutputQty.set(a.id, output);
+    }
   }
 
   // Helper: settle a resource sale via PAY-ON-SALE.
@@ -4436,6 +4461,7 @@ export function expandAssetForOwner(
     const stock = getOwnerMaterialStock(city, owner);
     if (materialResult.cost.steel > 0) addStockpilePhysicalValue(stock, 'steel', materialResult.cost.steel);
     if (materialResult.cost.timber > 0) addStockpilePhysicalValue(stock, 'timber', materialResult.cost.timber);
+    if (materialResult.cost.hitech > 0) addStockpilePhysicalValue(stock, 'hitech', materialResult.cost.hitech);
     return { ok: false, reason: 'Не удалось полностью оплатить расширение; операция отменена' };
   }
   asset.equityCents[owner] += paid;
