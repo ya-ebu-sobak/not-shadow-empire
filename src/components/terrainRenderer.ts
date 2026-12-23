@@ -464,7 +464,7 @@ export function buildStylizedTerrainCache(
   const preferredScale = width >= 28 ? 1.0 : width >= 20 ? 1.15 : 1.3;
   // Keep worker/offscreen raster allocations below conservative browser canvas limits.
   const maxCanvasDimension = 8192;
-  const maxCanvasPixels = 24_000_000;
+  const maxCanvasPixels = 8_000_000;
   const baseScale = Math.min(
     preferredScale,
     maxCanvasDimension / wrapW,
