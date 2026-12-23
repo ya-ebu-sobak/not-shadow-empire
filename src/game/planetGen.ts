@@ -432,8 +432,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   );
 
   // Impassable mountain chains
-  const ridgeCount = Math.max(2, Math.round([2, 4, 7][config.ruggedness] * scale));
-  for (let i = 0; i < ridgeCount; i++) {
+  const mountainChainCount = Math.max(2, Math.round([2, 4, 7][config.ruggedness] * scale));
+  for (let i = 0; i < mountainChainCount; i++) {
     let x = Math.floor(r() * width);
     let y = Math.floor(r() * height);
     let d = Math.floor(r() * 6);
