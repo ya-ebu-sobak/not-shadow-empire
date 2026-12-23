@@ -532,7 +532,7 @@ export function buildStylizedTerrainCache(
       const wx = px * invS;
       const idx = rowOff + px;
 
-      // Seeded world-space domain warp scaled from the R=48 reference (18.75px cell, 11.25px amplitude).
+      // Seeded world-space domain warp: 0.625 HEX_SIZE noise cells and ±0.1875 HEX_SIZE displacement (30px cells, ±9px at HEX_SIZE=48).
       const warpPeriodsX = Math.max(2, Math.round(wrapW / (HEX_SIZE * (30 / 48))));
       const warpX =
         (cylValueNoise(wx, wy, wrapW, warpPeriodsX, seed + 19) - 0.5) * HEX_SIZE * (18 / 48);
@@ -1033,12 +1033,17 @@ export function buildStylizedTerrainCache(
 
       // 4. Mountains — broad weathered warm slate-granite slopes with soft high-crest frost
       const mElevT = smoothstep(0.30, 0.76, e);
-      const snowJag =
-        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (22 / 48)))), seed + 907) - 0.5) * 0.045 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (6 / 48)))), seed + 911) - 0.5) * 0.025 +
-        (e - aoElev[idx]) * 0.7;
-      const snowHeight = e - snowLineField[idx] + snowJag;
-      const mSnow = smoothstep(-0.022, 0.026, snowHeight) * (0.42 + 0.58 * clamp01(ndotl * 1.1));
+      // Snow noise is only needed where mountain/ridge colors contribute.
+      const hasSnowBiome = w4 + w6 > 0.001;
+      const snowJag = hasSnowBiome
+        ? (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (22 / 48)))), seed + 907) - 0.5) * 0.045 +
+          (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (6 / 48)))), seed + 911) - 0.5) * 0.025 +
+          (e - aoElev[idx]) * 0.7
+        : 0;
+      const snowHeight = hasSnowBiome ? e - snowLineField[idx] + snowJag : -1;
+      const mSnow = hasSnowBiome
+        ? smoothstep(-0.022, 0.026, snowHeight) * (0.42 + 0.58 * clamp01(ndotl * 1.1))
+        : 0;
       const mRockR = lerp(110, 138, mElevT) + (macroVar - 0.5) * 8;
       const mRockG = lerp(108, 134, mElevT) + (macroVar - 0.5) * 7;
       const mRockB = lerp(98, 126, mElevT) + (macroVar - 0.5) * 6;
@@ -1056,7 +1061,9 @@ export function buildStylizedTerrainCache(
       const dB = lerp(dBaseB, 96, dRock * 0.65);
 
       // 6. Impassable Alpine Ridges — grand slate crags & muted matte overcast snow crests
-      const rSnow = smoothstep(-0.025, 0.035, snowHeight) * 0.32 * clamp01(1.18 - slope * 6.5);
+      const rSnow = hasSnowBiome
+        ? smoothstep(-0.025, 0.035, snowHeight) * 0.32 * clamp01(1.18 - slope * 6.5)
+        : 0;
       const rR = lerp(100, 198, rSnow);
       const rG = lerp(104, 204, rSnow);
       const rB = lerp(112, 210, rSnow);
