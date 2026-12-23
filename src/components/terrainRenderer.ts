@@ -7,7 +7,7 @@ import type { TerrainType } from '../game/types';
  * Replaces repeating raster/satellite JPEGs with a unified, cylindrically
  * seamless physical relief engine derived strictly from the existing hex
  * gameplay data (`state.tiles`):
- *  - Hex-locked biome colors and terrain height (no cross-hex bleed)
+ *  - A 13-sample biome/elevation field softly blends colors and height across hex edges
  *  - Unified NW-lit heightfield with elongated, range-aligned mountain spines,
  *    soft rounded crests, broad rolling hills, elevated flat plateaus, foothills,
  *    muted dunes, rocky transitions, and terraced ocean bathymetry
@@ -245,8 +245,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     8192 / refH,
     Math.sqrt(8_000_000 / (refW * refH))
   );
-  const gw = Math.max(2, Math.ceil(refW * rasterScale));
-  const gh = Math.max(2, Math.ceil(refH * rasterScale));
+  // Floor dimensions so rounding can never push the raster above its pixel/side limits.
+  const gw = Math.max(2, Math.floor(refW * rasterScale));
+  const gh = Math.max(2, Math.floor(refH * rasterScale));
   const total = gw * gh;
   const pxToRef = 1 / rasterScale;
   const R = 48;
@@ -425,7 +426,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
   const snowSum = new Float32Array(total), snowWeight = new Float32Array(total);
   const supportR2 = HW * HW * 1.3;
-  const snowRadiusPx = Math.ceil(100 / pxToRef);
+  // Restrict the square scan to the actual circular support radius (previously 100 px
+  // even though samples outside this radius were immediately discarded).
+  const snowRadiusPx = Math.ceil(Math.sqrt(supportR2) / pxToRef);
   for (const peak of peakList) {
     const centerPx = Math.round(peak.x / pxToRef);
     const centerPy = Math.round(peak.y / pxToRef);
@@ -510,7 +513,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         light = 0.95 + noise(xr / 70, yr / 70, 8) * 0.1;
         if (DL[i] * pxToRef < 1.5 + noise(xr / 9, yr / 9, 13)) col = [168, 196, 190];
       } else {
-        const dx = (Z[row + Math.min(gw - 1, x + 1)] - Z[row + Math.max(0, x - 1)]) * 0.5;
+        const leftX = x === 0 ? gw - 1 : x - 1;
+        const rightX = x === gw - 1 ? 0 : x + 1;
+        const dx = (Z[row + rightX] - Z[row + leftX]) * 0.5;
         const dy = (Z[Math.min(gh - 1, y + 1) * gw + x] - Z[Math.max(0, y - 1) * gw + x]) * 0.5;
         const slope = Math.hypot(dx, dy) / pxToRef;
         const dxRef = dx / pxToRef;
