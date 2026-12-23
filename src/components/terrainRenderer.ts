@@ -777,7 +777,9 @@ export function buildStylizedTerrainCache(
       for (let ox = minDx; ox <= maxDx; ox++) {
         let px = (centerX + ox) % gw;
         if (px < 0) px += gw;
-        const dx = px * invS - cx;
+        let dx = px * invS - cx;
+        if (dx > wrapW * 0.5) dx -= wrapW;
+        else if (dx < -wrapW * 0.5) dx += wrapW;
         const d2 = dx * dx + dy2;
         if (d2 >= snowSupportR2) continue;
         const weight = 1 - Math.sqrt(d2) / snowSupportR;
