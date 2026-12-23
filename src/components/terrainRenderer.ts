@@ -517,13 +517,12 @@ export function buildStylizedTerrainCache(
       const wx = px * invS;
       const idx = rowOff + px;
 
-      // Subtle low-frequency cylindrical domain warp breaks geometric hex straight lines!
+      // Seeded world-space domain warp scaled from the R=48 reference (18.75px cell, 11.25px amplitude).
+      const warpPeriodsX = Math.max(2, Math.round(wrapW / (HEX_SIZE * (30 / 48))));
       const warpX =
-        (cylFbm(wx, wy, wrapW, Math.max(4, Math.round(width * 0.5)), 2, seed + 19) - 0.5) * 16.5 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(6, Math.round(width * 1.0)), seed + 53) - 0.5) * 7.5;
+        (cylValueNoise(wx, wy, wrapW, warpPeriodsX, seed + 19) - 0.5) * HEX_SIZE * (18 / 48);
       const warpY =
-        (cylFbm(wx, wy, wrapW, Math.max(4, Math.round(width * 0.5)), 2, seed + 37) - 0.5) * 16.5 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(6, Math.round(width * 1.0)), seed + 79) - 0.5) * 7.5;
+        (cylValueNoise(wx, wy, wrapW, warpPeriodsX, seed + 37) - 0.5) * HEX_SIZE * (18 / 48);
 
       const swx = wx + warpX;
       const swy = wy + warpY;
@@ -998,8 +997,8 @@ export function buildStylizedTerrainCache(
       // 4. Mountains — broad weathered warm slate-granite slopes with soft high-crest frost
       const mElevT = smoothstep(0.30, 0.76, e);
       const snowJag =
-        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / 22)), seed + 907) - 0.5) * 0.045 +
-        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / 6)), seed + 911) - 0.5) * 0.025 +
+        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (22 / 48)))), seed + 907) - 0.5) * 0.045 +
+        (cylValueNoise(wx, wy, wrapW, Math.max(2, Math.round(wrapW / (HEX_SIZE * (6 / 48)))), seed + 911) - 0.5) * 0.025 +
         (e - aoElev[idx]) * 0.7;
       const snowHeight = e - snowLineField[idx] + snowJag;
       const mSnow = smoothstep(-0.022, 0.026, snowHeight) * (0.42 + 0.58 * clamp01(ndotl * 1.1));
