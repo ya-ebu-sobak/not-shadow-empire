@@ -576,6 +576,11 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         ax += wrapDeltaX(ncx - cx, wrapW);
         ay += ncy - cy;
       }
+      if (Math.hypot(ax, ay) < 1e-4) {
+        const angle = -0.58 + (hash(x * 73 + y * 139, 0, 71) - 0.5) * 0.65;
+        ax = Math.cos(angle);
+        ay = Math.sin(angle);
+      }
       const len = Math.hypot(ax, ay) || 1;
       ridgeAxis[idx * 2] = ax / len;
       ridgeAxis[idx * 2 + 1] = ay / len;
@@ -600,6 +605,10 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const along = dx * ridgeAxis[ti * 2] + dy * ridgeAxis[ti * 2 + 1];
         const across = -dx * ridgeAxis[ti * 2 + 1] + dy * ridgeAxis[ti * 2];
         rv = ridged((t.cx + along) / 58, (t.cy + across * 0.38) / 58);
+      } else if (t.type === 5) {
+        const phase = noise(wx / 180, wy / 70, 389) * 2.6;
+        rv = 0.5 + 0.5 * Math.sin(wx * (Math.PI * 2 / 165) + wy * 0.085 + phase);
+        rv = rv * rv * (3 - 2 * rv);
       } else {
         rv = ridged(wx / 58, wy / 58);
       }
@@ -764,6 +773,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) /
           Math.hypot(dxRef, dyRef, 1);
         const climate = noise(xr / 380, yr / 380, 3);
+        const wForest = sampleField(weightFields[2], xr, yr);
         const wHills = sampleField(weightFields[3], xr, yr);
         const wMountains = sampleField(weightFields[4], xr, yr);
         const wDesert = sampleField(weightFields[5], xr, yr);
@@ -772,10 +782,13 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const base = color([112, 124, 82], [166, 145, 104], Math.max(0, Math.min(1, (0.5 - climate) * 9)));
         const hillTint = [base[0] * 1.13, base[1] * 1.09, base[2] * 1.01];
         col = base.map((v, n) => v * (1 - wHills) + hillTint[n] * wHills);
+        col = color(col, [68, 82, 54], wForest * 0.9);
         col = color(col, [112, 103, 100], wMountains * 0.85);
         col = color(col, [126, 120, 112], wRidges * 0.85);
         col = color(col, [188, 204, 210], wGlacier * 0.92);
         col = color(col, [206, 174, 116], wDesert * 0.88);
+        const glacierCrack = Math.abs(noise(xr / 24, yr / 5, 120) - 0.5);
+        if (wGlacier > 0.2 && glacierCrack < 0.018) col = color(col, [54, 104, 130], wGlacier * 0.75);
         const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
           (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
         const snow = wMountains > 0.35 ? (Z[i] - SL[i] + jag) / 2.5 : 0;
