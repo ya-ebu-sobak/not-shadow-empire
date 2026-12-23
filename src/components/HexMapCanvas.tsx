@@ -541,6 +541,12 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         }
       }
       if (terrainWorkerFailedRef.current || typeof Worker === 'undefined') {
+        const previous = terrainCacheRef.current;
+        if (previous) {
+          for (const mip of [...previous.mips, ...previous.reliefOnlyMips]) {
+            if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+          }
+        }
         terrainCache = buildStylizedTerrainCache(state, cacheKey);
         terrainCacheRef.current = terrainCache;
       }
@@ -663,7 +669,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       }
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
     }
-
 
     // Forest canopy overlaps rivers; draw the grid above both for legibility.
     drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
