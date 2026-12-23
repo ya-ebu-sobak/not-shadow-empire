@@ -895,6 +895,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.restore();
     }
 
+    // Draw building labels before map symbols so close-up labels cannot cover icons.
+    drawBuildingLayerLabels(ctx, {
+      layouts: buildingLayouts,
+      visible,
+      shifts,
+      visMinWx,
+      visMaxWx,
+      cam,
+      dpr: dp,
+      canvasWidth: w,
+      canvasHeight: h,
+      selectedHex,
+      hoveredHex,
+    });
+
     // 3. Resource Deposits (compact readable vector pictograms)
     for (const tile of state.tiles) {
       if (!tile.deposit) continue;
@@ -1699,21 +1714,6 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.restore();
       }
     }
-
-    // 7.9 Building / development layer badges, hover & selection overlays
-    drawBuildingLayerLabels(ctx, {
-      layouts: buildingLayouts,
-      visible,
-      shifts,
-      visMinWx,
-      visMaxWx,
-      cam,
-      dpr: dp,
-      canvasWidth: w,
-      canvasHeight: h,
-      selectedHex,
-      hoveredHex,
-    });
 
     // 9. LMB Marquee Selection Box (screen-space)
     const bs = boxSelectRef.current;
