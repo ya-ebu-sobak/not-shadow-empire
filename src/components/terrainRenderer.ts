@@ -467,6 +467,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     for (let x = 0; x < gw; x++) {
       const i = row + x, p = i * 4;
       const xr = x * pxToRef, yr = y * pxToRef;
+      const terrainType = cellAt(xr, yr).type;
       let col: number[];
       let light = 1;
       if (wet[i]) {
@@ -483,7 +484,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
           Math.hypot(dxRef, dyRef, 1);
         const climate = noise(xr / 380, yr / 380, 3);
         // Plains stay green; biome colors never bleed across hex boundaries.
-        switch (t.type) {
+        switch (terrainType) {
           case 2: col = [68, 86, 57]; break;
           case 3: col = [132, 143, 91]; break;
           case 4:
@@ -493,18 +494,18 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
           default: col = [119, 139, 86]; break;
         }
         const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
-        if (t.type === 3 || t.type === 4 || t.type === 6) {
+        if (terrainType === 3 || terrainType === 4 || terrainType === 6) {
           col = color(col, [137, 132, 126], rock);
         }
         const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
           (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
-        const snow = (t.type === 4 || t.type === 6) ? (Z[i] - SL[i] + jag) / 2.5 : 0;
-        col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), t.type === 7 ? (climate - 0.72) * 4 : 0));
+        const snow = (terrainType === 4 || terrainType === 6) ? (Z[i] - SL[i] + jag) / 2.5 : 0;
+        col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), terrainType === 7 ? (climate - 0.72) * 4 : 0));
         light = 1 + (dot - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
         light *= 1 - Math.max(0, Math.min(1, (shadow[i] - Z[i]) / 3)) * 0.3;
         light *= 0.95 + noise(xr / 3, yr / 3, 11) * 0.1;
         const beach = 4 + noise(xr / 35, yr / 35, 14) * 9;
-        if (DW[i] * pxToRef < beach && wMountains < 0.25 && wGlacier < 0.25) {
+        if (DW[i] * pxToRef < beach && terrainType !== 4 && terrainType !== 6 && terrainType !== 7) {
           const d = DW[i] * pxToRef;
           const t = Math.max(0, Math.min(1, (d - beach * 0.6) / (beach * 0.4)));
           col = color([206, 188, 140], col, t);
