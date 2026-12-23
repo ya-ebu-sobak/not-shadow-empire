@@ -824,9 +824,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   return {
     key, wrapW, mapH, baseScale: refScale * rasterScale,
     mips, reliefOnlyMips: buildMipPyramid(canvas),
-    coastLines: extractContours(landMask, gw, gh, 0.5, rasterScale),
-    shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, rasterScale, landMask, 0.5, 1),
-    contourMajor: extractContours(normalizedHeight, gw, gh, 0.55, rasterScale, landMask, 0.5, 1),
+    coastLines: extractContours(landMask, gw, gh, 0.5, refScale * rasterScale),
+    shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, refScale * rasterScale, landMask, 0.5, 1),
+    contourMajor: extractContours(normalizedHeight, gw, gh, 0.55, refScale * rasterScale, landMask, 0.5, 1),
     plateauRims: [], ridgeHighlights: [], ridgeShadows: [],
   };
 }
