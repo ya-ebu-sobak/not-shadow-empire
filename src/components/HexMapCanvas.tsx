@@ -222,6 +222,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const terrainWorkerRef = useRef<Worker | null>(null);
   const terrainWorkerKeyRef = useRef<string | null>(null);
   const terrainWorkerFailedRef = useRef(false);
+  const latestTilesRef = useRef(state.tiles);
+  latestTilesRef.current = state.tiles;
   const forestCacheRef = useRef<ForestLayerCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
   const buildingLayoutCacheRef = useRef<
@@ -230,7 +232,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const [renderTick, setRenderTick] = useState(0);
   const [isPanning, setIsPanning] = useState(false);
 
-  useEffect(() => () => terrainWorkerRef.current?.terminate(), []);
+  useEffect(
+    () => () => {
+      terrainWorkerRef.current?.terminate();
+      const cache = terrainCacheRef.current;
+      if (cache) {
+        for (const mip of [...cache.mips, ...cache.reliefOnlyMips]) {
+          if (mip.canvas instanceof ImageBitmap) mip.canvas.close();
+        }
+      }
+    },
+    []
+  );
 
   const riverEdgeSet = useMemo(
     () => new Set(state.riverEdges ?? []),
@@ -472,6 +485,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               }
               if (result.error) {
                 terrainWorkerFailedRef.current = true;
+                terrainWorkerRef.current?.terminate();
+                terrainWorkerRef.current = null;
                 setRenderTick((tick) => tick + 1);
                 return;
               }
@@ -483,7 +498,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
               }
               terrainCacheRef.current = {
                 key: result.key,
-                tilesRef: state.tiles,
+                tilesRef: latestTilesRef.current,
                 wrapW: result.wrapW,
                 mapH: result.mapH,
                 baseScale: result.baseScale,
@@ -501,6 +516,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             };
             worker.onerror = () => {
               terrainWorkerFailedRef.current = true;
+              terrainWorkerRef.current?.terminate();
+              terrainWorkerRef.current = null;
               setRenderTick((tick) => tick + 1);
             };
             terrainWorkerRef.current = worker;
@@ -653,7 +670,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
     if (hasVisGrid) {
       ctx.strokeStyle =
-        layer === 'terrain' ? 'rgba(20, 28, 30, 0.17)' : 'rgba(16, 22, 26, 0.36)';
+        layer === 'terrain' ? 'rgba(20, 28, 30, 0.25)' : 'rgba(16, 22, 26, 0.36)';
       ctx.lineWidth = layer === 'terrain' ? 0.55 : 0.78;
       ctx.stroke(visGridPath);
     }
