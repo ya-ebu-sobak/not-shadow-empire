@@ -464,7 +464,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const refW = wrapW * refScale;
   const refH = mapH * refScale;
   const rasterScale = Math.min(
-    refScale,
+    1,
     8192 / refW,
     8192 / refH,
     Math.sqrt(8_000_000 / (refW * refH))
@@ -472,7 +472,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const gw = Math.max(2, Math.ceil(refW * rasterScale));
   const gh = Math.max(2, Math.ceil(refH * rasterScale));
   const total = gw * gh;
-  const pxToRef = refScale / rasterScale;
+  const pxToRef = 1 / rasterScale;
   const R = 48;
   const HW = Math.sqrt(3) * R;
   const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 35, 10];
@@ -561,8 +561,6 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
 
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
-  const MT = new Float32Array(total);
-  const HL = new Float32Array(total);
   const peakByHex = new Float32Array(width * height);
   const ridgeAxis = new Float32Array(width * height * 2);
   for (let y = 0; y < height; y++) {
@@ -595,10 +593,6 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       wet[i] = t.type === 0 ? 1 : 0;
       if (wet[i]) continue;
       const amp = sampleField(amps, wx, wy);
-      const mtn = sampleField(fields.subarray(4 * fieldCount, 5 * fieldCount), wx, wy);
-      const hill = sampleField(fields.subarray(3 * fieldCount, 4 * fieldCount), wx, wy);
-      MT[i] = mtn;
-      HL[i] = hill;
       let rv: number;
       if (t.type === 6) {
         const ti = t.r * width + t.q;
@@ -675,17 +669,17 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
   const snowSum = new Float32Array(total), snowWeight = new Float32Array(total);
   const supportR2 = HW * HW * 1.3;
+  const snowRadiusPx = Math.ceil(100 / pxToRef);
   for (const peak of peakList) {
-    const minY = Math.max(0, Math.floor((peak.y - 100) / pxToRef));
-    const maxY = Math.min(gh - 1, Math.ceil((peak.y + 100) / pxToRef));
+    const centerPx = Math.round(peak.x / pxToRef);
+    const centerPy = Math.round(peak.y / pxToRef);
+    const minY = Math.max(0, centerPy - snowRadiusPx);
+    const maxY = Math.min(gh - 1, centerPy + snowRadiusPx);
     for (let py = minY; py <= maxY; py++) {
-      const y = py * pxToRef;
-      for (let px = 0; px < gw; px++) {
-        const x = px * pxToRef;
-        let dx = x - peak.x;
-        if (dx > refW / 2) dx -= refW;
-        if (dx < -refW / 2) dx += refW;
-        const dy = y - peak.y;
+      const dy = py * pxToRef - peak.y;
+      for (let ox = -snowRadiusPx; ox <= snowRadiusPx; ox++) {
+        const px = ((centerPx + ox) % gw + gw) % gw;
+        const dx = ox * pxToRef;
         const f = 1 - (dx * dx + dy * dy) / supportR2;
         if (f <= 0) continue;
         const q = f * f * f, i = py * gw + px;
@@ -723,14 +717,11 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
 
   const Z = new Float32Array(total), shadow = new Float32Array(total);
   for (let i = 0; i < total; i++) Z[i] = H[i];
-  const shadowStep = Math.max(1, Math.round(1.15 / pxToRef));
-  for (let y = 0; y < gh; y++) {
-    for (let x = 0; x < gw; x++) {
+  for (let y = 1; y < gh; y++) {
+    for (let x = 1; x < gw; x++) {
       const i = y * gw + x;
-      if (x >= shadowStep && y >= shadowStep) {
-        const j = (y - shadowStep) * gw + x - shadowStep;
-        shadow[i] = Math.max(Z[j], shadow[j]) - 1.15;
-      }
+      const j = i - gw - 1;
+      shadow[i] = Math.max(Z[j], shadow[j]) - 1.15 * pxToRef;
     }
   }
 
@@ -738,7 +729,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     return {
-      key, wrapW, mapH, baseScale: rasterScale,
+      key, wrapW, mapH, baseScale: refScale * rasterScale,
       mips: [{ canvas, scale: 1 }], reliefOnlyMips: [{ canvas, scale: 1 }],
       coastLines: [], shelfLines: [], contourMinor: [], contourMajor: [],
       plateauRims: [], ridgeHighlights: [], ridgeShadows: [],
@@ -746,6 +737,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
   const image = ctx.createImageData(gw, gh);
   const data = image.data;
+  const weightFields = Array.from({ length: 8 }, (_, t) =>
+    fields.subarray(t * fieldCount, (t + 1) * fieldCount)
+  );
   const color = (a: number[], b: number[], t: number): number[] => {
     const k = Math.max(0, Math.min(1, t));
     return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
@@ -765,15 +759,13 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const dx = (Z[row + Math.min(gw - 1, x + 1)] - Z[row + Math.max(0, x - 1)]) * 0.5;
         const dy = (Z[Math.min(gh - 1, y + 1) * gw + x] - Z[Math.max(0, y - 1) * gw + x]) * 0.5;
         const slope = Math.hypot(dx, dy) / pxToRef;
-        const dot = (dx * 0.62 + dy * 0.62 + 0.48 * pxToRef) /
-          Math.hypot(dx, dy, 0.48 * pxToRef);
+        const dxRef = dx / pxToRef;
+        const dyRef = dy / pxToRef;
+        const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) /
+          Math.hypot(dxRef, dyRef, 1);
         const climate = noise(xr / 380, yr / 380, 3);
         const weights = new Float32Array(8);
-        let sum = 0;
-        for (let t = 0; t < 8; t++) {
-          weights[t] = sampleField(fields.subarray(t * fieldCount, (t + 1) * fieldCount), xr, yr);
-          if (t !== 0) sum += weights[t];
-        }
+        for (let t = 0; t < 8; t++) weights[t] = sampleField(weightFields[t], xr, yr);
         const base = color([112, 124, 82], [166, 145, 104], Math.max(0, Math.min(1, (0.5 - climate) * 9)));
         const hillTint = [base[0] * 1.13, base[1] * 1.09, base[2] * 1.01];
         col = base.map((v, n) => v * (1 - weights[3]) + hillTint[n] * weights[3]);
@@ -785,8 +777,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
           (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
         const snow = weights[4] > 0.35 ? (Z[i] - SL[i] + jag) / 2.5 : 0;
         col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), (climate - 0.64) * 12));
-        const ndotl = Math.max(0, Math.min(1, (dot + 1) * 0.5));
-        light = 1 + (ndotl - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
+        light = 1 + (dot - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
         light *= 1 - Math.max(0, Math.min(1, (shadow[i] - Z[i]) / 3)) * 0.3;
         light *= 0.95 + noise(xr / 3, yr / 3, 11) * 0.1;
         const beach = 4 + noise(xr / 35, yr / 35, 14) * 9;
@@ -813,7 +804,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     normalizedHeight[i] = H[i] / 54;
   }
   return {
-    key, wrapW, mapH, baseScale: rasterScale,
+    key, wrapW, mapH, baseScale: refScale * rasterScale,
     mips, reliefOnlyMips: buildMipPyramid(canvas),
     coastLines: extractContours(landMask, gw, gh, 0.5, rasterScale),
     shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, rasterScale, landMask, 0.5, 1),
@@ -823,11 +814,11 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
 }
 
 export function buildStylizedTerrainCache(
-  return buildReferenceReliefCache(state, key);
-  // Legacy soft-dome renderer retained temporarily below for easy comparison.
   state: TerrainBakeState,
   key: string
 ): StylizedTerrainCache {
+  return buildReferenceReliefCache(state, key);
+  // Legacy soft-dome renderer retained temporarily below for easy comparison.
   const { width, height, tiles } = state;
   const seed = state.config.seed;
   const wrapW = wrapWorldWidth(width);
