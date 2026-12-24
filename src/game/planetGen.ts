@@ -164,6 +164,10 @@ function makeInitialCity(
       incomeTaxRate: isCapital ? 15 : 0,
       salesTaxRate: isCapital ? 10 : 0,
       subsidyPerTurn: 0,
+      publicWorkerWageMarket: true,
+      publicSpecialistWageMarket: true,
+      publicWorkerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
+      publicSpecialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
     },
     privateEco: {
       // Preserve 650 starting credits per 15,000 residents (stored authoritatively in integer cents).

@@ -1241,9 +1241,20 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                     <tbody className="divide-y divide-[#2A3441]">
                       {economy.regions.map((r) => {
                         const c = cityById.get(r.cityId);
-                        const workerW = (c?.workerWageCents ?? 0) / 100;
-                        const specW = (c?.specialistWageCents ?? 0) / 100;
+                        const workerMkt = (r.marketWorkerWageCents ?? c?.workerWageCents ?? 0) / 100;
+                        const specMkt = (r.marketSpecialistWageCents ?? c?.specialistWageCents ?? 0) / 100;
+                        const workerPub = (r.publicWorkerWageCents ?? c?.policy?.publicWorkerWageCents ?? c?.workerWageCents ?? 0) / 100;
+                        const specPub = (r.publicSpecialistWageCents ?? c?.policy?.publicSpecialistWageCents ?? c?.specialistWageCents ?? 0) / 100;
+                        const hasPubOverride = Math.abs(workerPub - workerMkt) > 0.001 || Math.abs(specPub - specMkt) > 0.001;
+                        const switched = r.wageSwitchedWorkers ?? c?.privateEco?.lastWageSwitchedWorkers ?? 0;
+                        const switchDir = r.wageSwitchedDirection ?? c?.privateEco?.lastWageSwitchedDirection ?? 'none';
                         const revTitle = `Розница: ${r.privateRetailRevenue.toFixed(1)} · Госзаказ B2G: ${r.privateStateSalesRevenue.toFixed(1)} · Деревни: ${r.privateVillageTradeRevenue.toFixed(1)} · Энерготариф: ${r.privateEnergyRevenue.toFixed(1)} · Лог. тариф: ${r.privateLogisticsRevenue.toFixed(1)} · Руины: ${r.privateRuinsRevenue.toFixed(1)} · Дивиденды: ${r.privateDividends.toFixed(1)}${r.privatePoolPayrollDraw > 0 ? ` · Из пула на з/п: −${r.privatePoolPayrollDraw.toFixed(1)}` : ''}`;
+                        const wageTitle = [
+                          r.laborCompetition ? 'Конкуренция за рабочих' : 'Зарплаты (Кр/1к)',
+                          `Рынок/частн.: раб. ${workerMkt.toFixed(2)}, спец. ${specMkt.toFixed(2)}`,
+                          `Гос. сектор: раб. ${workerPub.toFixed(2)}, спец. ${specPub.toFixed(2)}`,
+                          switched > 0 ? `Переток по з/п: ${switched} чел. → ${switchDir === 'to_private' ? 'частн.' : 'гос.'}` : '',
+                        ].filter(Boolean).join(' · ');
                         return (
                           <tr key={r.cityId} className="hover:bg-[#1E2732]/50">
                             <td className="px-3 py-2 font-medium text-[#E6EDF3] whitespace-nowrap">
@@ -1257,15 +1268,13 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                             </td>
                             <td
                               className={`px-3 py-2 text-right font-mono-tabular whitespace-nowrap ${
-                                r.laborCompetition ? 'text-[#FACC15]' : 'text-[#8B98A8]'
+                                r.laborCompetition || hasPubOverride ? 'text-[#FACC15]' : 'text-[#8B98A8]'
                               }`}
-                              title={
-                                r.laborCompetition
-                                  ? `Конкуренция за рабочих (потолок частн.: ${r.maxAffordablePrivateWage.toFixed(1)}; гос раб.: ${workerW.toFixed(2)}, спец.: ${specW.toFixed(2)})`
-                                  : `Потолок рентабельности: ${r.maxAffordablePrivateWage.toFixed(1)}; гос раб.: ${workerW.toFixed(2)}, спец.: ${specW.toFixed(2)}`
-                              }
+                              title={wageTitle}
                             >
-                              {r.privateWage.toFixed(1)} / {workerW.toFixed(2)}–{specW.toFixed(2)}
+                              {hasPubOverride
+                                ? `гос ${workerPub.toFixed(1)}/${specPub.toFixed(1)} · рын ${workerMkt.toFixed(1)}/${specMkt.toFixed(1)}`
+                                : `${workerMkt.toFixed(1)}–${specMkt.toFixed(1)}`}
                             </td>
                             <td className="px-3 py-2 text-right font-mono-tabular text-[#8B98A8]">
                               {r.citizenSpending.toFixed(1)}

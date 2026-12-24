@@ -153,7 +153,11 @@ import {
   completePendingAssetSteelOrders,
   cancelPendingAssetSteelOrder,
 } from './propertyEconomy';
-import { clampSpecialistWageCents, clampWorkerWageCents, ensureCityWageRates } from './wages';
+import {
+  clampSpecialistWageCents,
+  clampWorkerWageCents,
+  ensureCityWageRates,
+} from './wages';
 import type {
   AssetSector,
   BuildMaterial,
@@ -167,7 +171,6 @@ import type {
   PhysicalResourceKey,
   PlanetConfig,
   RawResourceType,
-  RegionPolicy,
   ReservedMaterialsByOwner,
   ResourceCost,
   RoadTier,
@@ -3226,25 +3229,28 @@ function gameReducerCore(
       const next = structuredClone(state);
       const city = next.cities.find((c) => c.id === action.cityId);
       if (!city || city.owner !== next.currentFaction) return state;
-      const rawPatch = action.patch as Partial<RegionPolicy> & {
-        workerWageCents?: number;
-        specialistWageCents?: number;
-      };
-      const { workerWageCents, specialistWageCents, publicWage, ...policyPatch } = rawPatch;
-      if (workerWageCents !== undefined) {
-        if (!Number.isFinite(workerWageCents)) return state;
-        city.workerWageCents = clampWorkerWageCents(workerWageCents);
-      }
-      if (specialistWageCents !== undefined) {
-        if (!Number.isFinite(specialistWageCents)) return state;
-        city.specialistWageCents = clampSpecialistWageCents(specialistWageCents);
-      }
-      if (publicWage !== undefined && Number.isFinite(publicWage)) {
-        city.workerWageCents = clampWorkerWageCents(publicWage * 100);
-      }
+      ensureCityWageRates(city);
+      const { publicWage: _ignoredLegacyWage, ...policyPatch } = action.patch;
+      void _ignoredLegacyWage;
       if (policyPatch.subsidyPerTurn !== undefined) {
         if (!Number.isFinite(policyPatch.subsidyPerTurn)) return state;
         policyPatch.subsidyPerTurn = Math.max(0, Math.min(100, Math.round(policyPatch.subsidyPerTurn)));
+      }
+      if (policyPatch.publicWorkerWageMarket === false && policyPatch.publicWorkerWageCents === undefined) {
+        policyPatch.publicWorkerWageCents = city.workerWageCents;
+      } else if (policyPatch.publicWorkerWageMarket === true) {
+        policyPatch.publicWorkerWageCents = city.workerWageCents;
+      } else if (policyPatch.publicWorkerWageCents !== undefined) {
+        if (!Number.isFinite(policyPatch.publicWorkerWageCents)) return state;
+        policyPatch.publicWorkerWageCents = clampWorkerWageCents(policyPatch.publicWorkerWageCents);
+      }
+      if (policyPatch.publicSpecialistWageMarket === false && policyPatch.publicSpecialistWageCents === undefined) {
+        policyPatch.publicSpecialistWageCents = city.specialistWageCents;
+      } else if (policyPatch.publicSpecialistWageMarket === true) {
+        policyPatch.publicSpecialistWageCents = city.specialistWageCents;
+      } else if (policyPatch.publicSpecialistWageCents !== undefined) {
+        if (!Number.isFinite(policyPatch.publicSpecialistWageCents)) return state;
+        policyPatch.publicSpecialistWageCents = clampSpecialistWageCents(policyPatch.publicSpecialistWageCents);
       }
       city.policy = { ...city.policy, ...policyPatch };
       ensureCityWageRates(city);

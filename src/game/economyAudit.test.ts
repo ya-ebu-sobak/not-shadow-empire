@@ -19,6 +19,7 @@ import {
   STARTING_BALANCE_STOCK_TURNS,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_SELL_ALLOWLIST,
+  WAGE_DEADZONE_PCT,
   WAGE_MAX_STEP_CENTS,
   WAGE_MAX_STEP_PCT,
   getBaseMarketPriceCents,
@@ -2313,4 +2314,222 @@ test('neutral cities have no state warehouse stock and exclude state from live o
   const total = getWarehouseTotal(neutral, 'food', 'total');
   assert.ok(Math.abs(privateTotal - total) < 1e-6);
 });
+
+test('village trade allowlists restrict village_buy to steel/fuel/hitech and village_sell to timber/food', () => {
+  assert.deepEqual([...VILLAGE_BUY_ALLOWLIST], ['steel', 'fuel', 'hitech']);
+  assert.deepEqual([...VILLAGE_SELL_ALLOWLIST], ['timber', 'food']);
+
+  const state = makeStartedTestState(501);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assets = [];
+  // Seed forbidden raw goods + allowed processed goods in both public and private warehouses
+  for (const r of ['food', 'water', 'timber', 'iron', 'coal', 'oil', 'rare'] as const) {
+    setPublicStock(city, r, 1000);
+    setPrivateStockTotal(city, r, 1000);
+  }
+  setPublicStock(city, 'steel', 0);
+  setPublicStock(city, 'fuel', 0);
+  setPublicStock(city, 'hitech', 0);
+  setPrivateStockTotal(city, 'steel', 0);
+  setPrivateStockTotal(city, 'fuel', 0);
+  setPrivateStockTotal(city, 'hitech', 0);
+  state.villages = [
+    {
+      id: 'vil-allow-test',
+      name: 'AllowTestVil',
+      x: Math.min(state.width - 1, city.x + 1),
+      y: city.y,
+      pop: 5000,
+      maxPop: 10000,
+      qol: 15,
+      lastMigrationOut: 0,
+      lastTargetCityName: null,
+      creditsCents: 500000,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  const ledgerForbidden: MoneyTransferRecord[] = [];
+  const sumForbidden = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledgerForbidden });
+  assert.equal(sumForbidden.villageTradeBuyCents, 0, 'village must not buy any raw or forbidden goods');
+  assert.equal(
+    ledgerForbidden.filter((entry) => entry.reason.startsWith('village_buy')).length,
+    0,
+    'no village_buy transfer allowed when only raw goods are stocked'
+  );
+
+  // Now stock only hitech in private stock above safety reserve and verify village buys hitech
+  setPrivateStockTotal(city, 'hitech', 50);
+  const hitechBefore = privStock(city, 'hitech');
+  const ledgerAllowed: MoneyTransferRecord[] = [];
+  const sumAllowed = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger: ledgerAllowed });
+  assert.ok(sumAllowed.villageTradeBuyCents > 0, 'village must buy allowed hitech from private stock');
+  assert.ok(privStock(city, 'hitech') < hitechBefore, 'private hitech stock must decrease after village buy');
+  assert.ok(
+    ledgerAllowed.some((entry) => entry.reason.startsWith('village_buy:vil-allow-test')),
+    'village_buy transfer reason must be preserved'
+  );
+});
+
+test('wages: idempotent migration from publicWage, invalid recovery, and zero wage for elites', () => {
+  const state = makeStartedTestState(502);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  // Simulate legacy save with publicWage and missing new rates
+  delete (city as unknown as Record<string, unknown>).workerWageCents;
+  delete (city as unknown as Record<string, unknown>).specialistWageCents;
+  city.policy.publicWage = 20;
+
+  ensureCityWageRates(city);
+  assert.equal(city.workerWageCents, 2000);
+  assert.equal(city.specialistWageCents, 3300);
+  assert.equal('publicWage' in city.policy, false, 'legacy publicWage must be removed after migration');
+
+  // Idempotent on valid existing rates
+  city.workerWageCents = 2500;
+  city.specialistWageCents = 4200;
+  ensureCityWageRates(city);
+  assert.equal(city.workerWageCents, 2500);
+  assert.equal(city.specialistWageCents, 4200);
+
+  // Corrupted/NaN values recover to defaults, bounds clamp cleanly
+  city.workerWageCents = Number.NaN;
+  city.specialistWageCents = 999999;
+  ensureCityWageRates(city);
+  assert.equal(city.workerWageCents, DEFAULT_WAGE_CENTS_PER_1K_WORKERS);
+  assert.equal(city.specialistWageCents, MAX_SPECIALIST_WAGE_CENTS_PER_1K);
+  assert.equal(clampWorkerWageCents(10), MIN_WORKER_WAGE_CENTS_PER_1K);
+  assert.equal(clampWorkerWageCents(999999), MAX_WORKER_WAGE_CENTS_PER_1K);
+  assert.equal(clampSpecialistWageCents(10), MIN_SPECIALIST_WAGE_CENTS_PER_1K);
+
+  // Elites always have 0 wage rate and contribute 0 to building payroll
+  assert.equal(getClassWageRateCents(city, 'elites'), 0);
+  assert.equal(computeClassWageDueCents(1000, 0.2, getClassWageRateCents(city, 'elites')), 0);
+  const bldgPayroll = computeBuildingWageDueCents(city, 'hitech_fab', 1000);
+  const manualNoElites =
+    computeClassWageDueCents(1000, 0.32, city.workerWageCents) +
+    computeClassWageDueCents(1000, 0.52, city.specialistWageCents);
+  assert.equal(bldgPayroll, manualNoElites, 'building payroll must sum workers + specialists only (elites = 0)');
+
+  // UPDATE_REGION_POLICY must not allow manual override of wage rates via publicWage
+  const workerRateBefore = city.workerWageCents;
+  const updated = gameReducer(state, {
+    type: 'UPDATE_REGION_POLICY',
+    cityId: city.id,
+    patch: { publicWage: 99 },
+  });
+  const updatedCity = updated.cities.find((c) => c.id === city.id)!;
+  assert.equal(updatedCity.workerWageCents, workerRateBefore);
+  assert.equal('publicWage' in updatedCity.policy, false);
+});
+
+test('wages: stepCityWageRates respects ±2% deadzone, pressure direction, caps, and bounds', () => {
+  const state = makeStartedTestState(503);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  city.workerWageCents = 1500;
+  city.specialistWageCents = 2475;
+
+  // Inside ±2% deadzone -> no change
+  stepCityWageRates(city, {
+    workers: { needed: 1015, employed: 1000, activePop: 1000, unemployed: 0 }, // +1.5%
+    specialists: { needed: 980, employed: 980, activePop: 1000, unemployed: 20 }, // -2.0%
+  });
+  assert.equal(city.workerWageCents, 1500, 'worker wage must not move inside deadzone');
+  assert.equal(city.specialistWageCents, 2475, 'specialist wage must not move at deadzone boundary');
+  assert.equal(WAGE_DEADZONE_PCT, 0.02);
+
+  // Strong vacancy raises worker rate; strong unemployment lowers specialist rate
+  stepCityWageRates(city, {
+    workers: { needed: 1500, employed: 1000, activePop: 1000, unemployed: 0 }, // +50%
+    specialists: { needed: 500, employed: 500, activePop: 1000, unemployed: 500 }, // -50%
+  });
+  assert.ok(city.workerWageCents > 1500);
+  assert.ok(city.workerWageCents - 1500 <= Math.min(WAGE_MAX_STEP_CENTS, Math.round(1500 * WAGE_MAX_STEP_PCT)));
+  assert.ok(city.specialistWageCents < 2475);
+  assert.ok(2475 - city.specialistWageCents <= Math.min(WAGE_MAX_STEP_CENTS, Math.round(2475 * WAGE_MAX_STEP_PCT)));
+
+  // Bounds clamp cleanly
+  city.workerWageCents = MAX_WORKER_WAGE_CENTS_PER_1K;
+  city.specialistWageCents = MIN_SPECIALIST_WAGE_CENTS_PER_1K;
+  stepCityWageRates(city, {
+    workers: { needed: 2000, employed: 1000, activePop: 1000, unemployed: 0 },
+    specialists: { needed: 0, employed: 0, activePop: 1000, unemployed: 1000 },
+  });
+  assert.equal(city.workerWageCents, MAX_WORKER_WAGE_CENTS_PER_1K);
+  assert.equal(city.specialistWageCents, MIN_SPECIALIST_WAGE_CENTS_PER_1K);
+});
+
+test('neutral militia is paid at city workerWageCents (default 15 Cr/1k) with zero money drift', () => {
+  const state = makeStartedTestState(504);
+  const neutral = state.cities.find((c) => c.owner < 0)!;
+  neutral.workerWageCents = DEFAULT_WAGE_CENTS_PER_1K_WORKERS;
+  assert.equal(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, 1500);
+  const cls = ensureCityClasses(neutral);
+  cls.workers.investPoolCents = 500_000;
+  cls.workers.walletCents = 500_000;
+  setPrivateStockTotal(neutral, 'food', 500);
+  setPrivateStockTotal(neutral, 'ammo', 500);
+  state.config.noEnemies = false;
+  neutral.neutralArmy = {
+    personnel: 1000,
+    targetPersonnel: 1000,
+    unpaidTurns: 0,
+    shortageTurns: 0,
+    lastFoodUse: 0,
+    lastAmmoUse: 0,
+    lastWages: 0,
+  };
+  syncDisplayCreditsFromCents(state);
+  const worldBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  advanceNeutralCityArmies([neutral], undefined, state, ledger);
+  assert.equal(sumAllMoneyCents(state), worldBefore, 'militia wages must conserve money');
+  assert.equal(neutral.neutralArmy?.lastWages, 15, '1000 militia must be paid default 15 Cr worker wage');
+  assert.ok(
+    ledger.some((t) => t.reason === 'militia_wages' && t.amountCents === 1500),
+    'militia_wages ledger entry must equal 1500 cents for 1000 personnel'
+  );
+});
+
+test('mobility compares net wages (specialists minus housing) without dividends and conserves money', () => {
+  const state = makeStartedTestState(505);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  city.pop = 10000;
+  city.workerWageCents = 2000; // 20 Cr/1k offered worker wage
+  city.specialistWageCents = 2100;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 7000;
+  cls.workers.walletCents = 700_000;
+  cls.workers.lastWagesCents = 7000; // 1000 cents / 1k
+  cls.workers.lastDividendsCents = 999_999; // must be ignored in mobility wage comparison
+  cls.workers.unemployed = 0;
+  cls.workers.unemploymentStreak = 0;
+  cls.specialists.pop = 2500;
+  cls.specialists.walletCents = 500_000;
+  cls.specialists.lastWagesCents = 4000;
+  cls.specialists.lastHousingPaidCents = 1500; // net = 2500 cents / 2.5k = 1000 cents/1k
+  cls.specialists.lastDividendsCents = 999_999; // must be ignored
+  cls.specialists.unemployed = 50;
+  cls.specialists.unemploymentStreak = 0;
+  cls.elites.pop = 500;
+  cls.elites.walletCents = 500_000;
+  syncDisplayCreditsFromCents(state);
+
+  const worldBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const events = runCityClassMobility(
+    state,
+    city,
+    { workers: 100, specialists: 0, elites: 0 },
+    city.civTier,
+    ledger
+  );
+  assert.equal(sumAllMoneyCents(state), worldBefore, 'mobility must conserve money exactly');
+  const down = events.find((e) => e.from === 'specialists' && e.to === 'workers');
+  assert.ok(down && down.count > 0, 'specialists with lower net wage than offered worker wage must shift into worker vacancies');
+  assert.ok(
+    ledger.some((t) => t.reason === 'mobility:specialists->workers' && t.amountCents === down.transferredCashCents),
+    'mobility wallet transfer must be logged in ledger'
+  );
+});
+
 

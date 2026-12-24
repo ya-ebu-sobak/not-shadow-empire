@@ -188,7 +188,11 @@ export interface PropertyAsset {
   lastDividendPerUnitCents?: number;
   lastOutput?: number;
   lastWorkersAllocated?: number;
+  lastPublicWorkersAllocated?: number;
+  lastPrivateWorkersAllocated?: number;
   lastWorkersNeeded?: number;
+  lastPublicWagesCents?: number;
+  lastPrivateWagesCents?: number;
   lastEnergyAllocated?: number;
   lastEnergyNeeded?: number;
   lastInputRatio?: number;
@@ -335,6 +339,14 @@ export interface RegionPolicy {
   incomeTaxRate: number; // % (0 .. 20)
   salesTaxRate: number; // % (0 .. 25)
   subsidyPerTurn: number; // Credits injected per turn from state treasury into citizens
+  /** When true (default), state pays the market wage rate for workers. */
+  publicWorkerWageMarket?: boolean;
+  /** Manual state wage per 1,000 workers (integer cents), used when publicWorkerWageMarket is false. */
+  publicWorkerWageCents?: number;
+  /** When true (default), state pays the market wage rate for specialists. */
+  publicSpecialistWageMarket?: boolean;
+  /** Manual state wage per 1,000 specialists (integer cents), used when publicSpecialistWageMarket is false. */
+  publicSpecialistWageCents?: number;
 }
 
 export interface CityDemographics {
@@ -392,6 +404,13 @@ export interface CityPrivateEconomy {
   privateBuildingsCount: number;
   privateConfidence: number; // 0..100
   privateWage?: number;
+  lastPublicWorkerWageCents?: number;
+  lastPublicSpecialistWageCents?: number;
+  lastStateWageTopupCents?: number;
+  lastStateWageSavingsCents?: number;
+  lastWageSwitchedWorkers?: number;
+  lastWageSwitchedDirection?: 'to_private' | 'to_public' | 'none';
+  lastWageSwitchCapWorkers?: number;
   lastPrivateProjectNote: string | null;
 }
 
@@ -902,6 +921,15 @@ export interface RegionEconomySnapshot {
   privateWage: number;
   maxAffordablePrivateWage: number;
   laborCompetition: boolean;
+  publicWorkerWageCents?: number;
+  publicSpecialistWageCents?: number;
+  marketWorkerWageCents?: number;
+  marketSpecialistWageCents?: number;
+  publicWorkerWageMarket?: boolean;
+  publicSpecialistWageMarket?: boolean;
+  wageSwitchedWorkers?: number;
+  wageSwitchedDirection?: 'to_private' | 'to_public' | 'none';
+  wageSwitchCapWorkers?: number;
   privateBuildingsCount: number;
   privateRetailRevenue: number;
   privateStateSalesRevenue: number;
@@ -1303,6 +1331,10 @@ export interface DebugClassSnapshot {
   spendRate: number;
   /** Class wage rate in integer cents per 1,000 workers (0 for elites/no wage). */
   wageRateCents?: number;
+  /** Public (state) class wage rate in integer cents per 1,000 workers (0 for elites). */
+  publicWageRateCents?: number;
+  /** Whether state wage follows market rate for this class. */
+  publicWageMarket?: boolean;
   /** Housing paid by this class in the logged turn, integer cents. */
   housingPaidCents?: number;
 }
@@ -1344,6 +1376,17 @@ export interface DebugCitySummary {
   publicWage?: number;
   workerWageCents: number;
   specialistWageCents: number;
+  publicWorkerWageCents?: number;
+  publicSpecialistWageCents?: number;
+  publicWorkerWageMarket?: boolean;
+  publicSpecialistWageMarket?: boolean;
+  publicWagesPaid?: number;
+  privateWagesPaid?: number;
+  stateWageTopup?: number;
+  stateWageSavings?: number;
+  wageSwitchedWorkers?: number;
+  wageSwitchedDirection?: 'to_private' | 'to_public' | 'none';
+  wageSwitchCapWorkers?: number;
   privateWage: number;
   citizenCreditsCents: number;
   regionalPoolCents: number;
@@ -1503,15 +1546,7 @@ export type GameAction =
   | { type: 'CLEAR_UNIT_ORDER'; unitId: number }
   | { type: 'GROUP_ATTACK'; unitIds: number[]; defenderId: number }
   | { type: 'CLEAR_BATTLE_REPORT' }
-  | {
-      type: 'UPDATE_REGION_POLICY';
-      cityId: string;
-      patch: Partial<RegionPolicy> & {
-        workerWageCents?: number;
-        specialistWageCents?: number;
-        publicWage?: number;
-      };
-    }
+  | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }
   | { type: 'SUBSIDIZE_REGION'; cityId: string; amount: number }
   | { type: 'SET_CITY_OVERFLOW_MODE'; cityId: string; mode: CityOverflowMode }
   | { type: 'UPDATE_CITY_AUTO_ORDERS'; cityId: string; patch: Partial<CityAutoOrderConfig> }

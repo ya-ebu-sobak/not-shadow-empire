@@ -428,7 +428,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">Проводки</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.lastTransferLedger?.length ?? 0}</div></div>
                 <div className="bg-[#141A21] border border-[#2A3441] rounded p-3"><div className="text-xs text-[#8B98A8]">PropertyAsset</div><div className="font-mono-tabular text-lg text-[#E6EDF3]">{state.assets?.length ?? 0}</div></div>
               </div>
-              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Гос %</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-2 py-2">Elites</th><th className="text-left px-3 py-2">Источник</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.stateLoadPct ?? 100}%</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.elites}</td><td className="px-3 py-2 text-[#8B98A8]">{a.lastFundingSource ?? '—'}</td></tr>)}</tbody></table></div>
+              <div className="border border-[#2A3441] rounded overflow-x-auto"><table className="w-full text-xs"><thead className="bg-[#141A21] text-[#8B98A8]"><tr><th className="text-left px-3 py-2">Актив / город</th><th className="text-left px-2 py-2">Сектор</th><th className="text-right px-2 py-2">Units</th><th className="text-right px-2 py-2">Гос %</th><th className="text-right px-2 py-2">Раб. г/ч</th><th className="text-right px-2 py-2">З/п г/ч</th><th className="text-right px-2 py-2">Cash cents</th><th className="text-right px-2 py-2">Buffer cents</th><th className="text-right px-2 py-2">State</th><th className="text-right px-2 py-2">Workers</th><th className="text-right px-2 py-2">Specialists</th><th className="text-right px-2 py-2">Elites</th><th className="text-left px-3 py-2">Источник</th></tr></thead><tbody className="divide-y divide-[#2A3441]">{(state.assets ?? []).map((a) => <tr key={a.id}><td className="px-3 py-2 text-[#E6EDF3]">{a.id} · {state.cities.find(c => c.id === a.cityId)?.name ?? a.cityId}</td><td className="px-2 py-2">{a.sector}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.units}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.stateLoadPct ?? 100}%</td><td className="px-2 py-2 text-right font-mono-tabular text-[#94A3B8]">{a.lastPublicWorkersAllocated ?? 0}/{a.lastPrivateWorkersAllocated ?? 0}</td><td className="px-2 py-2 text-right font-mono-tabular text-[#94A3B8]">{fmt((a.lastPublicWagesCents ?? 0) / 100)}/{fmt((a.lastPrivateWagesCents ?? 0) / 100)}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.cashCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.investmentBufferCents}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.state}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.workers}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.specialists}</td><td className="px-2 py-2 text-right font-mono-tabular">{a.equityCents.elites}</td><td className="px-3 py-2 text-[#8B98A8]">{a.lastFundingSource ?? '—'}</td></tr>)}</tbody></table></div>
               {activeEntry && (
                 <div className="space-y-3">
                   {activeEntry.cities.some((c) => c.classes) && (
@@ -442,7 +442,8 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                             <th className="text-left px-2 py-1.5">Город / Класс</th>
                             <th className="text-right px-2 py-1.5">Чел.</th>
                             <th className="text-right px-2 py-1.5">Зан/Безр</th>
-                            <th className="text-right px-2 py-1.5">Ставка Кр/1к</th>
+                            <th className="text-right px-2 py-1.5">Рын./Частн.</th>
+                            <th className="text-right px-2 py-1.5">Гос. ставка</th>
                             <th className="text-right px-2 py-1.5">Кошелёк</th>
                             <th className="text-right px-2 py-1.5">Капитал</th>
                             <th className="text-right px-2 py-1.5">З/п</th>
@@ -450,6 +451,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                             <th className="text-right px-2 py-1.5">Налог</th>
                             <th className="text-right px-2 py-1.5">Сберег.</th>
                             <th className="text-right px-2 py-1.5">База</th>
+                            <th className="text-right px-2 py-1.5">Жильё</th>
                             <th className="text-right px-2 py-1.5">Доп.</th>
                           </tr>
                         </thead>
@@ -458,17 +460,32 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                             c.classes
                               ? (['workers', 'specialists', 'elites'] as const).map((ck) => {
                                   const s = c.classes![ck];
+                                  const mktCents =
+                                    ck === 'workers'
+                                      ? (c.workerWageCents ?? s.wageRateCents ?? 0)
+                                      : ck === 'specialists'
+                                        ? (c.specialistWageCents ?? s.wageRateCents ?? 0)
+                                        : 0;
+                                  const pubCents =
+                                    ck === 'workers'
+                                      ? (c.publicWorkerWageCents ?? s.publicWageRateCents ?? mktCents)
+                                      : ck === 'specialists'
+                                        ? (c.publicSpecialistWageCents ?? s.publicWageRateCents ?? mktCents)
+                                        : 0;
+                                  const isMkt =
+                                    ck === 'workers'
+                                      ? (c.publicWorkerWageMarket ?? s.publicWageMarket ?? true)
+                                      : ck === 'specialists'
+                                        ? (c.publicSpecialistWageMarket ?? s.publicWageMarket ?? true)
+                                        : true;
                                   return (
                                     <tr key={`${c.cityId}:${ck}`}>
                                       <td className="px-2 py-1 font-sans text-[#E6EDF3]">{c.cityName} · {ck}</td>
                                       <td className="px-2 py-1 text-right">{s.pop}</td>
                                       <td className="px-2 py-1 text-right text-[#8B98A8]">{s.employed}/{s.unemployed}</td>
-                                      <td className="px-2 py-1 text-right">
-                                        {ck === 'workers'
-                                          ? fmt((c.workerWageCents ?? s.wageRateCents ?? 0) / 100)
-                                          : ck === 'specialists'
-                                            ? fmt((c.specialistWageCents ?? s.wageRateCents ?? 0) / 100)
-                                            : '0'}
+                                      <td className="px-2 py-1 text-right">{ck === 'elites' ? '0' : fmt(mktCents / 100)}</td>
+                                      <td className={`px-2 py-1 text-right ${!isMkt && pubCents !== mktCents ? 'text-[#60A5FA]' : 'text-[#8B98A8]'}`}>
+                                        {ck === 'elites' ? '0' : `${fmt(pubCents / 100)} ${isMkt ? '(р)' : '(м)'}`}
                                       </td>
                                       <td className="px-2 py-1 text-right text-[#4ADE80]">{fmt(s.wallet)}</td>
                                       <td className="px-2 py-1 text-right text-[#FBBF24]">{fmt(s.investPool)}</td>
@@ -477,6 +494,9 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                                       <td className="px-2 py-1 text-right">{fmt(s.taxPaid)}</td>
                                       <td className="px-2 py-1 text-right">{fmt(s.savingsTransfer)}</td>
                                       <td className="px-2 py-1 text-right">{fmt(s.baseConsumption)}</td>
+                                      <td className="px-2 py-1 text-right text-[#94A3B8]">
+                                        {ck === 'specialists' ? fmt((s.housingPaidCents ?? 0) / 100) : '—'}
+                                      </td>
                                       <td className="px-2 py-1 text-right">{fmt(s.extraConsumption)}</td>
                                     </tr>
                                   );
@@ -485,6 +505,36 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                           )}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+                  {activeEntry.cities.some(
+                    (c) =>
+                      (c.publicWagesPaid ?? 0) > 0 ||
+                      (c.privateWagesPaid ?? 0) > 0 ||
+                      (c.wageSwitchedWorkers ?? 0) > 0 ||
+                      (c.stateWageTopup ?? 0) > 0 ||
+                      (c.stateWageSavings ?? 0) > 0
+                  ) && (
+                    <div className="border border-[#2A3441] rounded p-2.5 bg-[#141A21] text-xs space-y-1">
+                      <div className="font-semibold text-[#E6EDF3]">Зарплаты гос/частн. и переток рабочей силы</div>
+                      {activeEntry.cities.map((c) => (
+                        <div key={`wage-log-${c.cityId}`} className="font-mono-tabular text-[#94A3B8] flex flex-wrap gap-x-3 gap-y-0.5">
+                          <span className="font-sans text-[#E6EDF3]">{c.cityName}:</span>
+                          <span>гос. з/п {fmt(c.publicWagesPaid ?? 0)} Кр</span>
+                          <span>частн. з/п {fmt(c.privateWagesPaid ?? 0)} Кр</span>
+                          {(c.stateWageTopup ?? 0) > 0 && (
+                            <span className="text-[#F87171]">доплата казны {fmt(c.stateWageTopup ?? 0)} Кр</span>
+                          )}
+                          {(c.stateWageSavings ?? 0) > 0 && (
+                            <span className="text-[#22C55E]">экономия госдоли {fmt(c.stateWageSavings ?? 0)} Кр</span>
+                          )}
+                          {(c.wageSwitchedWorkers ?? 0) > 0 && (
+                            <span className="text-[#FACC15]">
+                              переток {c.wageSwitchedWorkers}/{c.wageSwitchCapWorkers ?? 0} чел. → {c.wageSwitchedDirection === 'to_private' ? 'частн.' : 'гос.'}
+                            </span>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   )}
                   {activeEntry.cities.some((c) => (c.classMobility?.length ?? 0) > 0) && (

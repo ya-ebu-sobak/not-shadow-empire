@@ -38,18 +38,27 @@ import {
   HQ_MAX_ATTACHED,
   HQ_SURCHARGE,
   INCOME_TAX_STEPS,
+  LABOR_WAGE_SWITCH_CAP_PCT,
   MAX_HEX_LEVEL,
+  MAX_SPECIALIST_WAGE_CENTS_PER_1K,
+  MAX_WORKER_WAGE_CENTS_PER_1K,
+  MIN_SPECIALIST_WAGE_CENTS_PER_1K,
+  MIN_WORKER_WAGE_CENTS_PER_1K,
   OWNER_LABELS,
+  WAGE_MANUAL_STEP_LARGE_CENTS,
+  WAGE_MANUAL_STEP_SMALL_CENTS,
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_META,
   ROAD_META,
   SALES_TAX_STEPS,
+  SECTOR_DEFS,
   STAGES_AT_FULL_AP,
   SUBSIDY_PER_TURN_STEPS,
   TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   UNIT_CHASSIS_LIST,
   UNIT_DEFS,
+  WORKFORCE_PARTICIPATION,
   addResourceCosts,
   getCityBuildingDemolishRefund,
   getCityBuildingRate,
@@ -60,6 +69,7 @@ import {
   getPhysicalResourceName,
   getPhysicalResourceShort,
   getResourceMarketPrice,
+  getSectorStaffingMix,
   getStockpileMaxPhysicalEntry,
   getStockpilePhysicalTotal,
   getStockpilePhysicalValue,
@@ -128,6 +138,14 @@ import {
 } from './PriceSparkline';
 import { getCityHousingPopCap } from '../game/propertyEconomy';
 import { ensureCityClasses } from '../game/money';
+import {
+  clampSpecialistWageCents,
+  clampWorkerWageCents,
+  getClassWageRateCents,
+  getPublicClassWageRateCents,
+  getWageGapPct,
+  isPublicWageMarket,
+} from '../game/wages';
 import {
   OWNER_STOCK_ORDER,
   fromStockUnits,
@@ -211,8 +229,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const [recruitAsHq, setRecruitAsHq] = useState(false);
   const [showAllCityRes, setShowAllCityRes] = useState(false);
   const [showAllCityPrices, setShowAllCityPrices] = useState(false);
-  const [workerWageDraft, setWorkerWageDraft] = useState<string | null>(null);
-  const [specialistWageDraft, setSpecialistWageDraft] = useState<string | null>(null);
 
   const selectedUnitsList = state.units.filter(
     (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
@@ -2575,7 +2591,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       <div className="px-2.5 py-1.5 rounded border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] flex items-center justify-between gap-2">
                         <span>Конкуренция за рабочую силу:</span>
                         <span className="font-mono-tabular font-semibold shrink-0">
-                          частн. {regSnap.privateWage.toFixed(1)} vs гос раб. {(city.workerWageCents / 100).toFixed(2)} / спец. {(city.specialistWageCents / 100).toFixed(2)}
+                          раб. {(getPublicClassWageRateCents(city, 'workers') / 100).toFixed(1)}/{(getClassWageRateCents(city, 'workers') / 100).toFixed(1)} · спец. {(getPublicClassWageRateCents(city, 'specialists') / 100).toFixed(1)}/{(getClassWageRateCents(city, 'specialists') / 100).toFixed(1)}
                         </span>
                       </div>
                     )}
@@ -2593,123 +2609,280 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       </div>
                     )}
 
-                    {/* Fiscal & Wage Policy Steppers */}
-                    <div className="space-y-1.5 pt-1">
-                      {([
-                        {
-                          key: 'workerWageCents' as const,
-                          label: 'Зарплата рабочих',
-                          cents: city.workerWageCents,
-                          draft: workerWageDraft,
-                          setDraft: setWorkerWageDraft,
-                          maxCr: 200,
-                        },
-                        {
-                          key: 'specialistWageCents' as const,
-                          label: 'Зарплата специалистов',
-                          cents: city.specialistWageCents,
-                          draft: specialistWageDraft,
-                          setDraft: setSpecialistWageDraft,
-                          maxCr: 400,
-                        },
-                      ]).map((row) => {
-                        const curCr = row.cents / 100;
-                        const applyCr = (cr: number) => {
-                          const clamped = Math.max(0, Math.min(row.maxCr, cr));
-                          const patch =
-                            row.key === 'workerWageCents'
-                              ? { workerWageCents: Math.round(clamped * 100) }
-                              : { specialistWageCents: Math.round(clamped * 100) };
+                    {/* Dynamic Class Wage & Labor Summary (read-only) */}
+                    {(() => {
+                      const clsMap = ensureCityClasses(city);
+                      const neededByClass: Record<'workers' | 'specialists' | 'elites', number> = {
+                        workers: 0,
+                        specialists: 0,
+                        elites: 0,
+                      };
+                      for (const a of state.assets ?? []) {
+                        if (a.cityId !== city.id || a.units <= 0 || a.paused) continue;
+                        const def = SECTOR_DEFS[a.sector];
+                        const mix = getSectorStaffingMix(a.sector);
+                        const wNeed = a.units * def.workersPerUnit;
+                        neededByClass.workers += wNeed * mix.workers;
+                        neededByClass.specialists += wNeed * mix.specialists;
+                        neededByClass.elites += wNeed * mix.elites;
+                      }
+                      const rows: Array<{
+                        key: 'workers' | 'specialists' | 'elites';
+                        label: string;
+                      }> = [
+                        { key: 'workers', label: 'Рабочие' },
+                        { key: 'specialists', label: 'Специалисты' },
+                        { key: 'elites', label: 'Элита' },
+                      ];
+                      return (
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded overflow-hidden">
+                          <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#2A3441] text-[11px]">
+                            <span className="text-[#E6EDF3] font-medium">Ставки и занятость классов</span>
+                            <span className="text-[10px] text-[#8B98A8]">рыночные, Кр/1 000</span>
+                          </div>
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-[#0F151D] text-[#8B98A8] border-b border-[#2A3441]">
+                              <tr>
+                                <th className="text-left px-2 py-1 font-normal">Класс</th>
+                                <th className="text-right px-2 py-1 font-normal">Ставка</th>
+                                <th className="text-right px-2 py-1 font-normal">Зан./Безр.</th>
+                                <th className="text-right px-2 py-1 font-normal">Ваканс.</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#2A3441] font-mono-tabular">
+                              {rows.map(({ key, label }) => {
+                                const cls = clsMap[key];
+                                const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
+                                const needed = Math.max(0, Math.round(neededByClass[key]));
+                                const employed = Math.min(activePop, Math.max(0, cls.employed ?? needed));
+                                const unemployed = Math.max(0, activePop - employed);
+                                const openJobs = Math.max(0, needed - employed);
+                                const rateCents = key === 'elites' ? 0 : getClassWageRateCents(city, key);
+                                const housingCents = key === 'specialists' ? Math.max(0, cls.lastHousingPaidCents ?? 0) : 0;
+                                const specNetPer1kCents =
+                                  key === 'specialists' && cls.pop > 0
+                                    ? Math.round(((cls.lastWagesCents - housingCents) * 1000) / cls.pop)
+                                    : 0;
+                                return (
+                                  <React.Fragment key={key}>
+                                    <tr>
+                                      <td className="px-2 py-1 font-sans text-[#E6EDF3]">{label}</td>
+                                      <td className="px-2 py-1 text-right text-[#E6EDF3]">
+                                        {key === 'elites' ? (
+                                          <span className="text-[#8B98A8]">див.</span>
+                                        ) : (
+                                          `${(rateCents / 100).toFixed(2)}`
+                                        )}
+                                      </td>
+                                      <td className="px-2 py-1 text-right text-[#8B98A8]">
+                                        <span className="text-[#E6EDF3]">{formatPop(employed)}</span>/{formatPop(unemployed)}
+                                      </td>
+                                      <td className={`px-2 py-1 text-right ${openJobs > 0 ? 'text-[#38BDF8]' : 'text-[#8B98A8]'}`}>
+                                        {formatPop(openJobs)}
+                                      </td>
+                                    </tr>
+                                    {key === 'specialists' && (
+                                      <tr className="bg-[#0F151D]/60">
+                                        <td colSpan={4} className="px-2 py-1 text-[10px] font-sans text-[#8B98A8]">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span>Чист. з/п после жилья:</span>
+                                            <span className="font-mono-tabular text-[#E6EDF3]">
+                                              {(specNetPer1kCents / 100).toFixed(2)} Кр/1к
+                                              <span className="text-[#8B98A8]"> (жильё −{(housingCents / 100).toFixed(1)} Кр)</span>
+                                            </span>
+                                          </div>
+                                        </td>
+                                      </tr>
+                                    )}
+                                  </React.Fragment>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Public Sector Wage Controls (separate market checkboxes & ±1 / ±5 manual steppers) */}
+                    {(() => {
+                      const mktWorkerCents = getClassWageRateCents(city, 'workers');
+                      const mktSpecCents = getClassWageRateCents(city, 'specialists');
+                      const pubWorkerMarket = isPublicWageMarket(city, 'workers');
+                      const pubSpecMarket = isPublicWageMarket(city, 'specialists');
+                      const pubWorkerCents = getPublicClassWageRateCents(city, 'workers');
+                      const pubSpecCents = getPublicClassWageRateCents(city, 'specialists');
+                      const switched = city.privateEco.lastWageSwitchedWorkers ?? 0;
+                      const switchDir = city.privateEco.lastWageSwitchedDirection ?? 'none';
+                      const switchCap =
+                        city.privateEco.lastWageSwitchCapWorkers ??
+                        Math.max(0, Math.floor(regSnap.availableWorkers * LABOR_WAGE_SWITCH_CAP_PCT));
+                      const topupCr = (city.privateEco.lastStateWageTopupCents ?? 0) / 100;
+                      const savingsCr = (city.privateEco.lastStateWageSavingsCents ?? 0) / 100;
+
+                      const renderWageRow = (cfg: {
+                        key: 'workers' | 'specialists';
+                        label: string;
+                        isMarket: boolean;
+                        pubCents: number;
+                        mktCents: number;
+                        minCents: number;
+                        maxCents: number;
+                      }) => {
+                        const diffPct = getWageGapPct(cfg.pubCents, cfg.mktCents);
+                        const applyWage = (nextRaw: number) => {
+                          const clamped =
+                            cfg.key === 'workers'
+                              ? clampWorkerWageCents(nextRaw)
+                              : clampSpecialistWageCents(nextRaw);
                           onDispatch({
                             type: 'UPDATE_REGION_POLICY',
                             cityId: city.id,
-                            patch,
+                            patch:
+                              cfg.key === 'workers'
+                                ? { publicWorkerWageMarket: false, publicWorkerWageCents: clamped }
+                                : { publicSpecialistWageMarket: false, publicSpecialistWageCents: clamped },
                           });
                         };
-                        const dispatchCr = (cr: number) => {
-                          setWorkerWageDraft(null);
-                          setSpecialistWageDraft(null);
-                          applyCr(cr);
-                        };
                         return (
-                          <div
-                            key={row.key}
-                            className="flex items-center justify-between text-xs bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5"
-                          >
-                            <div>
-                              <div className="text-[#E6EDF3]">{row.label}</div>
-                              <div className="text-[10px] text-[#8B98A8] font-mono-tabular">
-                                {curCr.toFixed(2)} Кр / 1 000 / ход
-                              </div>
+                          <div className="bg-[#0F151D] border border-[#2A3441] rounded px-2.5 py-2 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="text-[#E6EDF3] font-medium">{cfg.label}</span>
+                              <label className="flex items-center gap-1.5 text-[11px] text-[#94A3B8] cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={cfg.isMarket}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    onDispatch({
+                                      type: 'UPDATE_REGION_POLICY',
+                                      cityId: city.id,
+                                      patch:
+                                        cfg.key === 'workers'
+                                          ? {
+                                              publicWorkerWageMarket: checked,
+                                              publicWorkerWageCents: cfg.mktCents,
+                                            }
+                                          : {
+                                              publicSpecialistWageMarket: checked,
+                                              publicSpecialistWageCents: cfg.mktCents,
+                                            },
+                                    });
+                                  }}
+                                  className="accent-[#E08A3C] w-3.5 h-3.5 cursor-pointer"
+                                />
+                                <span>Рыночная зарплата</span>
+                              </label>
                             </div>
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => dispatchCr(curCr - 5)}
-                                className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
-                                title="−5"
-                              >
-                                −5
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => dispatchCr(curCr - 1)}
-                                className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
-                                title="−1"
-                              >
-                                −
-                              </button>
-                              <input
-                                type="number"
-                                min={0}
-                                max={row.maxCr}
-                                step={0.25}
-                                value={row.draft ?? String(Number(curCr.toFixed(2)))}
-                                onChange={(e) => {
-                                  const raw = e.target.value;
-                                  row.setDraft(raw);
-                                  if (/^\d+(?:[.,]\d+)?$/.test(raw)) {
-                                    const v = parseFloat(raw.replace(',', '.'));
-                                    if (Number.isFinite(v)) applyCr(v);
-                                  }
-                                }}
-                                onBlur={() => {
-                                  if (row.draft !== null) {
-                                    const parsed = parseFloat(row.draft.replace(',', '.'));
-                                    if (Number.isFinite(parsed)) applyCr(parsed);
-                                    row.setDraft(null);
-                                  }
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    (e.currentTarget as HTMLInputElement).blur();
-                                  } else if (e.key === 'Escape') {
-                                    row.setDraft(null);
-                                    (e.currentTarget as HTMLInputElement).blur();
-                                  }
-                                }}
-                                className="font-mono-tabular w-14 h-6 text-center text-[#E6EDF3] bg-[#0F1419] border border-[#2A3441] focus:border-[#E08A3C] focus:outline-none rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => dispatchCr(curCr + 1)}
-                                className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
-                                title="+1"
-                              >
-                                +
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => dispatchCr(curCr + 5)}
-                                className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
-                                title="+5"
-                              >
-                                +5
-                              </button>
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className={cfg.isMarket ? 'text-[#E6EDF3]' : 'text-[#60A5FA] font-semibold'}>
+                                  {(cfg.pubCents / 100).toFixed(2)} Кр/1к
+                                </span>
+                                {!cfg.isMarket && (
+                                  <span className="text-[10px] text-[#8B98A8] whitespace-nowrap">
+                                    рынок {(cfg.mktCents / 100).toFixed(2)}
+                                    {diffPct !== 0 && (
+                                      <span
+                                        className={`ml-1 ${diffPct > 0 ? 'text-[#22C55E]' : 'text-[#F59E0B]'}`}
+                                      >
+                                        ({diffPct > 0 ? '+' : ''}
+                                        {diffPct}%)
+                                      </span>
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                              {!cfg.isMarket ? (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={cfg.pubCents <= cfg.minCents}
+                                    onClick={() => applyWage(cfg.pubCents - WAGE_MANUAL_STEP_LARGE_CENTS)}
+                                    className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35 text-[10px] text-[#E6EDF3]"
+                                    title="−5 Кр / 1 000"
+                                  >
+                                    −5
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={cfg.pubCents <= cfg.minCents}
+                                    onClick={() => applyWage(cfg.pubCents - WAGE_MANUAL_STEP_SMALL_CENTS)}
+                                    className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35 text-[10px] text-[#E6EDF3]"
+                                    title="−1 Кр / 1 000"
+                                  >
+                                    −1
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={cfg.pubCents >= cfg.maxCents}
+                                    onClick={() => applyWage(cfg.pubCents + WAGE_MANUAL_STEP_SMALL_CENTS)}
+                                    className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35 text-[10px] text-[#E6EDF3]"
+                                    title="+1 Кр / 1 000"
+                                  >
+                                    +1
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={cfg.pubCents >= cfg.maxCents}
+                                    onClick={() => applyWage(cfg.pubCents + WAGE_MANUAL_STEP_LARGE_CENTS)}
+                                    className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] disabled:opacity-35 text-[10px] text-[#E6EDF3]"
+                                    title="+5 Кр / 1 000"
+                                  >
+                                    +5
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-[#64748B]">авто (рынок)</span>
+                              )}
                             </div>
                           </div>
                         );
-                      })}
+                      };
+
+                      return (
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded p-2.5 space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-[#E6EDF3] font-medium">Зарплаты гос. сектора</span>
+                            <span className="text-[10px] text-[#8B98A8]">только госдоля активов</span>
+                          </div>
+                          {renderWageRow({
+                            key: 'workers',
+                            label: 'Рабочие',
+                            isMarket: pubWorkerMarket,
+                            pubCents: pubWorkerCents,
+                            mktCents: mktWorkerCents,
+                            minCents: MIN_WORKER_WAGE_CENTS_PER_1K,
+                            maxCents: MAX_WORKER_WAGE_CENTS_PER_1K,
+                          })}
+                          {renderWageRow({
+                            key: 'specialists',
+                            label: 'Специалисты',
+                            isMarket: pubSpecMarket,
+                            pubCents: pubSpecCents,
+                            mktCents: mktSpecCents,
+                            minCents: MIN_SPECIALIST_WAGE_CENTS_PER_1K,
+                            maxCents: MAX_SPECIALIST_WAGE_CENTS_PER_1K,
+                          })}
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#8B98A8] font-mono-tabular pt-0.5">
+                            <span>Лимит перетока: {formatPop(switchCap)}/ход ({Math.round(LABOR_WAGE_SWITCH_CAP_PCT * 100)}%)</span>
+                            {switched > 0 && (
+                              <span className="text-[#FACC15]">
+                                Перешло: {formatPop(switched)} → {switchDir === 'to_private' ? 'частн.' : 'гос.'}
+                              </span>
+                            )}
+                          </div>
+                          {(topupCr > 0 || savingsCr > 0) && (
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono-tabular text-[#94A3B8]">
+                              {topupCr > 0 && <span className="text-[#F87171]">Доплата казны: −{topupCr.toFixed(1)} Кр</span>}
+                              {savingsCr > 0 && <span className="text-[#22C55E]">Экономия госдоли: +{savingsCr.toFixed(1)} Кр</span>}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Fiscal Policy Steppers */}
+                    <div className="space-y-1.5 pt-1">
 
                       <div className="flex items-center justify-between text-xs bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5">
                         <div>

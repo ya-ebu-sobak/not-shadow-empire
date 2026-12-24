@@ -124,7 +124,12 @@ import type {
 } from './types';
 
 import { getUnitModel } from './design';
-import { getClassWageRateCents } from './wages';
+import {
+  getClassWageRateCents,
+  getPublicClassWageRateCents,
+  hasCitySectorWageGap,
+  isPublicWageMarket,
+} from './wages';
 import { applyReserveFoodStarvation, getReservesFoodUpkeep } from './reserves';
 import { advanceNeutralCityArmies } from './neutralArmies';
 import {
@@ -799,8 +804,8 @@ function computeRegionLabor(
   estPrivateWageBudget: number
 ): RegionLaborAllocation {
   const availableWorkers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
-  // Legacy labor snapshot uses the worker-class wage rate (credits per 1,000 workers).
-  const publicWageCredits = getClassWageRateCents(city, 'workers') / 100;
+  // Legacy labor snapshot compares state worker wage against market/private wage.
+  const publicWageCredits = getPublicClassWageRateCents(city, 'workers') / 100;
   const cityServiceJobs = Math.round(
     (getActiveCityBuildings(city, 'hospital') +
       getActiveCityBuildings(city, 'security_hq') +
@@ -3931,7 +3936,7 @@ export function computeFactionEconomy(
     for (const c of ownedCities) {
       const labor = laborByCity.get(c.id)!;
       const publicWagesCost = Number(
-        (((labor.publicWorkers / 1000) * (getClassWageRateCents(c, 'workers') / 100)) * payRatio).toFixed(1)
+        (((labor.publicWorkers / 1000) * (getPublicClassWageRateCents(c, 'workers') / 100)) * payRatio).toFixed(1)
       );
       const subsidyCost = Number((c.policy.subsidyPerTurn * payRatio).toFixed(1));
 
@@ -4126,7 +4131,7 @@ export function computeFactionEconomy(
           const labor = laborByCity.get(c.id)!;
           return (
             s +
-            (labor.publicWorkers / 1000) * (getClassWageRateCents(c, 'workers') / 100) +
+            (labor.publicWorkers / 1000) * (getPublicClassWageRateCents(c, 'workers') / 100) +
             c.policy.subsidyPerTurn
           );
         }, 0) +
@@ -4631,7 +4636,16 @@ export function computeFactionEconomy(
       regionalPool: Number(c.privateEco.regionalPool.toFixed(1)),
       privateWage: m.effectivePrivateWage,
       maxAffordablePrivateWage: labor.maxAffordablePrivateWage,
-      laborCompetition: labor.laborCompetition,
+      laborCompetition: labor.laborCompetition || (labor.openJobs > 0 && hasCitySectorWageGap(c)),
+      publicWorkerWageCents: getPublicClassWageRateCents(c, 'workers'),
+      publicSpecialistWageCents: getPublicClassWageRateCents(c, 'specialists'),
+      marketWorkerWageCents: getClassWageRateCents(c, 'workers'),
+      marketSpecialistWageCents: getClassWageRateCents(c, 'specialists'),
+      publicWorkerWageMarket: isPublicWageMarket(c, 'workers'),
+      publicSpecialistWageMarket: isPublicWageMarket(c, 'specialists'),
+      wageSwitchedWorkers: c.privateEco.lastWageSwitchedWorkers ?? 0,
+      wageSwitchedDirection: c.privateEco.lastWageSwitchedDirection ?? 'none',
+      wageSwitchCapWorkers: c.privateEco.lastWageSwitchCapWorkers ?? 0,
       privateBuildingsCount: soc.privCount,
       privateRetailRevenue: m.privateRetailRevenue,
       privateStateSalesRevenue: m.privateStateSalesRevenue,
@@ -6295,7 +6309,8 @@ export function applyEconomyTurn(
   let sumWorkersAvail = 0;
   let sumWorkersUsed = 0;
   let sumFoodDeficit = 0;
-  let sumWagesCents = 0;
+  let sumPubWagesCents = 0;
+  let sumPrivWagesCents = 0;
   let sumTaxCents = 0;
   let sumIncomeTaxCents = 0;
   let sumSubsidyCents = 0;
@@ -6314,7 +6329,8 @@ export function applyEconomyTurn(
     sumWorkersAvail += s.workersAvailable;
     sumWorkersUsed += s.workersAllocated;
     sumFoodDeficit += s.deficits.food ?? 0;
-    sumWagesCents += s.totalWagesCents;
+    sumPubWagesCents += s.publicWagesCents;
+    sumPrivWagesCents += s.privateWagesCents;
     sumTaxCents += s.totalTaxCents;
     sumIncomeTaxCents += s.incomeTaxCents;
     sumSubsidyCents += s.subsidyCents;
@@ -6346,7 +6362,8 @@ export function applyEconomyTurn(
   eco.housingCapTotal = sumHousingCap;
   eco.populationTotal = totalPop;
   eco.avgQol = Math.round(weightedQol);
-  eco.privateWagesTotal = fromCents(sumWagesCents);
+  eco.publicWagesTotal = fromCents(sumPubWagesCents);
+  eco.privateWagesTotal = fromCents(sumPrivWagesCents);
   eco.salesTaxTotal = fromCents(sumTaxCents);
   eco.incomeTaxTotal = fromCents(sumIncomeTaxCents);
   eco.subsidiesTotal = fromCents(sumSubsidyCents);

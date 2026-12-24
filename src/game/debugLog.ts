@@ -11,7 +11,12 @@ import {
   getCityTotalClassWalletsCents,
   getOwnershipShares,
 } from './money';
-import { getClassWageRateCents } from './wages';
+import {
+  getClassWageRateCents,
+  getPublicClassWageRateCents,
+  getWageGapPct,
+  isPublicWageMarket,
+} from './wages';
 import type {
   City,
   DebugActionEvent,
@@ -933,15 +938,37 @@ function detectAnomaliesForEntry(
       );
     }
     if (c.availableWorkers > 200 && c.openJobs / c.availableWorkers > 0.15) {
+      const pubW = (c.publicWorkerWageCents ?? c.workerWageCents) / 100;
+      const privW = c.workerWageCents / 100;
+      const pubS = (c.publicSpecialistWageCents ?? c.specialistWageCents) / 100;
+      const privS = c.specialistWageCents / 100;
+      const hasGap = c.publicWorkerWageCents !== undefined && (c.publicWorkerWageCents !== c.workerWageCents || (c.publicSpecialistWageCents ?? c.specialistWageCents) !== c.specialistWageCents);
       push(
         'labor',
         'warn',
         'labor_shortage',
         `${c.cityName}: нехватка рабочих (${c.openJobs} вакансий)`,
-        c.laborCompetition
-          ? 'Обостряется конкуренция за труд между гос- и частным сектором.'
-          : 'Предприятия простаивают из-за дефицита рабочей силы.',
+        hasGap
+          ? `Конкуренция за труд: раб. гос ${pubW.toFixed(2)} vs частн. ${privW.toFixed(2)}; спец. гос ${pubS.toFixed(2)} vs частн. ${privS.toFixed(2)}.`
+          : c.laborCompetition
+            ? 'Обостряется конкуренция за труд между гос- и частным сектором.'
+            : 'Предприятия простаивают из-за дефицита рабочей силы.',
         c.openJobs,
+        c.cityId,
+        c.cityName
+      );
+    }
+    if ((c.wageSwitchedWorkers ?? 0) > 0) {
+      const dirLabel = c.wageSwitchedDirection === 'to_private' ? 'в частный сектор' : 'в госсектор';
+      const wGap = getWageGapPct(c.workerWageCents, c.publicWorkerWageCents ?? c.workerWageCents);
+      const sGap = getWageGapPct(c.specialistWageCents, c.publicSpecialistWageCents ?? c.specialistWageCents);
+      push(
+        'labor',
+        'warn',
+        'wage_gap_labor_migration',
+        `${c.cityName}: переток кадров ${dirLabel} (${c.wageSwitchedWorkers} чел.)`,
+        `Из-за разницы зарплат (раб. ${wGap >= 0 ? '+' : ''}${wGap}%, спец. ${sGap >= 0 ? '+' : ''}${sGap}%) сменили сектор ${c.wageSwitchedWorkers} из макс. ${c.wageSwitchCapWorkers ?? 0} чел./ход.`,
+        c.wageSwitchedWorkers,
         c.cityId,
         c.cityName
       );
@@ -1087,6 +1114,30 @@ function buildCitySummary(
   if (reg?.laborCompetition) issues.push('конкуренция труда');
   if (city.privateEco.regionalPoolCents < 500) issues.push('пустой пул');
 
+  const pubWorkerWageCents = getPublicClassWageRateCents(city, 'workers');
+  const pubSpecWageCents = getPublicClassWageRateCents(city, 'specialists');
+  const mktWorkerWageCents = getClassWageRateCents(city, 'workers');
+  const mktSpecWageCents = getClassWageRateCents(city, 'specialists');
+  const pubWorkerMarket = isPublicWageMarket(city, 'workers');
+  const pubSpecMarket = isPublicWageMarket(city, 'specialists');
+  const wageSwitchedWorkers = citySummary?.wageSwitchedWorkers ?? city.privateEco.lastWageSwitchedWorkers ?? 0;
+  const wageSwitchedDirection = citySummary?.wageSwitchedDirection ?? city.privateEco.lastWageSwitchedDirection ?? 'none';
+  const wageSwitchCapWorkers = citySummary?.wageSwitchCapWorkers ?? city.privateEco.lastWageSwitchCapWorkers ?? 0;
+  const publicWagesPaid = citySummary
+    ? r2(citySummary.publicWagesCents / 100)
+    : r2(city.privateEco.lastWagesPaidPublic ?? 0);
+  const privateWagesPaid = citySummary
+    ? r2(citySummary.privateWagesCents / 100)
+    : r2(city.privateEco.lastWagesPaidPrivate ?? 0);
+  const stateWageTopup = r2((citySummary?.stateWageTopupCents ?? city.privateEco.lastStateWageTopupCents ?? 0) / 100);
+  const stateWageSavings = r2((citySummary?.stateWageSavingsCents ?? city.privateEco.lastStateWageSavingsCents ?? 0) / 100);
+  if (pubWorkerWageCents !== mktWorkerWageCents || pubSpecWageCents !== mktSpecWageCents) {
+    issues.push('разрыв з/п гос/частн.');
+  }
+  if (wageSwitchedWorkers > 0) {
+    issues.push(`переток кадров ${wageSwitchedWorkers}`);
+  }
+
   return {
     cityId: city.id,
     cityName: city.name,
@@ -1108,8 +1159,19 @@ function buildCitySummary(
     unemployed: city.privateEco.unemployed,
     openJobs: city.privateEco.openJobs,
     laborCompetition: Boolean(reg?.laborCompetition),
-    workerWageCents: getClassWageRateCents(city, 'workers'),
-    specialistWageCents: getClassWageRateCents(city, 'specialists'),
+    workerWageCents: mktWorkerWageCents,
+    specialistWageCents: mktSpecWageCents,
+    publicWorkerWageCents: pubWorkerWageCents,
+    publicSpecialistWageCents: pubSpecWageCents,
+    publicWorkerWageMarket: pubWorkerMarket,
+    publicSpecialistWageMarket: pubSpecMarket,
+    publicWagesPaid,
+    privateWagesPaid,
+    stateWageTopup,
+    stateWageSavings,
+    wageSwitchedWorkers,
+    wageSwitchedDirection,
+    wageSwitchCapWorkers,
     privateWage: city.privateEco.privateWage ?? 0,
     citizenCreditsCents: Math.trunc(city.privateEco.citizenCreditsCents),
     regionalPoolCents: Math.trunc(city.privateEco.regionalPoolCents),
@@ -1140,6 +1202,8 @@ function buildCitySummary(
           taxRate: s.taxRate,
           spendRate: s.spendRate,
           wageRateCents: ck === 'elites' ? 0 : getClassWageRateCents(city, ck),
+          publicWageRateCents: ck === 'elites' ? 0 : getPublicClassWageRateCents(city, ck),
+          publicWageMarket: ck === 'elites' ? true : isPublicWageMarket(city, ck),
           housingPaidCents: Math.trunc(s.lastHousingPaidCents ?? 0),
         };
       }
@@ -1903,11 +1967,21 @@ export function buildDebugLogCsv(state: GameState): string {
     'Население',
     'Безработные',
     'Вакансии',
+    'Гос. з/п выпл.',
+    'Частн. з/п выпл.',
+    'Доплата гос. з/п',
+    'Экономия гос. з/п',
+    'Переток по з/п',
     'Аномалии',
     'Критич.',
   ];
   const rows = log.turnEntries.map((e) => {
     const critCount = e.anomalies.filter((a) => a.severity === 'critical').length;
+    const sumPubWages = r2(e.cities.reduce((s, c) => s + (c.publicWagesPaid ?? 0), 0));
+    const sumPrivWages = r2(e.cities.reduce((s, c) => s + (c.privateWagesPaid ?? 0), 0));
+    const sumTopup = r2(e.cities.reduce((s, c) => s + (c.stateWageTopup ?? 0), 0));
+    const sumSavings = r2(e.cities.reduce((s, c) => s + (c.stateWageSavings ?? 0), 0));
+    const sumSwitched = e.cities.reduce((s, c) => s + (c.wageSwitchedWorkers ?? 0), 0);
     return [
       e.id,
       e.turn,
@@ -1941,6 +2015,11 @@ export function buildDebugLogCsv(state: GameState): string {
       e.populationTotal,
       e.unemployedTotal,
       e.openJobsTotal,
+      sumPubWages,
+      sumPrivWages,
+      sumTopup,
+      sumSavings,
+      sumSwitched,
       e.anomalies.length,
       critCount,
     ]
@@ -1951,7 +2030,8 @@ export function buildDebugLogCsv(state: GameState): string {
     'ASSET', 'Ход', 'Актив', 'Город', 'Сектор', 'Ресурс', 'Ед.', 'Пауза', 'Загрузка гос%', 'Источник',
     'Cash cents', 'Investment buffer cents', 'State equity cents', 'Workers equity cents', 'Specialists equity cents', 'Elites equity cents',
     'Output', 'Input ratio', 'LIS efficiency',
-    'Revenue cents', 'Wages cents', 'Upkeep cents', 'Tax cents', 'Dividend cents', 'Payback turns', 'Loss downsize',
+    'Revenue cents', 'Wages cents', 'Public wages cents', 'Private wages cents', 'Public workers', 'Private workers',
+    'Upkeep cents', 'Tax cents', 'Dividend cents', 'Payback turns', 'Loss downsize',
   ];
   const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
   const csvWidth = Math.max(headers.length, assetHeaders.length);
@@ -1961,8 +2041,9 @@ export function buildDebugLogCsv(state: GameState): string {
     'ASSET', state.turn, a.id, a.cityId, a.sector, a.resource ?? '', a.units, a.paused ? 1 : 0, a.stateLoadPct ?? 100, a.lastFundingSource ?? '',
     a.cashCents, a.investmentBufferCents, a.equityCents.state, a.equityCents.workers, a.equityCents.specialists, a.equityCents.elites,
     a.lastOutput ?? '', a.lastInputRatio ?? '', a.lastLisEff ?? '',
-    a.lastRevenueCents ?? '', a.lastWagesCents ?? '', a.lastUpkeepCents ?? '',
-    a.lastTaxCents ?? '', a.lastDividendCents ?? '', a.lastPaybackTurns ?? '', a.lastLossDownsize ? 1 : 0,
+    a.lastRevenueCents ?? '', a.lastWagesCents ?? '', a.lastPublicWagesCents ?? '', a.lastPrivateWagesCents ?? '',
+    a.lastPublicWorkersAllocated ?? '', a.lastPrivateWorkersAllocated ?? '',
+    a.lastUpkeepCents ?? '', a.lastTaxCents ?? '', a.lastDividendCents ?? '', a.lastPaybackTurns ?? '', a.lastLossDownsize ? 1 : 0,
   ]));
   const ledgerRows = (state.lastTransferLedger ?? []).map((t) =>
     padCsvRow(['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.reason])

@@ -9,6 +9,7 @@ import {
   ENERGY_TARIFF_PRICE,
   INVEST_BUFFER_CAP_STEPS,
   INVEST_MAX_STEP_UNITS,
+  LABOR_WAGE_SWITCH_CAP_PCT,
   LOGISTICS_TARIFF_PRICE,
   LOSS_DOWNSIZE_STEP,
   MAX_ASSET_UNITS,
@@ -51,9 +52,14 @@ import {
   type AssetMaterialCost,
 } from './constants';
 import {
+  computeAssetClassWageSplit,
   computeBuildingWageDueCents,
-  computeClassWageDueCents,
+  computeWageAttractionWeight,
   getClassWageRateCents,
+  getPublicClassWageRateCents,
+  getSectorOfferedWageCents,
+  hasCitySectorWageGap,
+  isPublicWageMarket,
   stepCityWageRates,
 } from './wages';
 import {
@@ -275,6 +281,12 @@ export function runCityClassMobility(
       ? (classes.specialists.walletCents + classes.specialists.investPoolCents) / classes.specialists.pop
       : 0;
   const workerWageRateCents = getClassWageRateCents(city, 'workers');
+  const specWageRateCents = getClassWageRateCents(city, 'specialists');
+  const specHousingPer1k =
+    classes.specialists.pop > 0
+      ? (Math.max(0, classes.specialists.lastHousingPaidCents ?? 0) * 1000) / classes.specialists.pop
+      : 0;
+  const specOfferedNetPer1k = Math.max(0, specWageRateCents - specHousingPer1k);
 
   // Track unemployment / income-drop streaks before mobility
   for (const ck of ALL_CLASSES) {
@@ -290,8 +302,11 @@ export function runCityClassMobility(
   }
 
   // Upward: Worker -> Specialist only when open specialist jobs pay a better NET wage
-  // (specialists pay housing; dividends are ignored for this comparison).
-  if (openJobsByClass.specialists > 0 && specNetIncPer1k > workerNetIncPer1k) {
+  // (specialists pay housing; dividends are ignored for this comparison), with 2% hysteresis.
+  if (
+    openJobsByClass.specialists > 0 &&
+    Math.max(specNetIncPer1k, specOfferedNetPer1k) > workerNetIncPer1k * 1.02
+  ) {
     const eduMult = 0.6 + civTier * 0.25;
     const capByPop = Math.floor(classes.workers.pop * 0.03 * eduMult);
     const capByJobs = Math.ceil(openJobsByClass.specialists / part);
@@ -311,14 +326,14 @@ export function runCityClassMobility(
     if (k > 0) moveClass('elites', 'specialists', k);
   }
 
-  // Worker shortage with worker wage rate above specialist NET income:
-  // unemployed or less-profitable specialists move into worker jobs.
+  // Worker shortage with worker wage rate above specialist NET wage (with 2% hysteresis):
+  // unemployed specialists move first, then employed specialists earning less than the offered worker wage.
   if (openJobsByClass.workers > 0 && classes.specialists.pop > 10) {
-    if (workerWageRateCents > specNetIncPer1k) {
+    if (workerWageRateCents > specNetIncPer1k * 1.02) {
       const shortageTarget = Math.ceil(openJobsByClass.workers / part);
       const specUnemployed = Math.max(0, classes.specialists.unemployed ?? 0);
-      const lessProfitable = Math.floor(classes.specialists.pop * 0.03);
-      const candidates = Math.max(specUnemployed, lessProfitable);
+      const employedCap = Math.floor(classes.specialists.pop * 0.03);
+      const candidates = specUnemployed + employedCap;
       const k = Math.min(classes.specialists.pop - 10, shortageTarget, candidates);
       if (k > 0) moveClass('specialists', 'workers', k);
     }
@@ -484,6 +499,16 @@ function summarizeTreasuryLedger(
       const name = asset ? SECTOR_DEFS[asset.sector]?.name ?? asset.id : parts[1] ?? 'актив';
       return { category: 'Госинвестиции в активы', detailLabel: name };
     }
+    if (kind === 'wages_public_topup') {
+      const sector = parts[1] as AssetSector;
+      const sectorName = SECTOR_DEFS[sector]?.name ?? parts[1] ?? 'актив';
+      return { category: 'Доплата гос. зарплат', detailLabel: sectorName };
+    }
+    if (kind === 'state_wage_savings') {
+      const asset = assetById.get(parts[1]);
+      const name = asset ? SECTOR_DEFS[asset.sector]?.name ?? asset.id : parts[1] ?? 'актив';
+      return { category: 'Экономия на гос. зарплатах', detailLabel: name };
+    }
     return { category: reason, detailLabel: reason };
   };
 
@@ -511,10 +536,10 @@ function summarizeTreasuryLedger(
     const reason = t.reason;
     const incoming =
       t.to === stateKey &&
-      (/^tax:/.test(reason) || /^dividend:[^:]+:state$/.test(reason) || /^ruins_credits:[^:]+:state$/.test(reason));
+      (/^tax:/.test(reason) || /^dividend:[^:]+:state$/.test(reason) || /^ruins_credits:[^:]+:state$/.test(reason) || /^state_wage_savings:/.test(reason));
     const outgoing =
       t.from === stateKey &&
-      (/^rev:[^:]+:state$/.test(reason) || /^loss_call:[^:]+:state$/.test(reason) || /^state_invest:[^:]+$/.test(reason));
+      (/^rev:[^:]+:state$/.test(reason) || /^loss_call:[^:]+:state$/.test(reason) || /^state_invest:[^:]+$/.test(reason) || /^wages_public_topup:/.test(reason));
     if (incoming) {
       producedCents += t.amountCents;
       groupBucket(inflows, reason, t.amountCents);
@@ -1973,6 +1998,13 @@ export interface CityTurnSummary {
   lisUsed: number;
   totalRevenueCents: number;
   totalWagesCents: number;
+  publicWagesCents: number;
+  privateWagesCents: number;
+  stateWageTopupCents: number;
+  stateWageSavingsCents: number;
+  wageSwitchedWorkers: number;
+  wageSwitchedDirection: 'to_private' | 'to_public' | 'none';
+  wageSwitchCapWorkers: number;
   totalUpkeepCents: number;
   totalTaxCents: number;
   totalDividendsCents: number;
@@ -2280,6 +2312,13 @@ export function runCityPropertyTurn(
     lisUsed: 0,
     totalRevenueCents: 0,
     totalWagesCents: 0,
+    publicWagesCents: 0,
+    privateWagesCents: 0,
+    stateWageTopupCents: 0,
+    stateWageSavingsCents: 0,
+    wageSwitchedWorkers: 0,
+    wageSwitchedDirection: 'none',
+    wageSwitchCapWorkers: Math.max(0, Math.floor(Math.round(city.pop * WORKFORCE_PARTICIPATION) * LABOR_WAGE_SWITCH_CAP_PCT)),
     totalUpkeepCents: 0,
     totalTaxCents: 0,
     totalDividendsCents: 0,
@@ -2516,9 +2555,25 @@ export function runCityPropertyTurn(
   //   Tier 3: normal extraction & surplus farms/water/recyclers (turnsCover >= 12).
   //   Tier 4: factories & other sectors.
   //   Tier 5: entertainment_hub.
+  const getAssetStateShare = (a: PropertyAsset): number => {
+    const eqTot = totalEquityCents(a.equityCents);
+    return isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
+  };
+  const allocatedPubByAsset = new Map<string, number>();
+  const allocatedPrivByAsset = new Map<string, number>();
+  for (const a of cityAssets) {
+    allocatedPubByAsset.set(a.id, 0);
+    allocatedPrivByAsset.set(a.id, 0);
+  }
+
   interface WorkerSlice {
     asset: PropertyAsset;
     need: number;
+    ownership: 'public' | 'private';
+    tier: 1 | 2 | 3 | 4 | 5;
+    wageCents: number;
+    retained: number;
+    allocated: number;
   }
   const workerTiers: Record<1 | 2 | 3 | 4 | 5, WorkerSlice[]> = {
     1: [],
@@ -2530,7 +2585,31 @@ export function runCityPropertyTurn(
   const pushSlice = (tier: 1 | 2 | 3 | 4 | 5, asset: PropertyAsset, need: number) => {
     const n = Math.floor(Math.max(0, need));
     if (n <= 0) return;
-    workerTiers[tier].push({ asset, need: n });
+    const s = getAssetStateShare(asset);
+    const pubN = Math.round(n * s);
+    const privN = n - pubN;
+    if (pubN > 0) {
+      workerTiers[tier].push({
+        asset,
+        need: pubN,
+        ownership: 'public',
+        tier,
+        wageCents: getSectorOfferedWageCents(city, asset.sector, 'public'),
+        retained: 0,
+        allocated: 0,
+      });
+    }
+    if (privN > 0) {
+      workerTiers[tier].push({
+        asset,
+        need: privN,
+        ownership: 'private',
+        tier,
+        wageCents: getSectorOfferedWageCents(city, asset.sector, 'private'),
+        retained: 0,
+        allocated: 0,
+      });
+    }
   };
 
   let remFoodCritNeed = foodNeed;
@@ -2679,36 +2758,285 @@ export function runCityPropertyTurn(
     pushSlice(4, a, targetNeed);
   }
 
-  const allocateWorkerSlices = (slices: WorkerSlice[], budget: number): number => {
-    let groupNeed = 0;
-    for (const s of slices) groupNeed += s.need;
-    if (groupNeed <= 0) return 0;
-    const available = Math.max(0, Math.floor(budget));
-    const ratio = groupNeed > 0 ? Math.min(1, available / groupNeed) : 0;
-    let used = 0;
-    const fractions: Array<{ slice: WorkerSlice; fraction: number; alloc: number }> = [];
-    for (const s of slices) {
-      const exact = s.need * ratio;
-      const alloc = Math.min(s.need, Math.floor(exact));
-      allocatedWorkers.set(s.asset.id, (allocatedWorkers.get(s.asset.id) ?? 0) + alloc);
-      used += alloc;
-      fractions.push({ slice: s, fraction: exact - Math.floor(exact), alloc });
+  const addSliceAllocation = (slice: WorkerSlice, delta: number) => {
+    const d = Math.floor(delta);
+    if (d <= 0) return;
+    slice.allocated += d;
+    allocatedWorkers.set(slice.asset.id, (allocatedWorkers.get(slice.asset.id) ?? 0) + d);
+    if (slice.ownership === 'public') {
+      allocatedPubByAsset.set(slice.asset.id, (allocatedPubByAsset.get(slice.asset.id) ?? 0) + d);
+    } else {
+      allocatedPrivByAsset.set(slice.asset.id, (allocatedPrivByAsset.get(slice.asset.id) ?? 0) + d);
     }
-    let leftovers = Math.max(0, Math.min(available, Math.floor(groupNeed)) - used);
-    fractions.sort((a, b) => b.fraction - a.fraction || a.slice.asset.id.localeCompare(b.slice.asset.id));
-    for (const item of fractions) {
-      if (leftovers <= 0) break;
-      if (item.alloc >= item.slice.need) continue;
-      allocatedWorkers.set(item.slice.asset.id, (allocatedWorkers.get(item.slice.asset.id) ?? 0) + 1);
-      used += 1;
-      leftovers -= 1;
-    }
-    summary.workersAllocated += used;
-    return used;
+    summary.workersAllocated += d;
   };
-  for (const tier of [1, 2, 3, 4, 5] as const) {
-    if (workerTiers[tier].length === 0) continue;
-    workersLeft -= allocateWorkerSlices(workerTiers[tier], workersLeft);
+
+  const removeSliceAllocation = (slice: WorkerSlice, delta: number) => {
+    const d = Math.min(slice.allocated, Math.floor(delta));
+    if (d <= 0) return;
+    slice.allocated -= d;
+    allocatedWorkers.set(slice.asset.id, Math.max(0, (allocatedWorkers.get(slice.asset.id) ?? 0) - d));
+    if (slice.ownership === 'public') {
+      allocatedPubByAsset.set(slice.asset.id, Math.max(0, (allocatedPubByAsset.get(slice.asset.id) ?? 0) - d));
+    } else {
+      allocatedPrivByAsset.set(slice.asset.id, Math.max(0, (allocatedPrivByAsset.get(slice.asset.id) ?? 0) - d));
+    }
+    summary.workersAllocated = Math.max(0, summary.workersAllocated - d);
+  };
+
+  const allocateWorkerSlicesWeighted = (
+    slices: WorkerSlice[],
+    budget: number,
+    useWageWeights: boolean
+  ): number => {
+    let remaining = Math.max(0, Math.floor(budget));
+    if (remaining <= 0) return 0;
+    let usedTotal = 0;
+
+    // Distribute iteratively so any capacity-capped slice overflows cleanly to unfilled slices.
+    for (let pass = 0; pass < 4 && remaining > 0; pass++) {
+      const open = slices.filter((s) => s.allocated < s.need);
+      if (open.length === 0) break;
+      const openNeedTotal = open.reduce((sum, s) => sum + (s.need - s.allocated), 0);
+      if (openNeedTotal <= 0) break;
+      if (remaining >= openNeedTotal) {
+        for (const s of open) {
+          const d = s.need - s.allocated;
+          addSliceAllocation(s, d);
+          usedTotal += d;
+          remaining -= d;
+        }
+        break;
+      }
+
+      let refWage = 1;
+      if (useWageWeights) {
+        refWage = open.reduce((minW, s) => Math.min(minW, Math.max(1, s.wageCents)), Infinity);
+        if (!Number.isFinite(refWage) || refWage <= 0) refWage = 1;
+      }
+
+      const weights = open.map((s) => {
+        const cap = s.need - s.allocated;
+        const w = useWageWeights ? cap * computeWageAttractionWeight(s.wageCents, refWage) : cap;
+        return { slice: s, cap, weight: Math.max(0.0001, w) };
+      });
+      const weightSum = weights.reduce((sum, x) => sum + x.weight, 0);
+      let passUsed = 0;
+      const fracs: Array<{ slice: WorkerSlice; cap: number; alloc: number; frac: number }> = [];
+      for (const item of weights) {
+        const exact = (remaining * item.weight) / Math.max(1e-6, weightSum);
+        const alloc = Math.min(item.cap, Math.floor(exact));
+        addSliceAllocation(item.slice, alloc);
+        passUsed += alloc;
+        fracs.push({
+          slice: item.slice,
+          cap: item.cap - alloc,
+          alloc,
+          frac: exact - Math.floor(exact),
+        });
+      }
+      remaining -= passUsed;
+      usedTotal += passUsed;
+
+      if (remaining > 0) {
+        fracs.sort(
+          (a, b) =>
+            b.frac - a.frac ||
+            (useWageWeights ? b.slice.wageCents - a.slice.wageCents : 0) ||
+            a.slice.asset.id.localeCompare(b.slice.asset.id) ||
+            a.slice.ownership.localeCompare(b.slice.ownership)
+        );
+        let leftAssigned = 0;
+        for (const f of fracs) {
+          if (remaining <= 0) break;
+          if (f.cap <= 0) continue;
+          addSliceAllocation(f.slice, 1);
+          remaining -= 1;
+          usedTotal += 1;
+          leftAssigned += 1;
+        }
+        if (passUsed + leftAssigned === 0) break;
+      }
+    }
+    return usedTotal;
+  };
+
+  const hasWageGap = hasCitySectorWageGap(city);
+  const allSlices: WorkerSlice[] = [
+    ...workerTiers[1],
+    ...workerTiers[2],
+    ...workerTiers[3],
+    ...workerTiers[4],
+    ...workerTiers[5],
+  ];
+  const hasPrevAllocHistory = cityAssets.some(
+    (a) =>
+      a.lastPublicWorkersAllocated !== undefined ||
+      a.lastPrivateWorkersAllocated !== undefined ||
+      a.lastWorkersAllocated !== undefined
+  );
+  const totalNeedAllSlices = allSlices.reduce((sum, s) => sum + s.need, 0);
+  const switchCap = Math.max(0, Math.floor(summary.workersAvailable * LABOR_WAGE_SWITCH_CAP_PCT));
+  summary.wageSwitchCapWorkers = switchCap;
+
+  if (hasWageGap && hasPrevAllocHistory && totalNeedAllSlices > workersLeft) {
+    // Phase A: Retain previous-turn workers (up to each slice's current need), prioritizing tiers 1->5 per asset.
+    const remPrevPub = new Map<string, number>();
+    const remPrevPriv = new Map<string, number>();
+    for (const a of cityAssets) {
+      const s = getAssetStateShare(a);
+      const prevPub =
+        a.lastPublicWorkersAllocated !== undefined
+          ? Math.max(0, Math.floor(a.lastPublicWorkersAllocated))
+          : Math.round(Math.max(0, Math.floor(a.lastWorkersAllocated ?? 0)) * s);
+      const prevPriv =
+        a.lastPrivateWorkersAllocated !== undefined
+          ? Math.max(0, Math.floor(a.lastPrivateWorkersAllocated))
+          : Math.max(0, Math.floor(a.lastWorkersAllocated ?? 0) - prevPub);
+      remPrevPub.set(a.id, prevPub);
+      remPrevPriv.set(a.id, prevPriv);
+    }
+
+    let retainedTotal = 0;
+    for (const tier of [1, 2, 3, 4, 5] as const) {
+      for (const sl of workerTiers[tier]) {
+        const poolMap = sl.ownership === 'public' ? remPrevPub : remPrevPriv;
+        const availPrev = poolMap.get(sl.asset.id) ?? 0;
+        const keep = Math.min(sl.need, availPrev);
+        sl.retained = keep;
+        poolMap.set(sl.asset.id, availPrev - keep);
+        retainedTotal += keep;
+      }
+    }
+
+    // If population shrank below retained headcount, scale retained proportionally to available workforce.
+    if (retainedTotal > workersLeft && retainedTotal > 0) {
+      const scale = workersLeft / retainedTotal;
+      let scaledSum = 0;
+      const rems: Array<{ sl: WorkerSlice; frac: number }> = [];
+      for (const sl of allSlices) {
+        const exact = sl.retained * scale;
+        const kept = Math.floor(exact);
+        sl.retained = kept;
+        scaledSum += kept;
+        rems.push({ sl, frac: exact - kept });
+      }
+      let extra = workersLeft - scaledSum;
+      rems.sort((a, b) => b.frac - a.frac || a.sl.tier - b.sl.tier || a.sl.asset.id.localeCompare(b.sl.asset.id));
+      for (const item of rems) {
+        if (extra <= 0) break;
+        if (item.sl.retained >= item.sl.need) continue;
+        item.sl.retained += 1;
+        extra -= 1;
+      }
+    }
+
+    for (const sl of allSlices) {
+      addSliceAllocation(sl, sl.retained);
+    }
+    workersLeft = Math.max(0, summary.workersAvailable - summary.workersAllocated);
+
+    // Phase A2: Bounded job switching from lower-paying sector to higher-paying unfilled sector.
+    const pubSlices = allSlices.filter((s) => s.ownership === 'public');
+    const privSlices = allSlices.filter((s) => s.ownership === 'private');
+    const retPub = pubSlices.reduce((sum, s) => sum + s.allocated, 0);
+    const retPriv = privSlices.reduce((sum, s) => sum + s.allocated, 0);
+    const openPub = pubSlices.reduce((sum, s) => sum + (s.need - s.allocated), 0);
+    const openPriv = privSlices.reduce((sum, s) => sum + (s.need - s.allocated), 0);
+
+    const avgWageFor = (list: WorkerSlice[], useOpenOnly: boolean): number => {
+      let wSum = 0;
+      let nSum = 0;
+      for (const s of list) {
+        const qty = useOpenOnly ? Math.max(0, s.need - s.allocated) : s.need;
+        if (qty <= 0) continue;
+        wSum += s.wageCents * qty;
+        nSum += qty;
+      }
+      return nSum > 0 ? wSum / nSum : 0;
+    };
+    const pubAvgWage = openPub > 0 ? avgWageFor(pubSlices, true) : avgWageFor(pubSlices, false);
+    const privAvgWage = openPriv > 0 ? avgWageFor(privSlices, true) : avgWageFor(privSlices, false);
+
+    if (pubSlices.length > 0 && privSlices.length > 0 && Math.abs(privAvgWage - pubAvgWage) >= 1) {
+      const toPrivate = privAvgWage > pubAvgWage;
+      const higherWage = toPrivate ? privAvgWage : pubAvgWage;
+      const lowerWage = toPrivate ? pubAvgWage : privAvgWage;
+      const lowerSlices = toPrivate ? pubSlices : privSlices;
+      const higherSlices = toPrivate ? privSlices : pubSlices;
+      const lowerRetained = toPrivate ? retPub : retPriv;
+      const higherOpen = toPrivate ? openPriv : openPub;
+
+      if (lowerRetained > 0 && higherOpen > 0 && lowerWage > 0) {
+        const gapRatio = (higherWage - lowerWage) / Math.max(1, lowerWage);
+        // Scale turnover smoothly with % gap up to the hard per-turn cap (5% of active workforce).
+        const pctTurnover = Math.min(LABOR_WAGE_SWITCH_CAP_PCT, gapRatio * 0.25);
+        const desiredChurn = Math.max(1, Math.ceil(lowerRetained * pctTurnover));
+        const churn = Math.min(switchCap, desiredChurn, lowerRetained, higherOpen);
+
+        if (churn > 0) {
+          // Pull workers from lower-paying sector starting at lowest priority tier (5 -> 1).
+          let toRelease = churn;
+          for (const tier of [5, 4, 3, 2, 1] as const) {
+            if (toRelease <= 0) break;
+            const tierLow = lowerSlices.filter((s) => s.tier === tier && s.allocated > 0);
+            const tierAvail = tierLow.reduce((sum, s) => sum + s.allocated, 0);
+            if (tierAvail <= 0) continue;
+            const takeTier = Math.min(toRelease, tierAvail);
+            if (takeTier >= tierAvail) {
+              for (const s of tierLow) removeSliceAllocation(s, s.allocated);
+            } else {
+              let took = 0;
+              const rems: Array<{ s: WorkerSlice; frac: number }> = [];
+              for (const s of tierLow) {
+                const exact = (takeTier * s.allocated) / tierAvail;
+                const cut = Math.min(s.allocated, Math.floor(exact));
+                removeSliceAllocation(s, cut);
+                took += cut;
+                rems.push({ s, frac: exact - cut });
+              }
+              let remTake = takeTier - took;
+              rems.sort((a, b) => b.frac - a.frac || a.s.asset.id.localeCompare(b.s.asset.id));
+              for (const item of rems) {
+                if (remTake <= 0) break;
+                if (item.s.allocated <= 0) continue;
+                removeSliceAllocation(item.s, 1);
+                remTake -= 1;
+              }
+            }
+            toRelease -= takeTier;
+          }
+
+          // Place switched workers directly into unfilled higher-paying sector slices (tier 1 -> 5).
+          let churnBudget = churn;
+          for (const tier of [1, 2, 3, 4, 5] as const) {
+            if (churnBudget <= 0) break;
+            const tierHigh = higherSlices.filter((s) => s.tier === tier && s.allocated < s.need);
+            if (tierHigh.length === 0) continue;
+            churnBudget -= allocateWorkerSlicesWeighted(tierHigh, churnBudget, true);
+          }
+
+          summary.wageSwitchedWorkers = churn - churnBudget;
+          summary.wageSwitchedDirection =
+            summary.wageSwitchedWorkers > 0 ? (toPrivate ? 'to_private' : 'to_public') : 'none';
+        }
+      }
+    }
+
+    // Phase B: Allocate remaining genuinely free/new workers with wage-priority weighting per tier.
+    workersLeft = Math.max(0, summary.workersAvailable - summary.workersAllocated);
+    for (const tier of [1, 2, 3, 4, 5] as const) {
+      if (workersLeft <= 0) break;
+      if (workerTiers[tier].length === 0) continue;
+      workersLeft -= allocateWorkerSlicesWeighted(workerTiers[tier], workersLeft, true);
+    }
+  } else {
+    // Market equilibrium (or surplus labor, or first turn without history): tier-by-tier allocation.
+    for (const tier of [1, 2, 3, 4, 5] as const) {
+      if (workersLeft <= 0) break;
+      if (workerTiers[tier].length === 0) continue;
+      workersLeft -= allocateWorkerSlicesWeighted(workerTiers[tier], workersLeft, hasWageGap);
+    }
   }
 
   // 2c. Allocate opening fuel & compute total energy produced (strictly from opening stock!)
@@ -3852,13 +4180,24 @@ export function runCityPropertyTurn(
     elites: 0,
   };
 
-  const callOwnersForDeficit = (a: PropertyAsset, deficitCents: number): number => {
-    if (deficitCents <= 0) return 0;
+  const callOwnersForDeficit = (
+    a: PropertyAsset,
+    deficitCents: number,
+    stateWageSavingsCents = 0
+  ): { injected: number; savingsUsed: number } => {
+    if (deficitCents <= 0) return { injected: 0, savingsUsed: 0 };
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
-    const callShares = splitEquityCentsForCity(city, deficitCents, a.equityCents, liveOwners, {
+    const useSavingsOffset = !isNeutral && stateWageSavingsCents > 0;
+    const baseDeficit = useSavingsOffset ? deficitCents + stateWageSavingsCents : deficitCents;
+    const callShares = splitEquityCentsForCity(city, baseDeficit, a.equityCents, liveOwners, {
       excludeState: isNeutral,
     });
+    let savingsUsed = 0;
+    if (useSavingsOffset) {
+      savingsUsed = Math.min(callShares.state, stateWageSavingsCents);
+      callShares.state = Math.max(0, callShares.state - savingsUsed);
+    }
     let injected = 0;
     for (const owner of OWNER_STOCK_ORDER) {
       const ask = callShares[owner];
@@ -3879,7 +4218,7 @@ export function runCityPropertyTurn(
       }
     }
     summary.totalLossInjectionsCents += injected;
-    return injected;
+    return { injected, savingsUsed };
   };
 
   for (const a of cityAssets) {
@@ -3905,7 +4244,7 @@ export function runCityPropertyTurn(
     const b2bNeed = inDue + eDue + lDue;
     const b2bShortfall = Math.max(0, b2bNeed - Math.max(0, a.cashCents));
     if (b2bShortfall > 0) {
-      const injected = callOwnersForDeficit(a, b2bShortfall);
+      const injected = callOwnersForDeficit(a, b2bShortfall).injected;
       if (injected < b2bShortfall) {
         assetUncoveredLoss.set(a.id, true);
       }
@@ -4035,19 +4374,52 @@ export function runCityPropertyTurn(
     const revPaidCents = assetRevenueCents.get(a.id) ?? 0;
 
     const mix = getSectorStaffingMix(a.sector);
-    const classWageDue: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
-    let wagesDueCents = 0;
+    const stateShare = getAssetStateShare(a);
+    const isMixedOwnership = stateShare > 0 && stateShare < 1;
+    const pubAlloc = allocatedPubByAsset.get(a.id) ?? 0;
+    const privAlloc = allocatedPrivByAsset.get(a.id) ?? Math.max(0, wAlloc - pubAlloc);
+    const effectiveStateWageShare = wAlloc > 0 ? pubAlloc / wAlloc : stateShare;
+
+    const classWagePrivateDue: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+    const classWagePublicAssetDue: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+    const classWagePublicTopupDue: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+    let wagesAssetDueCents = 0;
+    let wagesMarketTotalDueCents = 0;
+    let assetStateSavingsDueCents = 0;
+    let assetStateTopupDueCents = 0;
     for (const ck of activeClassKeys) {
-      const due = computeClassWageDueCents(wAlloc, mix[ck], getClassWageRateCents(city, ck));
-      classWageDue[ck] = due;
-      wagesDueCents += due;
+      const split = computeAssetClassWageSplit(
+        city,
+        wAlloc,
+        ck,
+        mix[ck],
+        effectiveStateWageShare
+      );
+      classWagePrivateDue[ck] = split.privateDueCents;
+      // On mixed assets, above-market state wage top-ups are paid directly by the state treasury
+      // so private shareholders' operating cash, loss calls, and dividends remain strictly at market rate.
+      if (isMixedOwnership) {
+        classWagePublicAssetDue[ck] = Math.min(split.publicActualDueCents, split.publicMarketDueCents);
+        classWagePublicTopupDue[ck] = split.stateTopupDueCents;
+        assetStateSavingsDueCents += split.stateSavingsDueCents;
+        assetStateTopupDueCents += split.stateTopupDueCents;
+      } else {
+        classWagePublicAssetDue[ck] = split.publicActualDueCents;
+        classWagePublicTopupDue[ck] = 0;
+      }
+      wagesAssetDueCents += classWagePrivateDue[ck] + classWagePublicAssetDue[ck];
+      wagesMarketTotalDueCents += split.marketTotalDueCents;
     }
+    const wagesDueCents = wagesAssetDueCents;
     const upkeepDueCents = Math.round(a.units * def.upkeepCentsPerUnit);
     const taxDueCents = isNeutral ? 0 : Math.round((revPaidCents * taxRatePct) / 100);
     const totalDueCents = wagesDueCents + upkeepDueCents + taxDueCents;
 
+    // For mixed assets, evaluate operating loss against market wages so state wage policy
+    // does not trigger closure or downsizing of private equity shares.
+    const lossEvalWagesCents = isMixedOwnership ? wagesMarketTotalDueCents : wagesDueCents;
     const currentOperatingCost =
-      wagesDueCents +
+      lossEvalWagesCents +
       upkeepDueCents +
       taxDueCents +
       (assetInputDueCents.get(a.id) ?? 0) +
@@ -4060,9 +4432,15 @@ export function runCityPropertyTurn(
     const hasInsolvencyLoss = Boolean(assetUncoveredLoss.get(a.id));
     const pastGrace = (state.turn ?? 1) >= (a.builtTurn ?? 0) + 4;
     let lossDownsized = false;
+    let savingsUsedInDeficit = 0;
     if (deficitCents > 0) {
-      const injected = callOwnersForDeficit(a, deficitCents);
-      if (injected < deficitCents && a.lossStreak >= 2) {
+      const callRes = callOwnersForDeficit(
+        a,
+        deficitCents,
+        isMixedOwnership ? assetStateSavingsDueCents : 0
+      );
+      savingsUsedInDeficit = callRes.savingsUsed;
+      if (callRes.injected < deficitCents && a.lossStreak >= 2) {
         lossDownsized = true;
       }
     }
@@ -4076,15 +4454,71 @@ export function runCityPropertyTurn(
     }
 
     let wagesPaidCents = 0;
+    let publicWagesPaidCents = 0;
+    let privateWagesPaidCents = 0;
+    let stateTopupPaidCents = 0;
     for (const ck of activeClassKeys) {
-      const ask = classWageDue[ck];
-      if (ask <= 0) continue;
-      const paidW = transfer(state, assetRef, classWalletRef(ck), ask, `wages:${a.sector}:${ck}`, {
-        capToAvailable: true,
-        ledger,
-      });
-      wagesPaidCents += paidW;
-      if (cityClasses[ck]) cityClasses[ck].lastWagesCents += paidW;
+      const privAsk = classWagePrivateDue[ck];
+      const pubAsk = classWagePublicAssetDue[ck];
+      const topupAsk = classWagePublicTopupDue[ck];
+      if (privAsk > 0 && pubAsk > 0 && !hasWageGap && topupAsk === 0) {
+        // Default market mode: single consolidated transfer (exact same reason string).
+        const paidAll = transfer(
+          state,
+          assetRef,
+          classWalletRef(ck),
+          privAsk + pubAsk,
+          `wages:${a.sector}:${ck}`,
+          { capToAvailable: true, ledger }
+        );
+        const pubPortion = Math.round((paidAll * pubAsk) / Math.max(1, privAsk + pubAsk));
+        const privPortion = paidAll - pubPortion;
+        wagesPaidCents += paidAll;
+        publicWagesPaidCents += pubPortion;
+        privateWagesPaidCents += privPortion;
+        if (cityClasses[ck]) cityClasses[ck].lastWagesCents += paidAll;
+      } else {
+        if (privAsk > 0) {
+          const paidPriv = transfer(
+            state,
+            assetRef,
+            classWalletRef(ck),
+            privAsk,
+            `wages_private:${a.sector}:${ck}`,
+            { capToAvailable: true, ledger }
+          );
+          wagesPaidCents += paidPriv;
+          privateWagesPaidCents += paidPriv;
+          if (cityClasses[ck]) cityClasses[ck].lastWagesCents += paidPriv;
+        }
+        if (pubAsk > 0) {
+          const paidPub = transfer(
+            state,
+            assetRef,
+            classWalletRef(ck),
+            pubAsk,
+            `wages_public:${a.sector}:${ck}`,
+            { capToAvailable: true, ledger }
+          );
+          wagesPaidCents += paidPub;
+          publicWagesPaidCents += paidPub;
+          if (cityClasses[ck]) cityClasses[ck].lastWagesCents += paidPub;
+        }
+      }
+      if (topupAsk > 0 && stateRef && !isNeutral) {
+        const paidTopup = transfer(
+          state,
+          stateRef,
+          classWalletRef(ck),
+          topupAsk,
+          `wages_public_topup:${a.sector}:${ck}`,
+          { capToAvailable: true, ledger }
+        );
+        wagesPaidCents += paidTopup;
+        publicWagesPaidCents += paidTopup;
+        stateTopupPaidCents += paidTopup;
+        if (cityClasses[ck]) cityClasses[ck].lastWagesCents += paidTopup;
+      }
     }
     const upkeepPaidCents = primaryClassKey
       ? transfer(state, assetRef, classWalletRef(primaryClassKey), upkeepDueCents, `upkeep:${a.sector}`, {
@@ -4106,14 +4540,29 @@ export function runCityPropertyTurn(
 
     // Keep enough working capital for wages + upkeep + inputs + energy + logistics!
     const operatingTurnCost =
-      wagesDueCents +
+      lossEvalWagesCents +
       upkeepDueCents +
       (assetInputDueCents.get(a.id) ?? 0) +
       (assetEnergyDueCents.get(a.id) ?? 0) +
       (assetLisDueCents.get(a.id) ?? 0);
     const targetBufferCents = Math.max(200, operatingTurnCost * TARGET_WORKING_BUFFER_TURNS);
-    const dividendPoolCents = Math.max(0, a.cashCents - targetBufferCents);
+    let dividendPoolCents = Math.max(0, a.cashCents - targetBufferCents);
     let dividendPaidCents = 0;
+    let stateSavingsPaidCents = savingsUsedInDeficit;
+    // On mixed assets where state wage < market wage, credit remaining wage savings
+    // exclusively to the state BEFORE splitting residual profits by equity share.
+    if (isMixedOwnership && !isNeutral && stateRef && dividendPoolCents > 0) {
+      const remSavings = Math.max(0, assetStateSavingsDueCents - savingsUsedInDeficit);
+      const savPay = Math.min(dividendPoolCents, remSavings);
+      if (savPay > 0) {
+        const paidSav = transfer(state, assetRef, stateRef, savPay, `state_wage_savings:${a.id}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        dividendPoolCents = Math.max(0, dividendPoolCents - paidSav);
+        stateSavingsPaidCents += paidSav;
+      }
+    }
     if (dividendPoolCents > 0) {
       const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
       const divSplit = splitEquityCentsForCity(city, dividendPoolCents, a.equityCents, liveOwners, {
@@ -4232,19 +4681,23 @@ export function runCityPropertyTurn(
 
     a.lastRevenueCents = revPaidCents;
     a.lastOperatingCostCents =
-      wagesDueCents +
+      lossEvalWagesCents +
       upkeepDueCents +
       taxDueCents +
       (assetInputDueCents.get(a.id) ?? 0) +
       (assetEnergyDueCents.get(a.id) ?? 0) +
       (assetLisDueCents.get(a.id) ?? 0);
     a.lastWagesCents = wagesPaidCents;
+    a.lastPublicWagesCents = publicWagesPaidCents;
+    a.lastPrivateWagesCents = privateWagesPaidCents;
     a.lastUpkeepCents = upkeepPaidCents;
     a.lastTaxCents = taxPaidCents;
     a.lastDividendCents = dividendPaidCents;
     a.lastDividendPerUnitCents = a.units > 0 ? Math.floor(dividendPaidCents / a.units) : 0;
     a.lastOutput = Number((assetOutputQty.get(a.id) ?? 0).toFixed(1));
     a.lastWorkersAllocated = wAlloc;
+    a.lastPublicWorkersAllocated = pubAlloc;
+    a.lastPrivateWorkersAllocated = privAlloc;
     a.lastWorkersNeeded = wNeed;
     a.lastEnergyAllocated = Number(eAlloc.toFixed(1));
     a.lastEnergyNeeded = Number(eNeed.toFixed(1));
@@ -4256,6 +4709,10 @@ export function runCityPropertyTurn(
 
     summary.totalRevenueCents += revPaidCents;
     summary.totalWagesCents += wagesPaidCents;
+    summary.publicWagesCents += publicWagesPaidCents;
+    summary.privateWagesCents += privateWagesPaidCents;
+    summary.stateWageTopupCents += stateTopupPaidCents;
+    summary.stateWageSavingsCents += stateSavingsPaidCents;
     summary.totalUpkeepCents += upkeepPaidCents;
     summary.totalTaxCents += taxPaidCents;
     summary.totalDividendsCents += dividendPaidCents;
@@ -4497,12 +4954,11 @@ export function runCityPropertyTurn(
     }
   };
   syncClassLaborSignals();
-  if (activeClassKeys.length > 0) runCityClassMobility(state, city, openJobsByClass, civTier, ledger);
-  // Re-sync class employment against post-mobility class sizes before adjusting wages.
-  syncClassLaborSignals();
-  // Separate dynamic wage adjustment for workers and specialists based on this turn's
-  // class-specific labor demand/supply (vacancies raise the rate, unemployment lowers it).
+  // Step class wages BEFORE mobility so transitions react to the newly updated rates.
   stepCityWageRates(city, classSignals);
+  if (activeClassKeys.length > 0) runCityClassMobility(state, city, openJobsByClass, civTier, ledger);
+  // Re-sync class employment against post-mobility class sizes.
+  syncClassLaborSignals();
   const plantHeatSuppliedTotal = [...heatingPlants, ...heatRecyclers].reduce(
     (sum, a) => sum + (assetHeatSupplied.get(a.id) ?? 0),
     0
@@ -4614,10 +5070,9 @@ export function runCityPropertyTurn(
   for (const a of cityAssets) {
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const wNeed = neededWorkers.get(a.id) ?? 0;
-    const eqTot = totalEquityCents(a.equityCents);
-    const stateFrac = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
-    const pubW = Math.round(wAlloc * stateFrac);
-    const privW = wAlloc - pubW;
+    const stateFrac = getAssetStateShare(a);
+    const pubW = allocatedPubByAsset.get(a.id) ?? Math.round(wAlloc * stateFrac);
+    const privW = allocatedPrivByAsset.get(a.id) ?? Math.max(0, wAlloc - pubW);
     const pubN = Math.round(wNeed * stateFrac);
     const privN = wNeed - pubN;
     sumPubWorkers += pubW;
@@ -4681,7 +5136,16 @@ export function runCityPropertyTurn(
 
   // Sync display floats on city.privateEco strictly from integer cents
   syncDisplayCreditsFromCents(state);
-  city.privateEco.lastWagesPaidPrivate = fromCents(summary.totalWagesCents);
+  city.privateEco.lastWagesPaidPublic = fromCents(summary.publicWagesCents);
+  city.privateEco.lastWagesPaidPrivate = fromCents(summary.privateWagesCents);
+  city.privateEco.privateWage = fromCents(getClassWageRateCents(city, 'workers'));
+  city.privateEco.lastPublicWorkerWageCents = getPublicClassWageRateCents(city, 'workers');
+  city.privateEco.lastPublicSpecialistWageCents = getPublicClassWageRateCents(city, 'specialists');
+  city.privateEco.lastStateWageTopupCents = summary.stateWageTopupCents;
+  city.privateEco.lastStateWageSavingsCents = summary.stateWageSavingsCents;
+  city.privateEco.lastWageSwitchedWorkers = summary.wageSwitchedWorkers;
+  city.privateEco.lastWageSwitchedDirection = summary.wageSwitchedDirection;
+  city.privateEco.lastWageSwitchCapWorkers = summary.wageSwitchCapWorkers;
   city.privateEco.lastPrivateRevenue = fromCents(summary.totalRevenueCents);
   city.privateEco.privateBuildingsCount = state.assets.filter(
     (a) => a.cityId === city.id && a.units > 0 && privateEquityCents(a.equityCents) > 0
