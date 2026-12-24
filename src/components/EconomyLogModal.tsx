@@ -442,6 +442,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                             <th className="text-left px-2 py-1.5">Город / Класс</th>
                             <th className="text-right px-2 py-1.5">Чел.</th>
                             <th className="text-right px-2 py-1.5">Зан/Безр</th>
+                            <th className="text-right px-2 py-1.5">Ставка Кр/1к</th>
                             <th className="text-right px-2 py-1.5">Кошелёк</th>
                             <th className="text-right px-2 py-1.5">Капитал</th>
                             <th className="text-right px-2 py-1.5">З/п</th>
@@ -462,6 +463,13 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                                       <td className="px-2 py-1 font-sans text-[#E6EDF3]">{c.cityName} · {ck}</td>
                                       <td className="px-2 py-1 text-right">{s.pop}</td>
                                       <td className="px-2 py-1 text-right text-[#8B98A8]">{s.employed}/{s.unemployed}</td>
+                                      <td className="px-2 py-1 text-right">
+                                        {ck === 'workers'
+                                          ? fmt((c.workerWageCents ?? s.wageRateCents ?? 0) / 100)
+                                          : ck === 'specialists'
+                                            ? fmt((c.specialistWageCents ?? s.wageRateCents ?? 0) / 100)
+                                            : '0'}
+                                      </td>
                                       <td className="px-2 py-1 text-right text-[#4ADE80]">{fmt(s.wallet)}</td>
                                       <td className="px-2 py-1 text-right text-[#FBBF24]">{fmt(s.investPool)}</td>
                                       <td className="px-2 py-1 text-right">{fmt(s.wages)}</td>

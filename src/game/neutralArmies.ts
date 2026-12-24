@@ -21,6 +21,7 @@ import {
   takeStockFromLiveKeys,
   toStockUnits,
 } from './warehouse';
+import { getClassWageRateCents } from './wages';
 
 /**
  * Abstract, city-bound private militia. It deliberately is not a player/raider
@@ -29,7 +30,6 @@ import {
  */
 const FOOD_PER_1000 = 1.8;
 const AMMO_PER_1000 = 0.025;
-const WAGE_CENTS_PER_1000 = 150; // 1.5 Cr
 const RECRUIT_CENTS_PER_PERSON = 35; // 0.35 Cr
 const RECRUIT_AMMO_PER_PERSON = 0.008;
 const RECRUIT_STEEL_PER_PERSON = 0.002;
@@ -158,6 +158,7 @@ export function advanceNeutralCityArmies(
     const army = ensureArmy(city);
     const classes = ensureCityClasses(city);
     const primaryClass = getPrimaryClass(city);
+    const workerWageCentsPer1k = getClassWageRateCents(city, 'workers');
     const workersPop = Math.max(0, Math.floor(classes.workers?.pop ?? classes[primaryClass]?.pop ?? 0));
     const pop = Math.max(0, Math.floor(city.pop));
     const workers = Math.max(0, city.privateEco?.availableWorkers ?? workersPop * 0.2);
@@ -284,7 +285,7 @@ export function advanceNeutralCityArmies(
     army.lastFoodUse = foodTaken;
     army.lastAmmoUse = ammoTaken;
 
-    const wagesDueCents = Math.round((army.personnel * WAGE_CENTS_PER_1000) / 1000);
+    const wagesDueCents = Math.round((army.personnel * workerWageCentsPer1k) / 1000);
     const wagePaidCents = doTransfer(wagesDueCents, 'militia_wages');
     army.lastWages = fromCents(wagePaidCents);
     const fullyPaid = wagesDueCents <= 1 || wagePaidCents >= Math.floor(wagesDueCents * 0.95);

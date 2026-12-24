@@ -132,6 +132,8 @@ export interface SocialClassState {
   walletCents: number;
   /** Capital investment balance (build, expand, equity buyout, loss_call) in integer cents. */
   investPoolCents: number;
+  /** Specialist housing payments in the last turn (telemetry only, integer cents). */
+  lastHousingPaidCents: number;
   /** Fixed fraction (0..1) of gross inflows immediately transferred to investPool. */
   savingsRate: number;
   /** Income tax rate (0..40, percent). */
@@ -328,7 +330,8 @@ export interface HexTile {
 }
 
 export interface RegionPolicy {
-  publicWage: number; // Integer credits per 1,000 public workers per turn (default 30)
+  /** @deprecated Legacy general wage in credits per 1,000 workers; kept only as a migration source. */
+  publicWage?: number;
   incomeTaxRate: number; // % (0 .. 20)
   salesTaxRate: number; // % (0 .. 25)
   subsidyPerTurn: number; // Credits injected per turn from state treasury into citizens
@@ -592,6 +595,10 @@ export interface City {
   lastHeatingSatisfied?: number;
   /** Cooldown turn per sector after private AI closes/downsizes an unprofitable asset. */
   privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
+  /** Dynamic PAYG wage per 1,000 workers per turn (integer cents). */
+  workerWageCents: number;
+  /** Dynamic specialist wage per 1,000 specialists per turn (integer cents). */
+  specialistWageCents: number;
   policy: RegionPolicy;
   privateEco: CityPrivateEconomy;
   /** Authoritative 3-class population, wallet, and investment pool state. */
@@ -955,10 +962,9 @@ export interface EconomyBreakdown {
   villageTradeNetCredits: number;
   villageTradeSalesTax: number;
   villageTradeBreakdown: {
-    food: number;
-    water: number;
-    fuel: number;
     steel: number;
+    fuel: number;
+    hitech: number;
   };
   energyProduced: number;
   energyRequired: number;
@@ -1295,6 +1301,10 @@ export interface DebugClassSnapshot {
   savingsRate: number;
   taxRate: number;
   spendRate: number;
+  /** Class wage rate in integer cents per 1,000 workers (0 for elites/no wage). */
+  wageRateCents?: number;
+  /** Housing paid by this class in the logged turn, integer cents. */
+  housingPaidCents?: number;
 }
 
 export interface DebugMarketPriceSnapshot {
@@ -1330,7 +1340,10 @@ export interface DebugCitySummary {
   unemployed: number;
   openJobs: number;
   laborCompetition: boolean;
-  publicWage: number;
+  /** @deprecated Legacy snapshot field, kept for reading old debug logs. */
+  publicWage?: number;
+  workerWageCents: number;
+  specialistWageCents: number;
   privateWage: number;
   citizenCreditsCents: number;
   regionalPoolCents: number;
@@ -1490,7 +1503,15 @@ export type GameAction =
   | { type: 'CLEAR_UNIT_ORDER'; unitId: number }
   | { type: 'GROUP_ATTACK'; unitIds: number[]; defenderId: number }
   | { type: 'CLEAR_BATTLE_REPORT' }
-  | { type: 'UPDATE_REGION_POLICY'; cityId: string; patch: Partial<RegionPolicy> }
+  | {
+      type: 'UPDATE_REGION_POLICY';
+      cityId: string;
+      patch: Partial<RegionPolicy> & {
+        workerWageCents?: number;
+        specialistWageCents?: number;
+        publicWage?: number;
+      };
+    }
   | { type: 'SUBSIDIZE_REGION'; cityId: string; amount: number }
   | { type: 'SET_CITY_OVERFLOW_MODE'; cityId: string; mode: CityOverflowMode }
   | { type: 'UPDATE_CITY_AUTO_ORDERS'; cityId: string; patch: Partial<CityAutoOrderConfig> }

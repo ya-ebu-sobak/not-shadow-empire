@@ -328,7 +328,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <span className="text-[#8B98A8]">Торговля с деревнями (частн. сектор):</span>
                   <span className="font-mono-tabular text-[#E6EDF3]">
-                    Объём: {fmt(economy.villageTradeVolume)} ед. (Еда {fmt(economy.villageTradeBreakdown.food)} · H₂O {fmt(economy.villageTradeBreakdown.water)} · Сталь {fmt(economy.villageTradeBreakdown.steel)} · Топл. {fmt(economy.villageTradeBreakdown.fuel)}) · Доход:{' '}
+                    Объём: {fmt(economy.villageTradeVolume)} ед. (Сталь {fmt(economy.villageTradeBreakdown.steel)} · Топл. {fmt(economy.villageTradeBreakdown.fuel)} · Хай-тек {fmt(economy.villageTradeBreakdown.hitech)}) · Доход:{' '}
                     <span className={economy.villageTradeCredits > 0 ? 'text-[#22C55E]' : ''}>
                       +{fmt(economy.villageTradeCredits)} Кред
                     </span>{' '}
@@ -1211,7 +1211,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
               <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <span className="text-[#8B98A8]">Торговля с деревнями за ход (частн. сектор):</span>
                 <span className="font-mono-tabular text-[#E6EDF3]">
-                  Объём продаж: {fmt(economy.villageTradeVolume)} ед. (Еда {fmt(economy.villageTradeBreakdown.food)} · Вода {fmt(economy.villageTradeBreakdown.water)} · Сталь {fmt(economy.villageTradeBreakdown.steel)} · Топл. {fmt(economy.villageTradeBreakdown.fuel)}) · Доход:{' '}
+                  Объём продаж: {fmt(economy.villageTradeVolume)} ед. (Сталь {fmt(economy.villageTradeBreakdown.steel)} · Топл. {fmt(economy.villageTradeBreakdown.fuel)} · Хай-тек {fmt(economy.villageTradeBreakdown.hitech)}) · Доход:{' '}
                   <span className={economy.villageTradeCredits > 0 ? 'text-[#22C55E]' : ''}>
                     +{fmt(economy.villageTradeCredits)} Кр
                   </span>{' '}
@@ -1229,7 +1229,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                       <tr>
                         <th className="text-left font-medium px-3 py-2">Регион</th>
                         <th className="text-right font-medium px-3 py-2">Жители Кр.</th>
-                        <th className="text-right font-medium px-3 py-2">З/п частн. / гос</th>
+                        <th className="text-right font-medium px-3 py-2">З/п частн. / гос (раб.–спец.)</th>
                         <th className="text-right font-medium px-3 py-2">Траты жит.</th>
                         <th className="text-right font-medium px-3 py-2">Выручка частн.</th>
                         <th className="text-right font-medium px-3 py-2">Затраты сырьё</th>
@@ -1241,7 +1241,8 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                     <tbody className="divide-y divide-[#2A3441]">
                       {economy.regions.map((r) => {
                         const c = cityById.get(r.cityId);
-                        const pubW = c?.policy.publicWage ?? 0;
+                        const workerW = (c?.workerWageCents ?? 0) / 100;
+                        const specW = (c?.specialistWageCents ?? 0) / 100;
                         const revTitle = `Розница: ${r.privateRetailRevenue.toFixed(1)} · Госзаказ B2G: ${r.privateStateSalesRevenue.toFixed(1)} · Деревни: ${r.privateVillageTradeRevenue.toFixed(1)} · Энерготариф: ${r.privateEnergyRevenue.toFixed(1)} · Лог. тариф: ${r.privateLogisticsRevenue.toFixed(1)} · Руины: ${r.privateRuinsRevenue.toFixed(1)} · Дивиденды: ${r.privateDividends.toFixed(1)}${r.privatePoolPayrollDraw > 0 ? ` · Из пула на з/п: −${r.privatePoolPayrollDraw.toFixed(1)}` : ''}`;
                         return (
                           <tr key={r.cityId} className="hover:bg-[#1E2732]/50">
@@ -1260,11 +1261,11 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                               }`}
                               title={
                                 r.laborCompetition
-                                  ? `Конкуренция за рабочих (потолок частн.: ${r.maxAffordablePrivateWage.toFixed(1)})`
-                                  : `Потолок рентабельности: ${r.maxAffordablePrivateWage.toFixed(1)}`
+                                  ? `Конкуренция за рабочих (потолок частн.: ${r.maxAffordablePrivateWage.toFixed(1)}; гос раб.: ${workerW.toFixed(2)}, спец.: ${specW.toFixed(2)})`
+                                  : `Потолок рентабельности: ${r.maxAffordablePrivateWage.toFixed(1)}; гос раб.: ${workerW.toFixed(2)}, спец.: ${specW.toFixed(2)}`
                               }
                             >
-                              {r.privateWage.toFixed(1)} / {pubW.toFixed(1)}
+                              {r.privateWage.toFixed(1)} / {workerW.toFixed(2)}–{specW.toFixed(2)}
                             </td>
                             <td className="px-3 py-2 text-right font-mono-tabular text-[#8B98A8]">
                               {r.citizenSpending.toFixed(1)}

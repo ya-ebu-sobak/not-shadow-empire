@@ -9,6 +9,7 @@ import type {
   SocialClassKey,
   SocialClassState,
 } from './types';
+import { ensureCityWageRates } from './wages';
 
 export const CENTS_PER_CREDIT = 100;
 
@@ -88,6 +89,7 @@ export function makeEmptyClassState(classKey: SocialClassKey, pop = 0): SocialCl
     unemployed: 0,
     lastWagesCents: 0,
     lastDividendsCents: 0,
+    lastHousingPaidCents: 0,
     lastTaxPaidCents: 0,
     lastSavingsTransferCents: 0,
     lastBaseConsumptionCents: 0,
@@ -292,6 +294,7 @@ export function scaleEquityProportionally(
 
 /** Ensure city.classes exists, migrates legacy balances losslessly, and keeps mirrors in sync. */
 export function ensureCityClasses(city: City): CityClasses {
+  ensureCityWageRates(city);
   const totalPop = Math.max(0, Math.round(city.pop ?? 0));
   if (city.classes && Object.keys(city.classes).length === 0) {
     city.classes = undefined;
@@ -334,6 +337,9 @@ export function ensureCityClasses(city: City): CityClasses {
       cls.savingsRate = Number.isFinite(cls.savingsRate) ? cls.savingsRate : DEFAULT_CLASS_PARAMS[k].savingsRate;
       cls.taxRate = Number.isFinite(cls.taxRate) ? cls.taxRate : DEFAULT_CLASS_PARAMS[k].taxRate;
       cls.spendRate = Number.isFinite(cls.spendRate) ? cls.spendRate : DEFAULT_CLASS_PARAMS[k].spendRate;
+      cls.lastHousingPaidCents = Number.isFinite(cls.lastHousingPaidCents)
+        ? Math.max(0, Math.trunc(cls.lastHousingPaidCents))
+        : 0;
     }
   }
   syncCityLegacyMirrors(city);
@@ -436,6 +442,7 @@ export function resetCityClassTurnTelemetry(city: City): void {
     if (!cls) continue;
     cls.lastWagesCents = 0;
     cls.lastDividendsCents = 0;
+    cls.lastHousingPaidCents = 0;
     cls.lastTaxPaidCents = 0;
     cls.lastSavingsTransferCents = 0;
     cls.lastBaseConsumptionCents = 0;

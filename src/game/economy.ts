@@ -124,6 +124,7 @@ import type {
 } from './types';
 
 import { getUnitModel } from './design';
+import { getClassWageRateCents } from './wages';
 import { applyReserveFoodStarvation, getReservesFoodUpkeep } from './reserves';
 import { advanceNeutralCityArmies } from './neutralArmies';
 import {
@@ -798,6 +799,8 @@ function computeRegionLabor(
   estPrivateWageBudget: number
 ): RegionLaborAllocation {
   const availableWorkers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
+  // Legacy labor snapshot uses the worker-class wage rate (credits per 1,000 workers).
+  const publicWageCredits = getClassWageRateCents(city, 'workers') / 100;
   const cityServiceJobs = Math.round(
     (getActiveCityBuildings(city, 'hospital') +
       getActiveCityBuildings(city, 'security_hq') +
@@ -838,7 +841,7 @@ function computeRegionLabor(
       availableWorkers,
       publicJobsNeeded,
       0,
-      city.policy.publicWage,
+      publicWageCredits,
       0
     );
     publicWorkers = alloc.publicWorkers;
@@ -846,14 +849,14 @@ function computeRegionLabor(
   } else {
     const maxAtFull = maxWageBudget / Math.max(0.1, privateJobsNeeded / 1000);
     let lo = 0;
-    let hi = Math.max(60, city.policy.publicWage + 20, maxAtFull);
+    let hi = Math.max(60, publicWageCredits + 20, maxAtFull);
     for (let iter = 0; iter < 18; iter++) {
       const mid = (lo + hi) / 2;
       const testAlloc = allocateCompetitiveWorkers(
         availableWorkers,
         publicJobsNeeded,
         privateJobsNeeded,
-        city.policy.publicWage,
+        publicWageCredits,
         mid
       );
       const cost = (testAlloc.privateWorkers / 1000) * mid;
@@ -878,7 +881,7 @@ function computeRegionLabor(
         (totalNeeded - availableWorkers) / Math.max(1000, totalNeeded)
       );
       const bidPremium = 2 + Math.round(shortageRatio * 7);
-      const targetBid = Math.max(marketBase, city.policy.publicWage + bidPremium);
+      const targetBid = Math.max(marketBase, publicWageCredits + bidPremium);
       privateWage = Number(Math.min(targetBid, maxAffordablePrivateWage).toFixed(1));
     }
 
@@ -886,7 +889,7 @@ function computeRegionLabor(
       availableWorkers,
       publicJobsNeeded,
       privateJobsNeeded,
-      city.policy.publicWage,
+      publicWageCredits,
       privateWage
     );
     publicWorkers = finalAlloc.publicWorkers;
@@ -3641,8 +3644,15 @@ export function computeFactionEconomy(
   }
 
   // 10.5 External Trade with Free Villages from Regional City's Private Warehouse
+  // Villages buy ONLY processed goods (explicit allowlist); raw resources are forbidden.
   const villagePartnerMap = getVillageTradePartnerMap(state, true);
-  const pairedVillages: { village: Village; city: City; food: number; water: number; fuel: number; steel: number }[] = [];
+  const pairedVillages: {
+    village: Village;
+    city: City;
+    steel: number;
+    fuel: number;
+    hitech: number;
+  }[] = [];
   for (const v of state.villages) {
     const partner = villagePartnerMap.get(v.id);
     if (!partner || partner.owner !== faction) continue;
@@ -3650,10 +3660,9 @@ export function computeFactionEconomy(
     pairedVillages.push({
       village: v,
       city: partner,
-      food: popK * VILLAGE_DEMAND_PER_1K.food,
-      water: popK * VILLAGE_DEMAND_PER_1K.water,
-      fuel: popK * VILLAGE_DEMAND_PER_1K.fuel,
       steel: popK * VILLAGE_DEMAND_PER_1K.steel,
+      fuel: popK * VILLAGE_DEMAND_PER_1K.fuel,
+      hitech: popK * VILLAGE_DEMAND_PER_1K.hitech,
     });
   }
 
@@ -3662,28 +3671,32 @@ export function computeFactionEconomy(
   const villageSalesTaxByCity = new Map<string, number>();
   const villageNetRevByCity = new Map<string, number>();
   const villageVolByCity = new Map<string, number>();
-  const villageTradeBreakdown = { food: 0, water: 0, fuel: 0, steel: 0 };
+  const villageTradeBreakdown = { steel: 0, fuel: 0, hitech: 0 };
   let villageTradeVolume = 0;
   let villageTradeCredits = 0;
   let villageTradeNetCredits = 0;
   let villageTradeSalesTax = 0;
 
   if (pairedVillages.length > 0) {
-    const tradeKeys: Array<{ key: 'food' | 'water' | 'fuel' | 'steel'; category: 'raw' | 'derived' }> = [
-      { key: 'food', category: 'derived' },
-      { key: 'water', category: 'raw' },
-      { key: 'fuel', category: 'derived' },
+    const tradeKeys: Array<{
+      key: 'steel' | 'fuel' | 'hitech';
+      category: 'raw' | 'derived';
+    }> = [
       { key: 'steel', category: 'derived' },
+      { key: 'fuel', category: 'derived' },
+      { key: 'hitech', category: 'derived' },
     ];
     // Estimate all requested village purchases first, then allocate each city's
-    // revenue cap proportionally across goods instead of prioritizing food by loop order.
+    // revenue cap proportionally across goods instead of prioritizing by loop order.
     for (const { key, category } of tradeKeys) {
       for (const item of pairedVillages) {
         const rawAvail = getCityStockVal(item.city.id, 'private', key);
         const reserve = item.city.privateSectorOnly
-          ? key === 'food' ? (item.city.pop / 1000) * 6
-            : key === 'water' ? (item.city.pop / 1000) * 3
-              : key === 'steel' ? 80 : 0
+          ? key === 'steel'
+            ? 80
+            : key === 'hitech'
+              ? 5
+              : 0
           : 0;
         const available = Math.max(0, rawAvail - reserve);
         const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
@@ -3696,13 +3709,11 @@ export function computeFactionEconomy(
         const unitPrice = getCityPrice(item.city.id, category, key) * VILLAGE_TRADE_PRICE_MULT;
         const rawAvail = getCityStockVal(item.city.id, 'private', key);
         const neutralReserve = item.city.privateSectorOnly
-          ? key === 'food'
-            ? (item.city.pop / 1000) * 6
-            : key === 'water'
-              ? (item.city.pop / 1000) * 3
-              : key === 'steel'
-                ? 80
-                : 0
+          ? key === 'steel'
+            ? 80
+            : key === 'hitech'
+              ? 5
+              : 0
           : 0;
         const avail = Math.max(0, rawAvail - neutralReserve);
         const revenueCap = 80 + item.city.pop / 2000;
@@ -3920,7 +3931,7 @@ export function computeFactionEconomy(
     for (const c of ownedCities) {
       const labor = laborByCity.get(c.id)!;
       const publicWagesCost = Number(
-        (((labor.publicWorkers / 1000) * c.policy.publicWage) * payRatio).toFixed(1)
+        (((labor.publicWorkers / 1000) * (getClassWageRateCents(c, 'workers') / 100)) * payRatio).toFixed(1)
       );
       const subsidyCost = Number((c.policy.subsidyPerTurn * payRatio).toFixed(1));
 
@@ -4113,7 +4124,11 @@ export function computeFactionEconomy(
       const scalableDesired =
         ownedCities.reduce((s, c) => {
           const labor = laborByCity.get(c.id)!;
-          return s + (labor.publicWorkers / 1000) * c.policy.publicWage + c.policy.subsidyPerTurn;
+          return (
+            s +
+            (labor.publicWorkers / 1000) * (getClassWageRateCents(c, 'workers') / 100) +
+            c.policy.subsidyPerTurn
+          );
         }, 0) +
         desiredEnergyPayoutTotal +
         desiredLogisticsPayoutTotal;
@@ -7052,7 +7067,10 @@ function migrationDestinationScore(
   const housingCap = getCityHousingPopCap(state, destination.id);
   const hasRoom = destination.pop < housingCap;
   if (!hasRoom || (openJobs <= 0 && destination.qol < sourceQol + 8)) return -Infinity;
-  const wage = Math.max(destination.policy.publicWage, destination.privateEco.privateWage ?? BASE_PRIVATE_WAGE);
+  const wage = Math.max(
+    getClassWageRateCents(destination, 'workers') / 100,
+    destination.privateEco.privateWage ?? BASE_PRIVATE_WAGE
+  );
   return (
     Math.min(5, openJobs / 350) * 1.2 +
     (destination.qol - sourceQol) / 13 +

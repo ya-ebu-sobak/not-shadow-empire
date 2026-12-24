@@ -503,12 +503,17 @@ export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits
 export const ENERGY_TARIFF_PRICE = 3.2;
 export const LOGISTICS_TARIFF_PRICE = 0.6;
 
-export const VILLAGE_DEMAND_PER_1K = {
-  food: 0.55,
-  water: 0.3,
-  fuel: 0.2,
+export const VILLAGE_BUY_ALLOWLIST = ['steel', 'fuel', 'hitech'] as const;
+export type VillageBuyResource = (typeof VILLAGE_BUY_ALLOWLIST)[number];
+export const VILLAGE_SELL_ALLOWLIST = ['timber', 'food'] as const;
+export type VillageSellResource = (typeof VILLAGE_SELL_ALLOWLIST)[number];
+
+/** Villages only buy processed goods from cities; raw resources are never allowed. */
+export const VILLAGE_DEMAND_PER_1K: Record<VillageBuyResource, number> = {
   steel: 0.12,
-} as const;
+  fuel: 0.2,
+  hitech: 0.05,
+};
 
 export const VILLAGE_TRADE_PRICE_MULT = 0.9;
 
@@ -1857,8 +1862,15 @@ export const OVERPRODUCTION_STOCK_TARGET_MULT = 2;
 export const PAYBACK_MAX_TURNS = 60;
 export const PAYBACK_MIN_DIVIDEND_PER_UNIT_CENTS = 1;
 export const DEFAULT_TAX_RATE_PCT = 10;
-export const DEFAULT_WAGE_CENTS_PER_1K_WORKERS = 3000; // 30 Cr per 1,000 workers
-export const DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS = 3000; // 30 Cr per 1,000 workers
+export const DEFAULT_WAGE_CENTS_PER_1K_WORKERS = 1500; // 15 Cr per 1,000 workers
+export const DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS = 2475; // 24.75 Cr per 1,000 specialists (1.65x worker baseline)
+export const DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS = 1500; // 15 Cr per 1,000 workers (legacy private snapshot default)
+export const MIN_WORKER_WAGE_CENTS_PER_1K = 500; // 5 Cr floor
+export const MAX_WORKER_WAGE_CENTS_PER_1K = 20000; // 200 Cr cap
+export const MIN_SPECIALIST_WAGE_CENTS_PER_1K = 500; // 5 Cr floor
+export const MAX_SPECIALIST_WAGE_CENTS_PER_1K = 40000; // 400 Cr cap
+export const WAGE_MAX_STEP_PCT = 0.05; // dynamic wage adjustment cap per turn (5%)
+export const WAGE_MAX_STEP_CENTS = 500; // dynamic wage adjustment absolute cap per turn (5 Cr)
 export const TARGET_WORKING_BUFFER_TURNS = 1;
 export const DEPLETION_COST_MULT_AT_ZERO = 1.5; // +150% expansion cost at 0% reserves
 export const DEPLETION_ENERGY_MULT_AT_ZERO = 1.0; // +100% energy use at 0% reserves

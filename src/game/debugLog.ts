@@ -11,6 +11,7 @@ import {
   getCityTotalClassWalletsCents,
   getOwnershipShares,
 } from './money';
+import { getClassWageRateCents } from './wages';
 import type {
   City,
   DebugActionEvent,
@@ -1107,7 +1108,8 @@ function buildCitySummary(
     unemployed: city.privateEco.unemployed,
     openJobs: city.privateEco.openJobs,
     laborCompetition: Boolean(reg?.laborCompetition),
-    publicWage: city.policy.publicWage,
+    workerWageCents: getClassWageRateCents(city, 'workers'),
+    specialistWageCents: getClassWageRateCents(city, 'specialists'),
     privateWage: city.privateEco.privateWage ?? 0,
     citizenCreditsCents: Math.trunc(city.privateEco.citizenCreditsCents),
     regionalPoolCents: Math.trunc(city.privateEco.regionalPoolCents),
@@ -1137,6 +1139,8 @@ function buildCitySummary(
           savingsRate: s.savingsRate,
           taxRate: s.taxRate,
           spendRate: s.spendRate,
+          wageRateCents: ck === 'elites' ? 0 : getClassWageRateCents(city, ck),
+          housingPaidCents: Math.trunc(s.lastHousingPaidCents ?? 0),
         };
       }
       return out;

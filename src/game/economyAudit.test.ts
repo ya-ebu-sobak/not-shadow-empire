@@ -3,14 +3,24 @@ import test from 'node:test';
 
 import {
   CIV_TIER_META,
+  DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
+  DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   ENERGY_TARIFF_PRICE,
   LOGISTICS_TARIFF_PRICE,
+  MAX_SPECIALIST_WAGE_CENTS_PER_1K,
+  MAX_WORKER_WAGE_CENTS_PER_1K,
+  MIN_SPECIALIST_WAGE_CENTS_PER_1K,
+  MIN_WORKER_WAGE_CENTS_PER_1K,
   PHYSICAL_RESOURCE_KEYS,
   RECYCLER_WATER_OUTPUT_MULT,
   SECTOR_DEFS,
   STARTING_BALANCE_BUFFER_MULT,
   STARTING_BALANCE_MAX_ITERATIONS,
   STARTING_BALANCE_STOCK_TURNS,
+  VILLAGE_BUY_ALLOWLIST,
+  VILLAGE_SELL_ALLOWLIST,
+  WAGE_MAX_STEP_CENTS,
+  WAGE_MAX_STEP_PCT,
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   unitCostCents,
@@ -25,9 +35,20 @@ import {
   getTreasuryPropertyFlowForecast,
   isAssetOperatingLoss,
   openHexAssetForOwner,
+  runCityClassMobility,
   runCityPropertyTurn,
   setAssetStateLoadPct,
 } from './propertyEconomy';
+import { advanceNeutralCityArmies } from './neutralArmies';
+import {
+  clampSpecialistWageCents,
+  clampWorkerWageCents,
+  computeBuildingWageDueCents,
+  computeClassWageDueCents,
+  ensureCityWageRates,
+  getClassWageRateCents,
+  stepCityWageRates,
+} from './wages';
 import {
   buildLedgerFlowLines,
   buildStageDrifts,

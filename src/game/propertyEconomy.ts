@@ -3,11 +3,8 @@ import {
   BASE_CITY_HOUSING_CAP,
   CIV_TIER_META,
   CLASS_BASKET_MULT,
-  CLASS_WAGE_MULT,
   DEEP_EXTRACTOR_YIELD,
-  DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS,
   DEFAULT_TAX_RATE_PCT,
-  DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   DIFFICULTY_MULT,
   ENERGY_TARIFF_PRICE,
   INVEST_BUFFER_CAP_STEPS,
@@ -26,7 +23,9 @@ import {
   STARTING_BALANCE_BUFFER_MULT,
   STARTING_BALANCE_MAX_ITERATIONS,
   STARTING_BALANCE_STOCK_TURNS,
+  VILLAGE_BUY_ALLOWLIST,
   VILLAGE_DEMAND_PER_1K,
+  VILLAGE_SELL_ALLOWLIST,
   VILLAGE_TRADE_PRICE_MULT,
   TARGET_WORKING_BUFFER_TURNS,
   TERRAIN_FERTILITY,
@@ -51,6 +50,12 @@ import {
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
+import {
+  computeBuildingWageDueCents,
+  computeClassWageDueCents,
+  getClassWageRateCents,
+  stepCityWageRates,
+} from './wages';
 import {
   addResourceToCityWarehouse,
   depositProductionToCityWarehouse,
@@ -212,7 +217,7 @@ export function setAssetStateLoadPct(
  * demotes on prolonged unemployment/income drop. Transfers strictly proportional wallet cash
  * so money conservation drift stays exactly 0.
  */
-function runCityClassMobility(
+export function runCityClassMobility(
   state: GameState,
   city: City,
   openJobsByClass: Record<SocialClassKey, number>,
@@ -246,18 +251,30 @@ function runCityClassMobility(
   };
 
   const part = Math.max(0.05, WORKFORCE_PARTICIPATION);
-  const workerIncPer1k =
-    classes.workers.pop > 0
-      ? ((classes.workers.lastWagesCents + classes.workers.lastDividendsCents) * 1000) / classes.workers.pop
-      : 0;
-  const specIncPer1k =
+  const netClassIncomeCents = (ck: SocialClassKey): number => {
+    const cls = classes[ck];
+    if (!cls) return 0;
+    if (ck === 'elites') return cls.lastWagesCents + cls.lastDividendsCents;
+    const housing = ck === 'specialists' ? Math.max(0, cls.lastHousingPaidCents ?? 0) : 0;
+    return cls.lastWagesCents - housing;
+  };
+  const workerNetIncPer1k =
+    classes.workers.pop > 0 ? (netClassIncomeCents('workers') * 1000) / classes.workers.pop : 0;
+  const specNetIncPer1k =
+    classes.specialists.pop > 0 ? (netClassIncomeCents('specialists') * 1000) / classes.specialists.pop : 0;
+  const specTotalIncPer1k =
     classes.specialists.pop > 0
-      ? ((classes.specialists.lastWagesCents + classes.specialists.lastDividendsCents) * 1000) / classes.specialists.pop
+      ? (((classes.specialists.lastWagesCents -
+          Math.max(0, classes.specialists.lastHousingPaidCents ?? 0) +
+          classes.specialists.lastDividendsCents) *
+          1000) /
+          classes.specialists.pop)
       : 0;
   const specWealthPerCapita =
     classes.specialists.pop > 0
       ? (classes.specialists.walletCents + classes.specialists.investPoolCents) / classes.specialists.pop
       : 0;
+  const workerWageRateCents = getClassWageRateCents(city, 'workers');
 
   // Track unemployment / income-drop streaks before mobility
   for (const ck of ALL_CLASSES) {
@@ -265,15 +282,16 @@ function runCityClassMobility(
     const activePop = Math.max(1, Math.round(cls.pop * part));
     const unempRatio = cls.unemployed / activePop;
     cls.unemploymentStreak = unempRatio >= 0.25 ? (cls.unemploymentStreak ?? 0) + 1 : 0;
-    const incNow = cls.lastWagesCents + cls.lastDividendsCents;
+    const incNow = netClassIncomeCents(ck);
     const incPerCapita = cls.pop > 0 ? Math.round((incNow * 1000) / cls.pop) : 0;
     const prevInc = cls.prevIncomePerCapitaCents ?? incPerCapita;
     cls.incomeDropStreak = prevInc > 0 && incPerCapita < prevInc * 0.85 ? (cls.incomeDropStreak ?? 0) + 1 : 0;
     cls.prevIncomePerCapitaCents = Math.round(prevInc * 0.6 + incPerCapita * 0.4);
   }
 
-  // Upward: Worker -> Specialist (open specialist jobs, education/civTier, positive worker income)
-  if (openJobsByClass.specialists > 0 && civTier >= 1 && workerIncPer1k >= 400) {
+  // Upward: Worker -> Specialist only when open specialist jobs pay a better NET wage
+  // (specialists pay housing; dividends are ignored for this comparison).
+  if (openJobsByClass.specialists > 0 && specNetIncPer1k > workerNetIncPer1k) {
     const eduMult = 0.6 + civTier * 0.25;
     const capByPop = Math.floor(classes.workers.pop * 0.03 * eduMult);
     const capByJobs = Math.ceil(openJobsByClass.specialists / part);
@@ -282,7 +300,7 @@ function runCityClassMobility(
   }
 
   // Upward: Specialist -> Elite (accumulated capital + income)
-  if (specWealthPerCapita >= 200 && specIncPer1k >= 1200) {
+  if (specWealthPerCapita >= 200 && specTotalIncPer1k >= 1200) {
     const k = Math.floor(classes.specialists.pop * 0.012);
     if (k > 0) moveClass('specialists', 'elites', k);
   }
@@ -291,6 +309,19 @@ function runCityClassMobility(
   if (classes.elites.unemploymentStreak >= 2 || classes.elites.incomeDropStreak >= 2) {
     const k = Math.floor(classes.elites.pop * 0.04);
     if (k > 0) moveClass('elites', 'specialists', k);
+  }
+
+  // Worker shortage with worker wage rate above specialist NET income:
+  // unemployed or less-profitable specialists move into worker jobs.
+  if (openJobsByClass.workers > 0 && classes.specialists.pop > 10) {
+    if (workerWageRateCents > specNetIncPer1k) {
+      const shortageTarget = Math.ceil(openJobsByClass.workers / part);
+      const specUnemployed = Math.max(0, classes.specialists.unemployed ?? 0);
+      const lessProfitable = Math.floor(classes.specialists.pop * 0.03);
+      const candidates = Math.max(specUnemployed, lessProfitable);
+      const k = Math.min(classes.specialists.pop - 10, shortageTarget, candidates);
+      if (k > 0) moveClass('specialists', 'workers', k);
+    }
   }
 
   // Downward: Specialist -> Worker on prolonged unemployment or falling income
@@ -1873,11 +1904,7 @@ export function computeCityPropertyPreview(
   }
   const energyCostPerUnitCents = Math.round(site.energyNeedPerUnit * ENERGY_TARIFF_PRICE * 100);
   const lisCostPerUnitCents = Math.round(def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
-  const wageRate =
-    city.owner >= 0
-      ? Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100))
-      : DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS;
-  const expectedWagePerUnitCents = Math.round((def.workersPerUnit * wageRate) / 1000);
+  const expectedWagePerUnitCents = computeBuildingWageDueCents(city, sector, def.workersPerUnit);
   const expectedUpkeepPerUnitCents = def.upkeepCentsPerUnit;
   const taxRate = city.owner >= 0 ? Math.max(0, Math.min(40, city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)) : 0;
   const estTaxPerUnit = Math.round((expectedRevenuePerUnitCents * taxRate) / 100);
@@ -3480,6 +3507,7 @@ export function runCityPropertyTurn(
         ledger,
       });
       cityClasses.specialists.lastBaseConsumptionCents += paidSpec;
+      cityClasses.specialists.lastHousingPaidCents += paidSpec;
       paid += paidSpec;
       creditAssetRev(a.id, paid);
       return;
@@ -3671,7 +3699,6 @@ export function runCityPropertyTurn(
 
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
   const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
-  const villageTradeKeys: PhysicalResourceKey[] = ['food', 'water', 'fuel', 'steel'];
   for (const village of connectedVillages) {
     if (!Number.isInteger(village.creditsCents)) {
       village.creditsCents = Math.max(5000, Math.round((village.pop ?? 5000) * 12));
@@ -3680,20 +3707,14 @@ export function runCityPropertyTurn(
     const vRef: WalletRef = { kind: 'village', villageId: village.id };
     const vPopK = village.pop / 1000;
 
-    // Village buys surplus essentials from private warehouse (above safetyReserve)
-    // and, when allowed by "Продажа из госсклада", from the same remaining pubOffer
-    // pool (never pushing pubStock below threshold X / default reserve, especially fuel & steel).
-    for (const rk of villageTradeKeys) {
+    // Village buys ONLY processed goods from the private warehouse (above safetyReserve).
+    // Raw resources are forbidden and public/state stock is never sold to villages.
+    for (const rk of VILLAGE_BUY_ALLOWLIST) {
       const privAvail = getWarehouseTotal(city, rk, 'privateTotal');
-      const privSafetyReserve = rk === 'food' ? popK * 4 : rk === 'water' ? popK * 2 : rk === 'steel' ? 20 : 0;
+      const privSafetyReserve = rk === 'steel' ? 20 : rk === 'hitech' ? 5 : 0;
       const privExportable = Math.max(0, privAvail - privSafetyReserve);
-      const pubAvail = getWarehouseTotal(city, rk, 'state');
-      const pubAboveReserve = Math.max(0, pubAvail - (effectivePubReserve[rk] ?? 0));
-      const pubExportable = isNeutral
-        ? 0
-        : Math.min(Math.max(0, remainingPubOffer[rk] ?? 0), pubAboveReserve);
-      const exportable = privExportable + pubExportable;
-      const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk as keyof typeof VILLAGE_DEMAND_PER_1K];
+      const exportable = privExportable;
+      const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk];
       const buyQty = Math.min(exportable, demand);
       if (buyQty <= 0.05) continue;
       const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
@@ -3704,9 +3725,8 @@ export function runCityPropertyTurn(
         unitPriceCents,
         reasonPrefix: `village_buy:${village.id}`,
         deductPhysical: true,
-        usePubOfferLimit: true,
+        privateSellersOnly: true,
         maxPrivOffer: privExportable,
-        maxPubOffer: pubExportable,
         breakdownLabel: `Торговля с деревней (${village.name})`,
         breakdownDetail: city.name,
       });
@@ -3728,7 +3748,7 @@ export function runCityPropertyTurn(
       0
     );
     if (totalPrivatePoolSpendable > 200) {
-      for (const rk of ['timber', 'food'] as PhysicalResourceKey[]) {
+      for (const rk of VILLAGE_SELL_ALLOWLIST) {
         const cityStockNow = getWarehouseTotal(city, rk, 'total');
         const avgC = Math.max(2, city.avgConsumption?.[rk] ?? 5);
         if (!lowVillageCash && cityStockNow / avgC >= 10) continue;
@@ -3994,9 +4014,6 @@ export function runCityPropertyTurn(
   clearAllInputHolds();
 
   // --- STEP 4 & 5: Wages, Upkeep, Sales Tax, Dividends & Hard Loss Rule ---
-  const wageRateCentsPer1k = isNeutral
-    ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-    : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100));
   const taxRatePct = isNeutral
     ? 0
     : Math.max(0, Math.min(40, Math.round(city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)));
@@ -4017,7 +4034,14 @@ export function runCityPropertyTurn(
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     const revPaidCents = assetRevenueCents.get(a.id) ?? 0;
 
-    const wagesDueCents = Math.round((wAlloc * wageRateCentsPer1k) / 1000);
+    const mix = getSectorStaffingMix(a.sector);
+    const classWageDue: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+    let wagesDueCents = 0;
+    for (const ck of activeClassKeys) {
+      const due = computeClassWageDueCents(wAlloc, mix[ck], getClassWageRateCents(city, ck));
+      classWageDue[ck] = due;
+      wagesDueCents += due;
+    }
     const upkeepDueCents = Math.round(a.units * def.upkeepCentsPerUnit);
     const taxDueCents = isNeutral ? 0 : Math.round((revPaidCents * taxRatePct) / 100);
     const totalDueCents = wagesDueCents + upkeepDueCents + taxDueCents;
@@ -4051,23 +4075,10 @@ export function runCityPropertyTurn(
       lossDownsized = true;
     }
 
-    const mix = getSectorStaffingMix(a.sector);
-    const wageWeights: Record<SocialClassKey, number> = {
-      workers: mix.workers * CLASS_WAGE_MULT.workers,
-      specialists: mix.specialists * CLASS_WAGE_MULT.specialists,
-      elites: mix.elites * CLASS_WAGE_MULT.elites,
-    };
-    const wSum = Math.max(1e-6, wageWeights.workers + wageWeights.specialists + wageWeights.elites);
     let wagesPaidCents = 0;
-    let remWage = wagesDueCents;
-    for (let ci = 0; ci < activeClassKeys.length; ci++) {
-      const ck = activeClassKeys[ci];
-      const ask =
-        ci === activeClassKeys.length - 1
-          ? remWage
-          : Math.min(remWage, Math.round((wagesDueCents * wageWeights[ck]) / wSum));
+    for (const ck of activeClassKeys) {
+      const ask = classWageDue[ck];
       if (ask <= 0) continue;
-      remWage -= ask;
       const paidW = transfer(state, assetRef, classWalletRef(ck), ask, `wages:${a.sector}:${ck}`, {
         capToAvailable: true,
         ledger,
@@ -4455,15 +4466,12 @@ export function runCityPropertyTurn(
   };
   const nextCityPop = Math.max(500, city.pop + births - deaths);
   applyCityPopDelta(city, nextCityPop - city.pop);
-  // Pre-compute class employment & open jobs so mobility reacts to this turn's labor market.
-  const preClassEmp: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+  // Pre-compute class labor demand so mobility and wage dynamics react to this turn's market.
   const preClassNeed: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
   for (const a of cityAssets) {
-    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const mix = getSectorStaffingMix(a.sector);
     for (const ck of activeClassKeys) {
-      preClassEmp[ck] += wAlloc * mix[ck];
       preClassNeed[ck] += wNeed * mix[ck];
     }
   }
@@ -4472,25 +4480,29 @@ export function runCityPropertyTurn(
     specialists: 0,
     elites: 0,
   };
-  for (const ck of activeClassKeys) {
-    const cls = cityClasses[ck];
-    if (!cls) continue;
-    const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
-    const emp = Math.min(activePop, Math.round(preClassEmp[ck]));
-    cls.employed = emp;
-    cls.unemployed = Math.max(0, activePop - emp);
-    openJobsByClass[ck] = Math.max(0, Math.round(preClassNeed[ck]) - emp);
-  }
+  const classSignals: Partial<
+    Record<SocialClassKey, { needed: number; employed: number; activePop: number; unemployed: number }>
+  > = {};
+  const syncClassLaborSignals = () => {
+    for (const ck of activeClassKeys) {
+      const cls = cityClasses[ck];
+      if (!cls) continue;
+      const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
+      const needed = Math.max(0, Math.round(preClassNeed[ck]));
+      const employed = Math.min(activePop, needed);
+      cls.employed = employed;
+      cls.unemployed = Math.max(0, activePop - employed);
+      openJobsByClass[ck] = Math.max(0, needed - employed);
+      classSignals[ck] = { needed, employed, activePop, unemployed: cls.unemployed };
+    }
+  };
+  syncClassLaborSignals();
   if (activeClassKeys.length > 0) runCityClassMobility(state, city, openJobsByClass, civTier, ledger);
-  // Re-sync employment against post-mobility class sizes.
-  for (const ck of activeClassKeys) {
-    const cls = cityClasses[ck];
-    if (!cls) continue;
-    const activePop = Math.max(0, Math.round(cls.pop * WORKFORCE_PARTICIPATION));
-    const emp = Math.min(activePop, Math.round(preClassEmp[ck]));
-    cls.employed = emp;
-    cls.unemployed = Math.max(0, activePop - emp);
-  }
+  // Re-sync class employment against post-mobility class sizes before adjusting wages.
+  syncClassLaborSignals();
+  // Separate dynamic wage adjustment for workers and specialists based on this turn's
+  // class-specific labor demand/supply (vacancies raise the rate, unemployment lowers it).
+  stepCityWageRates(city, classSignals);
   const plantHeatSuppliedTotal = [...heatingPlants, ...heatRecyclers].reduce(
     (sum, a) => sum + (assetHeatSupplied.get(a.id) ?? 0),
     0
@@ -5905,11 +5917,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
 
   const computeStarterCashCents = (city: City, sector: AssetSector, units: number): number => {
     const def = SECTOR_DEFS[sector];
-    const wageRate =
-      city.owner < 0
-        ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((city.policy?.publicWage ?? 30) * 100));
-    const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
+    const starterWages = computeBuildingWageDueCents(city, sector, units * def.workersPerUnit);
     const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
     let starterInputs = 0;
     for (const [rk, amt] of Object.entries(def.inputsPerUnit)) {
@@ -6245,11 +6253,7 @@ export function balanceCityStartingEconomy(
 
   const defaultCash = (c: City, sector: AssetSector, units: number): number => {
     const def = SECTOR_DEFS[sector];
-    const wageRate =
-      c.owner < 0
-        ? DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS
-        : Math.max(DEFAULT_WAGE_CENTS_PER_1K_WORKERS, Math.round((c.policy?.publicWage ?? 30) * 100));
-    const starterWages = Math.round((units * def.workersPerUnit * wageRate) / 1000);
+    const starterWages = computeBuildingWageDueCents(c, sector, units * def.workersPerUnit);
     const starterUpkeep = Math.round(units * def.upkeepCentsPerUnit);
     let starterInputs = 0;
     for (const [rk, amt] of Object.entries(def.inputsPerUnit)) {

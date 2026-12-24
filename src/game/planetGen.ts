@@ -1,4 +1,6 @@
 import {
+  DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
+  DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   MAP_SIZES,
   RICHNESS_RESERVES_MULT,
   TERRAIN_FERTILITY,
@@ -156,8 +158,9 @@ function makeInitialCity(
       migrationIn: 0,
       netChange: 0,
     },
+    workerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
+    specialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
     policy: {
-      publicWage: 30,
       incomeTaxRate: isCapital ? 15 : 0,
       salesTaxRate: isCapital ? 10 : 0,
       subsidyPerTurn: 0,

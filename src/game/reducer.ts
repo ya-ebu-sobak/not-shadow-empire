@@ -153,6 +153,7 @@ import {
   completePendingAssetSteelOrders,
   cancelPendingAssetSteelOrder,
 } from './propertyEconomy';
+import { clampSpecialistWageCents, clampWorkerWageCents, ensureCityWageRates } from './wages';
 import type {
   AssetSector,
   BuildMaterial,
@@ -166,6 +167,7 @@ import type {
   PhysicalResourceKey,
   PlanetConfig,
   RawResourceType,
+  RegionPolicy,
   ReservedMaterialsByOwner,
   ResourceCost,
   RoadTier,
@@ -3224,12 +3226,28 @@ function gameReducerCore(
       const next = structuredClone(state);
       const city = next.cities.find((c) => c.id === action.cityId);
       if (!city || city.owner !== next.currentFaction) return state;
-      const sanitizedPatch = { ...action.patch };
-      if (sanitizedPatch.publicWage !== undefined) {
-        if (!Number.isFinite(sanitizedPatch.publicWage)) return state;
-        sanitizedPatch.publicWage = Math.max(0, Math.min(200, Math.round(sanitizedPatch.publicWage)));
+      const rawPatch = action.patch as Partial<RegionPolicy> & {
+        workerWageCents?: number;
+        specialistWageCents?: number;
+      };
+      const { workerWageCents, specialistWageCents, publicWage, ...policyPatch } = rawPatch;
+      if (workerWageCents !== undefined) {
+        if (!Number.isFinite(workerWageCents)) return state;
+        city.workerWageCents = clampWorkerWageCents(workerWageCents);
       }
-      city.policy = { ...city.policy, ...sanitizedPatch };
+      if (specialistWageCents !== undefined) {
+        if (!Number.isFinite(specialistWageCents)) return state;
+        city.specialistWageCents = clampSpecialistWageCents(specialistWageCents);
+      }
+      if (publicWage !== undefined && Number.isFinite(publicWage)) {
+        city.workerWageCents = clampWorkerWageCents(publicWage * 100);
+      }
+      if (policyPatch.subsidyPerTurn !== undefined) {
+        if (!Number.isFinite(policyPatch.subsidyPerTurn)) return state;
+        policyPatch.subsidyPerTurn = Math.max(0, Math.min(100, Math.round(policyPatch.subsidyPerTurn)));
+      }
+      city.policy = { ...city.policy, ...policyPatch };
+      ensureCityWageRates(city);
       return next;
     }
     case 'SUBSIDIZE_REGION': {

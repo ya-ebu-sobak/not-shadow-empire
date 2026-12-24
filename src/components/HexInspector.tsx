@@ -211,7 +211,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   const [recruitAsHq, setRecruitAsHq] = useState(false);
   const [showAllCityRes, setShowAllCityRes] = useState(false);
   const [showAllCityPrices, setShowAllCityPrices] = useState(false);
-  const [wageDraft, setWageDraft] = useState<string | null>(null);
+  const [workerWageDraft, setWorkerWageDraft] = useState<string | null>(null);
+  const [specialistWageDraft, setSpecialistWageDraft] = useState<string | null>(null);
 
   const selectedUnitsList = state.units.filter(
     (u) => selectedUnitIds.includes(u.id) && u.carriedBy === null
@@ -2574,7 +2575,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       <div className="px-2.5 py-1.5 rounded border border-[#FACC15]/40 bg-[#FACC15]/10 text-[11px] text-[#FACC15] flex items-center justify-between gap-2">
                         <span>Конкуренция за рабочую силу:</span>
                         <span className="font-mono-tabular font-semibold shrink-0">
-                          частн. {regSnap.privateWage.toFixed(1)} vs гос {city.policy.publicWage.toFixed(1)}
+                          частн. {regSnap.privateWage.toFixed(1)} vs гос раб. {(city.workerWageCents / 100).toFixed(2)} / спец. {(city.specialistWageCents / 100).toFixed(2)}
                         </span>
                       </div>
                     )}
@@ -2594,125 +2595,121 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
 
                     {/* Fiscal & Wage Policy Steppers */}
                     <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between text-xs bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5">
-                        <div>
-                          <div className="text-[#E6EDF3]">Госзарплата</div>
-                          <div className="text-[10px] text-[#8B98A8] font-mono-tabular">
-                            −{regSnap.publicWagesCost} Кред/ход
+                      {([
+                        {
+                          key: 'workerWageCents' as const,
+                          label: 'Зарплата рабочих',
+                          cents: city.workerWageCents,
+                          draft: workerWageDraft,
+                          setDraft: setWorkerWageDraft,
+                          maxCr: 200,
+                        },
+                        {
+                          key: 'specialistWageCents' as const,
+                          label: 'Зарплата специалистов',
+                          cents: city.specialistWageCents,
+                          draft: specialistWageDraft,
+                          setDraft: setSpecialistWageDraft,
+                          maxCr: 400,
+                        },
+                      ]).map((row) => {
+                        const curCr = row.cents / 100;
+                        const applyCr = (cr: number) => {
+                          const clamped = Math.max(0, Math.min(row.maxCr, cr));
+                          const patch =
+                            row.key === 'workerWageCents'
+                              ? { workerWageCents: Math.round(clamped * 100) }
+                              : { specialistWageCents: Math.round(clamped * 100) };
+                          onDispatch({
+                            type: 'UPDATE_REGION_POLICY',
+                            cityId: city.id,
+                            patch,
+                          });
+                        };
+                        const dispatchCr = (cr: number) => {
+                          setWorkerWageDraft(null);
+                          setSpecialistWageDraft(null);
+                          applyCr(cr);
+                        };
+                        return (
+                          <div
+                            key={row.key}
+                            className="flex items-center justify-between text-xs bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5"
+                          >
+                            <div>
+                              <div className="text-[#E6EDF3]">{row.label}</div>
+                              <div className="text-[10px] text-[#8B98A8] font-mono-tabular">
+                                {curCr.toFixed(2)} Кр / 1 000 / ход
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => dispatchCr(curCr - 5)}
+                                className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
+                                title="−5"
+                              >
+                                −5
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => dispatchCr(curCr - 1)}
+                                className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                                title="−1"
+                              >
+                                −
+                              </button>
+                              <input
+                                type="number"
+                                min={0}
+                                max={row.maxCr}
+                                step={0.25}
+                                value={row.draft ?? String(Number(curCr.toFixed(2)))}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  row.setDraft(raw);
+                                  if (/^\d+(?:[.,]\d+)?$/.test(raw)) {
+                                    const v = parseFloat(raw.replace(',', '.'));
+                                    if (Number.isFinite(v)) applyCr(v);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  if (row.draft !== null) {
+                                    const parsed = parseFloat(row.draft.replace(',', '.'));
+                                    if (Number.isFinite(parsed)) applyCr(parsed);
+                                    row.setDraft(null);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    (e.currentTarget as HTMLInputElement).blur();
+                                  } else if (e.key === 'Escape') {
+                                    row.setDraft(null);
+                                    (e.currentTarget as HTMLInputElement).blur();
+                                  }
+                                }}
+                                className="font-mono-tabular w-14 h-6 text-center text-[#E6EDF3] bg-[#0F1419] border border-[#2A3441] focus:border-[#E08A3C] focus:outline-none rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => dispatchCr(curCr + 1)}
+                                className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                                title="+1"
+                              >
+                                +
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => dispatchCr(curCr + 5)}
+                                className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
+                                title="+5"
+                              >
+                                +5
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWageDraft(null);
-                              onDispatch({
-                                type: 'UPDATE_REGION_POLICY',
-                                cityId: city.id,
-                                patch: {
-                                  publicWage: Math.max(0, Math.round(city.policy.publicWage) - 5),
-                                },
-                              });
-                            }}
-                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
-                            title="−5"
-                          >
-                            −5
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWageDraft(null);
-                              onDispatch({
-                                type: 'UPDATE_REGION_POLICY',
-                                cityId: city.id,
-                                patch: {
-                                  publicWage: Math.max(0, Math.round(city.policy.publicWage) - 1),
-                                },
-                              });
-                            }}
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
-                            title="−1"
-                          >
-                            −
-                          </button>
-                          <input
-                            type="number"
-                            min={0}
-                            max={200}
-                            step={1}
-                            value={wageDraft ?? String(Math.round(city.policy.publicWage))}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              setWageDraft(raw);
-                              if (/^\d+$/.test(raw)) {
-                                const v = Math.max(0, Math.min(200, parseInt(raw, 10)));
-                                onDispatch({
-                                  type: 'UPDATE_REGION_POLICY',
-                                  cityId: city.id,
-                                  patch: { publicWage: v },
-                                });
-                              }
-                            }}
-                            onBlur={() => {
-                              if (wageDraft !== null) {
-                                const parsed = parseInt(wageDraft, 10);
-                                if (Number.isFinite(parsed)) {
-                                  onDispatch({
-                                    type: 'UPDATE_REGION_POLICY',
-                                    cityId: city.id,
-                                    patch: { publicWage: Math.max(0, Math.min(200, parsed)) },
-                                  });
-                                }
-                              }
-                              setWageDraft(null);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                (e.currentTarget as HTMLInputElement).blur();
-                              } else if (e.key === 'Escape') {
-                                setWageDraft(null);
-                                (e.currentTarget as HTMLInputElement).blur();
-                              }
-                            }}
-                            className="font-mono-tabular w-11 h-6 text-center text-[#E6EDF3] bg-[#0F1419] border border-[#2A3441] focus:border-[#E08A3C] focus:outline-none rounded [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWageDraft(null);
-                              onDispatch({
-                                type: 'UPDATE_REGION_POLICY',
-                                cityId: city.id,
-                                patch: {
-                                  publicWage: Math.min(200, Math.round(city.policy.publicWage) + 1),
-                                },
-                              });
-                            }}
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
-                            title="+1"
-                          >
-                            +
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWageDraft(null);
-                              onDispatch({
-                                type: 'UPDATE_REGION_POLICY',
-                                cityId: city.id,
-                                patch: {
-                                  publicWage: Math.min(200, Math.round(city.policy.publicWage) + 5),
-                                },
-                              });
-                            }}
-                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10.5px] font-mono-tabular text-[#E6EDF3]"
-                            title="+5"
-                          >
-                            +5
-                          </button>
-                        </div>
-                      </div>
+                        );
+                      })}
 
                       <div className="flex items-center justify-between text-xs bg-[#141A21] border border-[#2A3441] rounded px-2.5 py-1.5">
                         <div>
