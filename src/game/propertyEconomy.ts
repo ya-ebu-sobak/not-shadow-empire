@@ -24,6 +24,9 @@ import {
   STARTING_BALANCE_BUFFER_MULT,
   STARTING_BALANCE_MAX_ITERATIONS,
   STARTING_BALANCE_STOCK_TURNS,
+  STARTING_SURVIVAL_MAX_RATIO,
+  STARTING_SURVIVAL_MIN_RATIO,
+  STARTING_SURVIVAL_TARGET_RATIO,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_DEMAND_PER_1K,
   VILLAGE_SELL_ALLOWLIST,
@@ -105,6 +108,8 @@ import {
   hasAnyRoadEdge,
   hexDistance,
   hexKey,
+  riverEdgeKey,
+  setRoadEdgeTier,
   tileHasRiver,
   tileHasSeaNeighbor,
 } from './hexMath';
@@ -148,6 +153,7 @@ import type {
   EquityMap,
   FactionStockpile,
   GameState,
+  HexBuildingType,
   HexTile,
   LogisticsSnapshot,
   MoneyTransferRecord,
@@ -6402,14 +6408,26 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
     ensureCityMarketPricesCents(city);
     const isNeutral = city.owner < 0;
 
-    // Seed urban city assets from city.buildings counts using SECTOR_DEFS.starterUnits
+    // Seed urban city assets from city.buildings counts.
+    // Player cities get exact minimal housing (only capacity above BASE_CITY_HOUSING_CAP).
     for (const [bKey, count] of Object.entries(city.buildings ?? {})) {
       const cnt = Math.max(0, Math.trunc(count ?? 0));
       if (cnt <= 0) continue;
       const sector = cityBuildingToSector[bKey];
       if (!sector) continue;
-      const baseStarter = SECTOR_DEFS[sector].starterUnits;
-      const units = Math.min(MAX_ASSET_UNITS, cnt * baseStarter);
+      let units: number;
+      if (!isNeutral && sector === 'housing') {
+        const capPerUnit = SECTOR_DEFS.housing.housingCapacityPerUnit ?? 2500;
+        const housingDeficit = Math.max(0, city.pop - BASE_CITY_HOUSING_CAP);
+        units = housingDeficit > 0 ? Math.min(MAX_ASSET_UNITS, Math.ceil(housingDeficit / capPerUnit)) : 0;
+        if (units <= 0) {
+          city.buildings.housing = 0;
+          continue;
+        }
+      } else {
+        const baseStarter = SECTOR_DEFS[sector].starterUnits;
+        units = Math.min(MAX_ASSET_UNITS, cnt * baseStarter);
+      }
       const bookVal = expansionRangeCostCents(sector, 0, units, 1);
       const equity: EquityMap = isNeutral
         ? {
@@ -6446,9 +6464,24 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       for (const b of tile.buildings ?? []) {
         const sector = hexBuildingToSector[b.type];
         if (!sector) continue;
+        // Player cities start survival-only: skip any non-survival industry on Turn 1.
+        if (
+          !isNeutral &&
+          sector !== 'farm' &&
+          sector !== 'water' &&
+          sector !== 'glacier_water' &&
+          sector !== 'wind_water' &&
+          sector !== 'recycler' &&
+          sector !== 'truck_station'
+        ) {
+          continue;
+        }
         const ev = evaluateAssetSite(state, city, sector, tile, riverSet, b.resource);
         const baseStarter = SECTOR_DEFS[sector].starterUnits;
-        const units = Math.min(ev.hardCap ?? MAX_ASSET_UNITS, Math.max(baseStarter, (b.level ?? 1) * baseStarter));
+        // Player survival assets start at 1 unit so the survival balancer scales them tightly without overshoot.
+        const units = !isNeutral
+          ? Math.min(ev.hardCap ?? MAX_ASSET_UNITS, 1)
+          : Math.min(ev.hardCap ?? MAX_ASSET_UNITS, Math.max(baseStarter, (b.level ?? 1) * baseStarter));
         const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
         const isPriv = isNeutral || b.ownership === 'private';
         const equity: EquityMap = isPriv
@@ -6481,82 +6514,46 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       }
     }
 
-    // Bootstrap baseline extractors and fuel logistics for capitals before balancing.
+    // Player capitals start survival-only: ensure truck_station exists on the capital hex,
+    // with ZERO industrial extractors or refineries (deposits stay untouched for the future).
     if (!isNeutral && city.isCapital) {
-      const cityAssetsNow = () => state.assets.filter((a) => a.cityId === city.id && a.units > 0);
-      const hasSectorNow = (s: AssetSector) => cityAssetsNow().some((a) => a.sector === s);
-      const seedCapitalAsset = (
-        sector: AssetSector,
-        tile: HexTile | null,
-        unitsOverride?: number,
-        privOwned = false
-      ) => {
-        const def = SECTOR_DEFS[sector];
-        const ev = evaluateAssetSite(state, city, sector, def.isUrban ? null : tile, riverSet);
-        if (!ev.valid) return null;
-        const units = Math.min(
-          ev.hardCap ?? MAX_ASSET_UNITS,
-          Math.max(def.starterUnits, Math.trunc(unitsOverride ?? def.starterUnits))
-        );
-        const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
-        const equity: EquityMap = privOwned
-          ? {
-              state: 0,
-              elites: Math.round(bookVal * 0.7),
-              specialists: Math.round(bookVal * 0.2),
-              workers: bookVal - Math.round(bookVal * 0.7) - Math.round(bookVal * 0.2),
-            }
-          : {
-              state: Math.round(bookVal * 0.7),
-              elites: Math.round(bookVal * 0.18),
-              specialists: Math.round(bookVal * 0.08),
-              workers:
-                bookVal -
-                Math.round(bookVal * 0.7) -
-                Math.round(bookVal * 0.18) -
-                Math.round(bookVal * 0.08),
-            };
-        return createPropertyAsset(state, {
-          cityId: city.id,
-          hexId: def.isUrban || !tile ? null : hexKey(tile.x, tile.y),
-          sector,
-          units,
-          hardCap: ev.hardCap,
-          equityCents: equity,
-          cashCents: computeStarterCashCents(city, sector, units),
-        });
-      };
-
       const cityTile = state.tiles[city.y * state.width + city.x];
-
-      // Ensure truck_station exists on the capital hex and starter fuel covers its operation.
-      if (cityTile && !hasSectorNow('truck_station')) {
-        seedCapitalAsset('truck_station', cityTile, undefined, false);
+      const hasTruckStation = state.assets.some(
+        (a) => a.cityId === city.id && a.sector === 'truck_station' && a.units > 0
+      );
+      if (cityTile && !hasTruckStation) {
+        const ev = evaluateAssetSite(state, city, 'truck_station', cityTile, riverSet);
+        if (ev.valid) {
+          const bookVal = expansionRangeCostCents('truck_station', 0, 1, ev.reserveRatio);
+          const stateEq = Math.round(bookVal * 0.7);
+          const eliteEq = Math.round(bookVal * 0.18);
+          const specEq = Math.round(bookVal * 0.08);
+          createPropertyAsset(state, {
+            cityId: city.id,
+            hexId: hexKey(cityTile.x, cityTile.y),
+            sector: 'truck_station',
+            units: 1,
+            hardCap: ev.hardCap,
+            equityCents: {
+              state: stateEq,
+              elites: eliteEq,
+              specialists: specEq,
+              workers: bookVal - stateEq - eliteEq - specEq,
+            },
+            cashCents: computeStarterCashCents(city, 'truck_station', 1),
+          });
+        }
       }
       const fuelHave = getWarehouseTotal(city, 'fuel', 'state');
       if (fuelHave < 60) {
         addWarehouseQty(city, 'fuel', 'state', toStockUnits(60 - fuelHave));
       }
-
-      // Basic extractors for nearby owned deposits (iron, coal, oil). No gifted coal stock!
-      for (const depSector of ['iron', 'coal', 'oil'] as AssetSector[]) {
-        if (hasSectorNow(depSector)) continue;
-        const found = findCandidateHexForSector(state, city, depSector);
-        if (found) {
-          seedCapitalAsset(depSector, found.tile, undefined, false);
-        }
-      }
-
-      // Refinery if oil extractor exists nearby (so fuel chain works out of the box).
-      if (hasSectorNow('oil') && !hasSectorNow('refinery')) {
-        seedCapitalAsset('refinery', null, undefined, false);
-      }
     }
 
-    // Balance full production chains (population + all built asset inputs) up to +5%
-    // for EVERY city (capitals and neutrals alike) before Turn 1.
-    // Neutral cities run preSimulateNeutralCities(state, 6) immediately afterwards,
-    // so only non-neutral cities receive the pre-turn-1 warehouse buffer here to avoid double-stocking.
+    // Balance starting economy before Turn 1:
+    // - Player cities: survival-only (food & water tight at 95%-110%, basic recycler for energy/ruins,
+    //   minimal housing, logistics strictly to food/water hexes, zero industry).
+    // - Neutral cities: full-chain balance (stockTurns: 0 because preSimulateNeutralCities runs next).
     balanceCityStartingEconomy(state, city, riverSet, {
       computeStarterCashCents,
       stockTurns: isNeutral ? 0 : STARTING_BALANCE_STOCK_TURNS,
@@ -6700,6 +6697,7 @@ export function balanceCityStartingEconomy(
     bufferMult?: number;
     maxIterations?: number;
     stockTurns?: number;
+    mode?: 'survival' | 'full';
     computeStarterCashCents?: (city: City, sector: AssetSector, units: number) => number;
   }
 ): BalanceStartingEconomyResult {
@@ -6710,6 +6708,7 @@ export function balanceCityStartingEconomy(
     Math.min(STARTING_BALANCE_MAX_ITERATIONS, Math.trunc(opts?.maxIterations ?? STARTING_BALANCE_MAX_ITERATIONS))
   );
   const isNeutral = city.owner < 0;
+  const mode: 'survival' | 'full' = opts?.mode ?? (isNeutral ? 'full' : 'survival');
   const availableWorkers = Math.round(city.pop * WORKFORCE_PARTICIPATION);
   const cityKeySet = new Set(state.cities.map((c) => hexKey(c.x, c.y)));
   const villageKeySet = new Set((state.villages ?? []).map((v) => hexKey(v.x, v.y)));
@@ -6757,9 +6756,14 @@ export function balanceCityStartingEconomy(
     return best?.tile ?? null;
   };
 
-  const expandAsset = (asset: PropertyAsset, neededOutput: number, outputPerUnit: number): boolean => {
-    if (neededOutput <= 1e-4 || outputPerUnit <= 1e-6) return false;
-    const desiredAdd = Math.max(1, Math.ceil(neededOutput / outputPerUnit));
+  const expandAsset = (asset: PropertyAsset, neededOutput: number, outputPerUnit: number, exactUnitsOverride?: number): boolean => {
+    const desiredAdd =
+      exactUnitsOverride !== undefined
+        ? Math.trunc(exactUnitsOverride)
+        : neededOutput > 1e-4 && outputPerUnit > 1e-6
+          ? Math.max(1, Math.ceil(neededOutput / outputPerUnit))
+          : 0;
+    if (desiredAdd <= 0) return false;
     const cap = asset.hardCap ?? MAX_ASSET_UNITS;
     const roomCap = Math.max(0, cap - asset.units);
     if (roomCap <= 0) return false;
@@ -6792,7 +6796,9 @@ export function balanceCityStartingEconomy(
     sector: AssetSector,
     tile: HexTile | null,
     neededOutput: number,
-    privOwned: boolean
+    privOwned: boolean,
+    allowBelowStarter = false,
+    exactUnitsOverride?: number
   ): PropertyAsset | null => {
     const def = SECTOR_DEFS[sector];
     if (!def.isUrban && !tile) return null;
@@ -6813,12 +6819,15 @@ export function balanceCityStartingEconomy(
       perUnit = def.heatOutputPerUnit;
     }
     const desiredUnits =
-      neededOutput > 0 && perUnit > 1e-6 ? Math.ceil(neededOutput / perUnit) : def.starterUnits;
-    const units = Math.min(
-      ev.hardCap ?? MAX_ASSET_UNITS,
-      roomWorkers,
-      Math.max(Math.min(def.starterUnits, roomWorkers), desiredUnits)
-    );
+      exactUnitsOverride !== undefined
+        ? Math.max(1, Math.trunc(exactUnitsOverride))
+        : neededOutput > 0 && perUnit > 1e-6
+          ? Math.ceil(neededOutput / perUnit)
+          : allowBelowStarter
+            ? 1
+            : def.starterUnits;
+    const minUnits = allowBelowStarter ? 1 : Math.min(def.starterUnits, roomWorkers);
+    const units = Math.min(ev.hardCap ?? MAX_ASSET_UNITS, roomWorkers, Math.max(minUnits, desiredUnits));
     if (units <= 0) return null;
 
     const bookVal = expansionRangeCostCents(sector, 0, units, ev.reserveRatio);
@@ -6891,6 +6900,467 @@ export function balanceCityStartingEconomy(
 
   let anyChange = false;
   let iterations = 0;
+
+  if (mode === 'survival') {
+    const connectStarterRoadTo = (target: HexTile): void => {
+      if (target.x === city.x && target.y === city.y) return;
+      if (!state.roadEdges) state.roadEdges = {};
+      const dist = hexDistance(city.x, city.y, target.x, target.y, state.width);
+      if (dist <= 1) {
+        target.road = Math.max(target.road, 1) as 0 | 1 | 2 | 3;
+        setRoadEdgeTier(state.roadEdges, city.x, city.y, target.x, target.y, 1);
+        return;
+      }
+      // Radius-2 desert fallback: connect shortest passable path from capital to target tile.
+      const startKey = hexKey(city.x, city.y);
+      const goalKey = hexKey(target.x, target.y);
+      const prev = new Map<string, [number, number] | null>([[startKey, null]]);
+      const queue: [number, number][] = [[city.x, city.y]];
+      while (queue.length > 0) {
+        const [cx, cy] = queue.shift()!;
+        if (cx === target.x && cy === target.y) break;
+        for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
+          const nk = hexKey(nx, ny);
+          if (prev.has(nk)) continue;
+          const nt = state.tiles[ny * state.width + nx];
+          if (!nt || TERRAIN_MOVE_COST[nt.terrain] >= 9) continue;
+          prev.set(nk, [cx, cy]);
+          queue.push([nx, ny]);
+        }
+      }
+      if (!prev.has(goalKey)) return;
+      let cur: [number, number] = [target.x, target.y];
+      while (true) {
+        const p = prev.get(hexKey(cur[0], cur[1]));
+        if (!p) break;
+        setRoadEdgeTier(state.roadEdges, p[0], p[1], cur[0], cur[1], 1);
+        const tB = state.tiles[cur[1] * state.width + cur[0]];
+        if (tB) tB.road = Math.max(tB.road, 1) as 0 | 1 | 2 | 3;
+        cur = p;
+      }
+    };
+
+    const ensureStarterTileBuilding = (tile: HexTile, sector: AssetSector, privOwned: boolean): void => {
+      const sectorToHexType: Partial<Record<AssetSector, HexBuildingType>> = {
+        farm: 'farm',
+        water: 'water_pump',
+        glacier_water: 'glacier_water_pump',
+        wind_water: 'wind_catcher',
+        recycler: 'recycler',
+        truck_station: 'truck_station',
+      };
+      const bt = sectorToHexType[sector];
+      if (!bt || tile.buildings.some((b) => b.type === bt)) return;
+      tile.buildings.push({
+        id: `init-${city.id}-${bt}-${tile.x}-${tile.y}`,
+        type: bt,
+        level: 1,
+        builtTurn: 1,
+        ownership: privOwned ? 'private' : 'public',
+      });
+    };
+
+    const chooseTightAddUnits = (
+      demand: number,
+      currentSupply: number,
+      perUnit: number
+    ): number => {
+      if (demand <= 1e-4 || perUnit <= 1e-6) return 0;
+      const targetSupply = demand * STARTING_SURVIVAL_TARGET_RATIO;
+      const remToTarget = targetSupply - currentSupply;
+      if (currentSupply >= demand * STARTING_SURVIVAL_MIN_RATIO && remToTarget <= 1e-4) return 0;
+      const rawAdd = Math.max(0, remToTarget / perUnit);
+      const low = Math.floor(rawAdd);
+      const high = Math.ceil(rawAdd);
+      const supplyAtLow = currentSupply + low * perUnit;
+      const supplyAtHigh = currentSupply + high * perUnit;
+      if (supplyAtLow >= demand * 1.0 && supplyAtLow <= demand * STARTING_SURVIVAL_MAX_RATIO) {
+        return low;
+      }
+      if (supplyAtHigh <= demand * STARTING_SURVIVAL_MAX_RATIO) {
+        return high;
+      }
+      if (supplyAtLow >= demand * STARTING_SURVIVAL_MIN_RATIO) {
+        return low;
+      }
+      return Math.max(0, Math.floor((demand * STARTING_SURVIVAL_MAX_RATIO - currentSupply) / perUnit));
+    };
+
+    const findBestSurvivalFarmTile = (): HexTile | null => {
+      const searchRadii = [1, 2];
+      for (const maxR of searchRadii) {
+        let best: { tile: HexTile; score: number } | null = null;
+        for (const tile of state.tiles) {
+          const dist = hexDistance(city.x, city.y, tile.x, tile.y, state.width);
+          if (dist < 1 || dist > maxR) continue;
+          const hKey = hexKey(tile.x, tile.y);
+          if (cityKeySet.has(hKey) || villageKeySet.has(hKey)) continue;
+          if (tile.owner !== city.owner && tile.owner !== -1) continue;
+          if (state.assets.some((a) => a.hexId === hKey && a.sector === 'farm' && a.units > 0)) continue;
+          const ev = evaluateAssetSite(state, city, 'farm', tile, rivers);
+          if (!ev.valid) continue;
+          // Strongly avoid mineral deposits so they remain untouched for future industry.
+          const depositPenalty = tile.deposit ? -500 : 0;
+          const score = depositPenalty + ev.siteMult * 100 - dist * 12;
+          if (!best || score > best.score) best = { tile, score };
+        }
+        if (best) return best.tile;
+      }
+      if (cityTile && evaluateAssetSite(state, city, 'farm', cityTile, rivers).valid) {
+        return cityTile;
+      }
+      return null;
+    };
+
+    const findBestSurvivalWaterSite = (): { tile: HexTile; sector: AssetSector } | null => {
+      const existingFarmHexes = new Set(
+        getAssets().filter((a) => a.sector === 'farm' && a.hexId).map((a) => a.hexId!)
+      );
+      // 1) Local water directly on the capital hex (river, sea, or aquifer) — zero extra roads.
+      if (cityTile && evaluateAssetSite(state, city, 'water', cityTile, rivers).valid) {
+        return { tile: cityTile, sector: 'water' };
+      }
+      // 2) Best water/glacier source within radius 1 (preferring non-farm, non-mineral tiles).
+      let bestR1: { tile: HexTile; sector: AssetSector; score: number } | null = null;
+      for (const tile of state.tiles) {
+        const dist = hexDistance(city.x, city.y, tile.x, tile.y, state.width);
+        if (dist !== 1) continue;
+        const hKey = hexKey(tile.x, tile.y);
+        if (cityKeySet.has(hKey) || villageKeySet.has(hKey)) continue;
+        if (tile.owner !== city.owner) continue;
+        const sameSector = (s: AssetSector) =>
+          state.assets.some((a) => a.hexId === hKey && a.sector === s && a.units > 0);
+        for (const sector of ['water', 'glacier_water'] as AssetSector[]) {
+          if (sameSector(sector)) continue;
+          const ev = evaluateAssetSite(state, city, sector, tile, rivers);
+          if (!ev.valid) continue;
+          const hasNonWaterDep = tile.deposit && tile.deposit.type !== 'water' ? -500 : 0;
+          const farmPenalty = existingFarmHexes.has(hKey) ? -40 : 0;
+          const score = hasNonWaterDep + farmPenalty + ev.siteMult * 100 - dist * 10;
+          if (!bestR1 || score > bestR1.score) bestR1 = { tile, sector, score };
+        }
+      }
+      if (bestR1) return { tile: bestR1.tile, sector: bestR1.sector };
+
+      // 3) Desert fallback: small local wind-catcher capacity right inside the capital.
+      if (cityTile && evaluateAssetSite(state, city, 'wind_water', cityTile, rivers).valid) {
+        return { tile: cityTile, sector: 'wind_water' };
+      }
+
+      // 4) Extreme fallback: best water source within radius 2.
+      let bestR2: { tile: HexTile; sector: AssetSector; score: number } | null = null;
+      for (const tile of state.tiles) {
+        const dist = hexDistance(city.x, city.y, tile.x, tile.y, state.width);
+        if (dist < 1 || dist > 2) continue;
+        const hKey = hexKey(tile.x, tile.y);
+        if (cityKeySet.has(hKey) || villageKeySet.has(hKey)) continue;
+        if (tile.owner !== city.owner && tile.owner !== -1) continue;
+        for (const sector of ['water', 'glacier_water', 'wind_water'] as AssetSector[]) {
+          if (state.assets.some((a) => a.hexId === hKey && a.sector === sector && a.units > 0)) continue;
+          const ev = evaluateAssetSite(state, city, sector, tile, rivers);
+          if (!ev.valid) continue;
+          const depositPenalty = tile.deposit && tile.deposit.type !== 'water' ? -500 : 0;
+          const typeBonus = sector === 'water' ? 30 : sector === 'glacier_water' ? 20 : 0;
+          const score = depositPenalty + typeBonus + ev.siteMult * 100 - dist * 15;
+          if (!bestR2 || score > bestR2.score) bestR2 = { tile, sector, score };
+        }
+      }
+      return bestR2 ? { tile: bestR2.tile, sector: bestR2.sector } : null;
+    };
+
+    // Ensure minimal survival backbone exists on capital hex: recycler (if ruins remain) & truck_station.
+    if (cityTile) {
+      if (
+        getRuinsRemaining(cityTile) > 0 &&
+        !getAssets().some((a) => a.sector === 'recycler')
+      ) {
+        if (openAsset('recycler', cityTile, 0, false, true, 1)) {
+          ensureStarterTileBuilding(cityTile, 'recycler', false);
+          anyChange = true;
+        }
+      }
+      if (!getAssets().some((a) => a.sector === 'truck_station')) {
+        if (openAsset('truck_station', cityTile, 0, false, true, 1)) {
+          ensureStarterTileBuilding(cityTile, 'truck_station', false);
+          anyChange = true;
+        }
+      }
+    }
+
+    for (let iter = 0; iter < maxIterations; iter++) {
+      iterations = iter + 1;
+      const bal = computeCityFullDemandBalance(state, city, rivers);
+      let stepChanged = false;
+
+      // 1. Food: strictly 1 farm unless its hardCap physically cannot reach 95% of demand.
+      const foodDemand = bal.demand.food ?? 0;
+      const foodSupply = bal.supply.food ?? 0;
+      if (foodDemand > 1e-4 && foodSupply < foodDemand * STARTING_SURVIVAL_MIN_RATIO) {
+        let remSupply = foodSupply;
+        const farms = getAssets().filter((a) => a.sector === 'farm');
+        for (const farm of farms) {
+          const tile = getTileByHexId(state, farm.hexId);
+          const ev = evaluateAssetSite(state, city, 'farm', tile ?? null, rivers);
+          if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+          const addU = chooseTightAddUnits(foodDemand, remSupply, ev.outputPerUnit);
+          if (addU > 0) {
+            const prev = farm.units;
+            if (expandAsset(farm, 0, ev.outputPerUnit, addU)) {
+              stepChanged = true;
+              remSupply += (farm.units - prev) * ev.outputPerUnit;
+            }
+          }
+        }
+        if (remSupply < foodDemand * STARTING_SURVIVAL_MIN_RATIO) {
+          const tile = findBestSurvivalFarmTile();
+          if (tile) {
+            const ev = evaluateAssetSite(state, city, 'farm', tile, rivers);
+            const openU = Math.max(1, chooseTightAddUnits(foodDemand, remSupply, ev.outputPerUnit));
+            const created = openAsset('farm', tile, 0, true, true, openU);
+            if (created) {
+              ensureStarterTileBuilding(tile, 'farm', true);
+              connectStarterRoadTo(tile);
+              stepChanged = true;
+            }
+          }
+        }
+      } else if (foodDemand > 1e-4 && foodSupply < foodDemand * 1.0) {
+        // Fine-tune existing single farm from 95-99.9% up to >=100% if it stays <=110%.
+        const farm = getAssets().find((a) => a.sector === 'farm');
+        if (farm) {
+          const tile = getTileByHexId(state, farm.hexId);
+          const ev = evaluateAssetSite(state, city, 'farm', tile ?? null, rivers);
+          if (ev.valid && ev.outputPerUnit > 1e-6) {
+            const addU = chooseTightAddUnits(foodDemand, foodSupply, ev.outputPerUnit);
+            if (addU > 0 && expandAsset(farm, 0, ev.outputPerUnit, addU)) {
+              stepChanged = true;
+            }
+          }
+        }
+      }
+
+      // 2. Energy: basic recycler scaled strictly to cover energy demand (no solar_panel unless zero ruins).
+      const balAfterFood = computeCityFullDemandBalance(state, city, rivers);
+      const energyDemand = balAfterFood.demand.energy ?? 0;
+      const energySupply = balAfterFood.supply.energy ?? 0;
+      if (energyDemand > 1e-4 && energySupply + 1e-4 < energyDemand) {
+        const rec = getAssets().find((a) => a.sector === 'recycler');
+        if (rec) {
+          const perUnit = SECTOR_DEFS.recycler.energyProdPerUnit;
+          const addU = Math.max(1, Math.ceil((energyDemand - energySupply) / perUnit));
+          if (expandAsset(rec, 0, perUnit, addU)) {
+            stepChanged = true;
+          }
+        } else if (cityTile) {
+          const perUnit = SECTOR_DEFS.solar_panel.energyProdPerUnit;
+          const sp = getAssets().find((a) => a.sector === 'solar_panel');
+          if (sp) {
+            const addU = Math.max(1, Math.ceil((energyDemand - energySupply) / perUnit));
+            if (expandAsset(sp, 0, perUnit, addU)) stepChanged = true;
+          } else {
+            const openU = Math.max(1, Math.ceil((energyDemand - energySupply) / perUnit));
+            if (openAsset('solar_panel', cityTile, 0, false, true, openU)) stepChanged = true;
+          }
+        }
+      }
+
+      // 3. Water: strictly 1 water source (unless hardCap prevents reaching 95%), accounting for recycler water.
+      const balAfterEnergy = computeCityFullDemandBalance(state, city, rivers);
+      const waterDemand = balAfterEnergy.demand.water ?? 0;
+      const waterSupply = balAfterEnergy.supply.water ?? 0;
+      const waterAssets = getAssets().filter(
+        (a) => a.sector === 'water' || a.sector === 'glacier_water' || a.sector === 'wind_water'
+      );
+      if (waterDemand > 1e-4 && waterSupply < waterDemand * STARTING_SURVIVAL_MIN_RATIO) {
+        let remWater = waterSupply;
+        for (const wa of waterAssets) {
+          const tile = getTileByHexId(state, wa.hexId);
+          const ev = evaluateAssetSite(state, city, wa.sector, tile ?? null, rivers);
+          if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+          const addU = chooseTightAddUnits(waterDemand, remWater, ev.outputPerUnit);
+          if (addU > 0) {
+            const prev = wa.units;
+            if (expandAsset(wa, 0, ev.outputPerUnit, addU)) {
+              stepChanged = true;
+              remWater += (wa.units - prev) * ev.outputPerUnit;
+            }
+          }
+        }
+        if (remWater < waterDemand * STARTING_SURVIVAL_MIN_RATIO) {
+          const site = findBestSurvivalWaterSite();
+          if (site) {
+            const ev = evaluateAssetSite(state, city, site.sector, site.tile, rivers);
+            const openU = Math.max(1, chooseTightAddUnits(waterDemand, remWater, ev.outputPerUnit));
+            const created = openAsset(site.sector, site.tile, 0, true, true, openU);
+            if (created) {
+              ensureStarterTileBuilding(site.tile, site.sector, true);
+              connectStarterRoadTo(site.tile);
+              stepChanged = true;
+            }
+          }
+        }
+      } else if (waterDemand > 1e-4 && waterSupply < waterDemand * 1.0 && waterAssets.length > 0) {
+        const wa = waterAssets[0];
+        const tile = getTileByHexId(state, wa.hexId);
+        const ev = evaluateAssetSite(state, city, wa.sector, tile ?? null, rivers);
+        if (ev.valid && ev.outputPerUnit > 1e-6) {
+          const addU = chooseTightAddUnits(waterDemand, waterSupply, ev.outputPerUnit);
+          if (addU > 0 && expandAsset(wa, 0, ev.outputPerUnit, addU)) {
+            stepChanged = true;
+          }
+        }
+      }
+
+      // 4. Logistics: scale truck_station strictly to cover survival asset demand.
+      const balAfterWater = computeCityFullDemandBalance(state, city, rivers);
+      const lisDemand = balAfterWater.demand.logistics ?? 0;
+      const lisSupply = balAfterWater.supply.logistics ?? 0;
+      if (lisDemand > 1e-4 && lisSupply + 1e-4 < lisDemand) {
+        const ts = getAssets().find((a) => a.sector === 'truck_station');
+        if (ts) {
+          const perUnit = SECTOR_DEFS.truck_station.lisGenPerUnit;
+          const addU = Math.max(1, Math.ceil((lisDemand - lisSupply) / perUnit));
+          if (expandAsset(ts, 0, perUnit, addU)) {
+            stepChanged = true;
+          }
+        }
+      }
+
+      if (!stepChanged) break;
+      anyChange = true;
+    }
+
+    // Because recycler scaling for energy also adds ruin-water output in later iterations,
+    // trim excess water-pump units so total water stays tightly inside 95%-110% of demand.
+    const postBal = computeCityFullDemandBalance(state, city, rivers);
+    const postWaterDemand = postBal.demand.water ?? 0;
+    let postWaterSupply = postBal.supply.water ?? 0;
+    if (postWaterDemand > 1e-4 && postWaterSupply > postWaterDemand * STARTING_SURVIVAL_MAX_RATIO) {
+      const waterAssets = getAssets().filter(
+        (a) => a.sector === 'water' || a.sector === 'glacier_water' || a.sector === 'wind_water'
+      );
+      for (const wa of waterAssets) {
+        if (postWaterSupply <= postWaterDemand * STARTING_SURVIVAL_MAX_RATIO) break;
+        const tile = getTileByHexId(state, wa.hexId);
+        const ev = evaluateAssetSite(state, city, wa.sector, tile ?? null, rivers);
+        if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+        const targetSupply = postWaterDemand * STARTING_SURVIVAL_TARGET_RATIO;
+        const maxSupply = postWaterDemand * STARTING_SURVIVAL_MAX_RATIO;
+        const minSupply = postWaterDemand * STARTING_SURVIVAL_MIN_RATIO;
+        const dropToTarget = Math.floor((postWaterSupply - targetSupply) / ev.outputPerUnit);
+        const dropToMax = Math.ceil((postWaterSupply - maxSupply) / ev.outputPerUnit);
+        const dropMax =
+          dropToMax > 0 &&
+          dropToMax >= dropToTarget &&
+          postWaterSupply - dropToMax * ev.outputPerUnit >= minSupply
+            ? dropToMax
+            : Math.max(0, dropToTarget);
+        if (dropMax <= 0) continue;
+        const newUnits = Math.max(0, wa.units - dropMax);
+        const dropped = wa.units - newUnits;
+        if (dropped <= 0) continue;
+        if (newUnits === 0) {
+          // Only drop the asset entirely if remaining supply (e.g. recycler ruins) still meets >=95% demand.
+          if (postWaterSupply - wa.units * ev.outputPerUnit < postWaterDemand * STARTING_SURVIVAL_MIN_RATIO) {
+            const safeDrop = Math.floor(
+              (postWaterSupply - postWaterDemand * STARTING_SURVIVAL_MIN_RATIO) / ev.outputPerUnit
+            );
+            if (safeDrop <= 0 || wa.units - safeDrop < 1) continue;
+            const prevUnits = wa.units;
+            wa.units -= safeDrop;
+            wa.equityCents = scaleEquityProportionally(wa.equityCents, wa.units, prevUnits);
+            wa.cashCents = calcCash(city, wa.sector, wa.units);
+            postWaterSupply -= (prevUnits - wa.units) * ev.outputPerUnit;
+            anyChange = true;
+          } else {
+            state.assets = state.assets.filter((x) => x.id !== wa.id);
+            postWaterSupply -= wa.units * ev.outputPerUnit;
+            anyChange = true;
+          }
+        } else {
+          const prevUnits = wa.units;
+          wa.units = newUnits;
+          wa.equityCents = scaleEquityProportionally(wa.equityCents, wa.units, prevUnits);
+          wa.cashCents = calcCash(city, wa.sector, wa.units);
+          postWaterSupply -= dropped * ev.outputPerUnit;
+          anyChange = true;
+        }
+      }
+      // If a water asset was removed, remove any auto-seeded tile building marker and unused road on that hex.
+      const remainingWaterHexes = new Set(
+        getAssets()
+          .filter(
+            (a) =>
+              a.sector === 'water' ||
+              a.sector === 'glacier_water' ||
+              a.sector === 'wind_water' ||
+              a.sector === 'farm'
+          )
+          .map((a) => a.hexId)
+          .filter(Boolean) as string[]
+      );
+      for (const tile of state.tiles) {
+        if (tile.x === city.x && tile.y === city.y) continue;
+        const hKey = hexKey(tile.x, tile.y);
+        if (remainingWaterHexes.has(hKey)) continue;
+        const hadAutoWater = tile.buildings.some(
+          (b) =>
+            b.id.startsWith(`init-${city.id}-`) &&
+            (b.type === 'water_pump' || b.type === 'glacier_water_pump' || b.type === 'wind_catcher')
+        );
+        if (hadAutoWater) {
+          tile.buildings = tile.buildings.filter(
+            (b) =>
+              !(
+                b.id.startsWith(`init-${city.id}-`) &&
+                (b.type === 'water_pump' || b.type === 'glacier_water_pump' || b.type === 'wind_catcher')
+              )
+          );
+          if (tile.buildings.length === 0 && tile.owner === city.owner) {
+            tile.road = 0;
+            if (state.roadEdges) {
+              delete state.roadEdges[riverEdgeKey(city.x, city.y, tile.x, tile.y)];
+            }
+          }
+        }
+      }
+    }
+
+    // Guarantee roads connect strictly to non-capital hexes holding starter food or water assets.
+    for (const a of getAssets()) {
+      if (
+        a.hexId &&
+        (a.sector === 'farm' ||
+          a.sector === 'water' ||
+          a.sector === 'glacier_water' ||
+          a.sector === 'wind_water')
+      ) {
+        const t = getTileByHexId(state, a.hexId);
+        if (t && (t.x !== city.x || t.y !== city.y)) {
+          connectStarterRoadTo(t);
+        }
+      }
+    }
+
+    const stockTurns = Math.max(0, opts?.stockTurns ?? STARTING_BALANCE_STOCK_TURNS);
+    if (stockTurns > 0) {
+      for (const asset of getAssets()) {
+        const flows = computeAssetTurnFlows(state, asset);
+        for (const [rk, perTurn] of Object.entries(flows.produced) as Array<[PhysicalResourceKey, number]>) {
+          if (!perTurn || perTurn <= 0 || rk === 'coal') continue;
+          depositProductionToCityWarehouse(state, city, asset, rk, perTurn * stockTurns, { isNeutral });
+        }
+      }
+    }
+
+    initializeCityClassesFromAssets(state, city);
+
+    return {
+      iterations,
+      changed: anyChange,
+      finalBalance: computeCityFullDemandBalance(state, city, rivers),
+    };
+  }
 
   for (let iter = 0; iter < maxIterations; iter++) {
     iterations = iter + 1;

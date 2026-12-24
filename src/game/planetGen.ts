@@ -1,4 +1,5 @@
 import {
+  BASE_CITY_HOUSING_CAP,
   DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   MAP_SIZES,
@@ -61,8 +62,13 @@ function makeInitialCity(
   pop: number,
   r: () => number
 ): City {
-  // Keep a 15% housing reserve so cities can grow before needing construction.
-  const housing = Math.max(0, Math.ceil((pop * 1.15 - 50000) / 50000));
+  // Player cities start with minimal housing (only flag urban housing when pop exceeds base cap).
+  const housing =
+    owner >= 0
+      ? pop > BASE_CITY_HOUSING_CAP
+        ? 1
+        : 0
+      : Math.max(0, Math.ceil((pop * 1.15 - BASE_CITY_HOUSING_CAP) / BASE_CITY_HOUSING_CAP));
   const hospital = 0;
   const security_hq = 0;
   const entertainment_hub = 0;
@@ -587,6 +593,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   const cities: City[] = [];
   const citySet = new Set<string>();
   const roadEdges: Record<string, RoadTier> = {};
+  const riverSet = new Set(riverEdges);
   activeCaps.forEach(([cx, cy], idx) => {
     const capId = `cap-${idx}`;
     citySet.add(hexKey(cx, cy));
@@ -623,23 +630,24 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const cityName = generateCityName(r, idx, true);
     const cityPop = rollInitialCityPopulation(idx, true, r);
 
-    // Starter farms stay strictly within the capital's starting 1-hex border.
-    const farmTiles = nbs
+    // Spawn exactly 1 best starter farm within the capital's starting 1-hex border (no duplicates).
+    const farmYield = (fx: number, fy: number) => {
+      const tile = tiles[fy * width + fx];
+      if (!tile) return 0;
+      const onRiv = tileHasRiver(riverSet, fx, fy, width, height);
+      return TERRAIN_FERTILITY[tile.terrain] * (onRiv ? 1.25 : 1.0);
+    };
+    const bestFarmTile = nbs
       .filter(([fx, fy]) => {
         const tile = tiles[fy * width + fx];
         return !!tile && tile.buildings.length === 0 && TERRAIN_FERTILITY[tile.terrain] > 0;
       })
-      .sort(
-        (a, b) =>
-          TERRAIN_FERTILITY[tiles[b[1] * width + b[0]].terrain] -
-          TERRAIN_FERTILITY[tiles[a[1] * width + a[0]].terrain]
-      );
-    const starterFarmCount = Math.min(farmTiles.length, Math.ceil(cityPop / 15000));
-    for (let farmIndex = 0; farmIndex < starterFarmCount; farmIndex++) {
-      const [fx, fy] = farmTiles[farmIndex];
+      .sort((a, b) => farmYield(b[0], b[1]) - farmYield(a[0], a[1]))[0];
+    if (bestFarmTile) {
+      const [fx, fy] = bestFarmTile;
       const fmt = tiles[fy * width + fx];
       fmt.buildings.push({
-        id: `init-farm-${idx}-${farmIndex}`,
+        id: `init-farm-${idx}-0`,
         type: 'farm',
         level: 1,
         builtTurn: 1,
@@ -662,7 +670,6 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   });
 
   // Free Villages outside faction control (sources of labor migration and private trade)
-  const riverSet = new Set(riverEdges);
   const computeVillagePop = (tile: HexTile) => {
     // Terrain base range: Plains highest (50k-75k reachable), harsher terrains lower (5k-7k floor)
     let minBase = 5000;

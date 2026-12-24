@@ -14,9 +14,11 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RECYCLER_WATER_OUTPUT_MULT,
   SECTOR_DEFS,
-  STARTING_BALANCE_BUFFER_MULT,
   STARTING_BALANCE_MAX_ITERATIONS,
   STARTING_BALANCE_STOCK_TURNS,
+  STARTING_SURVIVAL_MAX_RATIO,
+  STARTING_SURVIVAL_MIN_RATIO,
+  BASE_CITY_HOUSING_CAP,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_SELL_ALLOWLIST,
   WAGE_DEADZONE_PCT,
@@ -72,7 +74,7 @@ import {
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
-import { hexDistance } from './hexMath';
+import { getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
 import {
   addWarehouseQty,
   calcCostCents,
@@ -1836,17 +1838,21 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   );
 });
 
-test('balanceCityStartingEconomy stops within iteration cap, respects workforce budget, and covers full chains on capitals', () => {
-  // Check poor city with zero deposits and tight workforce
+test('balanceCityStartingEconomy stops within iteration cap, enforces survival-only Turn 1 for player capitals, and handles desert fallback', () => {
+  // Check poor/desert city with zero deposits and tight workforce
   const poor = makeStartedTestState(747);
   const poorCity = poor.cities.find((c) => c.owner === poor.currentFaction)!;
   poorCity.pop = 8000;
+  poor.riverEdges = [];
   for (const t of poor.tiles) {
-    if (t.regionCityId === poorCity.id) {
+    if (hexDistance(poorCity.x, poorCity.y, t.x, t.y, poor.width) <= 2) {
       t.deposit = null;
-      t.terrain = 3; // barren wasteland/hills, no forest
+      t.buildings = [];
+      t.road = 0;
+      t.terrain = t.x === poorCity.x && t.y === poorCity.y ? 1 : 5; // desert ring around capital
     }
   }
+  poor.roadEdges = {};
   poor.assets = poor.assets.filter((a) => a.cityId !== poorCity.id);
   const poorRes = balanceCityStartingEconomy(poor, poorCity);
   assert.ok(
@@ -1857,42 +1863,114 @@ test('balanceCityStartingEconomy stops within iteration cap, respects workforce 
     poorRes.finalBalance.workersUsed <= poorRes.finalBalance.availableWorkers,
     `workforce exceeded (${poorRes.finalBalance.workersUsed} > ${poorRes.finalBalance.availableWorkers})`
   );
+  const poorFoodRatio = (poorRes.finalBalance.supply.food ?? 0) / (poorRes.finalBalance.demand.food || 1);
+  const poorWaterRatio = (poorRes.finalBalance.supply.water ?? 0) / (poorRes.finalBalance.demand.water || 1);
+  assert.ok(
+    poorFoodRatio >= STARTING_SURVIVAL_MIN_RATIO && poorFoodRatio <= STARTING_SURVIVAL_MAX_RATIO,
+    `desert poor city food ratio ${poorFoodRatio.toFixed(3)} out of [0.95, 1.10]`
+  );
+  assert.ok(
+    poorWaterRatio >= STARTING_SURVIVAL_MIN_RATIO && poorWaterRatio <= STARTING_SURVIVAL_MAX_RATIO,
+    `desert poor city water ratio ${poorWaterRatio.toFixed(3)} out of [0.95, 1.10]`
+  );
 
-  // Check generated capitals across seeds meet full-chain balance targets
-  for (const seed of [42, 333, 731]) {
-    const state = makeStartedTestState(seed);
-    for (const cap of state.cities.filter((c) => c.isCapital)) {
-      const bal = computeCityFullDemandBalance(state, cap);
-      assert.ok(
-        bal.workersUsed <= bal.availableWorkers,
-        `seed ${seed} ${cap.id}: workers ${bal.workersUsed} > ${bal.availableWorkers}`
-      );
-      assert.ok(
-        (bal.supply.water ?? 0) >= (bal.demand.water ?? 0) * 1.0,
-        `seed ${seed} ${cap.id}: water supply ${bal.supply.water} < demand ${bal.demand.water}`
-      );
-      assert.ok(
-        (bal.supply.food ?? 0) >= (bal.demand.food ?? 0) * STARTING_BALANCE_BUFFER_MULT,
-        `seed ${seed} ${cap.id}: food supply ${bal.supply.food} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.food ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
-      );
-      assert.ok(
-        (bal.supply.energy ?? 0) >= (bal.demand.energy ?? 0) * STARTING_BALANCE_BUFFER_MULT,
-        `seed ${seed} ${cap.id}: energy supply ${bal.supply.energy} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.energy ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
-      );
-      assert.ok(
-        (bal.supply.logistics ?? 0) >= (bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT,
-        `seed ${seed} ${cap.id}: logistics supply ${bal.supply.logistics} < ${STARTING_BALANCE_BUFFER_MULT}x demand ${(bal.demand.logistics ?? 0) * STARTING_BALANCE_BUFFER_MULT}`
-      );
-      const totalFoodStock = totalStock(cap, 'food');
-      assert.ok(
-        totalFoodStock >= (bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS,
-        `seed ${seed} ${cap.id}: total food stock ${totalFoodStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
-      );
-      const totalWaterStock = totalStock(cap, 'water');
-      assert.ok(
-        totalWaterStock >= (bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS * 0.99,
-        `seed ${seed} ${cap.id}: total water stock ${totalWaterStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
-      );
+  // Check generated capitals across normal, arid, and wet presets meet survival-only contract
+  const allowedSurvivalSectors = new Set<AssetSector>([
+    'farm',
+    'water',
+    'glacier_water',
+    'wind_water',
+    'recycler',
+    'truck_station',
+    'housing',
+  ]);
+  for (const seed of [42, 101, 333, 731, 999, 8888]) {
+    for (const [climate, water] of [
+      [0, 0],
+      [1, 1],
+      [2, 2],
+    ] as const) {
+      const setup = createSetupState();
+      setup.config.seed = seed;
+      setup.config.climate = climate;
+      setup.config.water = water;
+      setup.config.debugLogEnabled = true;
+      const state = startGameState(setup);
+      for (const cap of state.cities.filter((c) => c.isCapital)) {
+        const capAssets = state.assets.filter((a) => a.cityId === cap.id && a.units > 0);
+        for (const a of capAssets) {
+          assert.ok(
+            allowedSurvivalSectors.has(a.sector),
+            `seed ${seed} (c=${climate},w=${water}) ${cap.id}: disallowed Turn-1 sector ${a.sector}`
+          );
+        }
+        const farmAssets = capAssets.filter((a) => a.sector === 'farm');
+        const waterAssets = capAssets.filter(
+          (a) => a.sector === 'water' || a.sector === 'glacier_water' || a.sector === 'wind_water'
+        );
+        assert.ok(farmAssets.length <= 1, `seed ${seed} ${cap.id}: duplicate farms (${farmAssets.length})`);
+        assert.ok(waterAssets.length <= 1, `seed ${seed} ${cap.id}: duplicate water (${waterAssets.length})`);
+
+        // Minimal housing: 0 units when pop <= BASE_CITY_HOUSING_CAP, exact ceil above it
+        const housingAsset = capAssets.find((a) => a.sector === 'housing');
+        const expectedHousing =
+          cap.pop > BASE_CITY_HOUSING_CAP
+            ? Math.ceil((cap.pop - BASE_CITY_HOUSING_CAP) / (SECTOR_DEFS.housing.housingCapacityPerUnit ?? 2500))
+            : 0;
+        assert.equal(
+          housingAsset?.units ?? 0,
+          expectedHousing,
+          `seed ${seed} ${cap.id}: expected minimal housing ${expectedHousing}, got ${housingAsset?.units ?? 0}`
+        );
+
+        // Roads connect strictly to neighbor hexes holding starter food or water assets
+        const foodWaterHexes = new Set(
+          [...farmAssets, ...waterAssets].map((a) => a.hexId).filter(Boolean) as string[]
+        );
+        for (const t of state.tiles) {
+          if (hexDistance(cap.x, cap.y, t.x, t.y, state.width) !== 1) continue;
+          const hasRoad = t.road > 0 || getRoadEdgeTier(state.roadEdges, cap.x, cap.y, t.x, t.y) > 0;
+          assert.equal(
+            hasRoad,
+            foodWaterHexes.has(hexKey(t.x, t.y)),
+            `seed ${seed} ${cap.id}: road mismatch on neighbor (${t.x},${t.y})`
+          );
+        }
+
+        const bal = computeCityFullDemandBalance(state, cap);
+        assert.ok(
+          bal.workersUsed <= bal.availableWorkers,
+          `seed ${seed} ${cap.id}: workers ${bal.workersUsed} > ${bal.availableWorkers}`
+        );
+        const foodRatio = (bal.supply.food ?? 0) / (bal.demand.food || 1);
+        const waterRatio = (bal.supply.water ?? 0) / (bal.demand.water || 1);
+        assert.ok(
+          foodRatio >= STARTING_SURVIVAL_MIN_RATIO && foodRatio <= STARTING_SURVIVAL_MAX_RATIO,
+          `seed ${seed} (c=${climate},w=${water}) ${cap.id}: food ratio ${(foodRatio * 100).toFixed(1)}% out of [95%, 110%]`
+        );
+        assert.ok(
+          waterRatio >= STARTING_SURVIVAL_MIN_RATIO && waterRatio <= STARTING_SURVIVAL_MAX_RATIO,
+          `seed ${seed} (c=${climate},w=${water}) ${cap.id}: water ratio ${(waterRatio * 100).toFixed(1)}% out of [95%, 110%]`
+        );
+        assert.ok(
+          (bal.supply.energy ?? 0) >= (bal.demand.energy ?? 0),
+          `seed ${seed} ${cap.id}: energy supply ${bal.supply.energy} < demand ${bal.demand.energy}`
+        );
+        assert.ok(
+          (bal.supply.logistics ?? 0) >= (bal.demand.logistics ?? 0),
+          `seed ${seed} ${cap.id}: logistics supply ${bal.supply.logistics} < demand ${bal.demand.logistics}`
+        );
+        const totalFoodStock = totalStock(cap, 'food');
+        assert.ok(
+          totalFoodStock >= (bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS,
+          `seed ${seed} ${cap.id}: total food stock ${totalFoodStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.food ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
+        );
+        const totalWaterStock = totalStock(cap, 'water');
+        assert.ok(
+          totalWaterStock >= (bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS * 0.99,
+          `seed ${seed} ${cap.id}: total water stock ${totalWaterStock} < ${STARTING_BALANCE_STOCK_TURNS} turns of production ${(bal.supply.water ?? 0) * STARTING_BALANCE_STOCK_TURNS}`
+        );
+      }
     }
   }
 });

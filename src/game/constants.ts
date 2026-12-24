@@ -2085,6 +2085,10 @@ export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 export const STARTING_BALANCE_MAX_ITERATIONS = 12;
 /** Turns of produced physical goods seeded into city warehouses by the starting economy balance. */
 export const STARTING_BALANCE_STOCK_TURNS = 5;
+/** Survival-only starting bounds for player cities (food & water kept tight: 95%-110% of demand). */
+export const STARTING_SURVIVAL_MIN_RATIO = 0.95;
+export const STARTING_SURVIVAL_TARGET_RATIO = 1.02;
+export const STARTING_SURVIVAL_MAX_RATIO = 1.1;
 
 export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   // ---- Priority 1: Vital ----
