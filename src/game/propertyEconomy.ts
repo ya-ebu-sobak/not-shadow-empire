@@ -1541,7 +1541,8 @@ function paySettlement(
   to: WalletRef,
   cents: number,
   reason: string,
-  ledger?: MoneyTransferRecord[]
+  ledger?: MoneyTransferRecord[],
+  diagnosticReason?: string
 ): number {
   const amount = Math.max(0, Math.trunc(cents));
   if (amount <= 0) return 0;
@@ -5771,7 +5772,10 @@ function getAssetInvestmentIneligibilityReasons(
     const cover = getCityResourceTurnsCover(state, city, outRes);
     const stock = getWarehouseTotal(city, outRes, 'total');
     const target = getCityResourceStockTarget(state, city, outRes);
-    if (cover > 15) reasons.push(`overproduction_cover:${outRes}=${cover.toFixed(1)}t>15t`);
+    if (cover > 15) {
+      const coverLabel = Number.isFinite(cover) ? `${cover.toFixed(1)}t` : 'inf';
+      reasons.push(`overproduction_cover:${outRes}=${coverLabel}>15t`);
+    }
     if (stock > target * OVERPRODUCTION_STOCK_TARGET_MULT) {
       reasons.push(
         `overproduction_stock:${outRes}=${stock.toFixed(1)}>${(target * OVERPRODUCTION_STOCK_TARGET_MULT).toFixed(1)}`
@@ -5822,14 +5826,20 @@ function returnInvestmentBufferCents(
     const wRef = getOwnerWallet(city, owner);
     if (!wRef) continue;
     if (!fallbackWallet) fallbackWallet = wRef;
-    returned += transfer(state, bufRef, wRef, share, `${reasonPrefix}:${asset.id}:${owner}`, {
+    const transferReason = diagnosticReason
+      ? `${reasonPrefix}:${asset.id}:${owner}:${diagnosticReason}`
+      : `${reasonPrefix}:${asset.id}:${owner}`;
+    returned += transfer(state, bufRef, wRef, share, transferReason, {
       capToAvailable: true,
       ledger,
     });
   }
   const remainder = wanted - returned;
   if (remainder > 0 && fallbackWallet) {
-    returned += transfer(state, bufRef, fallbackWallet, remainder, `${reasonPrefix}:${asset.id}:fallback`, {
+    const fallbackReason = diagnosticReason
+      ? `${reasonPrefix}:${asset.id}:fallback:${diagnosticReason}`
+      : `${reasonPrefix}:${asset.id}:fallback`;
+    returned += transfer(state, bufRef, fallbackWallet, remainder, fallbackReason, {
       capToAvailable: true,
       ledger,
     });
@@ -6490,21 +6500,19 @@ function runCityPaybackInvestment(
   }
 
   for (const a of cityAssets) {
-    const eligible = isAssetEligibleForInvestment(state, city, a);
+    const reasons = getAssetInvestmentIneligibilityReasons(state, city, a);
+    const eligible = reasons.length === 0;
     const maxBuffer = eligible ? getAssetInvestmentBufferCapCents(state, a) : 0;
     const excess = Math.max(0, a.investmentBufferCents - maxBuffer);
     if (excess > 0) {
-      if (!eligible) {
-        const reasons = getAssetInvestmentIneligibilityReasons(state, city, a);
-        state.log.push(`investment_blocked:${a.id}:${a.sector}:${reasons.join('|') || 'unknown'}`);
-      }
       returnInvestmentBufferCents(
         state,
         city,
         a,
         excess,
         eligible ? 'return_buffer_excess' : 'return_buffer_ineligible',
-        opts.ledger
+        opts.ledger,
+        eligible ? undefined : reasons.join('|') || 'unknown'
       );
     }
   }
