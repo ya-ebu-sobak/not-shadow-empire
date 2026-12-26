@@ -2913,6 +2913,16 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   },
 };
 
+// Every operating asset needs a small stream of steel for repairs and replacement parts.
+// Keep the existing infrastructure rates (0.03–0.05/unit/turn) and preserve larger
+// recipe inputs such as the ammo plant's steel consumption. The steel mill is exempt:
+// it produces the material used by the rest of the economy.
+for (const sector of Object.keys(SECTOR_DEFS) as AssetSector[]) {
+  if (sector === 'steel_mill') continue;
+  const inputs = SECTOR_DEFS[sector].inputsPerUnit;
+  inputs.steel = Math.max(inputs.steel ?? 0, 0.04);
+}
+
 export const ASSET_SECTOR_LIST: AssetSector[] = Object.keys(SECTOR_DEFS) as AssetSector[];
 
 export const HEX_BUILDING_TO_SECTOR: Record<HexBuildingType, AssetSector> = {

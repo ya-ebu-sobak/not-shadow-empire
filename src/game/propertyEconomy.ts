@@ -5750,15 +5750,42 @@ function isAssetOverproducing(state: GameState, city: City, asset: PropertyAsset
   return stock > target * OVERPRODUCTION_STOCK_TARGET_MULT;
 }
 
-function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
-  if (asset.paused || asset.units <= 0) return false;
-  if ((asset.lossStreak ?? 0) >= 3) return false;
+function getAssetInvestmentIneligibilityReasons(
+  state: GameState,
+  city: City,
+  asset: PropertyAsset
+): string[] {
+  const reasons: string[] = [];
+  if (asset.paused) reasons.push('paused');
+  if (asset.units <= 0) reasons.push('no_units');
+
+  const lossStreak = asset.lossStreak ?? 0;
+  if (lossStreak >= 3) reasons.push(`loss_streak=${lossStreak}`);
+
   const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
-  if (asset.units >= hardCap) return false;
-  if (asset.lastDividendCents === 0) return false;
-  if (isAssetOverproducing(state, city, asset)) return false;
-  if ((city.privateSectorCooldownUntil?.[asset.sector] ?? 0) > (state.turn ?? 1)) return false;
-  return true;
+  if (asset.units >= hardCap) reasons.push(`hard_cap=${asset.units}/${hardCap}`);
+  if (asset.lastDividendCents === 0) reasons.push('zero_dividend');
+
+  const outRes = getAssetOutputResource(asset);
+  if (outRes) {
+    const cover = getCityResourceTurnsCover(state, city, outRes);
+    const stock = getWarehouseTotal(city, outRes, 'total');
+    const target = getCityResourceStockTarget(state, city, outRes);
+    if (cover > 15) reasons.push(`overproduction_cover:${outRes}=${cover.toFixed(1)}t>15t`);
+    if (stock > target * OVERPRODUCTION_STOCK_TARGET_MULT) {
+      reasons.push(
+        `overproduction_stock:${outRes}=${stock.toFixed(1)}>${(target * OVERPRODUCTION_STOCK_TARGET_MULT).toFixed(1)}`
+      );
+    }
+  }
+
+  const cooldownUntil = city.privateSectorCooldownUntil?.[asset.sector] ?? 0;
+  if (cooldownUntil > (state.turn ?? 1)) reasons.push(`cooldown_until=${cooldownUntil}`);
+  return reasons;
+}
+
+function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
+  return getAssetInvestmentIneligibilityReasons(state, city, asset).length === 0;
 }
 
 /** Maximum idle investmentBufferCents allowed for an asset: cost of 1-2 next expansions. */
@@ -6467,6 +6494,10 @@ function runCityPaybackInvestment(
     const maxBuffer = eligible ? getAssetInvestmentBufferCapCents(state, a) : 0;
     const excess = Math.max(0, a.investmentBufferCents - maxBuffer);
     if (excess > 0) {
+      if (!eligible) {
+        const reasons = getAssetInvestmentIneligibilityReasons(state, city, a);
+        state.log.push(`investment_blocked:${a.id}:${a.sector}:${reasons.join('|') || 'unknown'}`);
+      }
       returnInvestmentBufferCents(
         state,
         city,
