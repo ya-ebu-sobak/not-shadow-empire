@@ -45,19 +45,6 @@ export const DEEP_EXTRACTOR_YIELD: Partial<Record<RawResourceType, number>> = {
   uranium: 0.25,
 };
 
-export const MAX_HEX_LEVEL: HexBuildingLevel = 7;
-export const BASE_HEX_BUILDING_WORKERS = 1500;
-export const RAW_RESOURCE_BUILDING_WORKER_MULT = 1.35;
-export const UPGRADE_WORKFORCE_EFFICIENCY = 1.15;
-export const HEX_LEVEL_WORKERS: Record<HexBuildingLevel, number> = {
-  1: 1500,
-  2: 2600,
-  3: 4400,
-  4: 5800,
-  5: 6800,
-  6: 7500,
-  7: 9500,
-};
 export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   1: 1,
   2: 2,
@@ -1262,18 +1249,10 @@ export function getStockpileMaxPhysicalEntry(
   return { resource: maxRes, amount: Math.round(maxAmt) };
 }
 
-export function isRawResourceBuilding(type: HexBuildingType): boolean {
-  const category = HEX_BUILDING_DEFS[type].category;
-  return category === 'extractor' || category === 'synth';
-}
-
-export function getHexBuildingWorkerMult(level: HexBuildingLevel): number {
-  return HEX_LEVEL_OUTPUT_MULT[level] / Math.pow(UPGRADE_WORKFORCE_EFFICIENCY, level - 1);
-}
-
-export function getHexBuildingWorkers(type: HexBuildingType, level: HexBuildingLevel): number {
-  const rawMult = isRawResourceBuilding(type) ? RAW_RESOURCE_BUILDING_WORKER_MULT : 1;
-  return Math.round(BASE_HEX_BUILDING_WORKERS * rawMult * getHexBuildingWorkerMult(level));
+/** Legacy hex building job estimate derived from the authoritative PropertyAsset sector workers-per-unit (10 units ≈ 1 legacy building). */
+export function getHexBuildingWorkers(type: HexBuildingType, _level: HexBuildingLevel): number {
+  const sector = HEX_BUILDING_TO_SECTOR[type];
+  return SECTOR_DEFS[sector].workersPerUnit * 10;
 }
 
 export function getHexBuildingRate(b: HexBuilding): number {
@@ -1352,10 +1331,11 @@ export function getHexUpgradeCost(
   currentLevel: HexBuildingLevel,
   material: BuildMaterial = 'steel'
 ): ResourceCost | null {
-  if (currentLevel >= MAX_HEX_LEVEL) return null;
   const targetLevel = (currentLevel + 1) as HexUpgradeLevel;
+  const upgradeMult = HEX_UPGRADE_COST_MULT[targetLevel];
+  if (!upgradeMult) return null;
   const spec = getMaterialBuildSpec(HEX_BUILDING_DEFS[type], material);
-  return multiplyResourceCost(spec.cost, HEX_UPGRADE_COST_MULT[targetLevel]);
+  return multiplyResourceCost(spec.cost, upgradeMult);
 }
 
 export function getRoadBuildSpec(
@@ -2121,7 +2101,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 22000,
     baseUnitCostCents: 1800,
     distanceLogisticsFeeCentsPerHex: 5000,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.2,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2148,7 +2128,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 20000,
     baseUnitCostCents: 1700,
     distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 140,
+    workersPerUnit: 210,
     energyNeedPerUnit: 0.2,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.7,
@@ -2174,7 +2154,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 24000,
     baseUnitCostCents: 1900,
     distanceLogisticsFeeCentsPerHex: 6000,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.25,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.8,
@@ -2199,7 +2179,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 18000,
     baseUnitCostCents: 1800,
     distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 120,
+    workersPerUnit: 180,
     energyNeedPerUnit: 0.15,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.6,
@@ -2224,7 +2204,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 3200,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 40,
+    workersPerUnit: 60,
     energyNeedPerUnit: 0.35,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2251,7 +2231,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2400,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.2,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2277,7 +2257,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2200,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2304,7 +2284,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2600,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 70,
+    workersPerUnit: 105,
     energyNeedPerUnit: 0.25,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2334,7 +2314,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 18000,
     baseUnitCostCents: 2000,
     distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 100,
+    workersPerUnit: 150,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 1.4,
     lisDemandPerUnit: 0.4,
@@ -2361,7 +2341,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2600,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 110,
+    workersPerUnit: 165,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 2.2,
     lisDemandPerUnit: 0.6,
@@ -2387,7 +2367,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 6000,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 130,
+    workersPerUnit: 195,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 4.8,
     lisDemandPerUnit: 0.9,
@@ -2413,7 +2393,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 5000,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 30,
+    workersPerUnit: 45,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 0.95,
     lisDemandPerUnit: 0.3,
@@ -2440,7 +2420,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2400,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2466,7 +2446,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 1800,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2492,7 +2472,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 16000,
     baseUnitCostCents: 2300,
     distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 110,
+    workersPerUnit: 165,
     energyNeedPerUnit: 0.2,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2518,7 +2498,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 15000,
     baseUnitCostCents: 2000,
     distanceLogisticsFeeCentsPerHex: 3500,
-    workersPerUnit: 100,
+    workersPerUnit: 150,
     energyNeedPerUnit: 0.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2547,7 +2527,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 18000,
     baseUnitCostCents: 1800,
     distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 140,
+    workersPerUnit: 210,
     energyNeedPerUnit: 0.05,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.7,
@@ -2575,7 +2555,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 26000,
     baseUnitCostCents: 2100,
     distanceLogisticsFeeCentsPerHex: 6500,
-    workersPerUnit: 200,
+    workersPerUnit: 300,
     energyNeedPerUnit: 0.3,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2602,7 +2582,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 25000,
     baseUnitCostCents: 2100,
     distanceLogisticsFeeCentsPerHex: 6500,
-    workersPerUnit: 200,
+    workersPerUnit: 300,
     energyNeedPerUnit: 0.22,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.85,
@@ -2629,7 +2609,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 32000,
     baseUnitCostCents: 2900,
     distanceLogisticsFeeCentsPerHex: 7500,
-    workersPerUnit: 190,
+    workersPerUnit: 285,
     energyNeedPerUnit: 0.32,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 1.0,
@@ -2656,7 +2636,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 40000,
     baseUnitCostCents: 3800,
     distanceLogisticsFeeCentsPerHex: 9000,
-    workersPerUnit: 210,
+    workersPerUnit: 315,
     energyNeedPerUnit: 0.4,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2683,7 +2663,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 46000,
     baseUnitCostCents: 4600,
     distanceLogisticsFeeCentsPerHex: 10000,
-    workersPerUnit: 220,
+    workersPerUnit: 330,
     energyNeedPerUnit: 0.5,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2708,7 +2688,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 90000,
     baseUnitCostCents: 12000,
     distanceLogisticsFeeCentsPerHex: 9000,
-    workersPerUnit: 220,
+    workersPerUnit: 330,
     energyNeedPerUnit: 1.1,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 1.2,
@@ -2736,7 +2716,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 16000,
     baseUnitCostCents: 1600,
     distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 0.5,
     lisDemandPerUnit: 0.6,
@@ -2765,7 +2745,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 3100,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.4,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2790,7 +2770,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 3600,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.3,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2815,7 +2795,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2700,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.3,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2840,7 +2820,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2900,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 150,
+    workersPerUnit: 225,
     energyNeedPerUnit: 0.3,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2865,7 +2845,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 4200,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.4,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.9,
@@ -2892,7 +2872,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 0,
     baseUnitCostCents: 2000,
     distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 125,
+    workersPerUnit: 188,
     energyNeedPerUnit: 0.2,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0,
@@ -2918,7 +2898,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     setupCostCents: 18000,
     baseUnitCostCents: 2000,
     distanceLogisticsFeeCentsPerHex: 3000,
-    workersPerUnit: 80,
+    workersPerUnit: 120,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.3,

@@ -11,10 +11,10 @@ import {
   ENERGY_TARIFF_PRICE,
   HEX_BUILDING_DEFS,
   HEX_BUILDING_TO_SECTOR,
+  HEX_LEVEL_OUTPUT_MULT,
   HEX_UPGRADE_COST_MULT,
   HEX_UPGRADE_TURNS,
   LOGISTICS_TARIFF_PRICE,
-  MAX_HEX_LEVEL,
   PHYSICAL_DERIVED_LIST,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
@@ -605,12 +605,13 @@ export function resolveUpgradeMaterial(
   privateStockpile?: FactionStockpile,
   autoProcure = true
 ): ResolvedBuildOption | null {
-  if (currentLevel >= MAX_HEX_LEVEL) return null;
   const targetLevel = (currentLevel + 1) as HexUpgradeLevel;
+  const upgradeMult = HEX_UPGRADE_COST_MULT[targetLevel];
+  if (!upgradeMult) return null;
   const baseDef = HEX_BUILDING_DEFS[type];
   const scaledDef = {
     buildTurns: HEX_UPGRADE_TURNS[targetLevel],
-    cost: multiplyResourceCost(baseDef.cost, HEX_UPGRADE_COST_MULT[targetLevel]),
+    cost: multiplyResourceCost(baseDef.cost, upgradeMult),
   };
   return resolveBuildingMaterial(
     stockpile,
@@ -699,7 +700,7 @@ export function getWaterPumpSource(
   const hasAquifer = tile.deposit?.type === 'water' && tile.deposit.reserves > 0;
   if (hasAquifer && tile.deposit) {
     if (!hasRiver && !hasSea) return 'aquifer';
-    const levelMult = getHexLevelOutputMult(Math.max(1, Math.min(MAX_HEX_LEVEL, Math.round(level))) as HexBuildingLevel);
+    const levelMult = getHexLevelOutputMult(Math.max(1, Math.round(level)) as HexBuildingLevel);
     const surfaceOut = HEX_BUILDING_DEFS.water_pump.baseOutput * levelMult;
     const aquiferOut = Math.min(
       tile.deposit.reserves,
@@ -5496,7 +5497,7 @@ function runPrivateInvestmentAI(
       for (const t of state.tiles) {
         if (t.owner !== faction || t.regionCityId !== c.id) continue;
         for (const b of t.buildings) {
-          if (b.ownership !== 'private' || b.level >= MAX_HEX_LEVEL || b.demolishPending) continue;
+          if (b.ownership !== 'private' || !HEX_LEVEL_OUTPUT_MULT[b.level] || b.demolishPending) continue;
           if (allowedSet && !allowedSet.has(b.type)) continue;
           if (t.buildingProjects.some((p) => p.kind === 'upgrade' && p.targetBuildingId === b.id)) {
             continue;
