@@ -5750,15 +5750,45 @@ function isAssetOverproducing(state: GameState, city: City, asset: PropertyAsset
   return stock > target * OVERPRODUCTION_STOCK_TARGET_MULT;
 }
 
-function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
-  if (asset.paused || asset.units <= 0) return false;
-  if ((asset.lossStreak ?? 0) >= 3) return false;
+function getAssetInvestmentIneligibilityReasons(
+  state: GameState,
+  city: City,
+  asset: PropertyAsset
+): string[] {
+  const reasons: string[] = [];
+  if (asset.paused) reasons.push('paused');
+  if (asset.units <= 0) reasons.push('no_units');
+
+  const lossStreak = asset.lossStreak ?? 0;
+  if (lossStreak >= 3) reasons.push(`loss_streak=${lossStreak}`);
+
   const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
-  if (asset.units >= hardCap) return false;
-  if (asset.lastDividendCents === 0) return false;
-  if (isAssetOverproducing(state, city, asset)) return false;
-  if ((city.privateSectorCooldownUntil?.[asset.sector] ?? 0) > (state.turn ?? 1)) return false;
-  return true;
+  if (asset.units >= hardCap) reasons.push(`hard_cap=${asset.units}/${hardCap}`);
+  if (asset.lastDividendCents === 0) reasons.push('zero_dividend');
+
+  const outRes = getAssetOutputResource(asset);
+  if (outRes) {
+    const cover = getCityResourceTurnsCover(state, city, outRes);
+    const stock = getWarehouseTotal(city, outRes, 'total');
+    const target = getCityResourceStockTarget(state, city, outRes);
+    if (cover > 15) {
+      const coverLabel = Number.isFinite(cover) ? `${cover.toFixed(1)}t` : 'inf';
+      reasons.push(`overproduction_cover:${outRes}=${coverLabel}>15t`);
+    }
+    if (stock > target * OVERPRODUCTION_STOCK_TARGET_MULT) {
+      reasons.push(
+        `overproduction_stock:${outRes}=${stock.toFixed(1)}>${(target * OVERPRODUCTION_STOCK_TARGET_MULT).toFixed(1)}`
+      );
+    }
+  }
+
+  const cooldownUntil = city.privateSectorCooldownUntil?.[asset.sector] ?? 0;
+  if (cooldownUntil > (state.turn ?? 1)) reasons.push(`cooldown_until=${cooldownUntil}`);
+  return reasons;
+}
+
+function isAssetEligibleForInvestment(state: GameState, city: City, asset: PropertyAsset): boolean {
+  return getAssetInvestmentIneligibilityReasons(state, city, asset).length === 0;
 }
 
 /** Maximum idle investmentBufferCents allowed for an asset: cost of 1-2 next expansions. */
@@ -5777,7 +5807,8 @@ function returnInvestmentBufferCents(
   asset: PropertyAsset,
   amountCents: number,
   reasonPrefix: string,
-  ledger?: MoneyTransferRecord[]
+  ledger?: MoneyTransferRecord[],
+  diagnosticReason?: string
 ): number {
   const bufRef = { kind: 'assetBuffer' as const, assetId: asset.id };
   const available = Math.max(0, getWalletBalanceCents(state, bufRef));
@@ -5795,14 +5826,20 @@ function returnInvestmentBufferCents(
     const wRef = getOwnerWallet(city, owner);
     if (!wRef) continue;
     if (!fallbackWallet) fallbackWallet = wRef;
-    returned += transfer(state, bufRef, wRef, share, `${reasonPrefix}:${asset.id}:${owner}`, {
+    const transferReason = diagnosticReason
+      ? `${reasonPrefix}:${asset.id}:${owner}:${diagnosticReason}`
+      : `${reasonPrefix}:${asset.id}:${owner}`;
+    returned += transfer(state, bufRef, wRef, share, transferReason, {
       capToAvailable: true,
       ledger,
     });
   }
   const remainder = wanted - returned;
   if (remainder > 0 && fallbackWallet) {
-    returned += transfer(state, bufRef, fallbackWallet, remainder, `${reasonPrefix}:${asset.id}:fallback`, {
+    const fallbackReason = diagnosticReason
+      ? `${reasonPrefix}:${asset.id}:fallback:${diagnosticReason}`
+      : `${reasonPrefix}:${asset.id}:fallback`;
+    returned += transfer(state, bufRef, fallbackWallet, remainder, fallbackReason, {
       capToAvailable: true,
       ledger,
     });
@@ -6463,7 +6500,8 @@ function runCityPaybackInvestment(
   }
 
   for (const a of cityAssets) {
-    const eligible = isAssetEligibleForInvestment(state, city, a);
+    const reasons = getAssetInvestmentIneligibilityReasons(state, city, a);
+    const eligible = reasons.length === 0;
     const maxBuffer = eligible ? getAssetInvestmentBufferCapCents(state, a) : 0;
     const excess = Math.max(0, a.investmentBufferCents - maxBuffer);
     if (excess > 0) {
@@ -6473,7 +6511,8 @@ function runCityPaybackInvestment(
         a,
         excess,
         eligible ? 'return_buffer_excess' : 'return_buffer_ineligible',
-        opts.ledger
+        opts.ledger,
+        eligible ? undefined : reasons.join('|') || 'unknown'
       );
     }
   }
