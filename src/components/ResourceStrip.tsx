@@ -8,6 +8,7 @@ import type {
   FactionStockpile,
   RawResourceType,
   DerivedResourceType,
+  OwnerKey,
   PhysicalResourceKey,
   ResourceFlowDetail,
   ResourceFlowSubDetail,
@@ -38,12 +39,26 @@ interface TooltipSectionData {
   rows: TooltipRowData[];
 }
 
+interface StockOwnerBarItem {
+  key: OwnerKey;
+  units: number;
+  display: number;
+  pct: number;
+  widthPct: number;
+}
+
+interface StockOwnerBarData {
+  totalDisplay: number;
+  items: StockOwnerBarItem[];
+}
+
 interface TooltipContent {
   key: string;
   title: string;
   subtitle?: string;
   summary: string;
   sections: TooltipSectionData[];
+  stockOwnerBar?: StockOwnerBarData;
   extraNote?: string;
   unitSuffix?: string;
 }
@@ -638,14 +653,47 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
   const logiAutoNote = `Автозакупка частн. логистики: ${economy.autoProcureLogistics ? 'ВКЛ' : 'ВЫКЛ'}`;
   const logiSectorSub = `Гос: ${economy.pubLisUsed}/${economy.pubLisGenerated} (${Math.round(economy.pubLisRatio * 100)}%) · Частн: ${economy.privLisUsed}/${economy.privLisGenerated} (${Math.round(economy.privLisRatio * 100)}%)`;
 
-  const stockByOwnerNote = (rk: PhysicalResourceKey): string => {
-    const parts: string[] = [];
+  const OWNER_BAR_STYLE: Record<OwnerKey, { barClass: string; textClass: string; short: string }> = {
+    state: { barClass: 'bg-[#3B82F6]', textClass: 'text-[#60A5FA]', short: 'Гос' },
+    workers: { barClass: 'bg-[#22C55E]', textClass: 'text-[#4ADE80]', short: 'Раб' },
+    specialists: { barClass: 'bg-[#38BDF8]', textClass: 'text-[#38BDF8]', short: 'Спец' },
+    elites: { barClass: 'bg-[#F59E0B]', textClass: 'text-[#FBBF24]', short: 'Элит' },
+  };
+
+  const buildStockOwnerBar = (rk: PhysicalResourceKey): StockOwnerBarData => {
+    const rawByOwner: Record<OwnerKey, number> = { state: 0, workers: 0, specialists: 0, elites: 0 };
+    let totalUnits = 0;
     for (const k of OWNER_STOCK_ORDER) {
       let units = 0;
       for (const c of cities) units += getWarehouseQty(c, rk, k);
-      parts.push(`${OWNER_LABELS[k]} ${units > 0 ? fmtDetail(fromStockUnits(units)) : '—'}`);
+      rawByOwner[k] = Math.max(0, units);
+      totalUnits += rawByOwner[k];
     }
-    return `Разбивка: ${parts.join(' · ')}`;
+    const pctByOwner: Record<OwnerKey, number> = { state: 0, workers: 0, specialists: 0, elites: 0 };
+    if (totalUnits > 0) {
+      let sumPct = 0;
+      let lastNonZero: OwnerKey | null = null;
+      for (const k of OWNER_STOCK_ORDER) {
+        if (rawByOwner[k] > 0) {
+          pctByOwner[k] = Math.round((rawByOwner[k] / totalUnits) * 100);
+          sumPct += pctByOwner[k];
+          lastNonZero = k;
+        }
+      }
+      if (lastNonZero && sumPct !== 100) {
+        pctByOwner[lastNonZero] = Math.max(0, pctByOwner[lastNonZero] + (100 - sumPct));
+      }
+    }
+    return {
+      totalDisplay: fromStockUnits(totalUnits),
+      items: OWNER_STOCK_ORDER.map((k) => ({
+        key: k,
+        units: rawByOwner[k],
+        display: fromStockUnits(rawByOwner[k]),
+        pct: pctByOwner[k],
+        widthPct: totalUnits > 0 ? (rawByOwner[k] / totalUnits) * 100 : 0,
+      })),
+    };
   };
 
   const buildTooltipContent = (key: string): TooltipContent | null => {
@@ -659,8 +707,6 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
       const privStock = privateStockpile?.raw[rk] ?? 0;
       const privNet = flow.privateProd - flow.privateCons;
       const privAct = privStock > 0.05 || flow.privateProd > 0.05 || flow.privateCons > 0.05;
-      const notes: string[] = [stockByOwnerNote(rk)];
-      if (privAct) notes.push(`Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`);
       return {
         key,
         title: `${meta.name} (${meta.symbol})`,
@@ -670,7 +716,10 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
           buildAssetRows(rk, flow.publicProd, flow.privateProd, 'source'),
           buildAssetRows(rk, flow.publicCons, flow.privateCons, 'sink')
         ),
-        extraNote: notes.length ? notes.join(' · ') : undefined,
+        stockOwnerBar: buildStockOwnerBar(rk),
+        extraNote: privAct
+          ? `Частный склад: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`
+          : undefined,
       };
     }
     if (key.startsWith('der:')) {
@@ -691,7 +740,10 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
           buildAssetRows(dk as PhysicalResourceKey, flow.publicProd, flow.privateProd, 'source'),
           buildAssetRows(dk as PhysicalResourceKey, flow.publicCons, flow.privateCons, 'sink')
         ),
-        extraNote: `${stockByOwnerNote(dk as PhysicalResourceKey)}${privAct ? ` · Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})` : ''}`,
+        stockOwnerBar: buildStockOwnerBar(dk as PhysicalResourceKey),
+        extraNote: privAct
+          ? `Частный рынок: запас ${fmtDetail(privStock)} (баланс/ход: ${fmtDelta(privNet)})`
+          : undefined,
       };
     }
     if (key === 'energy') {
@@ -833,7 +885,6 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         <div className="flex flex-col items-center gap-1">
           <div className="flex items-start gap-3">
             {renderRaw('coal')}
-            {renderRaw('timber')}
             {renderRaw('uranium')}
           </div>
           {renderEnergy()}
@@ -899,6 +950,44 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
               )}
             </div>
           ))}
+
+          {tooltip.stockOwnerBar && (
+            <div className="border-t border-[#2A3441] pt-1.5 space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-[#8B98A8]">
+                <span className="uppercase tracking-wide font-semibold">Склад по владельцам</span>
+                <span className="font-mono-tabular text-[#CBD5E1]">
+                  {fmtDetail(tooltip.stockOwnerBar.totalDisplay)} ед.
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded bg-[#0B0F14] overflow-hidden flex">
+                {tooltip.stockOwnerBar.items.map((item) => {
+                  const style = OWNER_BAR_STYLE[item.key];
+                  return (
+                    <div
+                      key={item.key}
+                      className={style.barClass}
+                      style={{ width: `${item.widthPct}%` }}
+                      title={`${OWNER_LABELS[item.key]} ${fmtDetail(item.display)} ед. (${item.pct}%)`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex justify-between text-[10px] font-mono-tabular">
+                {tooltip.stockOwnerBar.items.map((item) => {
+                  const style = OWNER_BAR_STYLE[item.key];
+                  return (
+                    <span
+                      key={item.key}
+                      className={style.textClass}
+                      title={`${OWNER_LABELS[item.key]} ${fmtDetail(item.display)} ед.`}
+                    >
+                      {style.short} {item.pct}%
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {tooltip.extraNote && (
             <div className="border-t border-[#2A3441] pt-1.5 text-[10.5px] text-[#F59E0B]">

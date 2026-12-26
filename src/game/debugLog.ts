@@ -6,15 +6,18 @@ import {
 } from './constants';
 import { getWarehouseTotal } from './warehouse';
 import {
+  classifyTreasuryIncomeReason,
   ensureCityClasses,
   getCityTotalClassInvestPoolsCents,
   getCityTotalClassWalletsCents,
   getOwnershipShares,
 } from './money';
 import {
+  computeSubsistenceWageCents,
   getClassWageRateCents,
   getPublicClassWageRateCents,
   getWageGapPct,
+  getWorkerMarketWageFloorCents,
   isPublicWageMarket,
 } from './wages';
 import type {
@@ -35,6 +38,7 @@ import type {
   MoneyFlowStage,
   PhysicalResourceKey,
   SocialClassKey,
+  TreasuryIncomeBreakdown,
   WalletAudit,
   WalletId,
 } from './types';
@@ -919,7 +923,7 @@ function detectAnomaliesForEntry(
         'warn',
         'city_overcrowding',
         `${c.cityName}: перенаселение (+${c.overcrowdingDeaths} смерт.)`,
-        `Население ${c.pop} превышает жилой фонд ${c.housingCap}.`,
+        `Специалисты ${c.classes?.specialists.pop ?? 0} превышают жилой фонд ${c.housingCap}.`,
         c.overcrowdingDeaths,
         c.cityId,
         c.cityName
@@ -1172,6 +1176,17 @@ function buildCitySummary(
     wageSwitchedWorkers,
     wageSwitchedDirection,
     wageSwitchCapWorkers,
+    subsistenceCapacity: citySummary?.subsistenceCapacity ?? city.subsistenceCapacity ?? 0,
+    subsistenceCovered: citySummary?.subsistenceCovered ?? city.subsistenceCovered ?? 0,
+    marketWorkers: citySummary?.marketWorkers ?? city.marketWorkers ?? city.classes?.workers?.pop ?? city.pop,
+    subsistenceWageCents:
+      citySummary?.subsistenceWageCents ??
+      city.subsistenceWageCents ??
+      computeSubsistenceWageCents(city, city.classes?.workers?.unemployed ?? city.privateEco.unemployed),
+    workerWageFloorCents:
+      citySummary?.workerWageFloorCents ??
+      city.workerWageFloorCents ??
+      getWorkerMarketWageFloorCents(city, city.classes?.workers?.unemployed ?? city.privateEco.unemployed),
     privateWage: city.privateEco.privateWage ?? 0,
     citizenCreditsCents: Math.trunc(city.privateEco.citizenCreditsCents),
     regionalPoolCents: Math.trunc(city.privateEco.regionalPoolCents),
@@ -1300,7 +1315,8 @@ export function finalizeFactionTurnAudit(
   before: WalletSnapshot,
   sink: TurnAuditSink,
   eco: EconomyBreakdown | null,
-  ledgerSlice?: GameState['lastTransferLedger']
+  ledgerSlice?: GameState['lastTransferLedger'],
+  citySummaries?: CityTurnSummary[] | null
 ): void {
   if (!isDebugLogEnabled(state)) return;
   const log = ensureDebugLog(state);
@@ -1361,7 +1377,8 @@ export function finalizeFactionTurnAudit(
   const unfulfilledOrders = ownedCities.reduce((sum, c) => sum + Object.values(c.logisticsStats?.unfulfilledOrders ?? {}).reduce((citySum, amount) => citySum + (amount ?? 0), 0), 0);
   const stalledProjects = state.tiles.reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === faction && Boolean(p.stalledReason)).length, 0) + ownedCities.filter((c) => c.construction?.stalledReason).length;
 
-  const cities = ownedCities.map((c) => buildCitySummary(c, eco));
+  const summaryByCity = new Map((citySummaries ?? []).map((s) => [s.cityId, s]));
+  const cities = ownedCities.map((c) => buildCitySummary(c, eco, summaryByCity.get(c.id) ?? null));
   const ownedCityIdSet = new Set(ownedCities.map((c) => c.id));
   const workforceAvailable = cities.reduce((s, c) => s + c.availableWorkers, 0);
   const publicWorkforceUsed = cities.reduce((s, c) => s + c.publicWorkers, 0);
@@ -1392,6 +1409,39 @@ export function finalizeFactionTurnAudit(
     internalBalanceDrift,
     treasuryPayRatio: sink.monetary?.treasuryPayRatio ?? 1,
     collectScale: sink.monetary?.minCollectScale ?? 1,
+    treasuryIncomeBreakdown: (() => {
+      const b: TreasuryIncomeBreakdown = {
+        incomeTax: 0,
+        tradeTax: 0,
+        dividends: 0,
+        serviceFees: 0,
+        other: 0,
+        total: 0,
+      };
+      let incCents = 0;
+      let trdCents = 0;
+      let divCents = 0;
+      let srvCents = 0;
+      let othCents = 0;
+      for (const ln of auditLines) {
+        if (ln.to !== 'treasury' || ln.from === 'treasury') continue;
+        const cents = Math.round(ln.amount * 100);
+        if (cents <= 0) continue;
+        const cat = classifyTreasuryIncomeReason(ln.label);
+        if (cat === 'income_tax') incCents += cents;
+        else if (cat === 'trade_tax') trdCents += cents;
+        else if (cat === 'dividends') divCents += cents;
+        else if (cat === 'service_fees') srvCents += cents;
+        else othCents += cents;
+      }
+      b.incomeTax = r2(incCents / 100);
+      b.tradeTax = r2(trdCents / 100);
+      b.dividends = r2(divCents / 100);
+      b.serviceFees = r2(srvCents / 100);
+      b.other = r2(othCents / 100);
+      b.total = r2((incCents + trdCents + divCents + srvCents + othCents) / 100);
+      return b;
+    })(),
     resources: buildResourceSnapshotsForCities(ownedCities, eco, sink.overflowEvents),
     marketPrices: buildMarketPriceSnapshots(ownedCities),
     fundingEvents: extractFundingEvents(activeLedger, ownedCityIdSet),

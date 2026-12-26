@@ -24,6 +24,7 @@ import {
 import { hexDistance, hexKey } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { formatCreditsFromCents, getOwnershipShares, totalEquityCents } from '../game/money';
+import { getBuilderWageMultiplier } from '../game/wages';
 import { getWarehouseTotal } from '../game/warehouse';
 import {
   checkAssetMaterialCost,
@@ -33,6 +34,8 @@ import {
   formatAssetSectorFlow,
   getAssetOperationalIssues,
   getReserveRatioForAsset,
+  getTotalForestTimberInRadius,
+  getWoodAssetRadius,
   type AssetTurnFlows,
 } from '../game/propertyEconomy';
 import type {
@@ -46,10 +49,9 @@ import type {
 } from '../game/types';
 import { CostLabel } from './CostLabel';
 
-function formatMatCost(steel: number, timber: number, hitech = 0): string {
+function formatMatCost(steel: number, hitech = 0): string {
   const parts: string[] = [];
   if (steel > 0) parts.push(`${steel} Ст`);
-  if (timber > 0) parts.push(`${timber} Др`);
   if (hitech > 0) parts.push(`${hitech} HT`);
   return parts.join(', ');
 }
@@ -430,8 +432,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const totalEq = totalEquityCents(asset.equityCents);
           const add10 = Math.min(10, Math.max(0, cap - asset.units));
           const reserveRatio = getReserveRatioForAsset(state, asset);
-          const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio);
-          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio);
+          const wageMult = getBuilderWageMultiplier(regionCity);
+          const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio, wageMult);
+          const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio, wageMult);
           const matCheck1 = regionCity
             ? checkAssetMaterialCost(regionCity, 'state', asset.sector, 1, false, state, tile.x, tile.y, asset.units, reserveRatio)
             : null;
@@ -442,8 +445,8 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
             asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
           const canExpand10 =
             add10 > 0 && treasuryCents >= nextCost10 && Boolean(matCheck10?.ok);
-          const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.timber, matCheck1.cost.hitech) : '';
-          const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.timber, matCheck10.cost.hitech) : '';
+          const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.hitech) : '';
+          const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.hitech) : '';
           const dist =
             !def.isUrban && regionCity
               ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width)
@@ -584,6 +587,20 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                 workingWorkers={workingWorkers}
                 maxWorkers={maxWorkers}
               />
+
+              {(def.forestTimberPerUnit ?? 0) > 0 && (() => {
+                const radius = getWoodAssetRadius(asset.units);
+                const avail = Math.round(getTotalForestTimberInRadius(state, tile, radius));
+                const burn = Number((asset.units * (def.forestTimberPerUnit ?? 0)).toFixed(1));
+                return (
+                  <div className="text-[10px] font-mono text-[#86EFAC] bg-[#0F151D] border border-[#1E293B] rounded px-2 py-1 flex items-center justify-between gap-2">
+                    <span>Радиус рубки: {radius} г. (уровни {asset.units})</span>
+                    <span className={avail > 0 ? 'text-[#86EFAC]' : 'text-[#F87171]'}>
+                      Лес: {avail} (расх. {burn}/х)
+                    </span>
+                  </div>
+                );
+              })()}
 
               {/* Collapsible additional info */}
               {expanded && (
@@ -827,15 +844,14 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   const def = SECTOR_DEFS[sector];
                   const openBreakdown = hexOpenTotalCostCents(
                     sector,
-                    regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1
+                    regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1,
+                    getBuilderWageMultiplier(regionCity)
                   );
-                  const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.timber, matCheck.cost.hitech);
+                  const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.hitech);
                   const creditsOk = treasuryCents >= openCostCents;
                   const steelHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'steel', 'state')) : 0;
-                  const timberHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'timber', 'state')) : 0;
                   const hitechHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'hitech', 'state')) : 0;
                   const steelOk = steelHave >= matCheck.cost.steel;
-                  const timberOk = timberHave >= matCheck.cost.timber;
                   const hitechOk = hitechHave >= matCheck.cost.hitech;
                   const canAfford = creditsOk && matCheck.ok;
                   const reasonText = !creditsOk ? 'Недостаточно средств' : matCheck.reason ?? '';
@@ -873,16 +889,6 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                               title={`Сталь: ${steelHave} / ${matCheck.cost.steel}`}
                             >
                               {matCheck.cost.steel} Ст
-                            </span>
-                          )}
-                          {matCheck.cost.timber > 0 && (
-                            <span
-                              className={
-                                timberOk ? 'text-[#CBD5E1]' : 'text-[#F87171] underline font-semibold'
-                              }
-                              title={`Древесина: ${timberHave} / ${matCheck.cost.timber}`}
-                            >
-                              {matCheck.cost.timber} Др
                             </span>
                           )}
                           {matCheck.cost.hitech > 0 && (

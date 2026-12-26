@@ -37,6 +37,7 @@ import {
   HQ_LIMIT,
   HQ_MAX_ATTACHED,
   HQ_SURCHARGE,
+  INCOME_TAX_MAX,
   INCOME_TAX_STEPS,
   LABOR_WAGE_SWITCH_CAP_PCT,
   MAX_HEX_LEVEL,
@@ -50,7 +51,10 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_META,
   ROAD_META,
+  SALES_TAX_MAX,
   SALES_TAX_STEPS,
+  TAX_STEP_LARGE,
+  TAX_STEP_SMALL,
   SECTOR_DEFS,
   STAGES_AT_FULL_AP,
   SUBSIDY_PER_TURN_STEPS,
@@ -116,6 +120,7 @@ import {
   tileHasRiver,
   tileHasSeaNeighbor,
 } from '../game/hexMath';
+import { getBuilderWageMultiplier } from '../game/wages';
 import {
   findAutoRoadPlan,
   getCityInboundInTransit,
@@ -463,6 +468,23 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               <span className="text-[#D97706]">Руины</span>
             </>
           )}
+          {tile.terrain === 2 && (tile.forestMaxTimber ?? 0) > 0 && (() => {
+            const cur = Math.round(tile.forestTimber ?? 0);
+            const max = Math.round(tile.forestMaxTimber ?? 0);
+            const pct = max > 0 ? Math.round((cur / max) * 100) : 0;
+            const regen = cur > 0 ? (max * 0.005).toFixed(1) : '0';
+            return (
+              <>
+                <span>·</span>
+                <span
+                  className={cur > 0 ? 'text-[#86EFAC]' : 'text-[#94A3B8]'}
+                  title={cur > 0 ? `Восстановление: +${regen}/ход (0.5%)` : 'Лес полностью вырублен, восстановление остановлено'}
+                >
+                  Лес {cur}/{max} ({pct}%{cur > 0 ? `, +${regen}/х` : ''})
+                </span>
+              </>
+            );
+          })()}
         </div>
       </div>
 
@@ -1253,7 +1275,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         {title}
                         {bp.material && (
                           <span className="ml-1.5 text-[10px] text-[#8B98A8]">
-                            ({bp.material === 'timber' ? 'дерево' : 'сталь'})
+                            (сталь)
                           </span>
                         )}
                         {bp.ownership === 'private' && (
@@ -1343,12 +1365,16 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     false,
                     'steel'
                   );
+                  const roadCity = tile.regionCityId
+                    ? state.cities.find((c) => c.id === tile.regionCityId)
+                    : state.cities.find((c) => c.owner === state.currentFaction);
                   const resolvedRoad = resolveRoadMaterial(
                     stockpile,
                     tier,
                     'steel',
                     privStock,
-                    autoProcure
+                    autoProcure,
+                    getBuilderWageMultiplier(roadCity)
                   );
                   const canStart = check.ok || tile.owner === state.currentFaction;
                   return (
@@ -1377,7 +1403,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             {resolvedRoad.autoSwitched && (
                               <span className="text-[#F59E0B]">
                                 {' '}
-                                [{resolvedRoad.material === 'timber' ? 'авто: Дерево' : 'авто: Сталь'}]
+                                [авто: Сталь]
                               </span>
                             )}
                           </span>
@@ -2326,7 +2352,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         const KEY_CITY_MARKET_RES: PhysicalResourceKey[] = [
                           'food',
                           'water',
-                          'timber',
                           'coal',
                           'oil',
                           'steel',
@@ -2891,7 +2916,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             +{regSnap.incomeTaxCollected} Кред/ход
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() =>
@@ -2899,15 +2924,32 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  incomeTaxRate: stepValue(INCOME_TAX_STEPS, city.policy.incomeTaxRate, -1),
+                                  incomeTaxRate: Math.max(0, city.policy.incomeTaxRate - TAX_STEP_LARGE),
                                 },
                               })
                             }
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="−5%"
                           >
-                            −
+                            −5
                           </button>
-                          <span className="font-mono-tabular w-10 text-center text-[#E6EDF3]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  incomeTaxRate: Math.max(0, city.policy.incomeTaxRate - TAX_STEP_SMALL),
+                                },
+                              })
+                            }
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="−1%"
+                          >
+                            −1
+                          </button>
+                          <span className="font-mono-tabular w-9 text-center text-[#E6EDF3]">
                             {city.policy.incomeTaxRate}%
                           </span>
                           <button
@@ -2917,13 +2959,30 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  incomeTaxRate: stepValue(INCOME_TAX_STEPS, city.policy.incomeTaxRate, 1),
+                                  incomeTaxRate: Math.min(INCOME_TAX_MAX, city.policy.incomeTaxRate + TAX_STEP_SMALL),
                                 },
                               })
                             }
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="+1%"
                           >
-                            +
+                            +1
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  incomeTaxRate: Math.min(INCOME_TAX_MAX, city.policy.incomeTaxRate + TAX_STEP_LARGE),
+                                },
+                              })
+                            }
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="+5%"
+                          >
+                            +5
                           </button>
                         </div>
                       </div>
@@ -2935,7 +2994,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                             +{regSnap.salesTaxCollected} Кред/ход
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
                             onClick={() =>
@@ -2943,15 +3002,32 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  salesTaxRate: stepValue(SALES_TAX_STEPS, city.policy.salesTaxRate, -1),
+                                  salesTaxRate: Math.max(0, city.policy.salesTaxRate - TAX_STEP_LARGE),
                                 },
                               })
                             }
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="−5%"
                           >
-                            −
+                            −5
                           </button>
-                          <span className="font-mono-tabular w-10 text-center text-[#E6EDF3]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  salesTaxRate: Math.max(0, city.policy.salesTaxRate - TAX_STEP_SMALL),
+                                },
+                              })
+                            }
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="−1%"
+                          >
+                            −1
+                          </button>
+                          <span className="font-mono-tabular w-9 text-center text-[#E6EDF3]">
                             {city.policy.salesTaxRate}%
                           </span>
                           <button
@@ -2961,13 +3037,30 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                                 type: 'UPDATE_REGION_POLICY',
                                 cityId: city.id,
                                 patch: {
-                                  salesTaxRate: stepValue(SALES_TAX_STEPS, city.policy.salesTaxRate, 1),
+                                  salesTaxRate: Math.min(SALES_TAX_MAX, city.policy.salesTaxRate + TAX_STEP_SMALL),
                                 },
                               })
                             }
-                            className="w-6 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[#E6EDF3]"
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="+1%"
                           >
-                            +
+                            +1
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatch({
+                                type: 'UPDATE_REGION_POLICY',
+                                cityId: city.id,
+                                patch: {
+                                  salesTaxRate: Math.min(SALES_TAX_MAX, city.policy.salesTaxRate + TAX_STEP_LARGE),
+                                },
+                              })
+                            }
+                            className="px-1.5 h-6 rounded border border-[#2A3441] hover:border-[#E08A3C] text-[10px] text-[#E6EDF3]"
+                            title="+5%"
+                          >
+                            +5
                           </button>
                         </div>
                       </div>
@@ -3015,18 +3108,6 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           </button>
                         </div>
                       </div>
-
-                      <button
-                        type="button"
-                        disabled={stockpile.derived.credits < 150}
-                        onClick={() =>
-                          onDispatch({ type: 'SUBSIDIZE_REGION', cityId: city.id, amount: 150 })
-                        }
-                        className="w-full px-3 py-1.5 rounded border border-[#2A3441] bg-[#141A21] hover:border-[#FACC15] disabled:opacity-40 text-xs text-[#E6EDF3] flex items-center justify-between"
-                      >
-                        <span>Разовая субсидия в инвест-пул</span>
-                        <span className="font-mono-tabular text-[#FACC15]">150 Кред</span>
-                      </button>
                     </div>
                   </div>
                 )}

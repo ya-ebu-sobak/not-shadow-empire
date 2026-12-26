@@ -67,7 +67,7 @@ import {
   resolveCostWithProcurement,
   resolveRoadMaterial,
 } from './economy';
-import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, planetName, setRoadEdgeTier } from './hexMath';
+import { computeTotalRoadLevel, getNeighbors, getRoadEdgeTier, hexDistance, hexKey, planetName, setRoadEdgeTier } from './hexMath';
 import {
   addResourceToCityWarehouse,
   advanceCargoShipments,
@@ -119,6 +119,7 @@ import {
   findUnitPath,
   findUnitPathFrom,
   getUnitStepCost,
+  isTileNearRoad,
   isTilePassableForUnit,
 } from './movement';
 import {
@@ -129,6 +130,7 @@ import {
   getWalletBalanceCents,
   toCents,
   transfer,
+  transferBuilderWages,
   type WalletRef,
 } from './money';
 import {
@@ -148,6 +150,7 @@ import {
   closeAssetAndLiquidate,
   expandAssetForOwner,
   openHexAssetForOwner,
+  regenForestTimber,
   setAssetStateLoadPct,
   tradeAssetEquity,
   completePendingAssetSteelOrders,
@@ -157,6 +160,7 @@ import {
   clampSpecialistWageCents,
   clampWorkerWageCents,
   ensureCityWageRates,
+  getBuilderWageMultiplier,
 } from './wages';
 import type {
   AssetSector,
@@ -313,6 +317,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     tiles: world.tiles,
     riverEdges: world.riverEdges,
     roadEdges: world.roadEdges,
+    totalRoadLevel: computeTotalRoadLevel(world.roadEdges),
     cities: world.cities,
     villages: world.villages,
     units: [],
@@ -395,6 +400,7 @@ export function startGameState(state: GameState): GameState {
     tiles: world.tiles,
     riverEdges: world.riverEdges,
     roadEdges: world.roadEdges,
+    totalRoadLevel: computeTotalRoadLevel(world.roadEdges),
     cities: world.cities,
     villages: world.villages,
     units,
@@ -591,10 +597,10 @@ function payBuilderWages(
   if (amountCents > 0) {
     ensureStateMoneyCents(state);
     state.lastTransferLedger ??= [];
-    transfer(
+    transferBuilderWages(
       state,
+      city,
       { kind: 'state', faction },
-      { kind: 'citizens', cityId: city.id },
       amountCents,
       reason,
       { capToAvailable: true, ledger: state.lastTransferLedger }
@@ -1265,17 +1271,44 @@ function moveUnitStepToTile(
 
   unit.x = targetX;
   unit.y = targetY;
-  unit.lastMovePath =
+  const walkedPath: [number, number][] =
     movePath && movePath.length >= 2 ? movePath : [[fromX, fromY], [targetX, targetY]];
+  unit.lastMovePath = walkedPath;
   unit.mv = hiddenEnemy
     ? Math.max(0, Math.min(unit.mv, ambushExploit ? remainingMv + 2 : remainingMv))
     : remainingMv;
   unit.entrenchment = 0;
   unit.movedThisTurn = true;
+
+  let weightedMovePenalty = mvSpent;
+  if (mvSpent > 0 && walkedPath.length >= 2) {
+    let rawSum = 0;
+    let weightedSum = 0;
+    for (let i = 1; i < walkedPath.length; i++) {
+      const [fx, fy] = walkedPath[i - 1];
+      const [tx, ty] = walkedPath[i];
+      const fTile = next.tiles[fy * next.width + fx];
+      const tTile = next.tiles[ty * next.width + tx];
+      const segCost = fTile && tTile ? getUnitStepCost(fTile, tTile, next.roadEdges) : 1;
+      const edgeRoad = getRoadEdgeTier(next.roadEdges, fx, fy, tx, ty);
+      const nearRoad = edgeRoad > 0 || isTileNearRoad(next, tx, ty);
+      const mult = nearRoad ? 1 : 3;
+      rawSum += segCost;
+      weightedSum += segCost * mult;
+    }
+    if (rawSum > 0) {
+      weightedMovePenalty = mvSpent * (weightedSum / rawSum);
+    }
+  }
+
   if (mvSpent > 0 && !hiddenEnemy) {
     unit.readiness = Math.max(
       READINESS_CFG.moveFloor,
-      Number((unit.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * mvSpent)).toFixed(1))
+      Number((unit.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * weightedMovePenalty)).toFixed(1))
+    );
+    unit.morale = Math.max(
+      1,
+      Number((unit.morale - Math.ceil(MORALE_CFG.moveDropPerMv * weightedMovePenalty)).toFixed(1))
     );
   }
 
@@ -1290,7 +1323,13 @@ function moveUnitStepToTile(
         pass.readiness = Math.max(
           READINESS_CFG.moveFloor,
           Number(
-            (pass.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * 0.5 * mvSpent)).toFixed(1)
+            (pass.readiness - Math.ceil(READINESS_CFG.moveDropPerMv * 0.5 * weightedMovePenalty)).toFixed(1)
+          )
+        );
+        pass.morale = Math.max(
+          1,
+          Number(
+            (pass.morale - Math.ceil(MORALE_CFG.moveDropPerMv * 0.5 * weightedMovePenalty)).toFixed(1)
           )
         );
       }
@@ -2017,7 +2056,7 @@ function runBasicAI(state: GameState, faction: number): void {
       if (roadTile.roadProject || roadTile.owner !== faction) continue;
       const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
       const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-      const resolvedRoad = getRoadBuildSpec(1, 'timber');
+      const resolvedRoad = getRoadBuildSpec(1, 'steel');
       const roadRes = reserveProjectMaterialsInSectorCity(
         state,
         faction,
@@ -2087,13 +2126,13 @@ function runBasicAI(state: GameState, faction: number): void {
     }
   } else {
     const forestTile = state.tiles.find((t) => {
-      if (t.owner !== faction || t.terrain !== 2) return false;
-      return !hasSectorAtTile(t, 'timber');
+      if (t.owner !== faction || t.terrain !== 2 || (t.forestTimber ?? 0) <= 0) return false;
+      return !hasSectorAtTile(t, 'charcoal_kiln') && !hasSectorAtTile(t, 'wood_power');
     });
     if (forestTile) {
       const city = getOwnerCityForTile(forestTile);
       if (city) {
-        const res = openHexAssetForOwner(state, city, forestTile, 'timber', 'state');
+        const res = openHexAssetForOwner(state, city, forestTile, 'charcoal_kiln', 'state');
         if (res.ok && !res.waitingForDelivery) {
           queueAiRoadPlan(res.roadPlan);
           reclaimTerritory(state);
@@ -2452,12 +2491,14 @@ function gameReducerCore(
           { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials, reservedByOwner: tile.roadProject.reservedByOwner, ownerKey: tile.roadProject.ownerKey }
         );
       }
+      const roadRegionCity = findRegionCityForTile(next, faction, tile.x, tile.y, tile.regionCityId ?? undefined);
       const resolved = resolveRoadMaterial(
         next.stockpiles[faction],
         action.tier,
         prefMat,
         getPrivateStockpile(next, faction),
-        isAutoProcureEnabled(next, faction)
+        isAutoProcureEnabled(next, faction),
+        getBuilderWageMultiplier(roadRegionCity)
       );
       const meta = ROAD_META[action.tier];
       const rRes = reserveProjectMaterialsInSectorCity(
@@ -2540,12 +2581,14 @@ function gameReducerCore(
             : null;
         if (!hostTile) continue;
         const otherTile = hostTile === tile ? prevTile : tile;
+        const roadRegionCity = findRegionCityForTile(next, faction, hostTile.x, hostTile.y, hostTile.regionCityId ?? undefined);
         const resolved = resolveRoadMaterial(
           next.stockpiles[faction],
           action.tier,
           prefMat,
           getPrivateStockpile(next, faction),
-          isAutoProcureEnabled(next, faction)
+          isAutoProcureEnabled(next, faction),
+          getBuilderWageMultiplier(roadRegionCity)
         );
         ensureStateMoneyCents(next);
         if (getWalletBalanceCents(next, { kind: 'state', faction }) < toCents(resolved.cost.derived?.credits ?? 0)) {
@@ -3252,7 +3295,21 @@ function gameReducerCore(
         if (!Number.isFinite(policyPatch.publicSpecialistWageCents)) return state;
         policyPatch.publicSpecialistWageCents = clampSpecialistWageCents(policyPatch.publicSpecialistWageCents);
       }
+      if (policyPatch.incomeTaxRate !== undefined) {
+        if (!Number.isFinite(policyPatch.incomeTaxRate)) return state;
+        policyPatch.incomeTaxRate = Math.max(0, Math.min(20, Math.round(policyPatch.incomeTaxRate)));
+      }
+      if (policyPatch.salesTaxRate !== undefined) {
+        if (!Number.isFinite(policyPatch.salesTaxRate)) return state;
+        policyPatch.salesTaxRate = Math.max(0, Math.min(25, Math.round(policyPatch.salesTaxRate)));
+      }
       city.policy = { ...city.policy, ...policyPatch };
+      if (policyPatch.incomeTaxRate !== undefined) {
+        const classes = ensureCityClasses(city);
+        for (const ck of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
+          if (classes[ck]) classes[ck].taxRate = policyPatch.incomeTaxRate;
+        }
+      }
       ensureCityWageRates(city);
       return next;
     }
@@ -3607,7 +3664,7 @@ function gameReducerCore(
           if (roadTile.roadProject) continue;
           const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
           const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-          const resolvedRoad = getRoadBuildSpec(1, 'timber');
+          const resolvedRoad = getRoadBuildSpec(1, 'steel');
           const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
           if (!roadRes.ok) {
             roadProjectsBlocked = true;
@@ -3674,9 +3731,8 @@ function gameReducerCore(
       syncFactionStockpilesFromCities(next, next.currentFaction);
       const added = res.addedUnits ?? 0;
       const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
-      const timberNote = res.materials?.timber ? `, −${res.materials.timber} древесины` : '';
       const hitechNote = res.materials?.hitech ? `, −${res.materials.hitech} электроники` : '';
-      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → гражданам${steelNote}${timberNote}${hitechNote})`);
+      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → 75% раб. / 25% спец.${steelNote}${hitechNote})`);
       next.log = next.log.slice(-10);
       return next;
     }
@@ -3769,6 +3825,7 @@ function gameReducerCore(
         } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
 
         if (next.turn > turnBefore && next.winner === null) {
+          regenForestTimber(next);
           advanceNeutralWorldTurn(next);
           // Recompute live city regions before neutral forces make decisions.
           assignRegions(next);

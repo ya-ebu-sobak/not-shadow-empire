@@ -18,26 +18,39 @@ import {
   STARTING_BALANCE_STOCK_TURNS,
   STARTING_SURVIVAL_MAX_RATIO,
   STARTING_SURVIVAL_MIN_RATIO,
+  SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
+  SUBSISTENCE_CAPACITY_PER_RUIN_UNIT,
+  TERRAIN_MOVE_COST,
   BASE_CITY_HOUSING_CAP,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_SELL_ALLOWLIST,
   WAGE_DEADZONE_PCT,
   WAGE_MAX_STEP_CENTS,
   WAGE_MAX_STEP_PCT,
+  WORKFORCE_PARTICIPATION,
+  computeNextCityResourcePriceCents,
   getBaseMarketPriceCents,
   getCityMarketPriceCents,
   unitCostCents,
 } from './constants';
-import { computeUnitReach } from './movement';
+import { computeUnitReach, getUnitStepCost, isTileNearRoad } from './movement';
 import {
   balanceCityStartingEconomy,
+  checkAssetMaterialCost,
   computeAssetTurnFlows,
   computeCityFullDemandBalance,
   computeProtectedReserve,
+  consumeAssetMaterialCost,
+  consumeForestTimberInRadius,
+  evaluateAssetSite,
   expandAssetForOwner,
+  getTotalForestTimberInRadius,
   getTreasuryPropertyFlowForecast,
+  getWoodAssetRadius,
   isAssetOperatingLoss,
+  isStateWarehouseSaleEnabled,
   openHexAssetForOwner,
+  regenForestTimber,
   runCityClassMobility,
   runCityPropertyTurn,
   setAssetStateLoadPct,
@@ -47,9 +60,13 @@ import {
   clampSpecialistWageCents,
   clampWorkerWageCents,
   computeBuildingWageDueCents,
+  computeCitySubsistenceCapacity,
   computeClassWageDueCents,
+  computeSubsistenceWageCents,
   ensureCityWageRates,
   getClassWageRateCents,
+  getSpecialistMarketWageFloorCents,
+  getWorkerMarketWageFloorCents,
   stepCityWageRates,
 } from './wages';
 import {
@@ -74,7 +91,7 @@ import {
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { syncFactionStockpilesFromCities } from './logistics';
-import { getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
+import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
 import {
   addWarehouseQty,
   calcCostCents,
@@ -529,16 +546,19 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   state.villages = [];
   city.pop = 10000;
   city.civTier = 0;
-  setPublicStock(city, 'timber', 500);
   setPublicStock(city, 'water', 500);
   setPublicStock(city, 'coal', 500);
   setPublicStock(city, 'steel', 500);
-  setPrivateStockTotal(city, 'timber', 0);
   setPrivateStockTotal(city, 'water', 0);
   setPrivateStockTotal(city, 'coal', 0);
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
+  const forestTile = state.tiles.find((t) => t.terrain === 2 && (t.owner === faction || t.owner === -1))!;
+  forestTile.owner = faction;
+  forestTile.forestMaxTimber = 10000;
+  forestTile.forestTimber = 10000;
+  const forestHexId = `${forestTile.x},${forestTile.y}`;
   state.assets = [
     {
       id: 'solar-for-energy',
@@ -555,7 +575,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
     {
       id: 'wood-for-energy',
       cityId: city.id,
-      hexId: null,
+      hexId: forestHexId,
       sector: 'wood_power',
       units: 10,
       hardCap: 100,
@@ -1111,6 +1131,11 @@ test('regression #2: demographics split death causes and foodDeficit updates in 
   const statePhys = makeStartedTestState(88);
   statePhys.debugLog = createEmptyDebugLog();
   const cityP = statePhys.cities.find((c) => c.owner === -1)!;
+  for (const t of statePhys.tiles) {
+    if (t.regionCityId === cityP.id || (t.x === cityP.x && t.y === cityP.y)) {
+      t.ruins = null;
+    }
+  }
   cityP.pop = 20000;
   setPublicStock(cityP, 'food', 0);
   setPrivateStockTotal(cityP, 'food', 5);
@@ -1475,18 +1500,42 @@ test('loss downsizing protects basic urban/infrastructure sectors and state-owne
   );
 });
 
-test('starting stockpiles and generated cities have no initial coal', () => {
-  assert.equal(createStarterStockpile().raw.coal, 0);
+test('starting stockpiles and generated cities have no initial coal, iron, or oil', () => {
+  const starter = createStarterStockpile();
+  assert.equal(starter.raw.coal, 0);
+  assert.equal(starter.raw.iron, 0);
+  assert.equal(starter.raw.oil, 0);
   const state = makeStartedTestState(731);
   for (const city of state.cities) {
     assert.equal(pubStock(city, 'coal'), 0, `${city.id} public coal must start at 0`);
+    assert.equal(pubStock(city, 'iron'), 0, `${city.id} public iron must start at 0`);
+    assert.equal(pubStock(city, 'oil'), 0, `${city.id} public oil must start at 0`);
     if (city.owner >= 0) {
       assert.equal(privStock(city, 'coal'), 0, `${city.id} private coal must start at 0`);
-    } else if (privStock(city, 'coal') > 0) {
-      const hasCoalMine = (state.assets ?? []).some(
-        (a) => a.cityId === city.id && a.sector === 'coal' && a.units > 0
-      );
-      assert.equal(hasCoalMine, true, `${city.id} may hold pre-sim coal only if it owns a coal mine`);
+      assert.equal(privStock(city, 'iron'), 0, `${city.id} private iron must start at 0`);
+      assert.equal(privStock(city, 'oil'), 0, `${city.id} private oil must start at 0`);
+    } else {
+      if (privStock(city, 'coal') > 0) {
+        const hasCoalSource = (state.assets ?? []).some(
+          (a) =>
+            a.cityId === city.id &&
+            (a.sector === 'coal' || a.sector === 'charcoal_kiln') &&
+            a.units > 0
+        );
+        assert.equal(hasCoalSource, true, `${city.id} may hold pre-sim coal only if it owns a coal mine or charcoal kiln`);
+      }
+      if (privStock(city, 'iron') > 0) {
+        const hasIronMine = (state.assets ?? []).some(
+          (a) => a.cityId === city.id && a.sector === 'iron' && a.units > 0
+        );
+        assert.equal(hasIronMine, true, `${city.id} may hold pre-sim iron only if it owns an iron mine`);
+      }
+      if (privStock(city, 'oil') > 0) {
+        const hasOilDerrick = (state.assets ?? []).some(
+          (a) => a.cityId === city.id && a.sector === 'oil' && a.units > 0
+        );
+        assert.equal(hasOilDerrick, true, `${city.id} may hold pre-sim oil only if it owns an oil derrick`);
+      }
     }
   }
 });
@@ -1520,6 +1569,11 @@ function prepareHeatingTestState(
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.villages = [];
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) {
+      t.ruins = null;
+    }
+  }
   city.pop = pop;
   city.civTier = 0;
   const isTier3 = civTier >= 3;
@@ -1540,11 +1594,9 @@ function prepareHeatingTestState(
   syncCityLegacyMirrors(city);
   state.treasuryCents[faction] = 5_000_000;
   setPublicStock(city, 'coal', 100);
-  setPublicStock(city, 'timber', 100);
   setPublicStock(city, 'water', 200);
   setPublicStock(city, 'food', 200);
   setPrivateStockTotal(city, 'coal', 0);
-  setPrivateStockTotal(city, 'timber', 0);
   state.assets = [
     {
       id: 'heat-solar',
@@ -1602,7 +1654,6 @@ test('heating_plant supplies city heat, is paid by citizens only for delivered h
   assert.equal(city.lastHeatingSatisfied, 1);
   assert.ok(plant.lastOutput! > 0, 'heat delivered by the plant must be recorded in lastOutput');
     assert.equal(pubStock(city, 'coal'), 100, 'tier 3 plant must supply heat before burning coal');
-    assert.equal(pubStock(city, 'timber'), 100, 'tier 3 plant must supply heat before burning timber');
 
   const citizenPayments = ledger.filter(
     (t) =>
@@ -1623,15 +1674,14 @@ test('heating_plant supplies city heat, is paid by citizens only for delivered h
   );
 });
 
-test('heating dispatch prioritizes coal and timber at tiers 1-2 and the heating plant at tier 3+', () => {
+test('heating dispatch prioritizes coal at tiers 1-2 and the heating plant at tier 3+', () => {
   const tier2 = prepareHeatingTestState(742, 2, 30000, 60);
   const summary2 = runCityPropertyTurn(tier2.state, tier2.city, { allowAIExpansion: false });
   assert.equal(summary2.driftCents, 0);
   const plant2 = tier2.state.assets.find((a) => a.id === 'heat-plant')!;
-  assert.equal(tier2.city.lastHeatingFromPlant, 0, 'tiers 1-2 must use coal/timber before the plant');
+  assert.equal(tier2.city.lastHeatingFromPlant, 0, 'tiers 1-2 must use coal before the plant');
   assert.equal(plant2.lastRevenueCents, 0);
     assert.ok(pubStock(tier2.city, 'coal') < 100, 'tier 2 must burn coal for heat');
-    assert.equal(pubStock(tier2.city, 'timber'), 100, 'tier 2 has enough coal so timber stays untouched');
 
   const tier3 = prepareHeatingTestState(743, 3, 30000, 60);
   const heatNeed3 = expectedHeatNeed(tier3.state, tier3.city, 3);
@@ -1672,14 +1722,16 @@ test('heating_plant can only be opened on the city tile and opening conserves mo
   assert.equal(sumAllMoneyCents(state), worldBefore);
 });
 
-test('capitals no longer receive a guaranteed starter sawmill', () => {
+test('timber resource and sawmill are completely removed', () => {
+  assert.equal(PHYSICAL_RESOURCE_KEYS.includes('timber' as never), false);
   for (const seed of [42, 101, 333, 731, 999]) {
     const state = makeStartedTestState(seed);
-    for (const city of state.cities.filter((c) => c.isCapital)) {
-      const sawmills = state.tiles.filter(
-        (t) => t.regionCityId === city.id && t.buildings.some((b) => b.type === 'sawmill')
+    for (const tile of state.tiles) {
+      assert.equal(
+        tile.buildings.some((b) => (b.type as string) === 'sawmill'),
+        false,
+        `seed ${seed} must not spawn removed sawmill building`
       );
-      assert.equal(sawmills.length, 0, `seed ${seed} ${city.id} must not spawn a starter sawmill`);
     }
   }
 });
@@ -1765,13 +1817,11 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
     syncCityLegacyMirrors(city);
     state.treasuryCents[faction] = 5_000_000;
   setPublicStock(city, 'coal', 100);
-  setPublicStock(city, 'timber', 100);
   setPublicStock(city, 'oil', 100);
   setPublicStock(city, 'fuel', 0); // isolate heating from tier-2 citizen fuel demand
   setPublicStock(city, 'water', 200);
   setPublicStock(city, 'food', 200);
   setPrivateStockTotal(city, 'coal', 0);
-  setPrivateStockTotal(city, 'timber', 0);
   setPrivateStockTotal(city, 'oil', 0);
   setPrivateStockTotal(city, 'fuel', 0);
     tile.ruins = {
@@ -1803,7 +1853,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
     return { state, city };
   };
 
-  // With fuel in ruins: recycler heats tier 2 city BEFORE burning coal/timber.
+  // With fuel in ruins: recycler heats tier 2 city BEFORE burning coal.
   const withFuel = setupRecyclerHeat(50);
   const ledgerWithFuel: MoneyTransferRecord[] = [];
   const sumWithFuel = runCityPropertyTurn(withFuel.state, withFuel.city, {
@@ -1814,14 +1864,13 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   assert.ok((withFuel.city.lastHeatingFromPlant ?? 0) > 0, 'recycler with ruin fuel must supply heat on tier 2');
   assert.equal(withFuel.city.lastHeatingSatisfied, 1);
     assert.equal(pubStock(withFuel.city, 'coal'), 100, 'recycler heat must run before burning coal');
-    assert.equal(pubStock(withFuel.city, 'timber'), 100, 'recycler heat must run before burning timber');
     assert.equal(pubStock(withFuel.city, 'oil'), 100, 'heating must never burn oil');
   assert.ok(
     ledgerWithFuel.some((t) => t.reason.startsWith('service:recycler:') && t.from.startsWith('wallet:')),
     'citizens must pay recycler only for delivered heat'
   );
 
-  // Without fuel in ruins: recycler produces NO heat; fallback burns ONLY coal/timber, never oil.
+  // Without fuel in ruins: recycler produces NO heat; fallback burns ONLY coal, never oil.
   const noFuel = setupRecyclerHeat(0);
   const ledgerNoFuel: MoneyTransferRecord[] = [];
   const sumNoFuel = runCityPropertyTurn(noFuel.state, noFuel.city, {
@@ -2393,16 +2442,16 @@ test('neutral cities have no state warehouse stock and exclude state from live o
   assert.ok(Math.abs(privateTotal - total) < 1e-6);
 });
 
-test('village trade allowlists restrict village_buy to steel/fuel/hitech and village_sell to timber/food', () => {
+test('village trade allowlists restrict village_buy to steel/fuel/hitech and village_sell to food', () => {
   assert.deepEqual([...VILLAGE_BUY_ALLOWLIST], ['steel', 'fuel', 'hitech']);
-  assert.deepEqual([...VILLAGE_SELL_ALLOWLIST], ['timber', 'food']);
+  assert.deepEqual([...VILLAGE_SELL_ALLOWLIST], ['food']);
 
   const state = makeStartedTestState(501);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.assets = [];
   // Seed forbidden raw goods + allowed processed goods in both public and private warehouses
-  for (const r of ['food', 'water', 'timber', 'iron', 'coal', 'oil', 'rare'] as const) {
+  for (const r of ['food', 'water', 'iron', 'coal', 'oil', 'rare'] as const) {
     setPublicStock(city, r, 1000);
     setPrivateStockTotal(city, r, 1000);
   }
@@ -2609,5 +2658,735 @@ test('mobility compares net wages (specialists minus housing) without dividends 
     'mobility wallet transfer must be logged in ledger'
   );
 });
+
+test('private auto-expansion does not buy steel from state warehouse when sale flag is disabled', () => {
+  const state = makeStartedTestState(506);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.autoTradeRules![faction] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  assert.equal(isStateWarehouseSaleEnabled(state, city, 'steel'), false);
+
+  setPublicStock(city, 'steel', 500);
+  setPrivateStockTotal(city, 'steel', 0);
+  setPublicStock(city, 'hitech', 500);
+  setPrivateStockTotal(city, 'hitech', 500);
+
+  const cls = ensureCityClasses(city);
+  cls.elites.investPoolCents = 500_000;
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 0;
+
+  // Create a profitable private asset ready to expand with a large buffer
+  const asset = {
+    id: 'priv-exp-test',
+    cityId: city.id,
+    hexId: null,
+    sector: 'farm' as const,
+    units: 10,
+    hardCap: null,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    cashCents: 100_000,
+    investmentBufferCents: 200_000,
+    lastRevenueCents: 50_000,
+    lastDividendCents: 20_000,
+    lastOutput: 50,
+    lossStreak: 0,
+    paused: false,
+    builtTurn: 1,
+  };
+  state.assets.push(asset);
+  syncDisplayCreditsFromCents(state);
+
+  // Direct material check with enforceStateSaleFlag must reject steel for private owner
+  const checkBlocked = checkAssetMaterialCost(
+    city,
+    'elites',
+    'farm',
+    1,
+    false,
+    state,
+    city.x,
+    city.y,
+    asset.units,
+    1,
+    { enforceStateSaleFlag: true }
+  );
+  assert.equal(checkBlocked.ok, false, 'private owner must not use state steel when sale flag is disabled');
+
+  // Consume attempt with enforceStateSaleFlag must NOT deduct state steel
+  const stateSteelBefore = pubStock(city, 'steel');
+  const consBlocked = consumeAssetMaterialCost(
+    city,
+    'elites',
+    'farm',
+    1,
+    false,
+    state,
+    city.x,
+    city.y,
+    asset.units,
+    1,
+    { enforceStateSaleFlag: true, reason: 'expand_material:priv-exp-test' }
+  );
+  assert.equal(consBlocked.ok, false);
+  assert.equal(pubStock(city, 'steel'), stateSteelBefore, 'state steel must stay untouched');
+
+  // Full city turn with AI expansion enabled must also leave state steel untouched for private expand_material
+  const ledger: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false, ledger });
+  assert.equal(
+    ledger.some(
+      (t) =>
+        (t.reason.startsWith('expand_material:') || t.reason.startsWith('open_core_material:')) &&
+        t.to === `state:${faction}`
+    ),
+    false,
+    'no expand_material or open_core_material transfer may buy from state when sale flag is off'
+  );
+  assert.ok(
+    pubStock(city, 'steel') >= stateSteelBefore,
+    `state warehouse steel must not be drained by private auto-expansion (before=${stateSteelBefore}, after=${pubStock(city, 'steel')})`
+  );
+
+  // State share purchasing from state warehouse remains allowed even with sale flag disabled
+  const checkStateAllowed = checkAssetMaterialCost(
+    city,
+    'state',
+    'farm',
+    1,
+    false,
+    state,
+    city.x,
+    city.y,
+    asset.units,
+    1,
+    { enforceStateSaleFlag: true }
+  );
+  assert.equal(checkStateAllowed.ok, true, 'state owner must still be able to use state steel');
+});
+
+test('subsistence wage floor holds workers and specialists above subsistenceWageCents and drops to hardFloor when capacity is 0', () => {
+  const state = makeStartedTestState(507);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  city.subsistenceBaseIncomeCentsPer1k = SUBSISTENCE_BASE_INCOME_CENTS_PER_1K; // 1000 cents (10 Cr/1k)
+  city.subsistenceCapacity = 2000;
+  city.workerWageCents = 1020;
+  city.specialistWageCents = 1020;
+
+  // Unemployed (1000) <= capacity (2000) => full subsistenceWageCents (1000)
+  assert.equal(computeSubsistenceWageCents(city, 1000), SUBSISTENCE_BASE_INCOME_CENTS_PER_1K);
+  assert.equal(getWorkerMarketWageFloorCents(city, 1000), SUBSISTENCE_BASE_INCOME_CENTS_PER_1K);
+  assert.equal(getSpecialistMarketWageFloorCents(city, 1000), SUBSISTENCE_BASE_INCOME_CENTS_PER_1K);
+
+  stepCityWageRates(city, {
+    workers: { needed: 0, employed: 0, activePop: 1000, unemployed: 1000 },
+    specialists: { needed: 0, employed: 0, activePop: 1000, unemployed: 1000 },
+  });
+  assert.equal(city.workerWageCents, SUBSISTENCE_BASE_INCOME_CENTS_PER_1K, 'worker wage must stop at subsistence floor');
+  assert.equal(city.specialistWageCents, SUBSISTENCE_BASE_INCOME_CENTS_PER_1K, 'specialist wage must not drop below worker floor');
+  assert.equal(city.workerWageFloorCents, SUBSISTENCE_BASE_INCOME_CENTS_PER_1K);
+  assert.equal(city.subsistenceWageCents, SUBSISTENCE_BASE_INCOME_CENTS_PER_1K);
+
+  // Zero capacity => floor drops to hardFloor (MIN_WORKER_WAGE_CENTS_PER_1K = 500)
+  city.subsistenceCapacity = 0;
+  for (let i = 0; i < 30; i++) {
+    stepCityWageRates(city, {
+      workers: { needed: 0, employed: 0, activePop: 1000, unemployed: 1000 },
+      specialists: { needed: 0, employed: 0, activePop: 1000, unemployed: 1000 },
+    });
+  }
+  assert.equal(city.subsistenceWageCents, 0);
+  assert.equal(city.workerWageFloorCents, MIN_WORKER_WAGE_CENTS_PER_1K);
+  assert.equal(city.workerWageCents, MIN_WORKER_WAGE_CENTS_PER_1K, 'worker wage must fall to hardFloor when capacity is 0');
+});
+
+test('depleting ruins reduces subsistenceCapacity and dynamic wage floor smoothly', () => {
+  const state = makeStartedTestState(508);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  // Clear all ruins in city region except controlled tile
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) {
+      t.ruins = null;
+    }
+  }
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  cityTile.ruins = {
+    steel: 1500,
+    fuel: 0,
+    rare: 0,
+    water: 0,
+    food: 0,
+    hitech: 0,
+    credits: 0,
+    creditsCents: 0,
+    maxTotal: 1500,
+  };
+  city.subsistenceBaseIncomeCentsPer1k = 1000;
+
+  const capFull = computeCitySubsistenceCapacity(state, city);
+  assert.equal(capFull, Math.round(1500 * SUBSISTENCE_CAPACITY_PER_RUIN_UNIT));
+  city.subsistenceCapacity = capFull;
+  const floorFull = getWorkerMarketWageFloorCents(city, 1000);
+  assert.equal(floorFull, 1000);
+
+  // Deplete ruins to 600 -> ratio = 600/1000 = 0.6 -> subsistenceWage = 600
+  cityTile.ruins.steel = 600;
+  const capMid = computeCitySubsistenceCapacity(state, city);
+  assert.equal(capMid, Math.round(600 * SUBSISTENCE_CAPACITY_PER_RUIN_UNIT));
+  city.subsistenceCapacity = capMid;
+  const subMid = computeSubsistenceWageCents(city, 1000);
+  assert.equal(subMid, 600);
+  assert.equal(getWorkerMarketWageFloorCents(city, 1000), 600);
+
+  // Deplete ruins to 0 -> capacity = 0, floor = hardFloor (500)
+  cityTile.ruins = null;
+  const capEmpty = computeCitySubsistenceCapacity(state, city);
+  assert.equal(capEmpty, 0);
+  city.subsistenceCapacity = capEmpty;
+  assert.equal(computeSubsistenceWageCents(city, 1000), 0);
+  assert.equal(getWorkerMarketWageFloorCents(city, 1000), MIN_WORKER_WAGE_CENTS_PER_1K);
+});
+
+test('housingCap applies strictly to specialists and ignores workers and elites', () => {
+  const state = makeStartedTestState(509);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  state.assets = state.assets.filter((a) => !(a.cityId === city.id && a.sector === 'housing'));
+  city.buildings.housing = 0;
+
+  // Total pop 70,000 (> BASE_CITY_HOUSING_CAP 50,000), but specialists = 10,000 (<= 50,000)
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 55000;
+  cls.specialists.pop = 10000;
+  cls.elites.pop = 5000;
+  city.pop = 70000;
+  syncCityLegacyMirrors(city);
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.equal(city.demographics.overcrowdingDeaths, 0, 'workers+elites above housingCap must not cause overcrowding deaths');
+  assert.equal(city.qolBreakdown.housingScore, 5, 'workers+elites above housingCap must not reduce housingScore');
+
+  const ecoBelow = computeFactionEconomy(state, city.owner);
+  const regBelow = ecoBelow.regions.find((r) => r.cityId === city.id)!;
+  assert.equal(regBelow.overcrowded, false, 'region must not be marked overcrowded when specialists <= housingCap');
+
+  // Now push specialists above BASE_CITY_HOUSING_CAP (50,000)
+  cls.workers.pop = 10000;
+  cls.specialists.pop = 60000;
+  cls.elites.pop = 5000;
+  city.pop = 75000;
+  syncCityLegacyMirrors(city);
+
+  const ecoAbove = computeFactionEconomy(state, city.owner);
+  const regAbove = ecoAbove.regions.find((r) => r.cityId === city.id)!;
+  assert.equal(regAbove.overcrowded, true, 'region must be marked overcrowded when specialists > housingCap');
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.ok(city.demographics.overcrowdingDeaths > 0, 'specialists above housingCap must trigger overcrowding deaths');
+});
+
+test('subsistenceCovered unemployed are excluded from market consumption, state_essential_supply, and starvation; excess pays only for remainder', () => {
+  const setupCity = (ruinsSteel: number) => {
+    const state = makeStartedTestState(510);
+    state.config.debugLogEnabled = true;
+    state.debugLog = createEmptyDebugLog();
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+
+    // Remove all assets so every worker is unemployed (0 jobs)
+    state.assets = state.assets.filter((a) => a.cityId !== city.id);
+    city.buildings = {
+      housing: 0,
+      hospital: 0,
+      security_hq: 0,
+      entertainment_hub: 0,
+      city_logistics: 0,
+      warehouse: 0,
+      hitech_fab: 0,
+    };
+    for (const t of state.tiles) {
+      if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) {
+        t.ruins = null;
+      }
+    }
+    const cityTile = state.tiles[city.y * state.width + city.x];
+    if (ruinsSteel > 0) {
+      cityTile.ruins = {
+        steel: ruinsSteel,
+        fuel: 0,
+        rare: 0,
+        water: 0,
+        food: 0,
+        hitech: 0,
+        credits: 0,
+        creditsCents: 0,
+        maxTotal: ruinsSteel,
+      };
+    }
+
+    // Disconnect villages so village trade doesn't interfere
+    state.villages = [];
+
+    // 10,000 unemployed workers, 0 specialists, 0 elites, 0 worker wallet cash
+    const cls = ensureCityClasses(city);
+    cls.workers.pop = 10000;
+    cls.workers.walletCents = 0;
+    cls.workers.investPoolCents = 0;
+    cls.specialists.pop = 0;
+    cls.specialists.walletCents = 0;
+    cls.specialists.investPoolCents = 0;
+    cls.elites.pop = 0;
+    cls.elites.walletCents = 0;
+    cls.elites.investPoolCents = 0;
+    city.pop = 10000;
+    syncCityLegacyMirrors(city);
+
+    // Put private stock in elites warehouse so any market demand triggers treasury state_essential_supply
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setWarehouseQty(city, rk, 'state', 0);
+      setWarehouseQty(city, rk, 'workers', 0);
+      setWarehouseQty(city, rk, 'specialists', 0);
+      setWarehouseQty(city, rk, 'elites', 0);
+    }
+    addWarehouseQty(city, 'food', 'elites', toStockUnits(500));
+    addWarehouseQty(city, 'water', 'elites', toStockUnits(500));
+    addWarehouseQty(city, 'coal', 'elites', toStockUnits(500));
+    state.treasuryCents[faction] = 500000;
+    syncDisplayCreditsFromCents(state);
+    return { state, city, faction };
+  };
+
+  // Case 1: capacity (10,000) >= unemployedWorkers (7,200) -> cover strictly 7,200 active unemployed,
+  // leaving 2,800 dependents in marketWorkers (do NOT pull dependents into subsistenceCovered).
+  const expectedUnemployed = Math.round(10000 * WORKFORCE_PARTICIPATION);
+  const expectedDependents = 10000 - expectedUnemployed;
+  const full = setupCity(10000);
+  const fullFoodBefore = getWarehouseTotal(full.city, 'food', 'total');
+  const fullWaterBefore = getWarehouseTotal(full.city, 'water', 'total');
+  const fullCoalBefore = getWarehouseTotal(full.city, 'coal', 'total');
+  const fullLedger: MoneyTransferRecord[] = [];
+  const fullSum = runCityPropertyTurn(full.state, full.city, {
+    ledger: fullLedger,
+    allowAIExpansion: false,
+  });
+  const fullEssentialPaid = fullLedger
+    .filter((t) => t.reason.startsWith('state_essential_supply:'))
+    .reduce((s, t) => s + t.amountCents, 0);
+
+  assert.equal(fullSum.subsistenceCovered, expectedUnemployed);
+  assert.equal(fullSum.marketWorkers, expectedDependents);
+  assert.equal(fullSum.driftCents, 0, 'money drift must remain 0');
+  assert.ok(getWarehouseTotal(full.city, 'food', 'total') < fullFoodBefore, 'dependents still consume market food');
+  assert.ok(getWarehouseTotal(full.city, 'water', 'total') < fullWaterBefore, 'dependents still consume market water');
+  assert.ok(getWarehouseTotal(full.city, 'coal', 'total') < fullCoalBefore, 'dependents still consume market coal');
+  assert.equal(full.city.demographics.starvationDeaths, 0, 'subsistenceCovered must not starve');
+  assert.equal(full.city.demographics.waterShortageDeaths, 0);
+  assert.equal(full.city.demographics.affordabilityDeaths, 0);
+
+  // Verify debugLog records subsistenceCovered and marketWorkers
+  const fullWalletsBefore = captureFactionWallets(full.state, full.faction);
+  const fullSink = createTurnAuditSink();
+  const fullEco = computeFactionEconomy(full.state, full.faction);
+  finalizeFactionTurnAudit(full.state, full.faction, fullWalletsBefore, fullSink, fullEco, fullLedger, [fullSum]);
+  const fullCityLog = full.state.debugLog!.turnEntries[0].cities.find((c) => c.cityId === full.city.id)!;
+  assert.equal(fullCityLog.subsistenceCovered, expectedUnemployed);
+  assert.equal(fullCityLog.marketWorkers, expectedDependents);
+
+  // Case 1b: even when capacity (20,000) far exceeds total workers.pop (10,000),
+  // subsistenceCovered MUST remain capped at unemployedWorkers (7,200).
+  const huge = setupCity(20000);
+  const hugeSum = runCityPropertyTurn(huge.state, huge.city, { allowAIExpansion: false });
+  assert.equal(hugeSum.subsistenceCovered, expectedUnemployed);
+  assert.equal(hugeSum.marketWorkers, expectedDependents);
+  assert.equal(hugeSum.driftCents, 0, 'money drift must remain 0');
+
+  // Case 2: unemployedWorkers (7,200) > subsistenceCapacity (4,000) -> pay strictly for remaining 6,000
+  const partial = setupCity(4000);
+  const partialLedger: MoneyTransferRecord[] = [];
+  const partialSum = runCityPropertyTurn(partial.state, partial.city, {
+    ledger: partialLedger,
+    allowAIExpansion: false,
+  });
+  const partialEssentialPaid = partialLedger
+    .filter((t) => t.reason.startsWith('state_essential_supply:'))
+    .reduce((s, t) => s + t.amountCents, 0);
+
+  assert.equal(partialSum.subsistenceCovered, 4000);
+  assert.equal(partialSum.marketWorkers, 6000);
+  assert.equal(partialSum.driftCents, 0, 'money drift must remain 0');
+
+  // Compare against capacity = 0 (all 10,000 workers on market)
+  const zero = setupCity(0);
+  const zeroLedger: MoneyTransferRecord[] = [];
+  const zeroSum = runCityPropertyTurn(zero.state, zero.city, {
+    ledger: zeroLedger,
+    allowAIExpansion: false,
+  });
+  const zeroEssentialPaid = zeroLedger
+    .filter((t) => t.reason.startsWith('state_essential_supply:'))
+    .reduce((s, t) => s + t.amountCents, 0);
+
+  assert.equal(zeroSum.subsistenceCovered, 0);
+  assert.equal(zeroSum.marketWorkers, 10000);
+  assert.ok(fullEssentialPaid > 0, 'dependents outside active labor force still trigger state_essential_supply');
+  assert.ok(partialEssentialPaid > 0, 'excess unemployed must still trigger state_essential_supply');
+  assert.ok(zeroEssentialPaid > 0, 'baseline with zero capacity must trigger state_essential_supply');
+  // Full capacity (2,800 dependents on market) must cost strictly ~28% of zero-capacity (10,000 on market)
+  const fullRatio = fullEssentialPaid / zeroEssentialPaid;
+  assert.ok(
+    fullRatio > 0.26 && fullRatio < 0.30,
+    `expected state_essential_supply ratio ~0.28 for 2800/10000 dependents, got ${fullRatio.toFixed(4)} (${fullEssentialPaid}/${zeroEssentialPaid})`
+  );
+  // Partial (6,000 market workers) must cost strictly ~60% of zero-capacity (10,000 market workers)
+  const ratio = partialEssentialPaid / zeroEssentialPaid;
+  assert.ok(
+    ratio > 0.58 && ratio < 0.62,
+    `expected state_essential_supply ratio ~0.60 for 6000/10000 marketWorkers, got ${ratio.toFixed(4)} (${partialEssentialPaid}/${zeroEssentialPaid})`
+  );
+
+  // Verify debugLog records subsistenceCovered and marketWorkers for partial case
+  const partialWalletsBefore = captureFactionWallets(partial.state, partial.faction);
+  const partialSink = createTurnAuditSink();
+  const partialEco = computeFactionEconomy(partial.state, partial.faction);
+  finalizeFactionTurnAudit(partial.state, partial.faction, partialWalletsBefore, partialSink, partialEco, partialLedger, [partialSum]);
+  const partialCityLog = partial.state.debugLog!.turnEntries[0].cities.find((c) => c.cityId === partial.city.id)!;
+  assert.equal(partialCityLog.subsistenceCovered, 4000);
+  assert.equal(partialCityLog.marketWorkers, 6000);
+});
+
+test('forest timber reserves initialize with edge/interior scaling (~10k avg) and regen 0.5% only when > 0', () => {
+  const state = makeStartedTestState(888);
+  const forestTiles = state.tiles.filter((t) => t.terrain === 2);
+  assert.ok(forestTiles.length > 0, 'map must have forest tiles');
+  const avg = forestTiles.reduce((s, t) => s + (t.forestMaxTimber ?? 0), 0) / forestTiles.length;
+  assert.ok(avg > 5000 && avg < 15000, `expected average forest reserve around 5k-15k, got ${avg}`);
+  for (const t of forestTiles) {
+    assert.ok((t.forestMaxTimber ?? 0) >= 4000 && (t.forestMaxTimber ?? 0) <= 17000);
+    assert.ok((t.forestTimber ?? 0) >= 0 && (t.forestTimber ?? 0) <= (t.forestMaxTimber ?? 0));
+  }
+
+  const partial = forestTiles[0];
+  partial.forestMaxTimber = 10000;
+  partial.forestTimber = 5000;
+  const depleted = forestTiles[1] ?? partial;
+  if (depleted !== partial) {
+    depleted.forestMaxTimber = 10000;
+    depleted.forestTimber = 0;
+  }
+  regenForestTimber(state);
+  assert.equal(partial.forestTimber, 5050, 'forest regen must add 0.5% of max reserve');
+  if (depleted !== partial) {
+    assert.equal(depleted.forestTimber, 0, 'depleted forest at 0% must not regenerate');
+  }
+});
+
+test('wood_power and charcoal_kiln require forest outside city, scale radius by floor(units/10), and auto-destroy at 0 timber with zero drift', () => {
+  const state = makeStartedTestState(889);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  assert.equal(evaluateAssetSite(state, city, 'wood_power', null).valid, false, 'wood_power must not be placed inside city');
+  assert.equal(evaluateAssetSite(state, city, 'charcoal_kiln', null).valid, false, 'charcoal_kiln must not be placed inside city');
+
+  assert.equal(getWoodAssetRadius(1), 0);
+  assert.equal(getWoodAssetRadius(9), 0);
+  assert.equal(getWoodAssetRadius(10), 1);
+  assert.equal(getWoodAssetRadius(25), 2);
+
+  // Pick a forest tile and its neighbor forest tile
+  const center = state.tiles.find((t) => t.terrain === 2)!;
+  center.owner = faction;
+  center.forestMaxTimber = 10000;
+  center.forestTimber = 100;
+  const neighbor = state.tiles.find(
+    (t) =>
+      t !== center &&
+      Math.abs(t.x - center.x) <= 1 &&
+      Math.abs(t.y - center.y) <= 1
+  )!;
+  neighbor.terrain = 2;
+  neighbor.owner = faction;
+  neighbor.forestMaxTimber = 10000;
+  neighbor.forestTimber = 500;
+
+  assert.equal(getTotalForestTimberInRadius(state, center, 0), 100);
+  const totalBefore = getTotalForestTimberInRadius(state, center, 1);
+  assert.ok(totalBefore >= 600);
+  const consumed = consumeForestTimberInRadius(state, center, 1, 150);
+  assert.equal(consumed, 150);
+  assert.equal(center.forestTimber, 0);
+  assert.equal(totalBefore - getTotalForestTimberInRadius(state, center, 1), 150);
+
+  // Zero out all forest tiles in radius 0 and verify charcoal_kiln auto-destroys with zero drift
+  for (const t of state.tiles) {
+    if (t.terrain === 2) t.forestTimber = 0;
+  }
+  state.assets = [
+    {
+      id: 'kiln-destroy-test',
+      cityId: city.id,
+      hexId: `${center.x},${center.y}`,
+      sector: 'charcoal_kiln',
+      units: 5,
+      hardCap: null,
+      builtTurn: 1,
+      cashCents: 12000,
+      investmentBufferCents: 3000,
+      equityCents: { state: 10000, workers: 0, specialists: 0, elites: 0 },
+    },
+  ];
+  const worldBefore = sumAllMoneyCents(state);
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.equal(summary.driftCents, 0);
+  assert.equal(state.assets.find((a) => a.id === 'kiln-destroy-test'), undefined, 'charcoal_kiln must auto-destroy when no timber remains in radius');
+  assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, worldBefore);
+  // Also ensure city tile check wasn't mutated
+  assert.equal(cityTile.x, city.x);
+});
+
+test('urban infrastructure sectors declare small steel inputs', () => {
+  for (const s of ['housing', 'hospital', 'security_hq', 'entertainment_hub', 'heating_plant', 'city_logistics', 'warehouse'] as const) {
+    const steelIn = SECTOR_DEFS[s].inputsPerUnit.steel ?? 0;
+    assert.ok(steelIn > 0 && steelIn <= 0.1, `expected small steel input on ${s}, got ${steelIn}`);
+  }
+});
+
+test('market price drift freezes when idle (prod === 0 && cons === 0) and gently reverts toward base', () => {
+  const baseCents = getBaseMarketPriceCents('steel');
+  const highCents = Math.round(baseCents * 1.4);
+  const nextIdle = computeNextCityResourcePriceCents({
+    resource: 'steel',
+    currentPriceCents: highCents,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    tradeVol: 0,
+  });
+  assert.ok(nextIdle.nextPriceCents < highCents, 'high idle price must gently revert toward base');
+  assert.ok(nextIdle.nextPriceCents > baseCents, 'weak reversion must not jump straight to base');
+
+  const atBase = computeNextCityResourcePriceCents({
+    resource: 'steel',
+    currentPriceCents: baseCents,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    tradeVol: 0,
+  });
+  assert.equal(atBase.nextPriceCents, baseCents, 'idle price already at base must stay frozen');
+
+  // When stock is high but no prod/cons/tradeVol occurred, drift must still freeze/revert (not crash downward).
+  const frozenHigh = computeNextCityResourcePriceCents({
+    resource: 'steel',
+    currentPriceCents: baseCents,
+    localProd: 0,
+    localCons: 0,
+    localStock: 10000,
+    tradeVol: 0,
+  });
+  assert.equal(frozenHigh.nextPriceCents, baseCents, 'zero flow must freeze price drift even with huge warehouse stock');
+});
+
+test('isTileNearRoad detects road adjacency within radius 1 without giving a speed buff', () => {
+  const state = makeStartedTestState(890);
+  state.roadEdges = {};
+  for (const t of state.tiles) t.road = 0;
+  const city = state.cities[0];
+  const offTile = state.tiles.find(
+    (t) => t.terrain === 1 && Math.abs(t.x - city.x) > 3 && Math.abs(t.y - city.y) > 3
+  )!;
+  assert.equal(isTileNearRoad(state, offTile.x, offTile.y), false);
+
+  const [nx, ny] = getNeighbors(offTile.x, offTile.y, state.width, state.height)[0];
+  const adjTile = state.tiles[ny * state.width + nx];
+  adjTile.road = 1;
+  assert.equal(isTileNearRoad(state, offTile.x, offTile.y), true);
+
+  // Speed cost for entering offTile with no road edge remains plain terrain cost (no buff).
+  const costPlain = getUnitStepCost(adjTile, offTile, state.roadEdges);
+  assert.equal(costPlain, TERRAIN_MOVE_COST[offTile.terrain], 'road-adjacent tile must not receive a road speed buff');
+});
+
+test('starting logistics demand accounts for stationed units and dirt-road decay', () => {
+  const state = makeStartedTestState(891);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  const bal = computeCityFullDemandBalance(state, city);
+  assert.ok((bal.demand.logistics ?? 0) > 0, 'starting city must have positive logistics demand');
+});
+
+test('ruins_credits route to class wallets via dividend distribution and low wallets do not sweep to investPool', () => {
+  const state = makeStartedTestState(1);
+  state.config.debugLogEnabled = true;
+  state.debugLog = createEmptyDebugLog();
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const cls = ensureCityClasses(city);
+  // Start elites & specialists with low wallets so savings/reinvest must NOT drain them into investPool
+  cls.elites.walletCents = 500;
+  cls.specialists.walletCents = 500;
+  cls.elites.investPoolCents = 0;
+  cls.specialists.investPoolCents = 0;
+  syncCityLegacyMirrors(city);
+
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  cityTile.ruins = {
+    steel: 500,
+    fuel: 100,
+    rare: 0,
+    water: 100,
+    food: 100,
+    hitech: 0,
+    credits: 5000,
+    creditsCents: 500000,
+    maxTotal: 5800,
+  };
+  // Ensure a private recycler owned by elites and specialists exists on the city tile
+  state.assets = state.assets.filter((a) => !(a.cityId === city.id && a.sector === 'recycler'));
+  state.assets.push({
+    id: 'test-rec-div',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'recycler',
+    units: 5,
+    hardCap: 20,
+    builtTurn: 1,
+    cashCents: 50000,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 50000, elites: 50000 },
+    lastRevenueCents: 0,
+    lastOperatingCostCents: 0,
+    lastWagesCents: 0,
+    lastUpkeepCents: 0,
+    lastTaxCents: 0,
+    lastDividendCents: 0,
+    lastDividendPerUnitCents: 0,
+    lastOutput: 0,
+    lastWorkersAllocated: 0,
+    lastWorkersNeeded: 0,
+    lastEnergyAllocated: 0,
+    lastEnergyNeeded: 0,
+    lastInputRatio: 1,
+    lastLisEff: 1,
+    lastLossDownsize: false,
+    lastPaybackTurns: null,
+    paused: false,
+  });
+
+  const worldBefore = sumAllMoneyCents(state);
+  const wBefore = captureFactionWallets(state, faction);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { ledger, allowAIExpansion: false });
+  const ruinsPrivate = ledger.filter(
+    (t) =>
+      t.reason.startsWith('ruins_credits:test-rec-div:') &&
+      !t.reason.endsWith(':state')
+  );
+  assert.ok(ruinsPrivate.length > 0, 'private ruins_credits payout must occur');
+  for (const t of ruinsPrivate) {
+    assert.ok(
+      t.to.startsWith('wallet:'),
+      `expected ruins_credits to credit class wallet, got ${t.to}`
+    );
+  }
+  assert.equal(summary.driftCents, 0, 'city money drift must remain 0');
+  assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, worldBefore);
+
+  // Verify zero internalBalanceDrift in turn audit
+  const sink = createTurnAuditSink();
+  const eco = computeFactionEconomy(state, faction);
+  finalizeFactionTurnAudit(state, faction, wBefore, sink, eco, ledger, [summary]);
+  const entry = state.debugLog.turnEntries[state.debugLog.turnEntries.length - 1];
+  assert.equal(entry.internalBalanceDrift, 0, 'internalBalanceDrift must remain 0');
+
+  // Low-wallet guard: with wallets below reserve and zero ruins, savings & reinvest must transfer 0 to investPool
+  cityTile.ruins = null;
+  const lowCls = ensureCityClasses(city);
+  lowCls.elites.walletCents = 100;
+  lowCls.specialists.walletCents = 100;
+  lowCls.elites.investPoolCents = 0;
+  lowCls.specialists.investPoolCents = 0;
+  lowCls.elites.lastBaseConsumptionCents = 1000;
+  lowCls.specialists.lastBaseConsumptionCents = 1000;
+  const lowLedger: MoneyTransferRecord[] = [];
+  const lowSum = runCityPropertyTurn(state, city, { ledger: lowLedger, allowAIExpansion: false });
+  const sweptToPool = lowLedger.filter(
+    (t) =>
+      (t.reason === 'savings:elites' ||
+        t.reason === 'reinvest:elites' ||
+        t.reason === 'savings:specialists' ||
+        t.reason === 'reinvest:specialists')
+  );
+  assert.equal(
+    sweptToPool.reduce((s, t) => s + t.amountCents, 0),
+    0,
+    'low wallets must not transfer credits into investPool'
+  );
+  assert.equal(lowSum.driftCents, 0, 'money drift must remain 0');
+});
+
+test('farm with lossStreak >= 3 and overstocked food throttles targetUtilization like water and recovers on low cover', () => {
+  const state = makeStartedTestState(42);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  let farm = state.assets.find((a) => a.cityId === city.id && a.sector === 'farm');
+  if (!farm) {
+    farm = {
+      id: 'test-farm-throttle',
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'farm',
+      units: 10,
+      hardCap: 40,
+      builtTurn: 1,
+      cashCents: 100000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 20000, specialists: 20000, elites: 60000 },
+      lastRevenueCents: 0,
+      lastOperatingCostCents: 0,
+      lastWagesCents: 0,
+      lastUpkeepCents: 0,
+      lastTaxCents: 0,
+      lastDividendCents: 0,
+      lastDividendPerUnitCents: 0,
+      lastOutput: 0,
+      lastWorkersAllocated: 0,
+      lastWorkersNeeded: 0,
+      lastEnergyAllocated: 0,
+      lastEnergyNeeded: 0,
+      lastInputRatio: 1,
+      lastLisEff: 1,
+      lastLossDownsize: false,
+      lastPaybackTurns: null,
+      paused: false,
+    };
+    state.assets.push(farm);
+  }
+  farm.targetUtilization = 1;
+  farm.lossStreak = 3;
+  farm.lastRevenueCents = 100;
+  farm.lastOperatingCostCents = 10000;
+
+  // Set opening food cover to ~18 turns (above overproduction threshold 15, below legacy 20)
+  const foodNeed = (city.pop / 1000) * 2.0;
+  city.marketStats = { ...(city.marketStats ?? {}), food: { localProd: 0, localCons: foodNeed, localStock: 0, priceCents: 100, trend: 0, tradeVol: 0 } } as any;
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), food: foodNeed };
+  setWarehouseQty(city, 'food', 'state', 0);
+  setWarehouseQty(city, 'food', 'workers', 0);
+  setWarehouseQty(city, 'food', 'specialists', 0);
+  setWarehouseQty(city, 'food', 'elites', toStockUnits(Math.round(foodNeed * 18)));
+
+  const sum1 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.equal(farm.targetUtilization, 0.75, 'overstocked farm with lossStreak >= 3 must throttle down from 1 to 0.75');
+  assert.equal(sum1.driftCents, 0, 'money drift must remain 0');
+
+  // Drop food stock below cover 12 -> must recover targetUtilization back toward 1
+  setWarehouseQty(city, 'food', 'elites', toStockUnits(Math.round(foodNeed * 5)));
+  const sum2 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
+  assert.equal(farm.targetUtilization, 1, 'farm must recover targetUtilization once food cover drops below 12');
+  assert.equal(sum2.driftCents, 0, 'money drift must remain 0');
+});
+
+
 
 

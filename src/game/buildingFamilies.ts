@@ -83,7 +83,7 @@ export const BUILDING_FAMILY_META: Record<BuildingFamily, BuildingFamilyMeta> = 
   },
   wood: {
     id: 'wood',
-    label: 'Лесопилка',
+    label: 'Углежог',
     baseColor: '#8a7358',
     pattern: {
       kind: 'diag',
@@ -372,7 +372,7 @@ export function getBuildingFamilyForSector(
   switch (sector) {
     case 'farm':
       return 'farm';
-    case 'timber':
+    case 'charcoal_kiln':
       return 'wood';
     case 'water':
     case 'glacier_water':
@@ -386,7 +386,6 @@ export function getBuildingFamilyForSector(
       return 'mine';
     case 'deep_extractor':
       if (resource === 'water') return 'water';
-      if (resource === 'timber') return 'wood';
       return 'mine';
     case 'recycler':
       return 'ruin';

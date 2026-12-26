@@ -9,29 +9,151 @@ import {
   MAX_WORKER_WAGE_CENTS_PER_1K,
   MIN_SPECIALIST_WAGE_CENTS_PER_1K,
   MIN_WORKER_WAGE_CENTS_PER_1K,
+  SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
+  SUBSISTENCE_CAPACITY_PER_RUIN_UNIT,
   WAGE_DEADZONE_PCT,
   WAGE_MAX_STEP_CENTS,
   WAGE_MAX_STEP_PCT,
   getSectorStaffingMix,
 } from './constants';
-import type { AssetSector, City, RegionPolicy, SocialClassKey } from './types';
+import type { AssetSector, City, GameState, RegionPolicy, SocialClassKey } from './types';
 
 type LegacyPolicy = RegionPolicy & { publicWage?: number };
 
-export function clampWorkerWageCents(value: number): number {
+export const BUILDER_WORKERS_SHARE = 0.75;
+export const BUILDER_SPECIALISTS_SHARE = 0.25;
+export const BASELINE_BUILDER_BLENDED_WAGE_CENTS = Math.round(
+  BUILDER_WORKERS_SHARE * DEFAULT_WAGE_CENTS_PER_1K_WORKERS +
+    BUILDER_SPECIALISTS_SHARE * DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS
+);
+
+/** Wage scaling multiplier for construction/upgrade/road credit costs relative to baseline 75/25 wages. */
+export function getBuilderWageMultiplier(
+  city?: Pick<City, 'workerWageCents' | 'specialistWageCents'> | null
+): number {
+  if (!city) return 1;
+  const wWage =
+    typeof city.workerWageCents === 'number' && Number.isFinite(city.workerWageCents) && city.workerWageCents > 0
+      ? city.workerWageCents
+      : DEFAULT_WAGE_CENTS_PER_1K_WORKERS;
+  const sWage =
+    typeof city.specialistWageCents === 'number' &&
+    Number.isFinite(city.specialistWageCents) &&
+    city.specialistWageCents > 0
+      ? city.specialistWageCents
+      : DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS;
+  const blended = BUILDER_WORKERS_SHARE * wWage + BUILDER_SPECIALISTS_SHARE * sWage;
+  return Math.max(0.1, blended / BASELINE_BUILDER_BLENDED_WAGE_CENTS);
+}
+
+/** Exact integer-cent split of construction/road wages: 75% workers, 25% specialists. */
+export function splitBuilderWageCents(totalCents: number): {
+  workersCents: number;
+  specialistsCents: number;
+} {
+  const total = Math.max(0, Math.trunc(totalCents));
+  const workersCents = Math.round(total * BUILDER_WORKERS_SHARE);
+  const specialistsCents = total - workersCents;
+  return { workersCents, specialistsCents };
+}
+
+export function clampWorkerWageCents(
+  value: number,
+  minCents = MIN_WORKER_WAGE_CENTS_PER_1K
+): number {
   if (!Number.isFinite(value)) return DEFAULT_WAGE_CENTS_PER_1K_WORKERS;
+  const floor = Math.max(MIN_WORKER_WAGE_CENTS_PER_1K, Math.round(minCents));
   return Math.max(
-    MIN_WORKER_WAGE_CENTS_PER_1K,
+    floor,
     Math.min(MAX_WORKER_WAGE_CENTS_PER_1K, Math.round(value))
   );
 }
 
-export function clampSpecialistWageCents(value: number): number {
+export function clampSpecialistWageCents(
+  value: number,
+  minCents = MIN_SPECIALIST_WAGE_CENTS_PER_1K
+): number {
   if (!Number.isFinite(value)) return DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS;
+  const floor = Math.max(MIN_SPECIALIST_WAGE_CENTS_PER_1K, Math.round(minCents));
   return Math.max(
-    MIN_SPECIALIST_WAGE_CENTS_PER_1K,
+    floor,
     Math.min(MAX_SPECIALIST_WAGE_CENTS_PER_1K, Math.round(value))
   );
+}
+
+/**
+ * Convert remaining ruins units in a city region into subsistence capacity (headcount).
+ * Isolated here so other planet/biome sources can be plugged in later without rewriting economy logic.
+ */
+export function computeCitySubsistenceCapacityFromRuins(ruinsRemaining: number): number {
+  if (!Number.isFinite(ruinsRemaining) || ruinsRemaining <= 0) return 0;
+  return Math.max(0, Math.round(ruinsRemaining * SUBSISTENCE_CAPACITY_PER_RUIN_UNIT));
+}
+
+/**
+ * Compute informal/subsistence sector capacity for a city.
+ * Currently backed by remaining ruins across the city's tiles.
+ */
+export function computeCitySubsistenceCapacity(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y'>
+): number {
+  let ruinsRemaining = 0;
+  for (const tile of state.tiles) {
+    if (tile.regionCityId !== city.id && !(tile.x === city.x && tile.y === city.y)) continue;
+    const r = tile.ruins;
+    if (!r) continue;
+    ruinsRemaining +=
+      Math.max(0, r.credits ?? 0) +
+      Math.max(0, r.steel ?? 0) +
+      Math.max(0, r.fuel ?? 0) +
+      Math.max(0, r.rare ?? 0) +
+      Math.max(0, r.water ?? 0) +
+      Math.max(0, r.food ?? 0) +
+      Math.max(0, r.hitech ?? 0);
+  }
+  return computeCitySubsistenceCapacityFromRuins(ruinsRemaining);
+}
+
+/**
+ * Effective subsistence wage per 1,000 workers in integer cents:
+ * baseIncome * clamp(subsistenceCapacity / unemployed, 0, 1).
+ * Returns 0 when capacity is 0; returns full baseIncome when unemployed === 0 and capacity > 0.
+ */
+export function computeSubsistenceWageCents(
+  city: Pick<City, 'subsistenceCapacity' | 'subsistenceBaseIncomeCentsPer1k'>,
+  unemployed: number
+): number {
+  const capacity = Math.max(
+    0,
+    Number.isFinite(city.subsistenceCapacity ?? 0) ? (city.subsistenceCapacity ?? 0) : 0
+  );
+  if (capacity <= 0) return 0;
+  const baseIncome =
+    typeof city.subsistenceBaseIncomeCentsPer1k === 'number' &&
+    Number.isFinite(city.subsistenceBaseIncomeCentsPer1k)
+      ? Math.max(0, Math.round(city.subsistenceBaseIncomeCentsPer1k))
+      : SUBSISTENCE_BASE_INCOME_CENTS_PER_1K;
+  const unemp = Math.max(0, Math.round(unemployed));
+  if (unemp <= 0) return baseIncome;
+  const ratio = Math.max(0, Math.min(1, capacity / unemp));
+  return Math.round(baseIncome * ratio);
+}
+
+/** Actual dynamic market wage floor for workers: max(hardFloor, subsistenceWageCents). */
+export function getWorkerMarketWageFloorCents(
+  city: Pick<City, 'subsistenceCapacity' | 'subsistenceBaseIncomeCentsPer1k'>,
+  unemployed: number
+): number {
+  return Math.max(MIN_WORKER_WAGE_CENTS_PER_1K, computeSubsistenceWageCents(city, unemployed));
+}
+
+/** Actual dynamic market wage floor for specialists: never below the active workers floor. */
+export function getSpecialistMarketWageFloorCents(
+  city: Pick<City, 'subsistenceCapacity' | 'subsistenceBaseIncomeCentsPer1k'>,
+  unemployed: number
+): number {
+  return Math.max(MIN_SPECIALIST_WAGE_CENTS_PER_1K, getWorkerMarketWageFloorCents(city, unemployed));
 }
 
 /**
@@ -344,10 +466,34 @@ export function stepCityWageRates(
   signals: Partial<Record<SocialClassKey, ClassLaborSignal>>
 ): void {
   ensureCityWageRates(city);
+  const workerUnemployed = Math.max(
+    0,
+    Math.round(
+      signals.workers?.unemployed ??
+        city.classes?.workers?.unemployed ??
+        city.privateEco?.unemployed ??
+        0
+    )
+  );
+  const subsistenceWageCents = computeSubsistenceWageCents(city, workerUnemployed);
+  const workerFloorCents = getWorkerMarketWageFloorCents(city, workerUnemployed);
+  const specialistFloorCents = getSpecialistMarketWageFloorCents(city, workerUnemployed);
+  city.subsistenceWageCents = subsistenceWageCents;
+  city.workerWageFloorCents = workerFloorCents;
+
   for (const ck of ['workers', 'specialists'] as const) {
     const sig = signals[ck];
-    if (!sig) continue;
+    const minFloor = ck === 'workers' ? workerFloorCents : specialistFloorCents;
     const key = ck === 'workers' ? 'workerWageCents' : 'specialistWageCents';
+    if (!sig) {
+      if (city[key] < minFloor) {
+        city[key] =
+          ck === 'workers'
+            ? clampWorkerWageCents(city[key], workerFloorCents)
+            : clampSpecialistWageCents(city[key], specialistFloorCents);
+      }
+      continue;
+    }
     const cur = city[key];
     const activePop = Math.max(1, Math.round(sig.activePop));
     const needed = Math.max(0, Math.round(sig.needed));
@@ -358,14 +504,24 @@ export function stepCityWageRates(
     const unemploymentRatio = unemployed / activePop;
     const pressure = vacancyRatio - unemploymentRatio;
 
-    if (Math.abs(pressure) <= WAGE_DEADZONE_PCT) continue;
+    if (Math.abs(pressure) <= WAGE_DEADZONE_PCT) {
+      if (cur < minFloor) {
+        city[key] =
+          ck === 'workers'
+            ? clampWorkerWageCents(cur, workerFloorCents)
+            : clampSpecialistWageCents(cur, specialistFloorCents);
+      }
+      continue;
+    }
     const excess = Math.abs(pressure) - WAGE_DEADZONE_PCT;
     const pct = Math.min(WAGE_MAX_STEP_PCT, excess * 0.25);
     const magnitude = Math.min(WAGE_MAX_STEP_CENTS, Math.max(1, Math.round(cur * pct)));
     const step = pressure > 0 ? magnitude : -magnitude;
     const next = cur + step;
     city[key] =
-      ck === 'workers' ? clampWorkerWageCents(next) : clampSpecialistWageCents(next);
+      ck === 'workers'
+        ? clampWorkerWageCents(next, workerFloorCents)
+        : clampSpecialistWageCents(next, specialistFloorCents);
   }
   // Keep public wages synchronized with updated market rates when checkboxes are enabled.
   ensureCityWageRates(city);

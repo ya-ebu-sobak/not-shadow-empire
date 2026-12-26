@@ -691,24 +691,6 @@ export function drawResourceIcon(
     ctx.lineTo(-s * 0.85, s * 0.52);
     ctx.closePath();
     ctx.stroke();
-  } else if (type === 'timber') {
-    // Crisp mini conifer / timber log emblem
-    ctx.fillStyle = depleted ? '#475569' : '#B4793B';
-    ctx.fillRect(-s * 0.18, s * 0.25, s * 0.36, s * 0.55);
-    ctx.fillStyle = depleted ? '#64748B' : '#D97706';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.92);
-    ctx.lineTo(s * 0.72, s * 0.35);
-    ctx.lineTo(-s * 0.72, s * 0.35);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = depleted ? '#94A3B8' : '#F59E0B';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.92);
-    ctx.lineTo(0, s * 0.35);
-    ctx.lineTo(-s * 0.72, s * 0.35);
-    ctx.closePath();
-    ctx.fill();
   } else if (type === 'water') {
     // Crisp water droplet
     ctx.fillStyle = col;

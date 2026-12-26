@@ -277,7 +277,7 @@ export function getRefitCost(oldModel: UnitModel, newModel: UnitModel, unitSize:
   const raw: Partial<Record<RawResourceType, number>> = {};
   const derived: Partial<Record<DerivedResourceType, number>> = {};
 
-  for (const r of ['iron', 'timber', 'water', 'rare', 'coal', 'oil', 'uranium'] as RawResourceType[]) {
+  for (const r of ['iron', 'water', 'rare', 'coal', 'oil', 'uranium'] as RawResourceType[]) {
     const oldV = oldModel.cost.raw?.[r] ?? 0;
     const newV = newModel.cost.raw?.[r] ?? 0;
     const diff = Math.max(0, newV - oldV * 0.5);

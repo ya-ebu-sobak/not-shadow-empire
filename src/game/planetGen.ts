@@ -2,6 +2,8 @@ import {
   BASE_CITY_HOUSING_CAP,
   DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
+  FOREST_BASE_TIMBER,
+  FOREST_INTERIOR_MAX_MULT,
   MAP_SIZES,
   RICHNESS_RESERVES_MULT,
   TERRAIN_FERTILITY,
@@ -102,11 +104,10 @@ function makeInitialCity(
   const warehouseMap = makeEmptyWarehouse();
   if (owner === -1) {
     const neutralStock: Partial<Record<string, number>> = {
-      iron: 16 * neutralStockScale,
-      timber: Math.max(85, 90 * neutralStockScale),
+      iron: 0,
       water: 50 * neutralStockScale,
       coal: 0,
-      oil: 10 * neutralStockScale,
+      oil: 0,
       rare: 0,
       uranium: 0,
       food: 65 * neutralStockScale,
@@ -167,8 +168,8 @@ function makeInitialCity(
     workerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
     specialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
     policy: {
-      incomeTaxRate: isCapital ? 15 : 0,
-      salesTaxRate: isCapital ? 10 : 0,
+      incomeTaxRate: 0,
+      salesTaxRate: 0,
       subsidyPerTurn: 0,
       publicWorkerWageMarket: true,
       publicSpecialistWageMarket: true,
@@ -223,7 +224,6 @@ function makeDeposit(
 
   const baseReserves: Record<RawResourceType, number> = {
     iron: 28000,
-    timber: 32000,
     water: 42000,
     coal: 26000,
     oil: 22000,
@@ -888,6 +888,21 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       tile.deposit = makeDeposit(spec.type, tile.terrain, r);
       placed++;
     }
+  }
+
+  // Initialize finite forest timber reserves on every forest tile (edge: ~5k, interior 6 neighbors: up to 3x = 15k, avg ~10k).
+  // Uses a separate deterministic RNG so existing seeded world generation is preserved.
+  const forestRng = createRng((config.seed ^ 0x4f1e3a7) >>> 0);
+  for (const tile of tiles) {
+    if (tile.terrain !== 2) continue;
+    let adjForests = 0;
+    for (const [nx, ny] of getNeighbors(tile.x, tile.y, width, height)) {
+      if (tiles[ny * width + nx]?.terrain === 2) adjForests++;
+    }
+    const mult = 1 + (adjForests / 6) * (FOREST_INTERIOR_MAX_MULT - 1);
+    const maxTimber = Math.round(FOREST_BASE_TIMBER * mult * (0.9 + forestRng() * 0.2));
+    tile.forestMaxTimber = maxTimber;
+    tile.forestTimber = maxTimber;
   }
 
   return { width, height, tiles, riverEdges, roadEdges, cities, villages, capitals };

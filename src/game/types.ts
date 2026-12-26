@@ -2,7 +2,6 @@ export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7; // 6 is a legacy save v
 
 export type RawResourceType =
   | 'iron'
-  | 'timber'
   | 'water'
   | 'rare'
   | 'coal'
@@ -21,7 +20,7 @@ export type RoadTier = 0 | 1 | 2 | 3; // 0:None, 1:Dirt, 2:Highway, 3:Rail
 
 export type BuildingOwnership = 'public' | 'private';
 
-export type BuildMaterial = 'timber' | 'steel';
+export type BuildMaterial = 'steel';
 
 export type HexBuildingLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 export type HexUpgradeLevel = 2 | 3 | 4 | 5 | 6 | 7;
@@ -30,7 +29,6 @@ export type CivTier = 0 | 1 | 2 | 3;
 
 export type HexBuildingType =
   | 'iron_mine'
-  | 'sawmill'
   | 'water_pump'
   | 'glacier_water_pump'
   | 'wind_catcher'
@@ -44,6 +42,7 @@ export type HexBuildingType =
   | 'truck_station'
   | 'depot'
   | 'wood_power'
+  | 'charcoal_kiln'
   | 'coal_power'
   | 'nuclear_plant'
   | 'solar_panel'
@@ -69,7 +68,6 @@ export type CityBuildingType =
 
 export type AssetSector =
   | 'farm'
-  | 'timber'
   | 'water'
   | 'glacier_water'
   | 'wind_water'
@@ -81,6 +79,7 @@ export type AssetSector =
   | 'deep_extractor'
   | 'recycler'
   | 'wood_power'
+  | 'charcoal_kiln'
   | 'coal_power'
   | 'nuclear_plant'
   | 'solar_panel'
@@ -207,6 +206,8 @@ export interface PropertyAsset {
   targetUtilization?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
   lossStreak?: number;
+  /** Last turn's logistics throughput used (for distributing road upkeep across truck_station). */
+  lastLisUsed?: number;
   /** Turn of the last completed equity trade in this asset (prevents same-turn counter trades). */
   lastEquityTradeTurn?: number;
   /** Per-owner trade direction recorded in lastEquityTradeTurn. */
@@ -324,6 +325,8 @@ export interface HexTile {
   road: RoadTier;
   deposit: ResourceDeposit | null;
   ruins: RuinsDeposit | null;
+  forestTimber?: number;
+  forestMaxTimber?: number;
   buildings: HexBuilding[];
   buildingProjects: HexConstructionProject[];
   roadProject: HexConstructionProject | null;
@@ -530,6 +533,26 @@ export interface PendingPropertyAssetOrder {
 
 export type MarketPricePressure = 'deficit' | 'surplus' | 'balanced';
 
+export type ServiceKey =
+  | 'energy'
+  | 'logistics'
+  | 'heat'
+  | 'housing'
+  | 'hospital'
+  | 'security'
+  | 'entertainment'
+  | 'warehouse'
+  | 'outpost';
+
+export interface CityServiceStats {
+  price: number;
+  prevPrice: number;
+  basePrice: number;
+  capacity: number;
+  demand: number;
+  pressure: MarketPricePressure;
+}
+
 export interface CityMarketResourceStats {
   price: number;
   prevPrice: number;
@@ -618,6 +641,18 @@ export interface City {
   workerWageCents: number;
   /** Dynamic specialist wage per 1,000 specialists per turn (integer cents). */
   specialistWageCents: number;
+  /** Current informal/subsistence sector capacity (unemployed accommodated). */
+  subsistenceCapacity?: number;
+  /** Unemployed workers covered by subsistence this turn (excluded from market consumption). */
+  subsistenceCovered?: number;
+  /** Workers remaining in market consumption this turn (totalWorkers - subsistenceCovered). */
+  marketWorkers?: number;
+  /** Base subsistence income per 1,000 unemployed (integer cents). */
+  subsistenceBaseIncomeCentsPer1k?: number;
+  /** Effective subsistence wage floor per 1,000 workers (integer cents). */
+  subsistenceWageCents?: number;
+  /** Actual dynamic market wage floor applied to workers (integer cents). */
+  workerWageFloorCents?: number;
   policy: RegionPolicy;
   privateEco: CityPrivateEconomy;
   /** Authoritative 3-class population, wallet, and investment pool state. */
@@ -644,6 +679,11 @@ export interface City {
   marketPricesCents?: Partial<Record<PhysicalResourceKey, number>>;
   marketPriceHistory?: Partial<Record<PhysicalResourceKey, number[]>>;
   marketStats?: Partial<Record<PhysicalResourceKey, CityMarketResourceStats>>;
+  servicePrices?: Partial<Record<ServiceKey, number>>;
+  /** Authoritative integer-cent local dynamic service prices (1 Cr = 100 cents). */
+  servicePricesCents?: Partial<Record<ServiceKey, number>>;
+  servicePriceHistory?: Partial<Record<ServiceKey, number[]>>;
+  serviceStats?: Partial<Record<ServiceKey, CityServiceStats>>;
   /** Authoritative per-source/per-sink breakdown recorded during runCityPropertyTurn. */
   lastResourceFlowBreakdowns?: CityResourceFlowBreakdowns;
   /** Authoritative energy sources/sinks recorded during runCityPropertyTurn. */
@@ -1022,7 +1062,6 @@ export interface EconomyBreakdown {
   subsidiesTotal: number;
   ruinsCreditsTotal: number;
   emissionCreditsTotal: number;
-  civHeatTimberConsumed: number;
   civHeatCoalConsumed: number;
   civFuelConsumed: number;
   workforceUsed: number;
@@ -1181,6 +1220,8 @@ export interface GameState {
   tiles: HexTile[];
   riverEdges: string[]; // Normalized "x1,y1|x2,y2" hex-edge river segments
   roadEdges?: Record<string, RoadTier>; // Normalized "x1,y1|x2,y2" explicit road connections -> RoadTier
+  /** Cached sum of all road edge tiers on the map (updated on build/upgrade/demolish). */
+  totalRoadLevel?: number;
   cities: City[];
   villages: Village[];
   units: Unit[];
@@ -1387,6 +1428,11 @@ export interface DebugCitySummary {
   wageSwitchedWorkers?: number;
   wageSwitchedDirection?: 'to_private' | 'to_public' | 'none';
   wageSwitchCapWorkers?: number;
+  subsistenceCapacity?: number;
+  subsistenceCovered?: number;
+  marketWorkers?: number;
+  subsistenceWageCents?: number;
+  workerWageFloorCents?: number;
   privateWage: number;
   citizenCreditsCents: number;
   regionalPoolCents: number;
@@ -1400,6 +1446,15 @@ export interface DebugCitySummary {
   marketPrices?: Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>>;
   fundingEvents?: DebugFundingEvent[];
   issues: string[];
+}
+
+export interface TreasuryIncomeBreakdown {
+  incomeTax: number;
+  tradeTax: number;
+  dividends: number;
+  serviceFees: number;
+  other: number;
+  total: number;
 }
 
 export interface DebugTurnLogEntry {
@@ -1431,6 +1486,8 @@ export interface DebugTurnLogEntry {
   internalBalanceDrift: number;
   treasuryPayRatio: number;
   collectScale: number;
+  /** Breakdown of treasury inflows for the turn by source category. */
+  treasuryIncomeBreakdown?: TreasuryIncomeBreakdown;
   resources: Partial<Record<PhysicalResourceKey, DebugResourceSnapshot>>;
   energyRatio: number;
   pubEnergyRatio: number;

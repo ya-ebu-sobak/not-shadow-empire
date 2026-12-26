@@ -17,6 +17,7 @@ import type {
   RawResourceType,
   ResourceCost,
   RoadTier,
+  ServiceKey,
   TerrainType,
   TradableResourceKey,
   UnitType,
@@ -133,6 +134,7 @@ export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
   'truck_station',
   'depot',
   'wood_power',
+  'charcoal_kiln',
   'coal_power',
   'nuclear_plant',
   'solar_panel',
@@ -149,6 +151,10 @@ export const BASE_PRIVATE_WAGE = 30; // Credits per 1,000 private workers per tu
 export const PUBLIC_WAGE_STEPS = [0, 5, 10, 15, 20, 25, 30, 40, 50] as const;
 export const INCOME_TAX_STEPS = [0, 5, 10, 15, 20] as const;
 export const SALES_TAX_STEPS = [0, 5, 10, 15, 20, 25] as const;
+export const TAX_STEP_SMALL = 1;
+export const TAX_STEP_LARGE = 5;
+export const INCOME_TAX_MAX = 20;
+export const SALES_TAX_MAX = 25;
 export const SUBSIDY_PER_TURN_STEPS = [0, 50, 100, 200, 350] as const;
 export const MIN_CITY_POP_RECRUIT = 2500;
 
@@ -318,7 +324,6 @@ export const TERRAIN_FERTILITY: Record<TerrainType, number> = {
 
 export const RAW_RESOURCE_LIST: RawResourceType[] = [
   'iron',
-  'timber',
   'water',
   'coal',
   'oil',
@@ -374,14 +379,6 @@ export const RAW_RESOURCE_META: Record<
     color: '#94A3B8',
     role: 'Сырьё для выплавки стали и производства техники',
     extractor: 'iron_mine',
-  },
-  timber: {
-    name: 'Древесина',
-    short: 'Древ',
-    symbol: 'Др',
-    color: '#A16207',
-    role: 'Строительство, дороги, обогрев жителей, дровяные ТЭС',
-    extractor: 'sawmill',
   },
   water: {
     name: 'Вода',
@@ -484,7 +481,6 @@ export const DERIVED_RESOURCE_META: Record<
 
 export const RAW_MARKET_PRICES: Record<RawResourceType, number> = {
   iron: 3.6,
-  timber: 2.7,
   water: 1.95,
   coal: 3.6,
   oil: 4.8,
@@ -505,7 +501,7 @@ export const LOGISTICS_TARIFF_PRICE = 0.6;
 
 export const VILLAGE_BUY_ALLOWLIST = ['steel', 'fuel', 'hitech'] as const;
 export type VillageBuyResource = (typeof VILLAGE_BUY_ALLOWLIST)[number];
-export const VILLAGE_SELL_ALLOWLIST = ['timber', 'food'] as const;
+export const VILLAGE_SELL_ALLOWLIST = ['food'] as const;
 export type VillageSellResource = (typeof VILLAGE_SELL_ALLOWLIST)[number];
 
 /** Villages only buy processed goods from cities; raw resources are never allowed. */
@@ -583,6 +579,8 @@ export function ensureCityMarketPrices(city: City): void {
   }
 }
 
+export const PRICE_IDLE_REVERSION_PCT = 0.03;
+
 export function computeNextCityResourcePrice(params: {
   resource: PhysicalResourceKey;
   currentPrice: number;
@@ -591,6 +589,7 @@ export function computeNextCityResourcePrice(params: {
   localStock: number;
   incomingStock?: number;
   avgCons?: number;
+  tradeVol?: number;
 }): {
   nextPrice: number;
   targetPrice: number;
@@ -604,26 +603,45 @@ export function computeNextCityResourcePrice(params: {
     localStock,
     incomingStock = 0,
     avgCons = 0,
+    tradeVol,
   } = params;
   const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
   const current = clampResourcePrice(base, currentPrice > 0 ? currentPrice : base);
 
-  let pressureScore = 0;
-  if (localProd > 0.01 || localCons > 0.01 || localStock > 0.01 || incomingStock > 0.01) {
-    const demandScale = Math.max(localCons, avgCons, 2);
-    const netFlow = localProd - localCons;
-    const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
-    const flowPressure = -flowRatio * 0.45;
+  const noFlow = localProd <= 0.01 && localCons <= 0.01;
+  const frozen =
+    (noFlow && incomingStock <= 0.01) ||
+    (tradeVol !== undefined && tradeVol <= 0.01 && noFlow);
 
-    const targetBuffer = 8;
-    const coverTurns = (localStock + incomingStock * 0.5) / demandScale;
-    const stockPressure =
-      coverTurns < targetBuffer
-        ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
-        : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
-
-    pressureScore = flowPressure + stockPressure;
+  if (frozen) {
+    const diff = base - current;
+    let step = 0;
+    if (Math.abs(diff) > 0.005) {
+      const rawStep = diff * PRICE_IDLE_REVERSION_PCT;
+      const minNudge = Math.sign(diff) * 0.01;
+      step = Math.abs(rawStep) < 0.01 ? minNudge : rawStep;
+      const maxStep = Math.max(current * PRICE_MAX_STEP_PCT, PRICE_MAX_STEP_ABS);
+      step = Math.max(-maxStep, Math.min(maxStep, step));
+      if (Math.abs(step) > Math.abs(diff)) step = diff;
+    }
+    const nextPrice = clampResourcePrice(base, current + step);
+    return { nextPrice, targetPrice: base, pressure: 'balanced' };
   }
+
+  let pressureScore = 0;
+  const demandScale = Math.max(localCons, avgCons, 2);
+  const netFlow = localProd - localCons;
+  const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
+  const flowPressure = -flowRatio * 0.45;
+
+  const targetBuffer = 8;
+  const coverTurns = (localStock + incomingStock * 0.5) / demandScale;
+  const stockPressure =
+    coverTurns < targetBuffer
+      ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
+      : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
+
+  pressureScore = flowPressure + stockPressure;
 
   const rawTarget = base * Math.exp(pressureScore);
   const targetPrice = clampResourcePrice(base, rawTarget);
@@ -694,9 +712,8 @@ export interface HexBuildingDef {
   depositRequired?: RawResourceType;
   requiresForest?: boolean;
   requiresRuins?: boolean;
-  buildTurns: number; // Срок строительства из стали (из дерева ×3)
+  buildTurns: number; // Срок строительства из стали
   cost: ResourceCost; // Стоимость из стали (без железа)
-  woodCost: ResourceCost; // Стоимость из дерева (без железа)
   energyNeed: number;
   energyProd?: number;
   lisDemand: number;
@@ -714,23 +731,9 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'iron',
     buildTurns: 2,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 3,
     lisDemand: 9,
     baseOutput: 26,
-  },
-  sawmill: {
-    name: 'Лесопилка',
-    short: 'Лес',
-    category: 'extractor',
-    description: 'Заготавливает древесину в лесных гексах. Лесные массивы вокруг повышают выход.',
-    requiresForest: true,
-    buildTurns: 1,
-    cost: { derived: { steel: 15, credits: 80 } },
-    woodCost: { raw: { timber: 50 }, derived: { credits: 80 } },
-    energyNeed: 1,
-    lisDemand: 7,
-    baseOutput: 34,
   },
   water_pump: {
     name: 'Водокачка',
@@ -740,7 +743,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'water',
     buildTurns: 2,
     cost: { derived: { steel: 25, credits: 90 } },
-    woodCost: { raw: { timber: 100 }, derived: { credits: 90 } },
     energyNeed: 2,
     lisDemand: 7,
     baseOutput: 36,
@@ -752,7 +754,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Растапливает полярный лёд и качает воду (H₂O) в общий склад. Строится только на ледниках.',
     buildTurns: 2,
     cost: { derived: { steel: 25, credits: 90 } },
-    woodCost: { raw: { timber: 100 }, derived: { credits: 90 } },
     energyNeed: 2,
     lisDemand: 7,
     baseOutput: 36,
@@ -764,7 +765,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Конденсирует влагу из атмосферы и добывает воду (H₂O) в любом гексе. Дешевле водокачки, но уступает ей в эффективности.',
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 90 } },
-    woodCost: { raw: { timber: 95 }, derived: { credits: 90 } },
     energyNeed: 1,
     lisDemand: 6,
     baseOutput: 22,
@@ -777,7 +777,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'coal',
     buildTurns: 2,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 2,
     lisDemand: 8,
     baseOutput: 34,
@@ -790,7 +789,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'oil',
     buildTurns: 2,
     cost: { derived: { steel: 50, credits: 140 } },
-    woodCost: { raw: { timber: 190 }, derived: { credits: 140 } },
     energyNeed: 3,
     lisDemand: 10,
     baseOutput: 30,
@@ -803,7 +801,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'rare',
     buildTurns: 3,
     cost: { derived: { steel: 90, credits: 180 } },
-    woodCost: { raw: { timber: 350 }, derived: { credits: 180 } },
     energyNeed: 4,
     lisDemand: 9,
     baseOutput: 18,
@@ -816,7 +813,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     depositRequired: 'uranium',
     buildTurns: 3,
     cost: { derived: { steel: 115, credits: 240 } },
-    woodCost: { raw: { timber: 440 }, derived: { credits: 240 } },
     energyNeed: 5,
     lisDemand: 9,
     baseOutput: 14,
@@ -829,7 +825,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
       'Неисчерпаемый источник выбранного сырья (глубинный бур / синтез). Низкая отдача, огромный расход энергии и цена.',
     buildTurns: 6,
     cost: { derived: { steel: 550, hitech: 200, credits: 1500 } },
-    woodCost: { raw: { timber: 2200 }, derived: { hitech: 200, credits: 1500 } },
     energyNeed: 14,
     lisDemand: 12,
     baseOutput: 24,
@@ -844,7 +839,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     requiresRuins: true,
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
-    woodCost: { raw: { timber: 90 }, derived: { credits: 80 } },
     energyNeed: 1,
     lisDemand: 6,
     baseOutput: 30,
@@ -856,7 +850,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Строится на плодородной земле. Река по краю гекса даёт бесплатный полив без расхода H₂O.',
     buildTurns: 2,
     cost: { derived: { steel: 35, credits: 110 } },
-    woodCost: { raw: { timber: 130 }, derived: { credits: 110 } },
     energyNeed: 2,
     lisDemand: 9,
     baseOutput: 30,
@@ -868,7 +861,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Генерирует +95 пропускной способности логистики в дорожную сеть. Расходует топливо.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
-    woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
     energyNeed: 2,
     lisDemand: 0,
     lisGen: 95,
@@ -881,7 +873,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Узел снабжения войск (+4 гекса), +40 Лог. и +3 000/рес. к гос. вместимости складов города.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 100 } },
-    woodCost: { raw: { timber: 150 }, derived: { credits: 100 } },
     energyNeed: 1,
     lisDemand: 0,
     lisGen: 40,
@@ -891,14 +882,26 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     name: 'Дровяная ТЭС',
     short: 'ДТЭ',
     category: 'industry',
-    description: 'Сжигает 10 Древесины и 3 Воды в ход, вырабатывая +12 Энергии.',
+    description: 'Ставится в лесу. Сжигает лес в радиусе ⌊уровень/10⌋ гексов и воду, вырабатывая энергию. Самоуничтожается, если лес вырублен.',
+    requiresForest: true,
     buildTurns: 1,
     cost: { derived: { steel: 45, credits: 90 } },
-    woodCost: { raw: { timber: 170 }, derived: { credits: 90 } },
     energyNeed: 0,
-    energyProd: 12,
-    lisDemand: 5,
-    baseOutput: 12,
+    energyProd: 14,
+    lisDemand: 4,
+    baseOutput: 14,
+  },
+  charcoal_kiln: {
+    name: 'Углежог',
+    short: 'Угж',
+    category: 'industry',
+    description: 'Ставится в лесу. Выжигает уголь из деревьев в радиусе ⌊уровень/10⌋ гексов. Самоуничтожается, если лес вырублен.',
+    requiresForest: true,
+    buildTurns: 1,
+    cost: { derived: { steel: 25, credits: 85 } },
+    energyNeed: 1,
+    lisDemand: 7,
+    baseOutput: 22,
   },
   coal_power: {
     name: 'Угольная ТЭС',
@@ -907,7 +910,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Сжигает 8 Угля и 3 Воды в ход, вырабатывая +20 Энергии.',
     buildTurns: 2,
     cost: { derived: { steel: 75, credits: 140 } },
-    woodCost: { raw: { timber: 280 }, derived: { credits: 140 } },
     energyNeed: 0,
     energyProd: 20,
     lisDemand: 7,
@@ -920,7 +922,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Потребляет 6 Урана и 12 Воды в ход, давая +46 Энергии.',
     buildTurns: 3,
     cost: { derived: { steel: 185, hitech: 50, credits: 320 } },
-    woodCost: { raw: { timber: 700 }, derived: { hitech: 50, credits: 320 } },
     energyNeed: 0,
     energyProd: 46,
     lisDemand: 10,
@@ -933,7 +934,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Дорогая высокотехнологичная электростанция: требует Hi-Tech и даёт +9 Энергии каждый ход без топлива — неисчерпаемый источник.',
     buildTurns: 2,
     cost: { derived: { steel: 120, hitech: 45, credits: 260 } },
-    woodCost: { raw: { timber: 460 }, derived: { hitech: 45, credits: 260 } },
     energyNeed: 0,
     energyProd: SOLAR_PANEL_ENERGY,
     lisDemand: 4,
@@ -946,7 +946,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 16 Железа + 8 Угля → 24 Сталь/конструкции.',
     buildTurns: 2,
     cost: { derived: { steel: 50, credits: 160 } },
-    woodCost: { raw: { timber: 190 }, derived: { credits: 160 } },
     energyNeed: 4,
     lisDemand: 9,
     baseOutput: 26,
@@ -958,7 +957,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 16 Нефти + 4 Воды → 30 Топлива.',
     buildTurns: 2,
     cost: { derived: { steel: 90, credits: 180 } },
-    woodCost: { raw: { timber: 340 }, derived: { credits: 180 } },
     energyNeed: 3,
     lisDemand: 9,
     baseOutput: 30,
@@ -971,7 +969,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
       'Перерабатывает 36 Еды → 12 Топлива. Альтернатива нефти и НПЗ: высокий расход еды при скромной отдаче.',
     buildTurns: 2,
     cost: { derived: { steel: 55, credits: 130 } },
-    woodCost: { raw: { timber: 200 }, derived: { credits: 130 } },
     energyNeed: 3,
     lisDemand: 9,
     baseOutput: 16,
@@ -983,7 +980,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Перерабатывает 8 Стали + Энергию → 12 Боеприпасов в ход для снабжения армии.',
     buildTurns: 2,
     cost: { derived: { steel: 55, credits: 150 } },
-    woodCost: { raw: { timber: 210 }, derived: { credits: 150 } },
     energyNeed: 3,
     lisDemand: 9,
     baseOutput: 12,
@@ -995,7 +991,6 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     description: 'Закрепляет территорию вокруг себя и даёт +25% к защите гекса.',
     buildTurns: 1,
     cost: { derived: { steel: 35, credits: 110 } },
-    woodCost: { raw: { timber: 130 }, derived: { credits: 110 } },
     energyNeed: 0,
     lisDemand: 3,
     baseOutput: 1,
@@ -1007,7 +1002,6 @@ export interface CityBuildingDef {
   description: string;
   buildTurns: number;
   cost: ResourceCost;
-  woodCost: ResourceCost;
   energyNeed: number;
   energyProd?: number;
 }
@@ -1018,7 +1012,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: '+50 000 к лимиту населения региона.',
     buildTurns: 2,
     cost: { derived: { steel: 180, credits: 500 } },
-    woodCost: { raw: { timber: 700 }, derived: { credits: 500 } },
     energyNeed: 4,
   },
   hospital: {
@@ -1026,7 +1019,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Здравоохранение региона, снижает смертность и поднимает УЖ.',
     buildTurns: 2,
     cost: { derived: { steel: 40, credits: 120 } },
-    woodCost: { raw: { timber: 160 }, derived: { credits: 120 } },
     energyNeed: 2,
   },
   security_hq: {
@@ -1034,7 +1026,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Безопасность региона, УЖ и доверие частного бизнеса.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 110 } },
-    woodCost: { raw: { timber: 150 }, derived: { credits: 110 } },
     energyNeed: 1,
   },
   entertainment_hub: {
@@ -1042,7 +1033,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Повышает Развлечение жителей, УЖ и привлекательность города для мигрантов.',
     buildTurns: 1,
     cost: { derived: { steel: 30, credits: 100 } },
-    woodCost: { raw: { timber: 120 }, derived: { credits: 100 } },
     energyNeed: 2,
   },
   city_logistics: {
@@ -1050,7 +1040,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: '+80 Лог. к пропускной способности городских магистралей и +2 000/рес. к гос. складу.',
     buildTurns: 2,
     cost: { derived: { steel: 65, credits: 120 } },
-    woodCost: { raw: { timber: 240 }, derived: { credits: 120 } },
     energyNeed: 1,
   },
   warehouse: {
@@ -1058,7 +1047,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: '+5 000/рес. к вместимости государственного склада города.',
     buildTurns: 1,
     cost: { derived: { steel: 30, credits: 85 } },
-    woodCost: { raw: { timber: 110 }, derived: { credits: 85 } },
     energyNeed: 1,
   },
   hitech_fab: {
@@ -1066,7 +1054,6 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     description: 'Перерабатывает 12 Редкозем. + 8 Нефти + Энергию → 16 Hi-Tech.',
     buildTurns: 2,
     cost: { derived: { steel: 95, credits: 200 } },
-    woodCost: { raw: { timber: 360 }, derived: { credits: 200 } },
     energyNeed: 4,
   },
 };
@@ -1137,7 +1124,6 @@ export const UNIT_DEFS: Record<UnitType, UnitDef> = {
 
 export const PRIVATE_POOL_BUILD_COST: Record<HexBuildingType, number> = {
   iron_mine: 220,
-  sawmill: 160,
   water_pump: 180,
   glacier_water_pump: 180,
   wind_catcher: 180,
@@ -1151,6 +1137,7 @@ export const PRIVATE_POOL_BUILD_COST: Record<HexBuildingType, number> = {
   truck_station: 260,
   depot: 180,
   wood_power: 200,
+  charcoal_kiln: 170,
   coal_power: 280,
   nuclear_plant: 640,
   solar_panel: 520,
@@ -1175,7 +1162,6 @@ export function makeEmptyStockpile(): FactionStockpile {
   return {
     raw: {
       iron: 0,
-      timber: 0,
       water: 0,
       coal: 0,
       oil: 0,
@@ -1352,13 +1338,12 @@ export function addResourceCosts(a: ResourceCost, b: ResourceCost): ResourceCost
 export const BUILDING_COST_MULT = 2;
 
 export function getMaterialBuildSpec(
-  def: { buildTurns: number; cost: ResourceCost; woodCost: ResourceCost },
-  material: BuildMaterial
+  def: { buildTurns: number; cost: ResourceCost },
+  _material: BuildMaterial = 'steel'
 ): { cost: ResourceCost; buildTurns: number } {
-  const baseCost = material === 'timber' ? def.woodCost : def.cost;
   return {
-    cost: multiplyResourceCost(baseCost, BUILDING_COST_MULT),
-    buildTurns: material === 'timber' ? def.buildTurns * 3 : def.buildTurns,
+    cost: multiplyResourceCost(def.cost, BUILDING_COST_MULT),
+    buildTurns: def.buildTurns,
   };
 }
 
@@ -1375,18 +1360,31 @@ export function getHexUpgradeCost(
 
 export function getRoadBuildSpec(
   tier: RoadTier,
-  _material: BuildMaterial = 'steel'
+  _material: BuildMaterial = 'steel',
+  wageMult = 1
 ): { cost: ResourceCost; buildTurns: number; material: BuildMaterial } {
-  // Roads and railways consume credits only; material selection is ignored.
-  return { cost: ROAD_META[tier].cost, buildTurns: ROAD_META[tier].buildTurns, material: 'steel' };
+  // Roads and railways consume credits only; credit cost scales with current builder wages.
+  const baseCost = ROAD_META[tier].cost;
+  const baseCredits = baseCost.derived?.credits ?? 0;
+  const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
+  const cost =
+    baseCredits > 0 && Math.abs(safeMult - 1) > 1e-6
+      ? {
+          ...baseCost,
+          derived: {
+            ...baseCost.derived,
+            credits: Math.max(1, Math.round(baseCredits * safeMult * 100) / 100),
+          },
+        }
+      : baseCost;
+  return { cost, buildTurns: ROAD_META[tier].buildTurns, material: 'steel' };
 }
 
 export function getHexUpgradeTurns(
   targetLevel: HexUpgradeLevel,
-  material: BuildMaterial = 'steel'
+  _material: BuildMaterial = 'steel'
 ): number {
-  const base = HEX_UPGRADE_TURNS[targetLevel];
-  return material === 'timber' ? base * 3 : base;
+  return HEX_UPGRADE_TURNS[targetLevel];
 }
 
 export function getHalfResourceCost(cost: ResourceCost): ResourceCost {
@@ -1788,6 +1786,7 @@ export const MORALE_CFG = {
   emptyBufferPenalty: 2,
   recruitStepPenalty: 3,
   hungryReservePenalty: 5,
+  moveDropPerMv: 0.5,
 };
 
 export const READINESS_CFG = {
@@ -1861,7 +1860,9 @@ export const INVEST_BUFFER_CAP_STEPS = 2;
 export const OVERPRODUCTION_STOCK_TARGET_MULT = 2;
 export const PAYBACK_MAX_TURNS = 60;
 export const PAYBACK_MIN_DIVIDEND_PER_UNIT_CENTS = 1;
-export const DEFAULT_TAX_RATE_PCT = 10;
+export const DEFAULT_TAX_RATE_PCT = 0;
+/** Per-turn road network upkeep per 1 road tier level, as a fraction of current worker wage per 1k workers. */
+export const ROAD_UPKEEP_WORKER_WAGE_RATIO = 0.02;
 export const DEFAULT_WAGE_CENTS_PER_1K_WORKERS = 1500; // 15 Cr per 1,000 workers
 export const DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS = 2475; // 24.75 Cr per 1,000 specialists (1.65x worker baseline)
 export const DEFAULT_PRIVATE_WAGE_CENTS_PER_1K_WORKERS = 1500; // 15 Cr per 1,000 workers (legacy private snapshot default)
@@ -1878,6 +1879,12 @@ export const LABOR_WAGE_SWITCH_CAP_PCT = 0.05; // max share of active workforce 
 export const LABOR_WAGE_ELASTICITY = 2.0; // smooth exponent for % wage difference priority in labor allocation
 export const LABOR_WAGE_WEIGHT_MIN = 0.15; // lower clamp for wage-based allocation weight (never 0%)
 export const LABOR_WAGE_WEIGHT_MAX = 6.0; // upper clamp for wage-based allocation weight (never 100% monopoly)
+/** Base subsistence (informal sector) income per 1,000 unemployed in integer cents (10 Cr / 1k). */
+export const SUBSISTENCE_BASE_INCOME_CENTS_PER_1K = 1000;
+/** Unemployed headcount accommodated per 1 remaining unit of ruins in the city region. */
+export const SUBSISTENCE_CAPACITY_PER_RUIN_UNIT = 1;
+/** Share of basic food/water minimum covered directly by each subsistence-covered unemployed person (0..1). */
+export const SUBSISTENCE_SURVIVAL_COVERAGE = 0.6;
 export const TARGET_WORKING_BUFFER_TURNS = 1;
 export const DEPLETION_COST_MULT_AT_ZERO = 1.5; // +150% expansion cost at 0% reserves
 export const DEPLETION_ENERGY_MULT_AT_ZERO = 1.0; // +100% energy use at 0% reserves
@@ -1914,6 +1921,8 @@ export interface SectorDef {
   outputPerUnit: number;
   /** Heat units supplied per unit per turn (urban heating service, no physical stockpile). */
   heatOutputPerUnit?: number;
+  /** Direct forest hex timber consumed per unit per turn (wood_power / charcoal_kiln). */
+  forestTimberPerUnit?: number;
   inputsPerUnit: Partial<Record<PhysicalResourceKey, number>>;
   /** Maintenance cost per unit per turn paid to citizens (repair labor/parts). */
   upkeepCentsPerUnit: number;
@@ -1944,7 +1953,6 @@ export const DEFAULT_SECTOR_STAFFING: ClassStaffingMix = {
 
 export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffingMix>> = {
   farm: { workers: 0.88, specialists: 0.09, elites: 0.03 },
-  timber: { workers: 0.88, specialists: 0.09, elites: 0.03 },
   water: { workers: 0.82, specialists: 0.14, elites: 0.04 },
   glacier_water: { workers: 0.76, specialists: 0.19, elites: 0.05 },
   wind_water: { workers: 0.80, specialists: 0.16, elites: 0.04 },
@@ -1956,6 +1964,7 @@ export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffin
   deep_extractor: { workers: 0.66, specialists: 0.25, elites: 0.09 },
   recycler: { workers: 0.82, specialists: 0.14, elites: 0.04 },
   wood_power: { workers: 0.78, specialists: 0.17, elites: 0.05 },
+  charcoal_kiln: { workers: 0.85, specialists: 0.11, elites: 0.04 },
   coal_power: { workers: 0.74, specialists: 0.20, elites: 0.06 },
   solar_panel: { workers: 0.56, specialists: 0.34, elites: 0.10 },
   nuclear_plant: { workers: 0.38, specialists: 0.48, elites: 0.14 },
@@ -2014,10 +2023,9 @@ export const CLASS_BASKET_MULT: Record<
     securityMult: 0.4,
     entertainmentMult: 0.3,
     extraGoods: [
-      { resource: 'food', weight: 0.45 },
-      { resource: 'timber', weight: 0.25 },
-      { resource: 'water', weight: 0.15 },
-      { resource: 'fuel', weight: 0.15 },
+      { resource: 'food', weight: 0.55 },
+      { resource: 'water', weight: 0.20 },
+      { resource: 'fuel', weight: 0.25 },
     ],
   },
   specialists: {
@@ -2077,8 +2085,10 @@ export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
 export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
+/** Multiplier applied to initial hex/asset opening credit costs (setup, starter pack, logistics fee). */
+export const ASSET_OPEN_COST_MULT = 1;
 /** Multiplier applied to steel (and construction materials) when opening a new asset from scratch. */
-export const ASSET_OPEN_STEEL_MULT = 10;
+export const ASSET_OPEN_STEEL_MULT = 2.5;
 /** Target safety margin for pre-turn-1 full-chain starting economy balancing (+5%). */
 export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 /** Hard iteration cap for the pre-turn-1 starting economy convergence loop. */
@@ -2089,6 +2099,12 @@ export const STARTING_BALANCE_STOCK_TURNS = 5;
 export const STARTING_SURVIVAL_MIN_RATIO = 0.95;
 export const STARTING_SURVIVAL_TARGET_RATIO = 1.02;
 export const STARTING_SURVIVAL_MAX_RATIO = 1.1;
+
+/** Forest hex timber reserves: edge ~5,000, average ~10,000, interior up to 3x (15,000). */
+export const FOREST_BASE_TIMBER = 5000;
+export const FOREST_INTERIOR_MAX_MULT = 3;
+/** Per-turn forest regeneration as a fraction of forestMaxTimber (only when current > 0). */
+export const FOREST_REGEN_PCT = 0.005;
 
 export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   // ---- Priority 1: Vital ----
@@ -2215,7 +2231,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.04 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 240,
     housingCapacityPerUnit: 2500,
@@ -2242,7 +2258,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.04 },
     upkeepCentsPerUnit: 28,
     serviceTariffCentsPerUnit: 290,
     steelPer10Units: 120,
@@ -2268,7 +2284,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.04 },
     upkeepCentsPerUnit: 24,
     serviceTariffCentsPerUnit: 250,
     steelPer10Units: 120,
@@ -2296,7 +2312,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputResource: null,
     outputPerUnit: 0,
     heatOutputPerUnit: 0.45,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.05 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 300,
     steelPer10Units: 180,
@@ -2310,13 +2326,14 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     short: 'ДТЭ',
     category: 'energy',
     priority: 2,
-    isUrban: true,
+    isUrban: false,
     hasHexCap: false,
+    requiresForest: true,
     optimalUnits: 90,
     starterUnits: 10,
-    setupCostCents: 0,
+    setupCostCents: 18000,
     baseUnitCostCents: 2000,
-    distanceLogisticsFeeCentsPerHex: 0,
+    distanceLogisticsFeeCentsPerHex: 4500,
     workersPerUnit: 100,
     energyNeedPerUnit: 0,
     energyProdPerUnit: 1.4,
@@ -2324,7 +2341,8 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { timber: 0.65, water: 0.15 },
+    forestTimberPerUnit: 0.65,
+    inputsPerUnit: { water: 0.15 },
     upkeepCentsPerUnit: 20,
     serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
     steelPer10Units: 140,
@@ -2429,7 +2447,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 8.5,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.05 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 8.5),
     steelPer10Units: 160,
@@ -2455,7 +2473,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.03 },
     upkeepCentsPerUnit: 18,
     serviceTariffCentsPerUnit: 240,
     steelPer10Units: 100,
@@ -2515,31 +2533,32 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   },
 
   // ---- Priority 3: Raw extraction & scavenging ----
-  timber: {
-    sector: 'timber',
-    name: 'Лесопилка',
-    short: 'Лес',
-    category: 'extractor',
+  charcoal_kiln: {
+    sector: 'charcoal_kiln',
+    name: 'Углежог',
+    short: 'Угж',
+    category: 'industry',
     priority: 3,
     isUrban: false,
-    hasHexCap: true,
+    hasHexCap: false,
     requiresForest: true,
-    optimalUnits: 100,
-    starterUnits: 15,
+    optimalUnits: 80,
+    starterUnits: 10,
     setupCostCents: 18000,
-    baseUnitCostCents: 1600,
+    baseUnitCostCents: 1800,
     distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 180,
-    energyNeedPerUnit: 0.12,
+    workersPerUnit: 140,
+    energyNeedPerUnit: 0.05,
     energyProdPerUnit: 0,
     lisDemandPerUnit: 0.7,
     lisGenPerUnit: 0,
-    outputResource: 'timber',
-    outputPerUnit: 3.6,
+    outputResource: 'coal',
+    outputPerUnit: 2.2,
+    forestTimberPerUnit: 1.2,
     inputsPerUnit: {},
-    upkeepCentsPerUnit: 15,
-    steelPer10Units: 60,
-    iconKey: 'sawmill',
+    upkeepCentsPerUnit: 16,
+    steelPer10Units: 80,
+    iconKey: 'charcoal_kiln',
   },
   iron: {
     sector: 'iron',
@@ -2880,7 +2899,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: {},
+    inputsPerUnit: { steel: 0.04 },
     upkeepCentsPerUnit: 20,
     serviceTariffCentsPerUnit: 280,
     steelPer10Units: 100,
@@ -2918,7 +2937,6 @@ export const ASSET_SECTOR_LIST: AssetSector[] = Object.keys(SECTOR_DEFS) as Asse
 
 export const HEX_BUILDING_TO_SECTOR: Record<HexBuildingType, AssetSector> = {
   iron_mine: 'iron',
-  sawmill: 'timber',
   water_pump: 'water',
   glacier_water_pump: 'glacier_water',
   wind_catcher: 'wind_water',
@@ -2932,6 +2950,7 @@ export const HEX_BUILDING_TO_SECTOR: Record<HexBuildingType, AssetSector> = {
   truck_station: 'truck_station',
   depot: 'depot',
   wood_power: 'wood_power',
+  charcoal_kiln: 'charcoal_kiln',
   coal_power: 'coal_power',
   nuclear_plant: 'nuclear_plant',
   solar_panel: 'solar_panel',
@@ -2987,7 +3006,6 @@ const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
   water: 'extraction_agri',
   glacier_water: 'extraction_agri',
   wind_water: 'extraction_agri',
-  timber: 'extraction_agri',
   iron: 'extraction_agri',
   coal: 'extraction_agri',
   oil: 'extraction_agri',
@@ -3002,6 +3020,7 @@ const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
   nuclear_plant: 'energy_heating',
   solar_panel: 'energy_heating',
   // Промышленность
+  charcoal_kiln: 'industry',
   steel_mill: 'industry',
   refinery: 'industry',
   biofuel_plant: 'industry',
@@ -3082,6 +3101,7 @@ export function computeNextCityResourcePriceCents(params: {
   localStock: number;
   incomingStock?: number;
   avgCons?: number;
+  tradeVol?: number;
 }): {
   nextPriceCents: number;
   targetPriceCents: number;
@@ -3092,23 +3112,200 @@ export function computeNextCityResourcePriceCents(params: {
   const maxC = Math.max(minC, Math.round(base * PRICE_MAX_MULT));
   const current = Math.min(maxC, Math.max(minC, Math.trunc(params.currentPriceCents || base)));
 
-  let pressureScore = 0;
   const incoming = params.incomingStock ?? 0;
   const avgCons = params.avgCons ?? 0;
-  if (params.localProd > 0.01 || params.localCons > 0.01 || params.localStock > 0.01 || incoming > 0.01) {
-    const demandScale = Math.max(params.localCons, avgCons, 2);
-    const netFlow = params.localProd - params.localCons;
-    const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
-    const flowPressure = -flowRatio * 0.45;
-    const targetBuffer = 8;
-    const coverTurns = (params.localStock + incoming * 0.5) / demandScale;
-    const stockPressure =
-      coverTurns < targetBuffer
-        ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
-        : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
-    pressureScore = flowPressure + stockPressure;
+  const noFlow = params.localProd <= 0.01 && params.localCons <= 0.01;
+  const frozen =
+    (noFlow && incoming <= 0.01) ||
+    (params.tradeVol !== undefined && params.tradeVol <= 0.01 && noFlow);
+
+  if (frozen) {
+    const diff = base - current;
+    let delta = 0;
+    if (diff !== 0) {
+      const rawStep = Math.round(diff * PRICE_IDLE_REVERSION_PCT);
+      delta = rawStep === 0 ? Math.sign(diff) : rawStep;
+      const maxStep = Math.max(PRICE_STEP_MAX_CENTS, Math.round(current * PRICE_STEP_MAX_PCT));
+      delta = Math.max(-maxStep, Math.min(maxStep, delta));
+      if (Math.abs(delta) > Math.abs(diff)) delta = diff;
+    }
+    const nextPriceCents = Math.min(maxC, Math.max(minC, current + delta));
+    return { nextPriceCents, targetPriceCents: base, pressure: 'balanced' };
   }
 
+  const demandScale = Math.max(params.localCons, avgCons, 2);
+  const netFlow = params.localProd - params.localCons;
+  const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
+  const flowPressure = -flowRatio * 0.45;
+  const targetBuffer = 8;
+  const coverTurns = (params.localStock + incoming * 0.5) / demandScale;
+  const stockPressure =
+    coverTurns < targetBuffer
+      ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
+      : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
+  const pressureScore = flowPressure + stockPressure;
+
+  const targetPriceCents = Math.min(maxC, Math.max(minC, Math.round(base * Math.exp(pressureScore))));
+  const maxStep = Math.max(PRICE_STEP_MAX_CENTS, Math.round(current * PRICE_STEP_MAX_PCT));
+  const delta = Math.max(-maxStep, Math.min(maxStep, targetPriceCents - current));
+  const nextPriceCents = Math.min(maxC, Math.max(minC, current + delta));
+
+  const pressure: 'deficit' | 'surplus' | 'balanced' =
+    pressureScore > 0.12 ? 'deficit' : pressureScore < -0.12 ? 'surplus' : 'balanced';
+
+  return { nextPriceCents, targetPriceCents, pressure };
+}
+
+export const SERVICE_KEYS: readonly ServiceKey[] = [
+  'energy',
+  'logistics',
+  'heat',
+  'housing',
+  'hospital',
+  'security',
+  'entertainment',
+  'warehouse',
+  'outpost',
+] as const;
+
+export const SERVICE_META: Record<ServiceKey, { name: string; unitLabel: string }> = {
+  energy: { name: 'Энергия', unitLabel: 'ед.' },
+  logistics: { name: 'Логистика', unitLabel: 'LIS' },
+  heat: { name: 'Тепло', unitLabel: 'ед.' },
+  housing: { name: 'Жильё', unitLabel: 'жильё' },
+  hospital: { name: 'Медицина', unitLabel: 'усл.' },
+  security: { name: 'Безопасность', unitLabel: 'усл.' },
+  entertainment: { name: 'Досуг и культура', unitLabel: 'усл.' },
+  warehouse: { name: 'Складские услуги', unitLabel: 'усл.' },
+  outpost: { name: 'Охрана границ', unitLabel: 'усл.' },
+};
+
+export function getBaseServicePriceCents(service: ServiceKey): number {
+  switch (service) {
+    case 'energy':
+      return Math.max(1, Math.round(ENERGY_TARIFF_PRICE * 100));
+    case 'logistics':
+      return Math.max(1, Math.round(LOGISTICS_TARIFF_PRICE * 100));
+    case 'heat': {
+      const def = SECTOR_DEFS.heating_plant;
+      const heatOut = def.heatOutputPerUnit ?? 0.45;
+      const tariff = def.serviceTariffCentsPerUnit ?? 300;
+      return Math.max(1, Math.round(tariff / Math.max(0.01, heatOut)));
+    }
+    case 'housing':
+      return Math.max(1, Math.round(SECTOR_DEFS.housing.serviceTariffCentsPerUnit ?? 240));
+    case 'hospital':
+      return Math.max(1, Math.round(SECTOR_DEFS.hospital.serviceTariffCentsPerUnit ?? 290));
+    case 'security':
+      return Math.max(1, Math.round(SECTOR_DEFS.security_hq.serviceTariffCentsPerUnit ?? 250));
+    case 'entertainment':
+      return Math.max(1, Math.round(SECTOR_DEFS.entertainment_hub.serviceTariffCentsPerUnit ?? 280));
+    case 'warehouse':
+      return Math.max(1, Math.round(SECTOR_DEFS.warehouse.serviceTariffCentsPerUnit ?? 240));
+    case 'outpost':
+      return Math.max(1, Math.round(SECTOR_DEFS.outpost.serviceTariffCentsPerUnit ?? 170));
+  }
+}
+
+export function getSectorServiceKey(sector: AssetSector): ServiceKey | null {
+  switch (sector) {
+    case 'wood_power':
+    case 'coal_power':
+    case 'nuclear_plant':
+    case 'solar_panel':
+      return 'energy';
+    case 'city_logistics':
+    case 'truck_station':
+    case 'depot':
+      return 'logistics';
+    case 'heating_plant':
+    case 'recycler':
+      return 'heat';
+    case 'housing':
+      return 'housing';
+    case 'hospital':
+      return 'hospital';
+    case 'security_hq':
+      return 'security';
+    case 'entertainment_hub':
+      return 'entertainment';
+    case 'warehouse':
+      return 'warehouse';
+    case 'outpost':
+      return 'outpost';
+    default:
+      return null;
+  }
+}
+
+/** Integer-cent local dynamic service price for a city (defaults to base tariff). */
+export function getCityServicePriceCents(
+  city: Pick<City, 'servicePricesCents' | 'servicePrices'> | null | undefined,
+  service: ServiceKey
+): number {
+  const base = getBaseServicePriceCents(service);
+  const minC = Math.max(1, Math.round(base * PRICE_MIN_MULT));
+  const maxC = Math.max(minC, Math.round(base * PRICE_MAX_MULT));
+  const raw = city?.servicePricesCents?.[service];
+  if (raw !== undefined && Number.isFinite(raw) && raw > 0) {
+    return Math.min(maxC, Math.max(minC, Math.trunc(raw)));
+  }
+  const legacy = city?.servicePrices?.[service];
+  if (legacy !== undefined && Number.isFinite(legacy) && legacy > 0) {
+    return Math.min(maxC, Math.max(minC, Math.round(legacy * 100)));
+  }
+  return base;
+}
+
+/** Display-credit local dynamic service price for a city (defaults to base tariff). */
+export function getCityServicePrice(
+  city: Pick<City, 'servicePricesCents' | 'servicePrices'> | null | undefined,
+  service: ServiceKey
+): number {
+  return Number((getCityServicePriceCents(city, service) / 100).toFixed(2));
+}
+
+/**
+ * Soft-step dynamic integer-cent service price update.
+ * Higher capacity relative to demand lowers price toward PRICE_MIN_MULT;
+ * capacity shortfalls raise price toward PRICE_MAX_MULT.
+ */
+export function computeNextCityServicePriceCents(params: {
+  service: ServiceKey;
+  currentPriceCents: number;
+  capacity: number;
+  demand: number;
+}): {
+  nextPriceCents: number;
+  targetPriceCents: number;
+  pressure: 'deficit' | 'surplus' | 'balanced';
+} {
+  const base = getBaseServicePriceCents(params.service);
+  const minC = Math.max(1, Math.round(base * PRICE_MIN_MULT));
+  const maxC = Math.max(minC, Math.round(base * PRICE_MAX_MULT));
+  const current = Math.min(maxC, Math.max(minC, Math.trunc(params.currentPriceCents || base)));
+
+  const capacity = Math.max(0, Number.isFinite(params.capacity) ? params.capacity : 0);
+  const demand = Math.max(0, Number.isFinite(params.demand) ? params.demand : 0);
+
+  if (capacity <= 0.01 && demand <= 0.01) {
+    const diff = base - current;
+    let delta = 0;
+    if (diff !== 0) {
+      const rawStep = Math.round(diff * PRICE_IDLE_REVERSION_PCT);
+      delta = rawStep === 0 ? Math.sign(diff) : rawStep;
+      const maxStep = Math.max(PRICE_STEP_MAX_CENTS, Math.round(current * PRICE_STEP_MAX_PCT));
+      delta = Math.max(-maxStep, Math.min(maxStep, delta));
+      if (Math.abs(delta) > Math.abs(diff)) delta = diff;
+    }
+    const nextPriceCents = Math.min(maxC, Math.max(minC, current + delta));
+    return { nextPriceCents, targetPriceCents: base, pressure: 'balanced' };
+  }
+
+  const demandScale = Math.max(demand, 1);
+  const excessRatio = Math.max(-1.0, Math.min(2.0, (capacity - demand) / demandScale));
+  // exp(-LN2 * excessRatio): 0 capacity -> 2.0x, balanced -> 1.0x, 2x capacity -> 0.5x
+  const pressureScore = -excessRatio * Math.LN2;
   const targetPriceCents = Math.min(maxC, Math.max(minC, Math.round(base * Math.exp(pressureScore))));
   const maxStep = Math.max(PRICE_STEP_MAX_CENTS, Math.round(current * PRICE_STEP_MAX_PCT));
   const delta = Math.max(-maxStep, Math.min(maxStep, targetPriceCents - current));
@@ -3122,7 +3319,7 @@ export function computeNextCityResourcePriceCents(params: {
 
 /**
  * Shared growth + depletion cost multiplier applied identically to credits and
- * construction materials (steel / timber) as an asset scales up or depletes.
+ * construction materials (steel / electronics) as an asset scales up or depletes.
  */
 export function assetCostScaleFactor(
   sector: AssetSector,
@@ -3147,15 +3344,18 @@ export function assetCostScaleFactor(
 export function unitCostCents(
   sector: AssetSector,
   currentUnits: number,
-  reserveRatio = 1
+  reserveRatio = 1,
+  wageMult = 1
 ): number {
   const def = SECTOR_DEFS[sector];
+  const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
   return Math.max(
     1,
     Math.round(
       def.baseUnitCostCents *
         ASSET_EXPAND_BASE_COST_MULT *
-        assetCostScaleFactor(sector, currentUnits, reserveRatio)
+        assetCostScaleFactor(sector, currentUnits, reserveRatio) *
+        safeMult
     )
   );
 }
@@ -3165,12 +3365,13 @@ export function expansionRangeCostCents(
   sector: AssetSector,
   currentUnits: number,
   addUnits: number,
-  reserveRatio = 1
+  reserveRatio = 1,
+  wageMult = 1
 ): number {
   const count = Math.max(0, Math.trunc(addUnits));
   let total = 0;
   for (let i = 0; i < count; i++) {
-    total += unitCostCents(sector, currentUnits + i, reserveRatio);
+    total += unitCostCents(sector, currentUnits + i, reserveRatio, wageMult);
   }
   return total;
 }
@@ -3178,13 +3379,17 @@ export function expansionRangeCostCents(
 /** Total integer-cent cost to open a new hex asset from scratch (always yields 1 asset). */
 export function hexOpenTotalCostCents(
   sector: AssetSector,
-  distFromCity: number
+  distFromCity: number,
+  wageMult = 1
 ): { setupCents: number; starterPackCents: number; logisticsPenaltyCents: number; totalCents: number; starterUnits: number } {
   const def = SECTOR_DEFS[sector];
+  const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
   const starterUnits = 1;
-  const setupCents = def.setupCostCents;
-  const logisticsPenaltyCents = Math.max(0, Math.trunc(distFromCity)) * def.distanceLogisticsFeeCentsPerHex;
-  const starterPackCents = expansionRangeCostCents(sector, 0, starterUnits, 1);
+  const setupCents = Math.round(def.setupCostCents * safeMult * ASSET_OPEN_COST_MULT);
+  const logisticsPenaltyCents = Math.round(
+    Math.max(0, Math.trunc(distFromCity)) * def.distanceLogisticsFeeCentsPerHex * safeMult * ASSET_OPEN_COST_MULT
+  );
+  const starterPackCents = Math.round(expansionRangeCostCents(sector, 0, starterUnits, 1, safeMult) * ASSET_OPEN_COST_MULT);
   return {
     setupCents,
     starterPackCents,
@@ -3196,12 +3401,11 @@ export function hexOpenTotalCostCents(
 
 export interface AssetMaterialCost {
   steel: number;
-  timber: number;
   hitech: number;
 }
 
 /**
- * Compute required physical materials (steel / timber / electronics) to open or expand `units` of a sector.
+ * Compute required physical materials (steel / electronics) to open or expand `units` of a sector.
  * Derived from `SECTOR_DEFS[sector].steelPer10Units` and `hitechPer10Units` and scaled by the exact same
  * growth & depletion multiplier as credits. Opening from scratch applies `ASSET_OPEN_STEEL_MULT`
  * (plus +20% foundation surcharge for non-urban hexes).
@@ -3214,11 +3418,11 @@ export function computeAssetMaterialCost(
   reserveRatio = 1
 ): AssetMaterialCost {
   const count = Math.max(0, Math.trunc(units));
-  if (count <= 0) return { steel: 0, timber: 0, hitech: 0 };
+  if (count <= 0) return { steel: 0, hitech: 0 };
   const def = SECTOR_DEFS[sector];
   const steelRate = Math.max(0, def.steelPer10Units ?? 0);
   const hitechRate = Math.max(0, def.hitechPer10Units ?? 0);
-  if (steelRate <= 0 && hitechRate <= 0) return { steel: 0, timber: 0, hitech: 0 };
+  if (steelRate <= 0 && hitechRate <= 0) return { steel: 0, hitech: 0 };
   const openMult = isOpening ? ASSET_OPEN_STEEL_MULT : 1.0;
   const foundationMult = isOpening && !def.isUrban ? 1.2 : 1.0;
   let scaledUnits = 0;
@@ -3227,7 +3431,7 @@ export function computeAssetMaterialCost(
   }
   const steel = steelRate > 0 ? Math.max(1, Math.ceil((steelRate * scaledUnits * openMult * foundationMult) / 10)) : 0;
   const hitech = hitechRate > 0 ? Math.max(1, Math.ceil((hitechRate * scaledUnits * openMult * foundationMult) / 10)) : 0;
-  return { steel, timber: 0, hitech };
+  return { steel, hitech };
 }
 
 /** Effective cost per starter unit to open a new hex (used for expansion vs new hex comparison). */
@@ -3293,10 +3497,6 @@ export function computeHexHardCap(params: {
       const fert = params.fertility ?? TERRAIN_FERTILITY[params.terrain] ?? 0.3;
       const moistureBonus = params.onRiver ? 1.25 : params.onSea ? 1.08 : 1.0;
       return clampCap(300 + fert * 560 * moistureBonus);
-    }
-    case 'timber': {
-      const adj = Math.max(0, Math.min(6, params.adjForests ?? 0));
-      return clampCap(420 + adj * 95);
     }
     case 'water': {
       if (params.onRiver) return clampCap(950);

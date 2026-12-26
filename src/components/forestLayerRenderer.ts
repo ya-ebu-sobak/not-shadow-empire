@@ -65,6 +65,7 @@ export interface ForestLayerCache {
   tilesRef: GameState['tiles'];
   terrainHash: number;
   forestMask: Uint8Array;
+  forestPct: Uint8Array;
   points: ScatterPoint[];
   crowns: HTMLCanvasElement[];
   chunkCols: number;
@@ -242,6 +243,17 @@ function buildScatterPoints(
   return out;
 }
 
+const FOREST_PCT_STEPS = 20;
+
+function tileForestPct(tile: GameState['tiles'][number]): number {
+  if (tile.terrain !== 2) return 0;
+  const max = tile.forestMaxTimber ?? 0;
+  if (max <= 0) return FOREST_PCT_STEPS;
+  const cur = Math.max(0, tile.forestTimber ?? 0);
+  if (cur <= 0) return 0;
+  return Math.max(1, Math.min(FOREST_PCT_STEPS, Math.round((cur / max) * FOREST_PCT_STEPS)));
+}
+
 function buildForestMask(state: GameState): Uint8Array {
   const mask = new Uint8Array(state.width * state.height);
   for (let i = 0; i < state.tiles.length; i++) {
@@ -250,8 +262,57 @@ function buildForestMask(state: GameState): Uint8Array {
   return mask;
 }
 
+function buildForestPct(state: GameState): Uint8Array {
+  const pct = new Uint8Array(state.width * state.height);
+  for (let i = 0; i < state.tiles.length; i++) {
+    pct[i] = tileForestPct(state.tiles[i]);
+  }
+  return pct;
+}
+
+function nearestTileForestFrac(
+  cache: ForestLayerCache,
+  x: number,
+  y: number
+): number {
+  const colStep = HEX_SIZE * SQRT3;
+  const rowStep = HEX_SIZE * 1.5;
+  const halfW = cache.wrapW * 0.5;
+  const approxRow = Math.round((y - HEX_SIZE) / rowStep);
+  let bestDist2 = Infinity;
+  let bestIdx = -1;
+
+  for (let r = approxRow - 1; r <= approxRow + 1; r++) {
+    if (r < 0 || r >= cache.height) continue;
+    const rowShift = (r & 1) * 0.5 * colStep;
+    const approxCol = Math.round((x - HEX_SIZE - rowShift) / colStep);
+    for (let dc = -1; dc <= 1; dc++) {
+      const wrappedCol = ((approxCol + dc) % cache.width + cache.width) % cache.width;
+      const cx = colStep * (wrappedCol + 0.5 * (r & 1)) + HEX_SIZE;
+      const cy = rowStep * r + HEX_SIZE;
+      let dx = x - cx;
+      if (dx > halfW) dx -= cache.wrapW;
+      else if (dx < -halfW) dx += cache.wrapW;
+      const dy = y - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestIdx = r * cache.width + wrappedCol;
+      }
+    }
+  }
+
+  if (bestIdx < 0) return 0;
+  // Return 0 strictly when nearest hex is depleted forest or non-forest with no active forest reserve.
+  if (cache.forestMask[bestIdx]) {
+    return cache.forestPct[bestIdx] / FOREST_PCT_STEPS;
+  }
+  return 1;
+}
+
 function densityAt(
   mask: Uint8Array,
+  pct: Uint8Array,
   width: number,
   height: number,
   x: number,
@@ -267,7 +328,7 @@ function densityAt(
   const approxRow = Math.round((y - HEX_SIZE) / rowStep);
   let sum = 0;
 
-  // Only nearby forest hexes can contribute to the compact R*1.25 kernel.
+  // Only nearby non-depleted forest hexes contribute to the compact R*1.25 kernel.
   for (let r = approxRow - 2; r <= approxRow + 2; r++) {
     if (r < 0 || r >= height) continue;
     const rowShift = (r & 1) * 0.5 * colStep;
@@ -275,7 +336,8 @@ function densityAt(
 
     for (let dc = -2; dc <= 2; dc++) {
       const wrappedCol = ((approxCol + dc) % width + width) % width;
-      if (!mask[r * width + wrappedCol]) continue;
+      const idx = r * width + wrappedCol;
+      if (!mask[idx] || pct[idx] === 0) continue;
 
       const cx = colStep * (wrappedCol + 0.5 * (r & 1)) + HEX_SIZE;
       const cy = rowStep * r + HEX_SIZE;
@@ -317,7 +379,8 @@ function computeChunkSignature(cache: ForestLayerCache, col: number, row: number
     }
     for (let c = cMin; c <= cMax; c++) {
       const wrappedCol = ((c % cache.width) + cache.width) % cache.width;
-      hash = Math.imul(hash ^ cache.forestMask[r * cache.width + wrappedCol], 16777619);
+      const idx = r * cache.width + wrappedCol;
+      hash = Math.imul(hash ^ (cache.forestMask[idx] | (cache.forestPct[idx] << 1)), 16777619);
     }
   }
   return hash >>> 0;
@@ -382,7 +445,13 @@ function buildChunk(
     }
     if (copies.length === 0) continue;
 
-    const dens = densityAt(cache.forestMask, cache.width, cache.height, p.x, p.y);
+    const hexFrac = nearestTileForestFrac(cache, p.x, p.y);
+    if (hexFrac <= 0) continue;
+    // Deterministically thin trees inside depleted forest hexes; at 0% none render.
+    const keepRoll = (p.v * 733.17 + p.s * 313.71) % 1;
+    if (hexFrac < 1 && keepRoll > hexFrac) continue;
+
+    const dens = densityAt(cache.forestMask, cache.forestPct, cache.width, cache.height, p.x, p.y);
     const d = dens + (p.edge - 0.5) * EDGE_NOISE_AMPLITUDE;
     const stray = dens > 0.04 && d > 0.14 && p.v < 0.07;
     if (d <= 0.36 && !stray) continue;
@@ -446,9 +515,9 @@ function getChunk(cache: ForestLayerCache, col: number, row: number): ForestChun
 }
 
 /**
- * Keeps the scatter/crown caches across ordinary state updates. Only the terrain
- * mask is refreshed when terrain changes; individual chunks rebuild lazily when
- * the local forest pattern around them changes.
+ * Keeps the scatter/crown caches across ordinary state updates. Refreshes the
+ * terrain mask when terrain changes and the quantized timber percentage array
+ * whenever forest reserves change; individual chunks rebuild lazily via signature.
  */
 export function syncForestLayerCache(
   prev: ForestLayerCache | null,
@@ -462,13 +531,28 @@ export function syncForestLayerCache(
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
     if (prev.terrainHash === terrainHash) {
       if (prev.tilesRef === state.tiles) return prev;
-      return { ...prev, tilesRef: state.tiles };
+      let pctChanged = false;
+      for (let i = 0; i < state.tiles.length; i++) {
+        if (prev.forestPct[i] !== tileForestPct(state.tiles[i])) {
+          pctChanged = true;
+          break;
+        }
+      }
+      if (!pctChanged) {
+        return { ...prev, tilesRef: state.tiles };
+      }
+      return {
+        ...prev,
+        tilesRef: state.tiles,
+        forestPct: buildForestPct(state),
+      };
     }
     return {
       ...prev,
       tilesRef: state.tiles,
       terrainHash,
       forestMask: buildForestMask(state),
+      forestPct: buildForestPct(state),
     };
   }
 
@@ -497,6 +581,7 @@ export function syncForestLayerCache(
     tilesRef: state.tiles,
     terrainHash,
     forestMask: buildForestMask(state),
+    forestPct: buildForestPct(state),
     points,
     crowns: getCrownTextures(),
     chunkCols,

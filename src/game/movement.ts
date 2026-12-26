@@ -16,6 +16,32 @@ export function getUnitStepCost(
   return stepCost;
 }
 
+/**
+ * Returns true if the tile itself or any adjacent hex has a road (tile road or road edge) or a city.
+ * Used for off-road morale/readiness penalty checks (does not grant a movement speed buff).
+ */
+export function isTileNearRoad(
+  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'roadEdges' | 'cities'>,
+  x: number,
+  y: number
+): boolean {
+  const hasRoadAt = (tx: number, ty: number): boolean => {
+    const t = state.tiles[ty * state.width + tx];
+    if (!t) return false;
+    if (t.road > 0) return true;
+    if (state.cities.some((c) => c.x === tx && c.y === ty)) return true;
+    for (const [nx, ny] of getNeighbors(tx, ty, state.width, state.height)) {
+      if (getRoadEdgeTier(state.roadEdges, tx, ty, nx, ny) > 0) return true;
+    }
+    return false;
+  };
+  if (hasRoadAt(x, y)) return true;
+  for (const [nx, ny] of getNeighbors(x, y, state.width, state.height)) {
+    if (hasRoadAt(nx, ny)) return true;
+  }
+  return false;
+}
+
 export function isTilePassableForUnit(
   unit: Unit,
   model: UnitModel,

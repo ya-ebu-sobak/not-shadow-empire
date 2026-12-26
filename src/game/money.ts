@@ -9,7 +9,7 @@ import type {
   SocialClassKey,
   SocialClassState,
 } from './types';
-import { ensureCityWageRates } from './wages';
+import { ensureCityWageRates, splitBuilderWageCents } from './wages';
 
 export const CENTS_PER_CREDIT = 100;
 
@@ -17,10 +17,54 @@ export const DEFAULT_CLASS_PARAMS: Record<
   SocialClassKey,
   { savingsRate: number; taxRate: number; spendRate: number }
 > = {
-  workers: { savingsRate: 0.03, taxRate: 10, spendRate: 0.28 },
-  specialists: { savingsRate: 0.06, taxRate: 14, spendRate: 0.24 },
-  elites: { savingsRate: 0.25, taxRate: 18, spendRate: 0.20 },
+  workers: { savingsRate: 0.03, taxRate: 0, spendRate: 0.22 },
+  specialists: { savingsRate: 0.04, taxRate: 0, spendRate: 0.16 },
+  elites: { savingsRate: 0.12, taxRate: 0, spendRate: 0.12 },
 };
+
+export type TreasuryIncomeCategory =
+  | 'income_tax'
+  | 'trade_tax'
+  | 'dividends'
+  | 'service_fees'
+  | 'other';
+
+export const TREASURY_INCOME_CATEGORY_LABELS: Record<TreasuryIncomeCategory, string> = {
+  income_tax: 'Подоходный налог',
+  trade_tax: 'Торговый налог',
+  dividends: 'Дивиденды государства',
+  service_fees: 'Сборы с сервисных активов',
+  other: 'Прочее',
+};
+
+const SERVICE_SECTOR_KEYS = new Set([
+  'hospital',
+  'security_hq',
+  'entertainment_hub',
+  'housing',
+  'city_logistics',
+  'warehouse',
+  'truck_station',
+  'depot',
+  'solar_panel',
+  'wind_turbine',
+  'thermal_plant',
+  'bio_power',
+]);
+
+/** Classify any incoming treasury transfer reason into a standard reporting category. */
+export function classifyTreasuryIncomeReason(reason: string): TreasuryIncomeCategory {
+  if (/^income_tax:/i.test(reason)) return 'income_tax';
+  if (/^dividend:/i.test(reason)) return 'dividends';
+  if (/^service:|^energy_tariff:|^logistics_tariff:/i.test(reason)) return 'service_fees';
+  if (/^tax:/i.test(reason)) {
+    const sector = reason.split(':')[1] ?? '';
+    if (SERVICE_SECTOR_KEYS.has(sector)) return 'service_fees';
+    return 'trade_tax';
+  }
+  if (/^village_tax:|sales_tax/i.test(reason)) return 'trade_tax';
+  return 'other';
+}
 
 /**
  * Hard caps on the share of gross class inflow moved to investPool per turn.
@@ -28,8 +72,8 @@ export const DEFAULT_CLASS_PARAMS: Record<
  */
 export const MAX_CLASS_SAVINGS_RATE: Record<SocialClassKey, number> = {
   workers: 0.03,
-  specialists: 0.06,
-  elites: 0.25,
+  specialists: 0.04,
+  elites: 0.12,
 };
 
 /** Convert a display/input credit amount to integer cents. Never store floats in balances. */
@@ -827,3 +871,97 @@ export function transferClassSavings(
   cls.lastSavingsTransferCents += paid;
   return paid;
 }
+
+export interface BuilderWageTransferResult {
+  paidCents: number;
+  workersPaidCents: number;
+  specialistsPaidCents: number;
+}
+
+/**
+ * Transfer construction/upgrade/road labor wages from `payer` to the city's class wallets:
+ * 75% to workers, 25% to specialists (exact integer cents, zero drift).
+ */
+export function transferBuilderWages(
+  state: GameState,
+  city: City,
+  payer: WalletRef,
+  totalCents: number,
+  reason: string,
+  opts?: { capToAvailable?: boolean; ledger?: MoneyTransferRecord[] }
+): BuilderWageTransferResult {
+  const target = Math.max(0, Math.trunc(totalCents));
+  if (target <= 0) {
+    return { paidCents: 0, workersPaidCents: 0, specialistsPaidCents: 0 };
+  }
+  const avail = opts?.capToAvailable === false ? target : Math.min(target, Math.max(0, getWalletBalanceCents(state, payer)));
+  if (avail <= 0) {
+    return { paidCents: 0, workersPaidCents: 0, specialistsPaidCents: 0 };
+  }
+  const { workersCents, specialistsCents } = splitBuilderWageCents(avail);
+  const classes = ensureCityClasses(city);
+  let workersPaidCents = 0;
+  let specialistsPaidCents = 0;
+  if (workersCents > 0) {
+    const wClass: SocialClassKey = classes.workers ? 'workers' : classes.specialists ? 'specialists' : 'elites';
+    workersPaidCents = transfer(
+      state,
+      payer,
+      { kind: 'classWallet', cityId: city.id, classKey: wClass },
+      workersCents,
+      `${reason}:workers`,
+      { capToAvailable: opts?.capToAvailable ?? true, ledger: opts?.ledger }
+    );
+  }
+  if (specialistsCents > 0) {
+    const sClass: SocialClassKey = classes.specialists ? 'specialists' : classes.workers ? 'workers' : 'elites';
+    specialistsPaidCents = transfer(
+      state,
+      payer,
+      { kind: 'classWallet', cityId: city.id, classKey: sClass },
+      specialistsCents,
+      `${reason}:specialists`,
+      { capToAvailable: opts?.capToAvailable ?? true, ledger: opts?.ledger }
+    );
+  }
+  return {
+    paidCents: workersPaidCents + specialistsPaidCents,
+    workersPaidCents,
+    specialistsPaidCents,
+  };
+}
+
+/** Refund previously paid builder wages back to `payer` from workers/specialists wallets. */
+export function refundBuilderWages(
+  state: GameState,
+  city: City,
+  payer: WalletRef,
+  paid: BuilderWageTransferResult,
+  reason: string,
+  opts?: { ledger?: MoneyTransferRecord[] }
+): void {
+  const classes = ensureCityClasses(city);
+  if (paid.workersPaidCents > 0) {
+    const wClass: SocialClassKey = classes.workers ? 'workers' : classes.specialists ? 'specialists' : 'elites';
+    transfer(
+      state,
+      { kind: 'classWallet', cityId: city.id, classKey: wClass },
+      payer,
+      paid.workersPaidCents,
+      `${reason}:workers`,
+      { capToAvailable: true, ledger: opts?.ledger }
+    );
+  }
+  if (paid.specialistsPaidCents > 0) {
+    const sClass: SocialClassKey = classes.specialists ? 'specialists' : classes.workers ? 'workers' : 'elites';
+    transfer(
+      state,
+      { kind: 'classWallet', cityId: city.id, classKey: sClass },
+      payer,
+      paid.specialistsPaidCents,
+      `${reason}:specialists`,
+      { capToAvailable: true, ledger: opts?.ledger }
+    );
+  }
+}
+

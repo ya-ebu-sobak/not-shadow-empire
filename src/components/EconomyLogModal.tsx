@@ -722,6 +722,50 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                         audit={activeEntry.wallets['investPool.elites']}
                       />
                     </div>
+                    {activeEntry.treasuryIncomeBreakdown && activeEntry.wallets.treasury && (
+                      <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-[#E6EDF3]">
+                            Разбивка доходов казны по источникам
+                          </span>
+                          <span className="font-mono-tabular text-[#22C55E]">
+                            +{fmt(activeEntry.treasuryIncomeBreakdown.total)} Кр
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
+                          <div className="bg-[#0E1319] border border-[#2A3441] rounded px-2.5 py-1.5">
+                            <div className="text-[11px] text-[#8B98A8]">Подоходный</div>
+                            <div className="font-mono-tabular text-[#E6EDF3]">
+                              +{fmt(activeEntry.treasuryIncomeBreakdown.incomeTax)}
+                            </div>
+                          </div>
+                          <div className="bg-[#0E1319] border border-[#2A3441] rounded px-2.5 py-1.5">
+                            <div className="text-[11px] text-[#8B98A8]">Торговый</div>
+                            <div className="font-mono-tabular text-[#E6EDF3]">
+                              +{fmt(activeEntry.treasuryIncomeBreakdown.tradeTax)}
+                            </div>
+                          </div>
+                          <div className="bg-[#0E1319] border border-[#2A3441] rounded px-2.5 py-1.5">
+                            <div className="text-[11px] text-[#8B98A8]">Дивиденды</div>
+                            <div className="font-mono-tabular text-[#E6EDF3]">
+                              +{fmt(activeEntry.treasuryIncomeBreakdown.dividends)}
+                            </div>
+                          </div>
+                          <div className="bg-[#0E1319] border border-[#2A3441] rounded px-2.5 py-1.5">
+                            <div className="text-[11px] text-[#8B98A8]">Сервисные активы</div>
+                            <div className="font-mono-tabular text-[#E6EDF3]">
+                              +{fmt(activeEntry.treasuryIncomeBreakdown.serviceFees)}
+                            </div>
+                          </div>
+                          <div className="bg-[#0E1319] border border-[#2A3441] rounded px-2.5 py-1.5">
+                            <div className="text-[11px] text-[#8B98A8]">Прочее</div>
+                            <div className="font-mono-tabular text-[#E6EDF3]">
+                              +{fmt(activeEntry.treasuryIncomeBreakdown.other)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Stage-by-stage drift */}

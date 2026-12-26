@@ -63,11 +63,68 @@ export function setRoadEdgeTier(
   x2: number,
   y2: number,
   tier: 0 | 1 | 2 | 3
-): void {
-  if (tier <= 0) return;
+): number {
+  if (tier <= 0) return 0;
   const ek = riverEdgeKey(x1, y1, x2, y2);
-  if ((roadEdges[ek] ?? 0) < tier) {
+  const prev = roadEdges[ek] ?? 0;
+  if (prev < tier) {
     roadEdges[ek] = tier;
+    return tier - prev;
+  }
+  return 0;
+}
+
+export function deleteRoadEdgeTier(
+  roadEdges: Record<string, 0 | 1 | 2 | 3> | undefined,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  if (!roadEdges) return 0;
+  const ek = riverEdgeKey(x1, y1, x2, y2);
+  const prev = roadEdges[ek] ?? 0;
+  if (prev > 0) {
+    delete roadEdges[ek];
+    return -prev;
+  }
+  return 0;
+}
+
+export function computeTotalRoadLevel(
+  roadEdges: Record<string, 0 | 1 | 2 | 3> | undefined
+): number {
+  if (!roadEdges) return 0;
+  let total = 0;
+  for (const tier of Object.values(roadEdges)) {
+    if (tier > 0) total += tier;
+  }
+  return total;
+}
+
+export function ensureTotalRoadLevel(state: {
+  roadEdges?: Record<string, 0 | 1 | 2 | 3>;
+  totalRoadLevel?: number;
+}): number {
+  if (
+    typeof state.totalRoadLevel === 'number' &&
+    Number.isFinite(state.totalRoadLevel) &&
+    state.totalRoadLevel >= 0
+  ) {
+    return state.totalRoadLevel;
+  }
+  const computed = computeTotalRoadLevel(state.roadEdges);
+  state.totalRoadLevel = computed;
+  return computed;
+}
+
+export function applyRoadEdgeDelta(
+  state: { totalRoadLevel?: number },
+  delta: number
+): void {
+  if (delta === 0) return;
+  if (typeof state.totalRoadLevel === 'number' && Number.isFinite(state.totalRoadLevel)) {
+    state.totalRoadLevel = Math.max(0, state.totalRoadLevel + delta);
   }
 }
 

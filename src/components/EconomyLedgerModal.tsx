@@ -7,9 +7,13 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
+  SERVICE_KEYS,
+  SERVICE_META,
   SOCIAL_CLASS_LABELS,
   WAREHOUSE_BASE_PUBLIC_CAP,
+  getBaseServicePriceCents,
   getCityResourceMarketPrice,
+  getCityServicePrice,
   getPhysicalResourceName,
   getPhysicalResourceShort,
   getResourceMarketPrice,
@@ -321,7 +325,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <span className="text-[#8B98A8]">Гражданское потребление за ход:</span>
                   <span className="font-mono-tabular text-[#E6EDF3]">
-                    Обогрев: {fmt(economy.civHeatTimberConsumed)} Др · {fmt(economy.civHeatCoalConsumed)} C · Автотранспорт (Тир 2+): {fmt(economy.civFuelConsumed)} Топл.
+                    Обогрев: {fmt(economy.civHeatCoalConsumed)} C · Автотранспорт (Тир 2+): {fmt(economy.civFuelConsumed)} Топл.
                   </span>
                 </div>
 
@@ -971,6 +975,70 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                               ) : (
                                 <span className="text-[#64748B]">—</span>
                               )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#8B98A8] mb-2">
+                  Услуги (динамические тарифы)
+                </h3>
+                <div className="overflow-x-auto border border-[#2A3441] rounded">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#141A21] text-[#8B98A8]">
+                      <tr>
+                        <th className="text-left font-medium px-3 py-2">Услуга</th>
+                        <th className="text-right font-medium px-2.5 py-2">Вместимость</th>
+                        <th className="text-right font-medium px-2.5 py-2">Спрос</th>
+                        <th className="text-right font-medium px-2.5 py-2">База</th>
+                        <th className="text-right font-medium px-2.5 py-2">Тариф</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#2A3441]">
+                      {SERVICE_KEYS.map((sk) => {
+                        const meta = SERVICE_META[sk];
+                        const basePrice = Number((getBaseServicePriceCents(sk) / 100).toFixed(2));
+                        const price = getCityServicePrice(activeMarketCity, sk);
+                        const stat = activeMarketCity?.serviceStats?.[sk];
+                        const history = activeMarketCity?.servicePriceHistory?.[sk] ?? [price];
+                        const prevPrice =
+                          stat?.prevPrice ??
+                          (history.length > 1 ? history[history.length - 2] : basePrice);
+                        const deltaInfo = getPriceDeltaInfo(price, prevPrice);
+                        const pressureInfo = getMarketPressureInfo(stat?.pressure ?? 'balanced');
+                        return (
+                          <tr key={sk} className="hover:bg-[#1E2732]/50">
+                            <td className="px-3 py-2 font-medium text-[#E6EDF3] whitespace-nowrap">
+                              {meta.name}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono-tabular text-[#CBD5E1]">
+                              {stat ? fmt(stat.capacity) : '—'}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono-tabular text-[#8B98A8]">
+                              {stat ? fmt(stat.demand) : '—'}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono-tabular text-[#64748B]">
+                              {basePrice.toFixed(2)} Кр
+                            </td>
+                            <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                <PriceSparkline history={history} basePrice={basePrice} />
+                                <div className="text-right leading-tight">
+                                  <div className="font-mono-tabular font-semibold text-[#E6EDF3]">
+                                    {price.toFixed(2)} Кр
+                                  </div>
+                                  <div className="text-[10px] flex items-center justify-end gap-1">
+                                    <span className={deltaInfo.colorClass}>{deltaInfo.text}</span>
+                                    <span className="text-[#64748B]">·</span>
+                                    <span className={pressureInfo.colorClass}>{pressureInfo.label}</span>
+                                  </div>
+                                </div>
+                              </div>
                             </td>
                           </tr>
                         );

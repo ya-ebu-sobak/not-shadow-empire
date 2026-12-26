@@ -241,9 +241,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const refH = mapH * refScale;
   const rasterScale = Math.min(
     1,
-    8192 / refW,
-    8192 / refH,
-    Math.sqrt(8_000_000 / (refW * refH))
+    4096 / refW,
+    4096 / refH,
+    Math.sqrt(2_000_000 / (refW * refH))
   );
   // Floor dimensions so rounding can never push the raster above its pixel/side limits.
   const gw = Math.max(2, Math.floor(refW * rasterScale));
@@ -252,26 +252,39 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const pxToRef = 1 / rasterScale;
   const R = 48;
   const HW = Math.sqrt(3) * R;
+  const invR15 = 1 / (R * 1.5);
+  const invHW = 1 / HW;
+  const halfRefW = refW * 0.5;
   const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 54, 10];
+  const tileTerrain = new Uint8Array(width * height);
+  for (let i = 0; i < tileTerrain.length; i++) tileTerrain[i] = tiles[i]?.terrain ?? 0;
 
   const hash = (x: number, y: number, s = 0): number => {
     let v = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(seed + s, 1274126177);
     v = Math.imul(v ^ (v >>> 13), 1103515245);
-    return ((v ^ (v >>> 16)) >>> 0) / 4294967296;
+    return ((v ^ (v >>> 16)) >>> 0) * (1 / 4294967296);
   };
   const noise = (x: number, y: number, s = 0): number => {
-    const i = Math.floor(x), j = Math.floor(y), f = x - i, k = y - j;
-    const u = f * f * (3 - 2 * f), v = k * k * (3 - 2 * k);
-    const a = hash(i, j, s), b = hash(i + 1, j, s), cc = hash(i, j + 1, s), d = hash(i + 1, j + 1, s);
+    const i = Math.floor(x);
+    const j = Math.floor(y);
+    const f = x - i;
+    const k = y - j;
+    const u = f * f * (3 - 2 * f);
+    const v = k * k * (3 - 2 * k);
+    const a = hash(i, j, s);
+    const b = hash(i + 1, j, s);
+    const cc = hash(i, j + 1, s);
+    const d = hash(i + 1, j + 1, s);
     return a + (b - a) * u + (cc - a) * v + (a - b - cc + d) * u * v;
   };
   const ridged = (x0: number, y0: number): number => {
-    let x = x0, y = y0, sum = 0, amp = 0.55, prev = 1;
-    for (let o = 0; o < 5; o++) {
+    let x = x0, y = y0, sum = 0, amp = 0.58, prev = 1;
+    for (let o = 0; o < 4; o++) {
       let n = 1 - Math.abs(noise(x, y, 20 + o) * 2 - 1);
       n *= n;
       sum += n * amp * prev;
-      prev = Math.min(1, n * 1.6);
+      prev = n * 1.6;
+      if (prev > 1) prev = 1;
       const t = x * 1.7 - y * 1.1;
       y = x * 1.1 + y * 1.7;
       x = t;
@@ -279,98 +292,185 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     }
     return sum;
   };
-  const cellAt = (x: number, y: number): { q: number; r: number; type: number; cx: number; cy: number } => {
-    const r0 = Math.round(y / (R * 1.5));
-    let best = { q: 0, r: 0, type: 0, cx: 0, cy: 0 };
+
+  // Allocation-free cellAt output slots.
+  let cQ = 0;
+  let cR = 0;
+  let cType = 0;
+  let cX = 0;
+  let cY = 0;
+  const locateCell = (x: number, y: number): void => {
+    const r0 = Math.round(y * invR15);
+    const rMin = r0 > 1 ? r0 - 1 : 0;
+    const rMax = r0 + 1 < height ? r0 + 1 : height - 1;
     let bd = Infinity;
-    for (let r = Math.max(0, r0 - 1); r <= Math.min(height - 1, r0 + 1); r++) {
-      const q0 = Math.round((x - ((r & 1) ? HW / 2 : 0)) / HW);
+    for (let r = rMin; r <= rMax; r++) {
+      const rowOff = (r & 1) ? HW * 0.5 : 0;
+      const cy = r * R * 1.5 + R;
+      const dy = y - cy;
+      const dy2 = dy * dy;
+      const q0 = Math.round((x - rowOff) * invHW);
       for (let dq = -1; dq <= 1; dq++) {
-        const q = ((q0 + dq) % width + width) % width;
-        const cx = q * HW + ((r & 1) ? HW / 2 : 0) + R;
-        const cy = r * R * 1.5 + R;
+        let q = q0 + dq;
+        if (q < 0) q = ((q % width) + width) % width;
+        else if (q >= width) q %= width;
+        const cx = q * HW + rowOff + R;
         let dx = x - cx;
-        if (dx > refW / 2) dx -= refW;
-        if (dx < -refW / 2) dx += refW;
-        const dy = y - cy;
-        const d = dx * dx + dy * dy;
+        if (dx > halfRefW) dx -= refW;
+        else if (dx < -halfRefW) dx += refW;
+        const d = dx * dx + dy2;
         if (d < bd) {
           bd = d;
-          best = { q, r, type: tiles[r * width + q]?.terrain ?? 0, cx, cy };
+          cQ = q;
+          cR = r;
+          cType = tileTerrain[r * width + q];
+          cX = cx;
+          cY = cy;
         }
       }
     }
-    return best;
   };
 
-  // Сглаженные поля: [амплитуда, R, G, B, доля гор, доля холмов/гор, доля пустыни]
-  const typeColor = [[0, 0, 0], [119, 139, 86], [68, 86, 57], [132, 143, 91], [112, 103, 100], [206, 174, 116], [112, 103, 100], [188, 204, 210]];
-  const STEP = 4, CH = 7;
-  const fw = Math.ceil(refW / STEP) + 2, fh = Math.ceil(refH / STEP) + 2;
-  const F = new Float32Array(fw * fh * CH);
-  for (let j = 0; j < fh; j++) {
-    for (let k = 0; k < fw; k++) {
-      const o = (j * fw + k) * CH;
-      let land = 0;
-      for (let n = 0; n < 13; n++) {
-        const d = n ? (n < 7 ? 9 : 17) : 0, a = n * 1.047 + (n > 6 ? 0.52 : 0);
-        const t = cellAt(k * STEP + Math.cos(a) * d, j * STEP + Math.sin(a) * d).type;
-        if (t === 0) continue;
-        land++;
-        F[o] += typeAmp[t];
-        for (let c = 0; c < 3; c++) F[o + 1 + c] += typeColor[t][c];
-        if (t === 4 || t === 6) F[o + 4]++;
-        if (t === 3 || t === 4 || t === 6) F[o + 5]++;
-        if (t === 5) F[o + 6]++;
+  // Precompute cell jitter offsets once instead of hashing per pixel.
+  const coneOffX = new Float32Array(width * height);
+  const coneOffY = new Float32Array(width * height);
+  for (let r = 0; r < height; r++) {
+    for (let q = 0; q < width; q++) {
+      const ti = r * width + q;
+      const t = tileTerrain[ti];
+      if (t === 4 || t === 6) {
+        coneOffX[ti] = (hash(q, r, 40) - 0.5) * 26;
+        coneOffY[ti] = (hash(q, r, 41) - 0.5) * 26;
       }
-      F[o] /= 13;
-      for (let c = 1; c < CH; c++) F[o + c] /= land || 1;
     }
   }
-  const field = (x: number, y: number, c: number): number => {
-    const u = Math.max(0, x) / STEP, v = Math.max(0, y) / STEP;
-    const a = Math.min(fw - 2, u | 0), b = Math.min(fh - 2, v | 0);
-    const f = Math.min(1, u - a), g = Math.min(1, v - b), q = (b * fw + a) * CH + c;
-    return (F[q] * (1 - f) + F[q + CH] * f) * (1 - g) + (F[q + fw * CH] * (1 - f) + F[q + fw * CH + CH] * f) * g;
-  };
-  const MT = new Float32Array(total);
 
+  // Smoothed fields: [amp, R, G, B, mountainShare, hillOrMountainShare, desertShare]
+  const typeColorR = [0, 119, 68, 132, 112, 206, 112, 188];
+  const typeColorG = [0, 139, 86, 143, 103, 174, 103, 204];
+  const typeColorB = [0, 86, 57, 91, 100, 116, 100, 210];
+  const STEP = 8;
+  const CH = 7;
+  const fw = Math.ceil(refW / STEP) + 2;
+  const fh = Math.ceil(refH / STEP) + 2;
+  const F = new Float32Array(fw * fh * CH);
+  const sampleDx = new Float32Array(13);
+  const sampleDy = new Float32Array(13);
+  for (let n = 0; n < 13; n++) {
+    const d = n ? (n < 7 ? 9 : 17) : 0;
+    const a = n * 1.047 + (n > 6 ? 0.52 : 0);
+    sampleDx[n] = Math.cos(a) * d;
+    sampleDy[n] = Math.sin(a) * d;
+  }
+  const inv13 = 1 / 13;
+  for (let j = 0; j < fh; j++) {
+    const baseY = j * STEP;
+    for (let k = 0; k < fw; k++) {
+      const baseX = k * STEP;
+      const o = (j * fw + k) * CH;
+      let land = 0;
+      let sAmp = 0, sR = 0, sG = 0, sB = 0, sM = 0, sHM = 0, sD = 0;
+      for (let n = 0; n < 13; n++) {
+        locateCell(baseX + sampleDx[n], baseY + sampleDy[n]);
+        const t = cType;
+        if (t === 0) continue;
+        land++;
+        sAmp += typeAmp[t];
+        sR += typeColorR[t];
+        sG += typeColorG[t];
+        sB += typeColorB[t];
+        if (t === 4 || t === 6) {
+          sM++;
+          sHM++;
+        } else if (t === 3) {
+          sHM++;
+        } else if (t === 5) {
+          sD++;
+        }
+      }
+      const invL = land > 0 ? 1 / land : 1;
+      F[o] = sAmp * inv13;
+      F[o + 1] = sR * invL;
+      F[o + 2] = sG * invL;
+      F[o + 3] = sB * invL;
+      F[o + 4] = sM * invL;
+      F[o + 5] = sHM * invL;
+      F[o + 6] = sD * invL;
+    }
+  }
+  const invStep = 1 / STEP;
+  const fwMax = fw - 2;
+  const fhMax = fh - 2;
+  const rowStride = fw * CH;
+  const field = (x: number, y: number, c: number): number => {
+    const u = (x > 0 ? x : 0) * invStep;
+    const v = (y > 0 ? y : 0) * invStep;
+    const a = u < fwMax ? (u | 0) : fwMax;
+    const b = v < fhMax ? (v | 0) : fhMax;
+    let f = u - a;
+    if (f > 1) f = 1;
+    let g = v - b;
+    if (g > 1) g = 1;
+    const q = b * rowStride + a * CH + c;
+    const mf = 1 - f;
+    return (F[q] * mf + F[q + CH] * f) * (1 - g) + (F[q + rowStride] * mf + F[q + rowStride + CH] * f) * g;
+  };
+
+  const MT = new Float32Array(total);
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
   const terrainAt = new Uint8Array(total);
+  const warpX = new Float32Array(total);
+  const warpY = new Float32Array(total);
   const peakByHex = new Float32Array(width * height);
+  const inv30 = 1 / 30;
+  const inv58 = 1 / 58;
+  const inv180 = 1 / 180;
+  const inv70 = 1 / 70;
+  const inv9 = 1 / 9;
+  const inv36 = 1 / 36;
+  const duneK = (Math.PI * 2) / 165;
+
   for (let py = 0; py < gh; py++) {
     const yRef = py * pxToRef;
+    const y30 = yRef * inv30;
+    const y9 = yRef * inv9;
+    const row = py * gw;
     for (let px = 0; px < gw; px++) {
-      const i = py * gw + px;
+      const i = row + px;
       const xRef = px * pxToRef;
-      const wx = xRef + (noise(xRef / 30, yRef / 30, 5) - 0.5) * 18;
-      const wy = yRef + (noise(xRef / 30, yRef / 30, 6) - 0.5) * 18;
-      const t = cellAt(wx, wy);
-      terrainAt[i] = t.type;
-      wet[i] = t.type === 0 ? 1 : 0;
-      if (wet[i]) continue;
+      const x30 = xRef * inv30;
+      const wx = xRef + (noise(x30, y30, 5) - 0.5) * 18;
+      const wy = yRef + (noise(x30, y30, 6) - 0.5) * 18;
+      warpX[i] = wx;
+      warpY[i] = wy;
+      locateCell(wx, wy);
+      const t = cType;
+      terrainAt[i] = t;
+      if (t === 0) {
+        wet[i] = 1;
+        continue;
+      }
       const amp = field(wx, wy, 0);
       MT[i] = field(wx, wy, 4);
-      let rv = ridged(wx / 58, wy / 58);
+      let rv = ridged(wx * inv58, wy * inv58);
       const desert = field(wx, wy, 6);
       if (desert > 0) {
-        const phase = noise(wx / 180, wy / 70, 389) * 2.6;
-        let dune = 0.5 + 0.5 * Math.sin(wx * (Math.PI * 2 / 165) + wy * 0.085 + phase);
+        const phase = noise(wx * inv180, wy * inv70, 389) * 2.6;
+        let dune = 0.5 + 0.5 * Math.sin(wx * duneK + wy * 0.085 + phase);
         dune = dune * dune * (3 - 2 * dune);
         rv += (dune - rv) * desert;
       }
-      const cone = (t.type === 4 || t.type === 6)
-        ? Math.max(0, 1 - Math.hypot(
-            wx - t.cx - (hash(t.q, t.r, 40) - 0.5) * 26,
-            wy - t.cy - (hash(t.q, t.r, 41) - 0.5) * 26
-          ) / 36)
-        : 0;
-      H[i] = amp * rv + cone * cone * 22 * (0.5 + rv) + noise(xRef / 9, yRef / 9, 7) * 1.2;
-      if (t.type === 4 || t.type === 6) {
-        const ti = t.r * width + t.q;
-        if (H[i] > peakByHex[ti]) peakByHex[ti] = H[i];
+      let hVal = amp * rv + noise(xRef * inv9, y9, 7) * 1.2;
+      if (t === 4 || t === 6) {
+        const ti = cR * width + cQ;
+        const dx = wx - cX - coneOffX[ti];
+        const dy = wy - cY - coneOffY[ti];
+        const cone = Math.max(0, 1 - Math.hypot(dx, dy) * inv36);
+        hVal += cone * cone * 22 * (0.5 + rv);
+        if (hVal > peakByHex[ti]) peakByHex[ti] = hVal;
       }
+      H[i] = hVal;
     }
   }
 
@@ -378,29 +478,46 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const distanceTo = (value: number): Float32Array => {
     const D = new Float32Array(total);
     for (let i = 0; i < total; i++) D[i] = wet[i] === value ? 0 : 1e6;
-    for (let pass = 0; pass < 2; pass++) {
-      const forward = pass === 0;
-      for (let n = 0; n < total; n++) {
-        const i = forward ? n : total - 1 - n;
-        const x = i % gw, y = (i / gw) | 0;
-        const row = y * gw;
-        const left = row + (x > 0 ? x - 1 : gw - 1);
-        const right = row + (x + 1 < gw ? x + 1 : 0);
+    for (let y = 0; y < gh; y++) {
+      const row = y * gw;
+      const hasPrev = y > 0;
+      const prevRow = (y - 1) * gw;
+      for (let x = 0; x < gw; x++) {
+        const i = row + x;
+        const lx = x > 0 ? x - 1 : gw - 1;
         let d = D[i];
-        if (forward) {
-          d = Math.min(d, D[left] + 1);
-          if (y > 0) {
-            d = Math.min(d, D[i - gw] + 1);
-            d = Math.min(d, D[(y - 1) * gw + (x > 0 ? x - 1 : gw - 1)] + 1.41);
-            d = Math.min(d, D[(y - 1) * gw + (x + 1 < gw ? x + 1 : 0)] + 1.41);
-          }
-        } else {
-          d = Math.min(d, D[right] + 1);
-          if (y + 1 < gh) {
-            d = Math.min(d, D[i + gw] + 1);
-            d = Math.min(d, D[(y + 1) * gw + (x > 0 ? x - 1 : gw - 1)] + 1.41);
-            d = Math.min(d, D[(y + 1) * gw + (x + 1 < gw ? x + 1 : 0)] + 1.41);
-          }
+        const dl = D[row + lx] + 1;
+        if (dl < d) d = dl;
+        if (hasPrev) {
+          const rx = x + 1 < gw ? x + 1 : 0;
+          const du = D[prevRow + x] + 1;
+          const dul = D[prevRow + lx] + 1.41;
+          const dur = D[prevRow + rx] + 1.41;
+          if (du < d) d = du;
+          if (dul < d) d = dul;
+          if (dur < d) d = dur;
+        }
+        D[i] = d;
+      }
+    }
+    for (let y = gh - 1; y >= 0; y--) {
+      const row = y * gw;
+      const hasNext = y + 1 < gh;
+      const nextRow = (y + 1) * gw;
+      for (let x = gw - 1; x >= 0; x--) {
+        const i = row + x;
+        const rx = x + 1 < gw ? x + 1 : 0;
+        let d = D[i];
+        const dr = D[row + rx] + 1;
+        if (dr < d) d = dr;
+        if (hasNext) {
+          const lx = x > 0 ? x - 1 : gw - 1;
+          const dd = D[nextRow + x] + 1;
+          const ddl = D[nextRow + lx] + 1.41;
+          const ddr = D[nextRow + rx] + 1.41;
+          if (dd < d) d = dd;
+          if (ddl < d) d = ddl;
+          if (ddr < d) d = ddr;
         }
         D[i] = d;
       }
@@ -409,78 +526,92 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   };
   const DW = distanceTo(1);
   const DL = distanceTo(0);
+  const inv22 = 1 / 22;
   for (let i = 0; i < total; i++) {
-    const dRef = DW[i] * pxToRef;
-    H[i] *= Math.min(1, 0.15 + dRef / 22);
+    const f = 0.15 + DW[i] * pxToRef * inv22;
+    if (f < 1) H[i] *= f;
   }
 
   // Per-mountain local snow line, interpolated over nearby peaks.
   const SL = new Float32Array(total);
   SL.fill(1e3);
-  const peakList: { x: number; y: number; value: number }[] = [];
-  for (let ti = 0; ti < peakByHex.length; ti++) {
-    if (peakByHex[ti] <= 0) continue;
-    const x = ti % width, y = (ti / width) | 0;
-    const [cx, cy] = hexCenter(x, y);
-    peakList.push({ x: cx * refScale, y: cy * refScale, value: peakByHex[ti] });
-  }
-  const snowSum = new Float32Array(total), snowWeight = new Float32Array(total);
+  const snowSum = new Float32Array(total);
+  const snowWeight = new Float32Array(total);
   const supportR2 = HW * HW * 1.3;
-  // Restrict the square scan to the actual circular support radius (previously 100 px
-  // even though samples outside this radius were immediately discarded).
+  const invSupportR2 = 1 / supportR2;
   const snowRadiusPx = Math.ceil(Math.sqrt(supportR2) / pxToRef);
-  for (const peak of peakList) {
-    const centerPx = Math.round(peak.x / pxToRef);
-    const centerPy = Math.round(peak.y / pxToRef);
+  for (let ti = 0; ti < peakByHex.length; ti++) {
+    const peakVal = peakByHex[ti];
+    if (peakVal <= 0) continue;
+    const x = ti % width;
+    const y = (ti / width) | 0;
+    const [cx, cy] = hexCenter(x, y);
+    const peakX = cx * refScale;
+    const peakY = cy * refScale;
+    const centerPx = Math.round(peakX / pxToRef);
+    const centerPy = Math.round(peakY / pxToRef);
     const minY = Math.max(0, centerPy - snowRadiusPx);
     const maxY = Math.min(gh - 1, centerPy + snowRadiusPx);
     for (let py = minY; py <= maxY; py++) {
-      const dy = py * pxToRef - peak.y;
+      const dy = py * pxToRef - peakY;
+      const dy2 = dy * dy;
+      const row = py * gw;
       for (let ox = -snowRadiusPx; ox <= snowRadiusPx; ox++) {
-        const px = ((centerPx + ox) % gw + gw) % gw;
         const dx = ox * pxToRef;
-        const f = 1 - (dx * dx + dy * dy) / supportR2;
+        const f = 1 - (dx * dx + dy2) * invSupportR2;
         if (f <= 0) continue;
-        const q = f * f * f, i = py * gw + px;
-        snowSum[i] += peak.value * q;
+        let px = centerPx + ox;
+        if (px < 0) px = ((px % gw) + gw) % gw;
+        else if (px >= gw) px %= gw;
+        const q = f * f * f;
+        const i = row + px;
+        snowSum[i] += peakVal * q;
         snowWeight[i] += q;
       }
     }
   }
-  for (let i = 0; i < total; i++) if (snowWeight[i]) SL[i] = snowSum[i] / snowWeight[i] * 0.66;
+  for (let i = 0; i < total; i++) {
+    if (snowWeight[i]) SL[i] = (snowSum[i] / snowWeight[i]) * 0.66;
+  }
 
   // H - blur(H): valleys darken, crests brighten.
-  const B = new Float32Array(total), tmp = new Float32Array(total);
+  const B = new Float32Array(total);
+  const tmp = new Float32Array(total);
   const blurRad = Math.max(1, Math.round(7 / pxToRef));
   const blurN = blurRad * 2 + 1;
+  const invBlurN = 1 / blurN;
   for (let y = 0; y < gh; y++) {
     const row = y * gw;
     let acc = 0;
     for (let k = -blurRad; k <= blurRad; k++) acc += H[row + ((k % gw) + gw) % gw];
-    tmp[row] = acc / blurN;
+    tmp[row] = acc * invBlurN;
     for (let x = 1; x < gw; x++) {
       acc += H[row + ((x + blurRad) % gw)] - H[row + ((x - blurRad - 1 + gw) % gw)];
-      tmp[row + x] = acc / blurN;
+      tmp[row + x] = acc * invBlurN;
     }
   }
   for (let x = 0; x < gw; x++) {
     let acc = 0;
     for (let k = -blurRad; k <= blurRad; k++) acc += tmp[Math.max(0, Math.min(gh - 1, k)) * gw + x];
-    B[x] = acc / blurN;
+    B[x] = acc * invBlurN;
     for (let y = 1; y < gh; y++) {
       acc += tmp[Math.min(gh - 1, y + blurRad) * gw + x] -
         tmp[Math.max(0, y - blurRad - 1) * gw + x];
-      B[y * gw + x] = acc / blurN;
+      B[y * gw + x] = acc * invBlurN;
     }
   }
 
-  const Z = new Float32Array(total), shadow = new Float32Array(total);
-  for (let i = 0; i < total; i++) Z[i] = H[i];
+  const shadow = new Float32Array(total);
+  const shadowDrop = 1.15 * pxToRef;
   for (let y = 1; y < gh; y++) {
+    const row = y * gw;
+    const prevRow = row - gw;
     for (let x = 1; x < gw; x++) {
-      const i = y * gw + x;
-      const j = i - gw - 1;
-      shadow[i] = Math.max(Z[j], shadow[j]) - 1.15 * pxToRef;
+      const i = row + x;
+      const j = prevRow + x - 1;
+      const hj = H[j];
+      const sj = shadow[j];
+      shadow[i] = (hj > sj ? hj : sj) - shadowDrop;
     }
   }
 
@@ -496,57 +627,110 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
   const image = ctx.createImageData(gw, gh);
   const data = image.data;
-  const color = (a: number[], b: number[], t: number): number[] => {
-    const k = Math.max(0, Math.min(1, t));
-    return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-  };
+  const invPxToRef = 1 / pxToRef;
+  const inv28 = 1 / 28;
+  const inv380 = 1 / 380;
+  const inv14 = 1 / 14;
+  const inv2_5 = 1 / 2.5;
+  const inv3 = 1 / 3;
   for (let y = 0; y < gh; y++) {
     const row = y * gw;
+    const upRow = (y > 0 ? y - 1 : 0) * gw;
+    const dnRow = (y + 1 < gh ? y + 1 : gh - 1) * gw;
+    const yr = y * pxToRef;
+    const yr70 = yr * inv70;
+    const yr9 = yr * inv9;
+    const yr380 = yr * inv380;
+    const yr22 = yr * (1 / 22);
+    const yr6 = yr * (1 / 6);
+    const yr3 = yr * inv3;
+    const yr35 = yr * (1 / 35);
+    const yr2 = yr * 0.5;
     for (let x = 0; x < gw; x++) {
-      const i = row + x, p = i * 4;
-      const xr = x * pxToRef, yr = y * pxToRef;
-      const terrainType = terrainAt[i];
-      let col: number[];
+      const i = row + x;
+      const p = i * 4;
+      const xr = x * pxToRef;
+      let cr: number;
+      let cg: number;
+      let cb: number;
       let light = 1;
       if (wet[i]) {
-        col = color([92, 138, 138], [45, 68, 86], Math.sqrt(DL[i] * pxToRef / 28));
-        light = 0.95 + noise(xr / 70, yr / 70, 8) * 0.1;
-        if (DL[i] * pxToRef < 1.5 + noise(xr / 9, yr / 9, 13)) col = [168, 196, 190];
+        const dRef = DL[i] * pxToRef;
+        let t = Math.sqrt(dRef * inv28);
+        if (t > 1) t = 1;
+        cr = 92 + (45 - 92) * t;
+        cg = 138 + (68 - 138) * t;
+        cb = 138 + (86 - 138) * t;
+        light = 0.95 + noise(xr * inv70, yr70, 8) * 0.1;
+        if (dRef < 1.5 + noise(xr * inv9, yr9, 13)) {
+          cr = 168;
+          cg = 196;
+          cb = 190;
+        }
       } else {
+        const terrainType = terrainAt[i];
         const leftX = x === 0 ? gw - 1 : x - 1;
         const rightX = x === gw - 1 ? 0 : x + 1;
-        const dx = (Z[row + rightX] - Z[row + leftX]) * 0.5;
-        const dy = (Z[Math.min(gh - 1, y + 1) * gw + x] - Z[Math.max(0, y - 1) * gw + x]) * 0.5;
-        const slope = Math.hypot(dx, dy) / pxToRef;
-        const dxRef = dx / pxToRef;
-        const dyRef = dy / pxToRef;
-        const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) /
-          Math.hypot(dxRef, dyRef, 1);
-        const climate = noise(xr / 380, yr / 380, 3);
-        const fx = xr + (noise(xr / 30, yr / 30, 5) - 0.5) * 18;
-        const fy = yr + (noise(xr / 30, yr / 30, 6) - 0.5) * 18;
-        col = [field(fx, fy, 1), field(fx, fy, 2), field(fx, fy, 3)];
-        const rock = Math.max((slope - 0.7) * 1.5, (Z[i] - 22) / 14);
-        col = color(col, [137, 132, 126], Math.max(0, Math.min(1, rock)) * field(fx, fy, 5));
-        const jag = (noise(xr / 22, yr / 22, 9) - 0.5) * 13 +
-          (noise(xr / 6, yr / 6, 12) - 0.5) * 8 + (H[i] - B[i]) * 0.7;
-        const snow = MT[i] > 0.35 ? (Z[i] - SL[i] + jag) / 2.5 : 0;
-        col = color(col, [232, 236, 238], Math.max(snow * (slope > 2.2 ? 0.6 : 1), terrainType === 7 ? (climate - 0.72) * 4 : 0));
-        light = 1 + (dot - 0.48) * 0.8 + (H[i] - B[i]) * 0.018;
-        light *= 1 - Math.max(0, Math.min(1, (shadow[i] - Z[i]) / 3)) * 0.3;
-        light *= 0.95 + noise(xr / 3, yr / 3, 11) * 0.1;
-        const beach = 4 + noise(xr / 35, yr / 35, 14) * 9;
-        if (DW[i] * pxToRef < beach && MT[i] < 0.25 && terrainType !== 7) {
+        const hi = H[i];
+        const dxRef = (H[row + rightX] - H[row + leftX]) * 0.5 * invPxToRef;
+        const dyRef = (H[dnRow + x] - H[upRow + x]) * 0.5 * invPxToRef;
+        const slope = Math.hypot(dxRef, dyRef);
+        const dot = (dxRef * 0.62 + dyRef * 0.62 + 0.48) / Math.hypot(dxRef, dyRef, 1);
+        const fx = warpX[i];
+        const fy = warpY[i];
+        cr = field(fx, fy, 1);
+        cg = field(fx, fy, 2);
+        cb = field(fx, fy, 3);
+        const rockRaw = Math.max((slope - 0.7) * 1.5, (hi - 22) * inv14);
+        if (rockRaw > 0) {
+          const rock = (rockRaw > 1 ? 1 : rockRaw) * field(fx, fy, 5);
+          cr += (137 - cr) * rock;
+          cg += (132 - cg) * rock;
+          cb += (126 - cb) * rock;
+        }
+        const hDelta = hi - B[i];
+        const jag = (noise(xr * (1 / 22), yr22, 9) - 0.5) * 13 +
+          (noise(xr * (1 / 6), yr6, 12) - 0.5) * 8 + hDelta * 0.7;
+        let snowMix = MT[i] > 0.35 ? (hi - SL[i] + jag) * inv2_5 : 0;
+        if (snowMix > 0) snowMix *= slope > 2.2 ? 0.6 : 1;
+        if (terrainType === 7) {
+          const climateSnow = (noise(xr * inv380, yr380, 3) - 0.72) * 4;
+          if (climateSnow > snowMix) snowMix = climateSnow;
+        }
+        if (snowMix > 0) {
+          if (snowMix > 1) snowMix = 1;
+          cr += (232 - cr) * snowMix;
+          cg += (236 - cg) * snowMix;
+          cb += (238 - cb) * snowMix;
+        }
+        light = 1 + (dot - 0.48) * 0.8 + hDelta * 0.018;
+        const shDiff = (shadow[i] - hi) * inv3;
+        if (shDiff > 0) light *= 1 - (shDiff > 1 ? 1 : shDiff) * 0.3;
+        light *= 0.95 + noise(xr * inv3, yr3, 11) * 0.1;
+        if (MT[i] < 0.25 && terrainType !== 7) {
           const d = DW[i] * pxToRef;
-          const t = Math.max(0, Math.min(1, (d - beach * 0.6) / (beach * 0.4)));
-          col = color([206, 188, 140], col, t);
-          light = light * t + (0.97 + noise(xr / 2, yr / 2, 15) * 0.08) * (1 - t);
+          const beach = 4 + noise(xr * (1 / 35), yr35, 14) * 9;
+          if (d < beach) {
+            let t = (d - beach * 0.6) / (beach * 0.4);
+            if (t < 0) t = 0;
+            else if (t > 1) t = 1;
+            const mt = 1 - t;
+            cr = 206 * mt + cr * t;
+            cg = 188 * mt + cg * t;
+            cb = 140 * mt + cb * t;
+            light = light * t + (0.97 + noise(xr * 0.5, yr2, 15) * 0.08) * mt;
+          }
         }
       }
-      light = Math.max(0.35, Math.min(1.45, light));
-      data[p] = Math.max(0, Math.min(255, Math.round(col[0] * light)));
-      data[p + 1] = Math.max(0, Math.min(255, Math.round(col[1] * light)));
-      data[p + 2] = Math.max(0, Math.min(255, Math.round(col[2] * (light + (light < 1 ? (1 - light) * 0.18 : 0)))));
+      if (light < 0.35) light = 0.35;
+      else if (light > 1.45) light = 1.45;
+      const bLight = light < 1 ? light + (1 - light) * 0.18 : light;
+      const rOut = (cr * light + 0.5) | 0;
+      const gOut = (cg * light + 0.5) | 0;
+      const bOut = (cb * bLight + 0.5) | 0;
+      data[p] = rOut < 0 ? 0 : rOut > 255 ? 255 : rOut;
+      data[p + 1] = gOut < 0 ? 0 : gOut > 255 ? 255 : gOut;
+      data[p + 2] = bOut < 0 ? 0 : bOut > 255 ? 255 : bOut;
       data[p + 3] = 255;
     }
   }
@@ -554,9 +738,10 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const mips = buildMipPyramid(canvas);
   const landMask = new Float32Array(total);
   const normalizedHeight = new Float32Array(total);
+  const inv54 = 1 / 54;
   for (let i = 0; i < total; i++) {
     landMask[i] = wet[i] ? 0 : 1;
-    normalizedHeight[i] = H[i] / 54;
+    normalizedHeight[i] = H[i] * inv54;
   }
   return {
     key, wrapW, mapH, baseScale: refScale * rasterScale,
