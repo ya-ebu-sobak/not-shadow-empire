@@ -1541,8 +1541,7 @@ function paySettlement(
   to: WalletRef,
   cents: number,
   reason: string,
-  ledger?: MoneyTransferRecord[],
-  diagnosticReason?: string
+  ledger?: MoneyTransferRecord[]
 ): number {
   const amount = Math.max(0, Math.trunc(cents));
   if (amount <= 0) return 0;
@@ -5808,7 +5807,8 @@ function returnInvestmentBufferCents(
   asset: PropertyAsset,
   amountCents: number,
   reasonPrefix: string,
-  ledger?: MoneyTransferRecord[]
+  ledger?: MoneyTransferRecord[],
+  diagnosticReason?: string
 ): number {
   const bufRef = { kind: 'assetBuffer' as const, assetId: asset.id };
   const available = Math.max(0, getWalletBalanceCents(state, bufRef));
