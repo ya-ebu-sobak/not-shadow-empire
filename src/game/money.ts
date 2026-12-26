@@ -57,6 +57,8 @@ export function classifyTreasuryIncomeReason(reason: string): TreasuryIncomeCate
   if (/^income_tax:/i.test(reason)) return 'income_tax';
   if (/^dividend:/i.test(reason)) return 'dividends';
   if (/^service:|^energy_tariff:|^logistics_tariff:/i.test(reason)) return 'service_fees';
+  if (/^police_refund:/i.test(reason)) return 'service_fees';
+  if (/^police_takeover:/i.test(reason)) return 'other';
   if (/^tax:/i.test(reason)) {
     const sector = reason.split(':')[1] ?? '';
     if (SERVICE_SECTOR_KEYS.has(sector)) return 'service_fees';
@@ -64,6 +66,20 @@ export function classifyTreasuryIncomeReason(reason: string): TreasuryIncomeCate
   }
   if (/^village_tax:|sales_tax/i.test(reason)) return 'trade_tax';
   return 'other';
+}
+
+export const POLICE_UPKEEP_REASON_PREFIX = 'police_upkeep';
+export const POLICE_REFUND_REASON_PREFIX = 'police_refund';
+export const POLICE_TAKEOVER_REASON_PREFIX = 'police_takeover';
+
+/** Build transfer reason for police upkeep collection from owner's regular wallet/treasury. */
+export function makePoliceUpkeepReason(assetId: string, owner: OwnerKey): string {
+  return `${POLICE_UPKEEP_REASON_PREFIX}:${assetId}:${owner}`;
+}
+
+/** Build transfer reason for rounding remainder refund from police account back to contributor. */
+export function makePoliceRefundReason(assetId: string, owner: OwnerKey): string {
+  return `${POLICE_REFUND_REASON_PREFIX}:${assetId}:${owner}`;
 }
 
 /**

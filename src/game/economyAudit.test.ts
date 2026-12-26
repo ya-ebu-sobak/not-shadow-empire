@@ -90,6 +90,7 @@ import {
   toCents,
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
+import { isCityFoodOrWaterDeficit } from './security';
 import { syncFactionStockpilesFromCities } from './logistics';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
 import {
@@ -1960,16 +1961,14 @@ test('balanceCityStartingEconomy stops within iteration cap, enforces survival-o
         assert.ok(farmAssets.length <= 1, `seed ${seed} ${cap.id}: duplicate farms (${farmAssets.length})`);
         assert.ok(waterAssets.length <= 1, `seed ${seed} ${cap.id}: duplicate water (${waterAssets.length})`);
 
-        // Minimal housing: 0 units when pop <= BASE_CITY_HOUSING_CAP, exact ceil above it
+        // Minimal housing: 0 units when pop <= BASE_CITY_HOUSING_CAP, starterUnits above it
         const housingAsset = capAssets.find((a) => a.sector === 'housing');
         const expectedHousing =
-          cap.pop > BASE_CITY_HOUSING_CAP
-            ? Math.ceil((cap.pop - BASE_CITY_HOUSING_CAP) / (SECTOR_DEFS.housing.housingCapacityPerUnit ?? 2500))
-            : 0;
+          cap.pop > BASE_CITY_HOUSING_CAP ? SECTOR_DEFS.housing.starterUnits : 0;
         assert.equal(
           housingAsset?.units ?? 0,
           expectedHousing,
-          `seed ${seed} ${cap.id}: expected minimal housing ${expectedHousing}, got ${housingAsset?.units ?? 0}`
+          `seed ${seed} ${cap.id}: expected starter housing ${expectedHousing}, got ${housingAsset?.units ?? 0}`
         );
 
         // Roads connect strictly to neighbor hexes holding starter food or water assets
@@ -2855,12 +2854,12 @@ test('housingCap applies strictly to specialists and ignores workers and elites'
   state.assets = state.assets.filter((a) => !(a.cityId === city.id && a.sector === 'housing'));
   city.buildings.housing = 0;
 
-  // Total pop 70,000 (> BASE_CITY_HOUSING_CAP 50,000), but specialists = 10,000 (<= 50,000)
+  // Total pop 10,000 (> BASE_CITY_HOUSING_CAP 5,000), but specialists = 4,000 (<= 5,000)
   const cls = ensureCityClasses(city);
-  cls.workers.pop = 55000;
-  cls.specialists.pop = 10000;
-  cls.elites.pop = 5000;
-  city.pop = 70000;
+  cls.workers.pop = 5000;
+  cls.specialists.pop = 4000;
+  cls.elites.pop = 1000;
+  city.pop = 10000;
   syncCityLegacyMirrors(city);
 
   runCityPropertyTurn(state, city, { allowAIExpansion: false });
@@ -2871,11 +2870,11 @@ test('housingCap applies strictly to specialists and ignores workers and elites'
   const regBelow = ecoBelow.regions.find((r) => r.cityId === city.id)!;
   assert.equal(regBelow.overcrowded, false, 'region must not be marked overcrowded when specialists <= housingCap');
 
-  // Now push specialists above BASE_CITY_HOUSING_CAP (50,000)
-  cls.workers.pop = 10000;
-  cls.specialists.pop = 60000;
-  cls.elites.pop = 5000;
-  city.pop = 75000;
+  // Now push specialists above BASE_CITY_HOUSING_CAP (5,000)
+  cls.workers.pop = 2000;
+  cls.specialists.pop = 7000;
+  cls.elites.pop = 1000;
+  city.pop = 10000;
   syncCityLegacyMirrors(city);
 
   const ecoAbove = computeFactionEconomy(state, city.owner);
@@ -3385,6 +3384,45 @@ test('farm with lossStreak >= 3 and overstocked food throttles targetUtilization
   const sum2 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   assert.equal(farm.targetUtilization, 1, 'farm must recover targetUtilization once food cover drops below 12');
   assert.equal(sum2.driftCents, 0, 'money drift must remain 0');
+});
+
+test('isCityFoodOrWaterDeficit ignores subsistence-diluted QoL scores when real deficits are zero', () => {
+  const state = makeStartedTestState(42);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  city.qolBreakdown.foodScore = 5;
+  city.qolBreakdown.waterScore = 5;
+  city.demographics.foodPhysicalDeficit = 0;
+  city.demographics.waterShortageDeaths = 0;
+
+  assert.equal(
+    isCityFoodOrWaterDeficit(city, {
+      deficits: { food: 0, water: 0 },
+      foodPhysicalDeficit: 0,
+      waterPhysicalDeficit: 0,
+    }),
+    false,
+    'zero food/water deficit must not trigger food_or_water_deficit even if qolBreakdown scores are < 6'
+  );
+
+  assert.equal(
+    isCityFoodOrWaterDeficit(city, {
+      deficits: { food: 1.5, water: 0 },
+      foodPhysicalDeficit: 0,
+      waterPhysicalDeficit: 0,
+    }),
+    true,
+    'real food deficit must still block police investment'
+  );
+
+  assert.equal(
+    isCityFoodOrWaterDeficit(city, {
+      deficits: { food: 0, water: 0 },
+      foodPhysicalDeficit: 0,
+      waterPhysicalDeficit: 0.5,
+    }),
+    true,
+    'real water physical deficit must still block police investment'
+  );
 });
 
 

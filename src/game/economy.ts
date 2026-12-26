@@ -1,4 +1,5 @@
 import {
+  BASE_CITY_HOUSING_CAP,
   BASE_PRIVATE_WAGE,
   CITY_BUILDING_DEFS,
   CITY_BUILDING_TO_SECTOR,
@@ -175,6 +176,10 @@ import {
   runNeutralPropertyEconomyTurn,
   seedInitialAssetsFromWorld,
 } from './propertyEconomy';
+import {
+  computeCitySecurityBreakdown,
+  isCityFoodOrWaterDeficit,
+} from './security';
 
 function emptyRaw(): Record<RawResourceType, number> {
   return {
@@ -633,7 +638,7 @@ export function getActiveCityBuildings(city: City, type: City['construction'] ex
 }
 
 export function getCityPopCap(city: City): number {
-  return Math.round(50000 + getActiveCityBuildings(city, 'housing') * 25000);
+  return Math.round(BASE_CITY_HOUSING_CAP + getActiveCityBuildings(city, 'housing') * 5000);
 }
 
 export function formatPop(n: number): string {
@@ -1526,7 +1531,8 @@ function computeRegionSocialStats(
   unitsInRegion: number,
   localWaterRatio: number,
   foodAdequacy: number,
-  housingCapOverride?: number
+  housingCapOverride?: number,
+  safetyOverride?: number
 ): { health: number; safety: number; entertainment: number } {
   const cap = housingCapOverride ?? getCityPopCap(city);
   const specialistsPop = city.classes?.specialists?.pop ?? 0;
@@ -1556,17 +1562,15 @@ function computeRegionSocialStats(
       if (b.type === 'outpost') outposts += getHexBuildingRate(b);
     }
   }
-  const safety = Math.round(
-    Math.max(
-      4,
-      Math.min(
-        100,
-        6 +
-          ((activeSec * 7000) / popScale) * 46.5 +
-          Math.min(16, outposts * 6 + unitsInRegion * 3)
-      )
-    )
-  );
+  const safety =
+    safetyOverride !== undefined
+      ? safetyOverride
+      : Math.round(
+          Math.max(
+            0,
+            Math.min(100, (((activeSec * 7000) + outposts * 2000 + unitsInRegion * 2000) / popScale) * 100)
+          )
+        );
 
   const entertainment = Math.round(
     Math.max(
@@ -1594,7 +1598,8 @@ function computeCityQoL(
   health: number,
   safety: number,
   entertainment: number,
-  housingCapOverride?: number
+  housingCapOverride?: number,
+  safetyScoreOverride?: number
 ): { qol: number; breakdown: QoLBreakdown } {
   const cap = housingCapOverride ?? getCityPopCap(city);
   const specialistsPop = city.classes?.specialists?.pop ?? 0;
@@ -1612,7 +1617,7 @@ function computeCityQoL(
   const supplyScore = Math.round(energyRatio * 2.5 + heatingSatisfied * 3.5 + fuelPoints);
 
   const healthScore = Math.round((health / 100) * 24);
-  const safetyScore = Math.round((safety / 100) * 24);
+  const safetyScore = safetyScoreOverride !== undefined ? safetyScoreOverride : Math.round((safety / 100) * 24);
   const entertainmentScore = Math.round((entertainment / 100) * 24);
 
   const squalorPenalty = civTier === 0 ? 16 : civTier === 1 ? 8 : civTier === 2 ? 3 : 0;
@@ -3765,13 +3770,18 @@ export function computeFactionEconomy(
     const localFoodAdequacy = foodAdequacyByCity.get(c.id) ?? 1.0;
     const unitsInRegion = ownedUnits.filter((u) => hexDistance(u.x, u.y, c.x, c.y, state.width) <= 3).length;
     const housingCap = getCityHousingPopCap(state, c.id);
+    const secBreakdown = computeCitySecurityBreakdown(state, c, {
+      civTierOverride: civTier,
+      armyUnitsOverride: unitsInRegion,
+    });
     const { health, safety, entertainment } = computeRegionSocialStats(
       c,
       regTiles,
       unitsInRegion,
       localWaterRatio,
       localFoodAdequacy,
-      housingCap
+      housingCap,
+      secBreakdown.safety
     );
     const heatingNeed = heatingNeedByCity.get(c.id) ?? 0;
     const heatingSatisfied = heatingSatByCity.get(c.id) ?? 1;
@@ -3789,7 +3799,8 @@ export function computeFactionEconomy(
       health,
       safety,
       entertainment,
-      housingCap
+      housingCap,
+      secBreakdown.safetyScore
     );
     const localFoodDeficit = (getCityFlow(c.id).deficits.food ?? 0) > 0.25;
     const demo = computeDemographicsForecast(c, qol, health, localFoodDeficit, localWaterRatio, housingCap);
@@ -5438,6 +5449,7 @@ function runPrivateInvestmentAI(
     const localWaterNeed = regSnap.hasRiver ? 0 : (c.pop / 1000) * 1.0;
     const localWaterProd = (regFlow?.pubProd.water ?? 0) + (regFlow?.privProd.water ?? 0);
     const combinedFoodNet = eco.derivedNet.food + eco.privateDerivedNet.food;
+    const sharedFoodOrWaterDeficit = isCityFoodOrWaterDeficit(c, { deficits: regFlow?.deficits });
     const foodDeficitNow = c.privateSectorOnly
       ? localFoodProd < localFoodNeed * 1.05 || (regFlow?.deficits.food ?? 0) > 0.25 || regSnap.qolBreakdown.foodScore < 6
       : localFoodProd < localFoodNeed || (regFlow?.deficits.food ?? 0) > 0.25 || combinedFoodNet < 6 || regSnap.qolBreakdown.foodScore < 6;
@@ -5450,14 +5462,14 @@ function runPrivateInvestmentAI(
 
     // 1. Check City Public Infrastructure Investment.
     // Defer cosmetic/secondary city projects until local food and water needs are addressed.
-    if (!c.construction && !(c.privateSectorOnly && (foodDeficitNow || waterDeficitNow))) {
+    // Legacy private construction of `security_hq` is disabled: Police is now financed strictly via
+    // runCityPoliceInvestment in propertyEconomy.ts.
+    if (!c.construction && !(c.privateSectorOnly && (foodDeficitNow || waterDeficitNow || sharedFoodOrWaterDeficit))) {
       let desiredCityBuild: keyof typeof CITY_BUILDING_DEFS | null = null;
       if ((c.classes?.specialists?.pop ?? 0) > getCityHousingPopCap(state, c.id) * 0.88 || regSnap.qolBreakdown.housingScore < 6) {
         desiredCityBuild = 'housing';
       } else if (regSnap.health < 45) {
         desiredCityBuild = 'hospital';
-      } else if (regSnap.safety < 45) {
-        desiredCityBuild = 'security_hq';
       } else if (regSnap.entertainment < 45) {
         desiredCityBuild = 'entertainment_hub';
       } else if (eco.bottleneckHexes > 0) {

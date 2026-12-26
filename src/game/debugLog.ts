@@ -477,7 +477,7 @@ export function buildLedgerFlowLines(
           ? 'private_ai'
           : /intercity_|shipment_|b2g_supply_procure/i.test(transfer.reason)
             ? 'prep'
-            : /^(open_core|open_hex|expand|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages)|expand_asset|open_asset|action/i.test(transfer.reason)
+            : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages)|expand_asset|open_asset|action/i.test(transfer.reason)
               ? 'action'
               : /private_project_buy_materials|private_build_/i.test(transfer.reason)
                 ? 'construction'
@@ -1195,6 +1195,13 @@ function buildCitySummary(
     foodAffordabilityDeficit: r1(foodAffordabilityDeficit),
     militiaPersonnel: city.neutralArmy?.personnel,
     militiaWages: city.neutralArmy?.lastWages,
+    policeCoverage: citySummary?.policeCoverage ?? city.securityCoverage,
+    policeUpkeepDueCents: citySummary?.policeUpkeepDueCents,
+    policeUpkeepCollectedCents: citySummary?.policeUpkeepCollectedCents,
+    policeUpkeepSpentCents: citySummary?.policeUpkeepSpentCents,
+    policeUpkeepRefundedCents: citySummary?.policeUpkeepRefundedCents,
+    policeShortfallCents: citySummary?.policeShortfallCents,
+    policeInvestStopReason: citySummary?.policeInvestStopReason ?? city.policeInvestStopReason,
     classes: (() => {
       const cls = ensureCityClasses(city);
       const out = {} as Record<SocialClassKey, DebugClassSnapshot>;
@@ -1280,7 +1287,7 @@ function extractFundingEvents(
 ): DebugFundingEvent[] {
   const out: DebugFundingEvent[] = [];
   for (const t of ledger ?? []) {
-    const isFunding = /^(open_core|open_hex|open_asset|expand|invest|state_invest|loss_call):/i.test(t.reason);
+    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|police_upkeep|police_refund|police_takeover|invest|state_invest|loss_call):/i.test(t.reason);
     if (!isFunding) continue;
     const belongs =
       [...cityIds].some((cid) => t.from.includes(cid) || t.to.includes(cid) || t.reason.includes(cid)) ||

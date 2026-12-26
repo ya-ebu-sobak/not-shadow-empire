@@ -1806,7 +1806,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                       </div>
                     )}
                     <div className="text-[10px] text-[#64748B] font-mono-tabular leading-snug">
-                      УЖ: Еда {qb.foodScore}/7 · H₂O {qb.waterScore}/6 · Жильё {qb.housingScore}/7 · Быт {qb.supplyScore}/8 · Здор {qb.healthScore}/24 · Без {qb.safetyScore}/24 · Досуг {qb.entertainmentScore}/24
+                      УЖ: Еда {qb.foodScore}/7 · H₂O {qb.waterScore}/6 · Жильё {qb.housingScore}/7 · Тепло {qb.supplyScore}/8 · Здор {qb.healthScore}/24 · Без {qb.safetyScore}/24 · Досуг {qb.entertainmentScore}/24
                       {qb.squalorPenalty > 0 && (
                         <span className="text-[#F59E0B]">
                           {` · Грязь −${qb.squalorPenalty}`}

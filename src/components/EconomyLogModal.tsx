@@ -568,7 +568,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                   )}
                   {activeEntry.fundingEvents && activeEntry.fundingEvents.length > 0 && (
                     <div className="border border-[#2A3441] rounded p-2.5 bg-[#141A21] text-xs space-y-1 max-h-40 overflow-y-auto">
-                      <div className="font-semibold text-[#E6EDF3]">Источники финансирования (стройки / расширения / loss_call)</div>
+                      <div className="font-semibold text-[#E6EDF3]">Источники финансирования (стройки / расширения / полиция / loss_call)</div>
                       {activeEntry.fundingEvents.map((fe, idx) => (
                         <div key={idx} className="flex justify-between gap-2 font-mono-tabular text-[#94A3B8]">
                           <span className="truncate">{fe.reason}</span>

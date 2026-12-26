@@ -214,6 +214,18 @@ export interface PropertyAsset {
   equityTradeDirections?: Partial<Record<OwnerKey, 'buy' | 'sell'>>;
   /** Per-owner cooldown turn for the (asset, owner) pair. */
   equityTradeCooldownUntil?: Partial<Record<OwnerKey, number>>;
+  /** Police non-commercial service telemetry (security_hq only). */
+  policeLoad?: number; // 0..1 effective load from actually spent upkeep / full upkeep
+  policeFullCostCents?: number;
+  policeCollectedCents?: number;
+  policeSpentCents?: number;
+  policeRefundedCents?: number;
+  policeShortfallCents?: number;
+  policeDueByOwnerCents?: Partial<Record<OwnerKey, number>>;
+  policePaidByOwnerCents?: Partial<Record<OwnerKey, number>>;
+  policeShortfallByOwnerCents?: Partial<Record<OwnerKey, number>>;
+  policeInvestStopReason?: string;
+  policeLegacyMigrated?: boolean;
 }
 
 export interface MoneyTransferRecord {
@@ -370,7 +382,7 @@ export interface QoLBreakdown {
   foodScore: number; // 0..12
   waterScore: number; // 0..10
   housingScore: number; // 0..12
-  supplyScore: number; // 0..12 (energy + heating + civ fuel)
+  supplyScore: number; // 0..8 (energy + heating + civ fuel) — Тепло
   healthScore: number; // 0..18
   safetyScore: number; // 0..18
   entertainmentScore: number; // 0..18
@@ -627,6 +639,10 @@ export interface City {
   civTier: CivTier;
   health: number; // 0..100
   safety: number; // 0..100
+  /** Unified security coverage q in [0, 1] (paid police + outposts + army). */
+  securityCoverage?: number;
+  /** Last-turn reason why private police investment stopped (if any). */
+  policeInvestStopReason?: string;
   entertainment: number; // 0..100
   qolBreakdown: QoLBreakdown;
   demographics: CityDemographics;
@@ -1445,6 +1461,13 @@ export interface DebugCitySummary {
   classMobility?: ClassMobilityEvent[];
   marketPrices?: Partial<Record<PhysicalResourceKey, DebugMarketPriceSnapshot>>;
   fundingEvents?: DebugFundingEvent[];
+  policeCoverage?: number;
+  policeUpkeepDueCents?: number;
+  policeUpkeepCollectedCents?: number;
+  policeUpkeepSpentCents?: number;
+  policeUpkeepRefundedCents?: number;
+  policeShortfallCents?: number;
+  policeInvestStopReason?: string;
   issues: string[];
 }
 

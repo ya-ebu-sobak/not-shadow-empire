@@ -28,6 +28,7 @@ import { getBuilderWageMultiplier } from '../game/wages';
 import { getWarehouseTotal } from '../game/warehouse';
 import {
   checkAssetMaterialCost,
+  checkAutoRoadAffordability,
   computeAssetTurnFlows,
   computeCityPropertyPreview,
   evaluateAssetSite,
@@ -853,8 +854,23 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   const hitechHave = regionCity ? Math.trunc(getWarehouseTotal(regionCity, 'hitech', 'state')) : 0;
                   const steelOk = steelHave >= matCheck.cost.steel;
                   const hitechOk = hitechHave >= matCheck.cost.hitech;
-                  const canAfford = creditsOk && matCheck.ok;
-                  const reasonText = !creditsOk ? 'Недостаточно средств' : matCheck.reason ?? '';
+                  const roadCheck =
+                    regionCity && roadPlan.neededTiles.length > 0
+                      ? checkAutoRoadAffordability(
+                          state,
+                          regionCity,
+                          roadPlan,
+                          openCostCents,
+                          matCheck.cost.steel,
+                          matCheck.cost.hitech
+                        )
+                      : { ok: true, reason: undefined, roadCreditsCents: 0, roadSteel: 0 };
+                  const canAfford = creditsOk && matCheck.ok && roadCheck.ok;
+                  const reasonText = !creditsOk
+                    ? 'Недостаточно средств'
+                    : !matCheck.ok
+                      ? matCheck.reason ?? ''
+                      : roadCheck.reason ?? '';
                   return (
                     <button
                       key={sector}

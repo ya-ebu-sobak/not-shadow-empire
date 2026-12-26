@@ -55,7 +55,19 @@ export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   7: 15,
 };
 export const SOLAR_PANEL_ENERGY = 9;
-export const BASE_CITY_HOUSING_CAP = 50000;
+export const BASE_CITY_HOUSING_CAP = 5000;
+export const POLICE_CAPACITY_PER_UNIT = 700;
+export const OUTPOST_SECURITY_CAPACITY_PER_UNIT = 200;
+export const ARMY_SECURITY_CAPACITY_PER_UNIT = 2000;
+export const SECURITY_TARGET_BY_CIV_TIER: Record<
+  CivTier,
+  { workers: number; specialists: number; elites: number }
+> = {
+  0: { workers: 0.55, specialists: 0.7, elites: 0.85 },
+  1: { workers: 0.55, specialists: 0.7, elites: 0.85 },
+  2: { workers: 0.65, specialists: 0.8, elites: 0.95 },
+  3: { workers: 0.75, specialists: 0.9, elites: 1.0 },
+};
 export const ARTISANAL_AMMO_STEP = 10;
 export const ARTISANAL_AMMO_STEEL_PER_UNIT = 2; // В 3 раза менее эффективно, чем Оружейный завод (8 стали -> 12 боепр = 0.67 стали/боепр)
 export const ARTISANAL_AMMO_CREDITS_PER_10 = 5;
@@ -167,7 +179,7 @@ export const CIV_TIER_META: Record<
   1: {
     name: 'Укреплённый посёлок',
     short: 'Тир 1 · Посёлок',
-    description: 'Базовый быт и службы: нужен устойчивый обогрев углём или дровами.',
+    description: 'Базовое тепло и службы: нужен устойчивый обогрев углём или дровами.',
     heatPer1k: 0.96,
     fuelPer1k: 0,
     qolCap: 66,
@@ -996,7 +1008,7 @@ export interface CityBuildingDef {
 export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
   housing: {
     name: 'Жилой массив',
-    description: '+50 000 к лимиту населения региона.',
+    description: '+5 000 к лимиту населения региона.',
     buildTurns: 2,
     cost: { derived: { steel: 180, credits: 500 } },
     energyNeed: 4,
@@ -1009,8 +1021,8 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     energyNeed: 2,
   },
   security_hq: {
-    name: 'Гарнизон порядка',
-    description: 'Повышает Безопасность региона, УЖ и доверие частного бизнеса.',
+    name: 'Полиция',
+    description: 'Оплачиваемая городская служба безопасности. Мощность зависит от фактической оплаты содержания.',
     buildTurns: 1,
     cost: { derived: { steel: 40, credits: 110 } },
     energyNeed: 1,
@@ -2200,7 +2212,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     isUrban: true,
     hasHexCap: false,
     optimalUnits: 100,
-    starterUnits: 10,
+    starterUnits: 2,
     setupCostCents: 0,
     baseUnitCostCents: 3200,
     distanceLogisticsFeeCentsPerHex: 0,
@@ -2246,7 +2258,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
   },
   security_hq: {
     sector: 'security_hq',
-    name: 'Гарнизон порядка',
+    name: 'Полиция',
     short: 'Без',
     category: 'urban',
     priority: 1,
