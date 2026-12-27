@@ -7580,10 +7580,12 @@ function attemptPoliceInvestmentForClass(
       city.owner >= 0
         ? fromStockUnits(getMaterialKeyAvailUnits(city, ck, 'state', 'steel', state, policeMatAccess))
         : 0;
-    // Report the configured standard reserve itself, without clamping it to current stock.
-    // Critical steel protection is tracked separately and must not rewrite this diagnostic. Inferring it from stock - purchasable
-    // incorrectly clamps a reserve larger than the current stock (e.g. 997 -> 190).
-    const stateSteelReserve = ordinaryStateSteelReserve;
+    // Report the actual effective floor, not stock - purchasable (which clamps 997 to 190).
+    // Keep both reserve sources separate until this diagnostic field is assembled.
+    const criticalStateSteelReserve = fromStockUnits(
+      Math.max(0, Math.trunc(policeMatAccess.criticalStateSteelReserveUnits ?? 0))
+    );
+    const stateSteelReserve = Math.max(ordinaryStateSteelReserve, criticalStateSteelReserve);
     const estMatCharge =
       matCheck.cost.steel * getCityMarketPriceCents(city, 'steel') +
       matCheck.cost.hitech * getCityMarketPriceCents(city, 'hitech');
