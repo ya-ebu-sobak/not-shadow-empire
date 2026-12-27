@@ -255,6 +255,7 @@ export interface PoliceMaterialShortageDetail {
   requiredHitech: number;
   privateSteel: number;
   stateSteel: number;
+  /** Required reserve threshold (ordinary floor or critical chain reserve), not physical warehouse stock. */
   stateSteelReserve: number;
   stateSteelPurchasable: number;
   stateSaleEnabled: boolean;
