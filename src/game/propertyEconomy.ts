@@ -8435,7 +8435,6 @@ function runCityPaybackInvestment(
       allowStateSurplusAboveReserve: true,
       privateKeysFirst: true,
       criticalStateSteelReserveUnits: criticalReserve,
-      preservePrivateSteel: true,
     };
     const stateTradable =
       city.owner >= 0
@@ -8951,8 +8950,15 @@ function runCityPaybackInvestment(
       );
       if (!matCheck.ok) {
         if (isCgf) {
+          const missingSteel = (matCheck.avail?.steel ?? 0) + 1e-6 < matCheck.cost.steel;
+          const missingHitech = (matCheck.avail?.hitech ?? 0) + 1e-6 < matCheck.cost.hitech;
+          const materialIssue = missingSteel
+            ? 'insufficient_steel'
+            : missingHitech
+              ? 'insufficient_hitech'
+              : 'material_check_failed';
           consumerGoodsAttemptReasons.push(
-            `${owner}: insufficient_steel (${describeSteelAccess(matCheck.cost.steel, owner)})`
+            `${owner}: ${materialIssue} (${matCheck.reason ?? 'материалы недоступны'}; ${describeSteelAccess(matCheck.cost.steel, owner)})`
           );
         }
         if (isChainPiece) {
