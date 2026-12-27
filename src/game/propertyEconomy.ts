@@ -8302,7 +8302,9 @@ function runCityPaybackInvestment(
     );
   };
   const hasStartedSteelChain = (): boolean =>
-    hasLiveSector('steel_mill') || hasLiveSector('iron') || hasLiveCoalLink() || hasLiveRecyclerIronSupply();
+    // A recycler is only a supplemental iron source, not a launched steel chain.
+    // Do not let its presence reserve all private steel from an urgent goods factory.
+    hasLiveSector('steel_mill') || hasLiveSector('iron') || hasLiveCoalLink();
   // Reserve steel for the whole missing steel chain project (mill + missing iron/coal links)
   // while no working sustainable steel chain exists. Recycler steel and pubStock buffers
   // are not a substitute for steel_mill inflow.
