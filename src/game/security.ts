@@ -314,7 +314,7 @@ export function classifyPoliceMaterialShortage(params: {
   const parts: string[] = [
     `Полиция (${actionLabel} +${params.chunkUnits} ед., ${clsLabel}):`,
   ];
-  if (missingSteel > 1e-6) {
+  if (missingSteel > 1e-6 || cause === 'state_steel_below_reserve') {
     parts.push(
       `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${stateSteelReserve.toFixed(1)}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
     );
