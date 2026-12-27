@@ -5649,7 +5649,7 @@ test('state standard steel reserve never spills onto private stock or blocks pri
       steel: { sellBalancePct: 100, sellAboveStock: 997 },
     };
     setPublicStock(city, 'steel', 200);
-    setPrivateStockTotal(city, 'steel', 100);
+    setPrivateStockTotal(city, 'steel', 500);
     const criticalReserve = toStockUnits(36);
     const access = {
       enforceStateSaleFlag: true,
@@ -5663,7 +5663,7 @@ test('state standard steel reserve never spills onto private stock or blocks pri
       (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
       0
     );
-    assert.equal(privateAvailable, toStockUnits(100), `${sector}: state reserve must not reduce private steel`);
+    assert.equal(privateAvailable, toStockUnits(500), `${sector}: state reserve must not reduce private steel`);
     assert.equal(
       getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
       0,
@@ -5671,13 +5671,15 @@ test('state standard steel reserve never spills onto private stock or blocks pri
     );
 
     const check = checkAssetMaterialCost(city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1, access);
-    assert.equal(check.ok, true, `${sector}: private construction must see the available 100 steel; ${check.reason ?? ''}`);
+    assert.equal(check.ok, true, `${sector}: private construction must see local private steel; ${check.reason ?? ''}`);
+    assert.equal(check.remoteSteel ?? 0, 0, `${sector}: this test must not rely on undelivered remote steel`);
+    assert.ok((check.localAvail?.steel ?? 0) >= check.cost.steel, `${sector}: local stock must cover the full material cost`);
     const privateBefore = getWarehouseTotal(city, 'steel', 'privateTotal');
     const consumed = consumeAssetMaterialCost(
       city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1,
       { ...access, reason: `test_private_standard_reserve:${sector}` }
     );
-    assert.equal(consumed.ok, true, `${sector}: private construction must consume its steel`);
+    assert.equal(consumed.ok, true, `${sector}: private construction must consume its steel; reason=${consumed.reason ?? 'none'}`);
     assert.equal(
       Number((privateBefore - getWarehouseTotal(city, 'steel', 'privateTotal')).toFixed(2)),
       check.cost.steel,
