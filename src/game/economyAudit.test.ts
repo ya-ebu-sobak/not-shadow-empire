@@ -173,7 +173,7 @@ function setPrivateStockTotal(city: City, resource: PhysicalResourceKey, qty: nu
 }
 
 /** Remove every viable local iron/coal route so a test can isolate non-chain steel access. */
-function disableLocalSteelChainForTest(state: GameState, city: City): void {
+function disableCriticalSteelReservesForPoliceTest(state: GameState, city: City): void {
   const chainSectors = ['iron', 'coal', 'charcoal_kiln', 'steel_mill', 'recycler'] as const;
   state.assets = state.assets.filter(
     (asset) => asset.cityId !== city.id || !chainSectors.includes(asset.sector as (typeof chainSectors)[number])
@@ -186,6 +186,11 @@ function disableLocalSteelChainForTest(state: GameState, city: City): void {
     // charcoal_kiln requires a viable forest site.
     tile.forestTimber = 0;
   }
+  // Keep the consumer-goods factory's higher-priority reserve out of police-only tests.
+  setPrivateStockTotal(city, 'goods', 1000);
+  const baseGoodsPrice = getBaseMarketPriceCents('goods');
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), goods: baseGoodsPrice };
+  city.marketPrices = { ...(city.marketPrices ?? {}), goods: baseGoodsPrice / 100 };
 }
 
 function seedPublicStock(city: City, resource: PhysicalResourceKey, qty: number): void {
