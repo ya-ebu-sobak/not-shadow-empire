@@ -4203,7 +4203,7 @@ export function runCityPropertyTurn(
   // them here lets a mine sell to a same-turn steel mill without promising the
   // same output to more than one buyer.
   for (const producer of cityAssets) {
-    if (producer.paused || producer.units <= 0) continue;
+    if (isNeutral || producer.paused || producer.units <= 0) continue;
     const def = SECTOR_DEFS[producer.sector];
     const outResource = producer.sector === 'deep_extractor' && producer.resource
       ? producer.resource
