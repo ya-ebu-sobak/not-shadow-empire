@@ -4110,6 +4110,7 @@ test('high goods deficit raises goods price despite locked state reserve, protec
   setPrivateStockTotal(city, 'steel', 0);
   // Each candidate owner must have its own private materials: construction
   // purchases are owner-keyed, so an aggregate private balance is not enough.
+  setWarehouseQty(city, 'steel', 'workers', 0);
   setWarehouseQty(city, 'steel', 'specialists', 0);
   setWarehouseQty(city, 'steel', 'elites', 0);
   setWarehouseQty(city, 'hitech', 'specialists', 500);
@@ -5746,9 +5747,13 @@ test('state sale reserve 997 protects 190 state steel without blocking 97 privat
     };
     assert.equal(isStateWarehouseSaleEnabled(state, city, 'steel'), true);
     setPublicStock(city, 'steel', 190);
-    // Keep purchased materials in the buyer's own warehouse so the test
-    // isolates steel availability, not cross-class seller affordability.
+    // Clear fixture starting stock, then put exact balances on the buyer.
+    // setWarehouseQty accepts integer stock units, not display units.
+    setWarehouseQty(city, 'steel', 'workers', 0);
+    setWarehouseQty(city, 'steel', 'specialists', 0);
     setWarehouseQty(city, 'steel', 'elites', toStockUnits(97));
+    setWarehouseQty(city, 'hitech', 'workers', 0);
+    setWarehouseQty(city, 'hitech', 'specialists', 0);
     setWarehouseQty(city, 'hitech', 'elites', toStockUnits(500));
 
     const isSteelChain = sector === 'iron' || sector === 'coal';
