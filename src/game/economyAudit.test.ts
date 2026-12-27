@@ -4340,10 +4340,19 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
       `${scenario.label}: warehouse iron delta must equal purchases plus cottage use`
     );
 
-    const inputPayment = ledger.some((entry) =>
-      entry.reason.startsWith(`input_buy:steel_mill:iron:`)
-    );
-    assert.equal(inputPayment, scenario.expectedRatio > 0, `${scenario.label}: input payment ledger`);
+    if (scenario.expectedRatio > 0 && scenario.stateEquityCents < 1_000_000) {
+      assert.ok(
+        ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:iron:')),
+        `${scenario.label}: external input purchase must be paid through the ledger`
+      );
+    } else if (scenario.expectedRatio > 0) {
+      assert.ok(
+        (summary.publicConsumed.iron ?? 0) > 0,
+        `${scenario.label}: state-owned production must still settle its internal input transfer`
+      );
+    } else {
+      assert.equal(ironBought, 0, `${scenario.label}: no input should be consumed without an accessible seller`);
+    }
 
     const laborRatio =
       (asset.lastWorkersNeeded ?? 0) > 0
