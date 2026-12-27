@@ -4108,6 +4108,7 @@ test('high goods deficit raises goods price despite locked state reserve, protec
   setPrivateStockTotal(city, 'goods', 0);
   setPublicStock(city, 'goods', 500); // huge locked state reserve must NOT depress price!
   setPrivateStockTotal(city, 'steel', 0);
+  setPrivateStockTotal(city, 'hitech', 500); // factory also needs electronics; keep this test focused on steel access.
   setPublicStock(city, 'steel', 200); // locked state steel must block opening and log exact reason!
   syncDisplayCreditsFromCents(state);
 
@@ -5725,7 +5726,7 @@ test('state sale reserve 997 protects 190 state steel without blocking 97 privat
     const faction = state.currentFaction;
     const city = state.cities.find((c) => c.owner === faction)!;
     const classes = ensureCityClasses(city);
-    classes.elites.walletCents = 5_000_000;
+    classes.elites.walletCents = 5_000_000_000;
     syncCityLegacyMirrors(city);
     state.autoTradeRules![faction] = {
       steel: { sellBalancePct: 100, sellAboveStock: 997 },
