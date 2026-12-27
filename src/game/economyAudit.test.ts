@@ -127,6 +127,9 @@ import {
   getLiveOwnerKeys,
   getWarehouseQty,
   getWarehouseTotal,
+  getFreshClaimTotal,
+  makeFreshOutputRegistry,
+  recordFreshOutput,
   maxAffordableStockUnits,
   setWarehouseQty,
   splitStockUnits,
@@ -5609,7 +5612,11 @@ test('state:fresh input buy enforces state-sale policy and exact 10% state-equit
     steel: { sellBalancePct: 0, sellAboveStock: null },
   };
   setPublicStock(city, 'steel', 100);
-  const freshMixedAccess = getInputBuyMaterialAccessOptions(0.1, true, 0);
+  const freshOutput = makeFreshOutputRegistry();
+  recordFreshOutput(freshOutput, 'steel', 'fresh-state-asset', 'state', toStockUnits(5));
+  const isStateFreshPurchase = getFreshClaimTotal(freshOutput, 'steel', 'state') > 0;
+  const freshMixedAccess = getInputBuyMaterialAccessOptions(0.1, isStateFreshPurchase && 0.1 < 1, 0);
+  assert.equal(isStateFreshPurchase, true);
   assert.equal(freshMixedAccess.enforceStateSaleFlag, true);
   assert.equal(
     getInputBuyMaterialAccessOptions(1, false, 0).enforceStateSaleFlag,
@@ -5620,6 +5627,16 @@ test('state:fresh input buy enforces state-sale policy and exact 10% state-equit
     getAssetStateInputLimitUnits(toStockUnits(100), 0.1),
     toStockUnits(10),
     'a 10% state share may cover at most 10% of input demand'
+  );
+  assert.equal(
+    getInputBuyMaterialAccessOptions(0.999, false, 0).enforceStateSaleFlag,
+    true,
+    'even a tiny private share must enforce state-sale policy'
+  );
+  assert.equal(
+    getAssetStateInputLimitUnits(toStockUnits(100), 0.999),
+    toStockUnits(99.9),
+    'state purchase cap must preserve the fractional ownership boundary'
   );
   assert.equal(
     getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, freshMixedAccess),
