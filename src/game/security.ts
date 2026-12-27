@@ -279,11 +279,9 @@ export function classifyPoliceMaterialShortage(params: {
 }): PoliceMaterialShortageDetail {
   const stateSteel = Math.max(0, params.stateSteel);
   const stateSteelReserve = Math.max(0, params.stateSteelReserve);
-  const stateSteelPurchasable = computeStateSteelPurchasable(
-    stateSteel,
-    stateSteelReserve,
-    params.stateSaleEnabled
-  );
+  const stateSteelPurchasable = params.stateSteelPurchasable === undefined
+    ? computeStateSteelPurchasable(stateSteel, stateSteelReserve, params.stateSaleEnabled)
+    : Math.max(0, Number(params.stateSteelPurchasable.toFixed(2)));
   const localSteelAvail = Math.max(0, params.privateSteel) + stateSteelPurchasable;
   const missingSteel = Math.max(0, Number((params.requiredSteel - localSteelAvail).toFixed(2)));
   const missingHitech = Math.max(0, Number((params.requiredHitech - Math.max(0, params.privateHitech)).toFixed(2)));
@@ -298,9 +296,9 @@ export function classifyPoliceMaterialShortage(params: {
     stateSteel > 0 &&
     params.privateSteel + stateSteel >= params.requiredSteel - 1e-6
   ) {
-    cause = stateSteel <= stateSteelReserve + 1e-6
-      ? 'state_steel_below_reserve'
-      : 'state_steel_locked';
+    // A disabled sale policy is the primary reason: the reserve level is irrelevant
+    // because none of the state warehouse is offered to private buyers.
+    cause = 'state_steel_locked';
   } else if (params.remoteSteel > 0 && localSteelAvail + params.remoteSteel >= params.requiredSteel - 1e-6) {
     cause = 'remote_steel_only';
   } else if (params.privateSteel > 0 && params.privateSteel < params.requiredSteel - 1e-6) {
