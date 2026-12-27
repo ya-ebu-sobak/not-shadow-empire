@@ -59,6 +59,10 @@ import {
   evaluateAssetSite,
   expandAssetForOwner,
   getCityTradableStock,
+  getAssetStateInputLimitUnits,
+  getInputBuyMaterialAccessOptions,
+  getMaterialKeyAvailUnits,
+  computeCriticalSteelReserveUnits,
   getTotalForestTimberInRadius,
   getTreasuryPropertyFlowForecast,
   getWoodAssetRadius,
@@ -5510,3 +5514,118 @@ test('private co-investment funds an eligible expansion from all class investPoo
 
 
 
+
+
+test('critical steel reserve includes undiscovered iron deposits before exploration', () => {
+  const state = makeStartedTestState(960);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  const tile = state.tiles.find(
+    (candidate) =>
+      candidate.owner === city.owner &&
+      (!candidate.regionCityId || candidate.regionCityId === city.id) &&
+      candidate.x !== city.x &&
+      candidate.y !== city.y
+  )!;
+  tile.deposit = {
+    type: 'iron',
+    reserves: 5000,
+    maxReserves: 5000,
+    richness: 2,
+    difficulty: 1,
+  };
+  const hiddenSite = evaluateAssetSite(state, city, 'iron', tile);
+  assert.equal(hiddenSite.valid, true, 'an undiscovered deposit must still be a viable reserve target');
+  const openingSteel = (sector: AssetSector) =>
+    sector === 'iron' ? 11 : sector === 'coal' ? 17 : sector === 'steel_mill' ? 23 : 29;
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: false,
+    hasIronSite: hiddenSite.valid,
+    hasRecyclerIronSupply: false,
+    hasCoalLink: false,
+    hasCoalSite: true,
+    hasKilnSite: false,
+    hasSteelMill: false,
+    openingSteelUnits: openingSteel,
+  });
+  assert.equal(reserve, 51, 'reserve must include the iron mine, coal link and steel mill');
+});
+
+test('recycler iron supply without deposits reserves only coal link and steel mill', () => {
+  const openingSteel = (sector: AssetSector) =>
+    sector === 'iron' ? 11 : sector === 'coal' ? 17 : sector === 'steel_mill' ? 23 : 29;
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: false,
+    hasIronSite: false,
+    hasRecyclerIronSupply: true,
+    hasCoalLink: false,
+    hasCoalSite: false,
+    hasKilnSite: true,
+    hasSteelMill: false,
+    openingSteelUnits: openingSteel,
+  });
+  assert.equal(reserve, 52, 'no steel should be reserved for an impossible iron mine');
+});
+
+test('steel-chain reserve is consumed sequentially against live owner-key balances', () => {
+  const state = makeStartedTestState(962);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  const keys: OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
+  for (const key of keys) setWarehouseQty(city, 'steel', key, 100);
+  const availableTotal = (reserve: number) =>
+    keys.reduce(
+      (sum, key) =>
+        sum + getMaterialKeyAvailUnits(city, 'state', key, 'steel', state, {
+          criticalStateSteelReserveUnits: reserve,
+        }),
+      0
+    );
+  let reserveRemaining = 250;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Chain link #1 consumes the state portion of the protected reserve.
+  addWarehouseQty(city, 'steel', 'state', -100);
+  reserveRemaining -= 100;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Chain link #2 consumes the next live key; the remaining reserve follows current stock.
+  addWarehouseQty(city, 'steel', 'workers', -100);
+  reserveRemaining -= 100;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Final chain input consumes the last protected slice without subtracting it twice.
+  addWarehouseQty(city, 'steel', 'specialists', -50);
+  reserveRemaining -= 50;
+  assert.equal(reserveRemaining, 0);
+  assert.equal(availableTotal(reserveRemaining), 150);
+});
+
+test('state:fresh input buy enforces state-sale policy and exact 10% state-equity cap', () => {
+  const state = makeStartedTestState(963);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.autoTradeRules![faction] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  setPublicStock(city, 'steel', 100);
+  const freshMixedAccess = getInputBuyMaterialAccessOptions(0.1, true, 0);
+  assert.equal(freshMixedAccess.enforceStateSaleFlag, true);
+  assert.equal(
+    getAssetStateInputLimitUnits(toStockUnits(100), 0.1),
+    toStockUnits(10),
+    'a 10% state share may cover at most 10% of input demand'
+  );
+  assert.equal(
+    getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, freshMixedAccess),
+    0,
+    'fresh state output must not bypass a disabled state-warehouse sale flag'
+  );
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 100, sellAboveStock: 0.01 };
+  const saleEnabledAccess = getInputBuyMaterialAccessOptions(0.1, true, 0);
+  assert.ok(
+    getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, saleEnabledAccess) > 0,
+    'state surplus may be purchased once sale is enabled'
+  );
+});
