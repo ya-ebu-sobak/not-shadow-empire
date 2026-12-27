@@ -594,7 +594,6 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   const state = makeStartedTestState(76);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
-  disableLocalSteelChainForTest(state, city);
   state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
   state.villages = [];
   city.pop = 10000;
@@ -3593,6 +3592,7 @@ test('security_hq private police construction handles partial steel, reports exa
   const state = makeStartedTestState(809);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
+  disableCriticalSteelReservesForPoliceTest(state, city);
   state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
   state.villages = [];
   // Keep city healthy with zero food/water deficit
@@ -3684,7 +3684,7 @@ test('percentage-mode state steel sale enforces default reserve and police diagn
   state.assets = state.assets.filter(
     (a) => !(a.cityId === city.id && (a.sector === 'security_hq' || a.sector === 'recycler' || a.sector === 'steel_mill'))
   );
-  disableLocalSteelChainForTest(state, city);
+  disableCriticalSteelReservesForPoliceTest(state, city);
   const cls = ensureCityClasses(city);
   cls.workers.walletCents = 200_000;
   cls.workers.investPoolCents = 0;
