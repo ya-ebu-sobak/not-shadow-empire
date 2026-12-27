@@ -3125,7 +3125,10 @@ export function runCityPropertyTurn(
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
-  const plannedStateInputCaps = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
+  const plannedInputPurchasesByAsset = new Map<
+    string,
+    Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>>
+  >();
   const inputPurchaseOrder: string[] = [];
   const inputPurchaseOrderSet = new Set<string>();
   const remainingInputCashCentsByAsset = new Map<string, number>();
@@ -3409,6 +3412,13 @@ export function runCityPropertyTurn(
       if (!plannedInputSellerUnits[resource]) plannedInputSellerUnits[resource] = {};
       plannedInputSellerUnits[resource]![sellerKey] =
         getReservedInputSellerUnits(resource, sellerKey) + ask;
+      if (!plannedInputPurchasesByAsset.has(a.id)) {
+        plannedInputPurchasesByAsset.set(a.id, {});
+      }
+      const assetReservations = plannedInputPurchasesByAsset.get(a.id)!;
+      if (!assetReservations[resource]) assetReservations[resource] = {};
+      assetReservations[resource]![sellerKey] =
+        Math.max(0, Math.trunc(assetReservations[resource]![sellerKey] ?? 0)) + ask;
       remaining -= ask;
       reserved += ask;
       if (sellerKey === 'state') stateUnitsBought += ask;
@@ -3488,8 +3498,6 @@ export function runCityPropertyTurn(
     for (const input of inputs) {
       const usedUnits = toStockUnits(input.requestedAmount * ratio);
       const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
-      if (!plannedStateInputCaps.has(a.id)) plannedStateInputCaps.set(a.id, {});
-      plannedStateInputCaps.get(a.id)![input.resource] = input.stateCapUnits;
       const reservedUnits = reserveAssetInputSellerUnits(
         a,
         input.resource,
@@ -5990,43 +5998,14 @@ export function runCityPropertyTurn(
           const ownSet = new Set(ownKeys);
           sellerOrder.push(...restOrder.filter((k) => !ownSet.has(k)));
         }
-        let stateUnitsBought = 0;
-        const assetStateShare = getAssetStateShare(a);
-        const maxStateUnits =
-          plannedStateInputCaps.get(a.id)?.[rk] ??
-          getAssetStateInputLimitUnits(toStockUnits(amt), assetStateShare);
-        const hasPrivateEquity = assetStateShare < 1;
+        const plannedSellerUnits = plannedInputPurchasesByAsset.get(a.id)?.[rk] ?? {};
         for (const sellerKey of sellerOrder) {
           if (remainingUnits <= 0) break;
-          const isCriticalSteelChainAsset = rk === 'steel' && STEEL_CHAIN_SECTORS.has(a.sector);
-          const stateFreshUnits = sellerKey === 'state' ? getFreshClaimTotal(freshOutput, rk, 'state') : 0;
-          const isStateFreshPurchase = sellerKey === 'state' && stateFreshUnits > 0;
-          const maxStateRemaining = Math.max(0, maxStateUnits - stateUnitsBought);
-          const materialAccess = getInputBuyMaterialAccessOptions(
-            assetStateShare,
-            isStateFreshPurchase && hasPrivateEquity,
-            rk === 'steel'
-              ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
-              : 0
-          );
-          const avail = getMaterialKeyAvailUnits(
-            city,
-            assetStateShare >= 1 ? 'state' : 'elites',
-            sellerKey,
-            rk,
-            state,
-            materialAccess
-          );
-          const ask = getAssetInputSellerAskUnits(
-            avail,
+          const ask = Math.min(
             remainingUnits,
-            sellerKey,
-            isStateFreshPurchase,
-            maxStateRemaining
+            Math.max(0, Math.trunc(plannedSellerUnits[sellerKey] ?? 0))
           );
-          if (ask <= 0) {
-            continue;
-          }
+          if (ask <= 0) continue;
           const res = tradeStockAtomic(state, {
             cityId: city.id,
             resource: rk,
@@ -6041,7 +6020,6 @@ export function runCityPropertyTurn(
           });
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
-          if (sellerKey === 'state') stateUnitsBought += res.movedUnits;
           releaseHoldUnits(rk, sellerKey, res.movedUnits);
           summary.totalInputSpendCents += res.paidCents;
           for (const ap of res.assetPayments) {
