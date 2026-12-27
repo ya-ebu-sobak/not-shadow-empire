@@ -8435,7 +8435,10 @@ function runCityPaybackInvestment(
         ? fromStockUnits(getMaterialKeyAvailUnits(city, owner, 'state', 'steel', state, access))
         : 0;
     const reserveTotal = fromStockUnits(
-      getStateMaterialReserveUnits(state, city, 'steel') + criticalReserve
+      Math.max(
+        getStateMaterialReserveUnits(state, city, 'steel'),
+        Math.min(toStockUnits(stateSteel), criticalReserve)
+      )
     );
     return `нужно ${requiredSteel.toFixed(1)}, частная ${privSteel.toFixed(1)}, гос. доступно ${stateTradable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${reserveTotal.toFixed(1)}, продажа ${saleEnabled ? 'вкл' : 'выкл'})`;
   };
