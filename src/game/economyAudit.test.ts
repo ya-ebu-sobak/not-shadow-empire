@@ -5644,7 +5644,11 @@ test('state standard steel reserve never spills onto private stock or blocks pri
     // Material consumption also charges the buyer for private stock. Keep the
     // test focused on steel access/consumption rather than fixture insolvency.
     const classes = ensureCityClasses(city);
-    classes.elites.walletCents = 5_000_000_000;
+    // The consumer-goods factory also purchases hitech; fund every possible
+    // private seller/buyer class so this regression isolates material access.
+    classes.workers.walletCents = 5_000_000_000_000;
+    classes.specialists.walletCents = 5_000_000_000_000;
+    classes.elites.walletCents = 5_000_000_000_000;
     syncCityLegacyMirrors(city);
     state.autoTradeRules![faction] = {
       steel: { sellBalancePct: 100, sellAboveStock: 997 },
