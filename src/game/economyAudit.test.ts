@@ -852,6 +852,8 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
   tile.deposit = { type: 'iron', reserves: 5000, maxReserves: 5000, richness: 2, difficulty: 1 };
   setPublicStock(city, 'iron', 100);
   setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'steel', 1000); // cover the solar plant input and critical steel reserve
+  setPrivateStockTotal(city, 'coal', 100); // the fully private mill cannot buy state coal
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
@@ -1226,6 +1228,7 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
     setPublicStock(c, 'iron', 100);
     setPublicStock(c, 'coal', 100);
+    setPublicStock(c, 'steel', 1000); // solar panels consume steel; keep this test about energy allocation
     c.privateEco.citizenCreditsCents = 200000;
     c.privateEco.regionalPoolCents = 200000;
     s.treasuryCents[f] = 200000;
@@ -4227,7 +4230,7 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     cityId: city.id,
     hexId: asset.hexId,
     sector: 'solar_panel',
-    units: 2,
+    units: 10,
     hardCap: 100,
     investmentBufferCents: 0,
     equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
@@ -4235,6 +4238,7 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     builtTurn: 1,
     lossStreak: 0,
   });
+  setPublicStock(city, 'steel', 1000); // cover the critical reserve so private solar can consume its steel input
   setPrivateStockTotal(city, 'steel', 100);
   city.marketPricesCents!.steel = 330; // 50% of 6.60 base price
   city.marketPrices!.steel = 3.3;
@@ -4305,6 +4309,8 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
 
     setPublicStock(city, 'iron', 100);
     setPublicStock(city, 'coal', 100);
+    setPublicStock(city, 'steel', 1000);
+    setPrivateStockTotal(city, 'steel', 1000);
     setPrivateStockTotal(city, 'iron', 0);
     setPrivateStockTotal(city, 'coal', 0);
     state.autoTradeRules![faction] = scenario.saleEnabled
@@ -4430,11 +4436,12 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
   state.turn = 16;
   const { city, asset: first } = prepareLossTestAsset(state, 'steel_mill', 10, 'shared-input-mill-a');
   first.builtTurn = 15;
+  first.cashCents = 100_000;
   const second: PropertyAsset = {
     ...first,
     id: 'shared-input-mill-b',
     equityCents: { ...first.equityCents },
-    cashCents: 0,
+    cashCents: 100_000,
     investmentBufferCents: 0,
   };
   state.assets.push(second);
@@ -4456,6 +4463,8 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
   setPublicStock(city, 'coal', 0);
   setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.iron);
   setPrivateStockTotal(city, 'coal', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.coal);
+  setPublicStock(city, 'steel', 1000);
+  setPrivateStockTotal(city, 'steel', 1000);
   const ironBefore = getWarehouseTotal(city, 'iron', 'total');
   const ledger: MoneyTransferRecord[] = [];
   const summary = runCityPropertyTurn(state, city, {
@@ -4509,6 +4518,8 @@ test('runCityPropertyTurn does not consume inputs when neither the enterprise no
   });
   setPublicStock(city, 'iron', 100);
   setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'steel', 1000);
+  setPrivateStockTotal(city, 'steel', 1000);
   const ironBefore = getWarehouseTotal(city, 'iron', 'total');
   const summary = runCityPropertyTurn(state, city, {
     allowAIExpansion: false,
