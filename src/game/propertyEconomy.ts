@@ -3459,7 +3459,10 @@ export function runCityPropertyTurn(
       );
       const allowPoolLossCall =
         PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
-      let fundingRatio = 1;
+      let fundingRatio =
+        OWNER_STOCK_ORDER.some((owner) => Math.max(0, Math.trunc(fundingShares[owner] ?? 0)) > 0)
+          ? 1
+          : 0;
       for (const owner of OWNER_STOCK_ORDER) {
         const share = Math.max(0, Math.trunc(fundingShares[owner] ?? 0));
         if (share <= 0) continue;
