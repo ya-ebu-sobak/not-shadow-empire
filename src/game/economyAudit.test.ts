@@ -6101,8 +6101,33 @@ test('police state_steel_below_reserve diagnostic includes the shortage details'
   });
   assert.equal(detail.cause, 'state_steel_below_reserve');
   assert.ok(detail.message.includes('гос. доступно 0.0 из 190.0'));
-  assert.ok(detail.message.includes('резерв 997.0'));
+  assert.ok(detail.message.includes('требуемый резерв 997.0'));
   assert.ok(detail.message.includes('причина: госсталь на складе не превышает резерв'));
+});
+
+test('locked state steel does not cover the private critical steel reserve', () => {
+  const state = makeStartedTestState(961);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  setPublicStock(city, 'steel', 100);
+  setPrivateStockTotal(city, 'steel', 100);
+  const reserve = toStockUnits(150);
+  const availablePrivate = () =>
+    (['workers', 'specialists', 'elites'] as const).reduce(
+      (sum, key) =>
+        sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, {
+          criticalStateSteelReserveUnits: reserve,
+        }),
+      0
+    );
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 0, sellAboveStock: 0 };
+  assert.equal(availablePrivate(), toStockUnits(0),
+    'locked state steel must not cover any part of the private critical reserve');
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 100, sellAboveStock: 0.01 };
+  assert.equal(availablePrivate(), toStockUnits(50),
+    'when state sales are enabled, the 100 state steel covers that part of the 150 reserve');
 });
 
 test('steel-chain reserve is consumed sequentially against live owner-key balances', () => {
