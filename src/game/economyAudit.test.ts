@@ -138,7 +138,7 @@ import {
   toStockUnits,
   tradeStockAtomic,
 } from './warehouse';
-import type { AssetSector, City, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset } from './types';
+import type { AssetSector, City, GameState, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
