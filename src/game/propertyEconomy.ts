@@ -1113,6 +1113,14 @@ export function getAssetInputSellerAskUnits(
   ));
 }
 
+/** Apply a construction-only reduction to the remaining critical steel reserve. */
+export function reduceCriticalSteelReserveForConstruction(
+  reserveUnits: number,
+  steelSpentUnits: number
+): number {
+  return Math.max(0, Math.trunc(reserveUnits) - Math.max(0, Math.trunc(steelSpentUnits)));
+}
+
 export function getInputBuyMaterialAccessOptions(
   stateShare: number,
   forceStateSaleFlag: boolean,
@@ -8401,9 +8409,9 @@ function runCityPaybackInvestment(
       .reduce((sum, charge) => sum + charge.units, 0);
     if (steelSpent <= 0) return;
     if (STEEL_CHAIN_SECTORS.has(sector)) {
-      opts.earlySteelChainReserveUnits = Math.max(0, (opts.earlySteelChainReserveUnits ?? 0) - steelSpent);
+      opts.earlySteelChainReserveUnits = reduceCriticalSteelReserveForConstruction(opts.earlySteelChainReserveUnits ?? 0, steelSpent);
     } else if (sector === 'consumer_goods_factory') {
-      opts.earlyCgfReserveUnits = Math.max(0, (opts.earlyCgfReserveUnits ?? 0) - steelSpent);
+      opts.earlyCgfReserveUnits = reduceCriticalSteelReserveForConstruction(opts.earlyCgfReserveUnits ?? 0, steelSpent);
     }
     criticalSteelReserveRemaining =
       Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
