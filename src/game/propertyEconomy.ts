@@ -1156,10 +1156,13 @@ export function getMaterialKeyAvailUnits(
   if (key !== 'state') {
     if (resource === 'steel' && opts?.preservePrivateSteel) return raw;
     // The ordinary state sale floor never spills onto private warehouses.
-    // Only the critical chain reserve may spill over, and only the portion
-    // not already covered by the live state-steel balance is protected here.
-    // Locked state steel cannot satisfy a private construction reserve.
-    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - stateSteelUnits);
+    // Only the critical chain reserve may spill over onto private warehouses.
+    // State steel covers that reserve only while state-warehouse sales are enabled;
+    // locked state steel cannot satisfy a private construction reserve.
+    let privateCriticalRemaining = Math.max(
+      0,
+      criticalReserveUnits - (saleEnabled ? stateSteelUnits : 0)
+    );
     for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
         Math.max(0, getWarehouseQty(city, resource, privateKey)),
@@ -6189,6 +6192,9 @@ export function runCityPropertyTurn(
           const ownSet = new Set(ownKeys);
           sellerOrder.push(...restOrder.filter((k) => !ownSet.has(k)));
         }
+        // Invariant: preflight reserves exact per-asset/per-seller quantities in
+        // plannedInputPurchasesByAsset. Payment must consume only those reservations;
+        // do not recompute availability here, or preflight and tradeStockAtomic can diverge.
         const plannedSellerUnits = plannedInputPurchasesByAsset.get(a.id)?.[rk] ?? {};
         for (const sellerKey of sellerOrder) {
           if (remainingUnits <= 0) break;
@@ -8057,8 +8063,9 @@ function attemptPoliceInvestmentForClass(
       city.owner >= 0
         ? fromStockUnits(getMaterialKeyAvailUnits(city, ck, 'state', 'steel', state, policeMatAccess))
         : 0;
-    // Report the actual effective floor, not stock - purchasable (which clamps 997 to 190).
-    // Keep both reserve sources separate until this diagnostic field is assembled.
+    // This is a required reserve threshold (ordinary floor vs. critical chain reserve),
+    // NOT the amount physically present in the state warehouse. It may exceed stateSteel.
+    // Report the threshold itself, not stock - purchasable (which clamps 997 to 190).
     const criticalStateSteelReserve = fromStockUnits(
       Math.max(0, Math.trunc(policeMatAccess.criticalStateSteelReserveUnits ?? 0))
     );
