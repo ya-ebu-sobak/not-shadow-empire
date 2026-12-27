@@ -3205,12 +3205,11 @@ export function runCityPropertyTurn(
   };
   const earlyHasIronAsset = cityAssets.some((a) => a.sector === 'iron' && a.units > 0 && !a.paused);
   const earlyIronSite = !earlyHasIronAsset && Boolean(findCandidateHexForSector(state, city, 'iron'));
-  const earlyRecyclerIronSource = cityAssets.some((a) => {
-    if (a.sector !== 'recycler' || a.units <= 0 || a.paused) return false;
-    if ((a.lastOutput ?? 0) > 0.05) return true;
-    const tile = getTileByHexId(state, a.hexId);
-    return Boolean(tile?.ruins && getRuinsRemaining(tile) > 0);
-  });
+  const earlyRecyclerIronSource =
+    (summary.produced.iron ?? 0) > 0.05 ||
+    cityAssets.some(
+      (a) => a.sector === 'recycler' && a.units > 0 && !a.paused && (a.lastOutput ?? 0) > 0.05
+    );
   const earlyHasIronSupply = earlyHasIronAsset || earlyIronSite || earlyRecyclerIronSource;
   const earlyHasCoalLink = cityAssets.some(
     (a) => (a.sector === 'coal' || a.sector === 'charcoal_kiln') && a.units > 0 && !a.paused
@@ -7963,12 +7962,15 @@ function runCityPaybackInvestment(
     );
   const hasLiveCoalLink = () => hasLiveSector('coal') || hasLiveSector('charcoal_kiln');
   const hasLiveRecyclerIronSupply = () =>
-    (state.assets ?? []).some((a) => {
-      if (a.cityId !== city.id || a.sector !== 'recycler' || a.units <= 0 || a.paused) return false;
-      if ((a.lastOutput ?? 0) > 0.05) return true;
-      const tile = getTileByHexId(state, a.hexId);
-      return Boolean(tile?.ruins && getRuinsRemaining(tile) > 0);
-    });
+    (opts.summary?.produced.iron ?? 0) > 0.05 ||
+    (state.assets ?? []).some(
+      (a) =>
+        a.cityId === city.id &&
+        a.sector === 'recycler' &&
+        a.units > 0 &&
+        !a.paused &&
+        (a.lastOutput ?? 0) > 0.05
+    );
   const hasAnyWater =
     hasSector('water') || hasSector('glacier_water') || hasSector('wind_water');
   const hasCoalOrKiln = hasSector('coal') || hasSector('charcoal_kiln');
