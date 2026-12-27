@@ -3663,7 +3663,16 @@ test('security_hq private police construction handles partial steel, reports exa
   assert.equal(sumOpen.driftCents, 0);
   assert.equal(sumAllMoneyCents(state) - sumOpen.salvagedCreditsCents, worldBeforeOpen);
   const openedPolice = state.assets.find((a) => a.cityId === city.id && a.sector === 'security_hq' && a.units > 0);
-  assert.ok(openedPolice, 'adaptive step sizing must open a 1-unit private police asset with 45 private steel');
+  assert.ok(
+    openedPolice,
+    [
+      'adaptive step sizing must open a 1-unit private police asset with 45 private steel',
+      `stopReason=${city.policeInvestStopReason ?? 'none'}`,
+      `stopDetail=${JSON.stringify(city.policeInvestStopDetail ?? null)}`,
+      `privateSteelRemaining=${getWarehouseTotal(city, 'steel', 'privateTotal')}`,
+      `stateSteel=${getWarehouseTotal(city, 'steel', 'state')}`,
+    ].join('; ')
+  );
   assert.equal(openedPolice!.units, 1);
 
   // Case 4: state sale flag ON with sellAboveStock = 100, state steel = 130 (surplus 30), private steel = 0 -> expands using surplus, keeps reserve >= 100
