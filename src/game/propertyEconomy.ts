@@ -3135,6 +3135,7 @@ export function runCityPropertyTurn(
   const remainingInputCashCentsByAsset = new Map<string, number>();
   const assetOutputQty = new Map<string, number>();
   const projectedFreshInputUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
+  const projectedFreshCapacityRemaining: Partial<Record<PhysicalResourceKey, { state: number; private: number }>> = {};
   const assetHeatCapacity = new Map<string, number>();
   const assetHeatSupplied = new Map<string, number>();
   const assetRevenueCents = new Map<string, number>();
@@ -4235,12 +4236,21 @@ export function runCityPropertyTurn(
     if (producer.equityCents.elites > 0) weights.elites = producer.equityCents.elites;
     const fallback: OwnerKey[] = liveKeys.length > 0 ? liveKeys : (isNeutral ? ['workers'] : ['state']);
     const split = splitStockUnits(totalUnits, weights, order, fallback);
+    if (!projectedFreshCapacityRemaining[outResource]) {
+      projectedFreshCapacityRemaining[outResource] = {
+        state: Math.max(0, getWarehouseFreeUnits(state, city, 'state', outResource)),
+        private: Math.max(0, getWarehouseFreeUnits(state, city, 'workers', outResource)),
+      };
+    }
+    const capacity = projectedFreshCapacityRemaining[outResource]!;
     for (const sellerKey of order) {
       const offered = Math.max(0, Math.trunc(split[sellerKey] ?? 0));
       if (offered <= 0) continue;
-      const free = Math.max(0, getWarehouseFreeUnits(state, city, sellerKey, outResource));
-      const accepted = Math.min(offered, free);
+      const isStateSeller = sellerKey === 'state';
+      const accepted = Math.min(offered, isStateSeller ? capacity.state : capacity.private);
       if (accepted <= 0) continue;
+      if (isStateSeller) capacity.state -= accepted;
+      else capacity.private -= accepted;
       if (!projectedFreshInputUnits[outResource]) projectedFreshInputUnits[outResource] = {};
       projectedFreshInputUnits[outResource]![sellerKey] =
         Math.max(0, Math.trunc(projectedFreshInputUnits[outResource]![sellerKey] ?? 0)) + accepted;
