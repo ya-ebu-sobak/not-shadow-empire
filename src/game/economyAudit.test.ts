@@ -5780,9 +5780,9 @@ test('police state_steel_below_reserve diagnostic includes the shortage details'
     chunkUnits: 1,
     requiredSteel: 30,
     requiredHitech: 0,
-    privateSteel: 30,
-    stateSteel: 40,
-    stateSteelReserve: 50,
+    privateSteel: 97,
+    stateSteel: 190,
+    stateSteelReserve: 997,
     stateSteelPurchasable: 0,
     stateSaleEnabled: true,
     remoteSteel: 0,
@@ -5793,7 +5793,8 @@ test('police state_steel_below_reserve diagnostic includes the shortage details'
     investPoolCents: 0,
   });
   assert.equal(detail.cause, 'state_steel_below_reserve');
-  assert.ok(detail.message.includes('гос. доступно 0.0 из 40.0'));
+  assert.ok(detail.message.includes('гос. доступно 0.0 из 190.0'));
+  assert.ok(detail.message.includes('резерв 997.0'));
   assert.ok(detail.message.includes('причина: госсталь на складе не превышает резерв'));
 });
 
