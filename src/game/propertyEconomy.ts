@@ -5697,7 +5697,7 @@ export function runCityPropertyTurn(
           );
           const avail = getMaterialKeyAvailUnits(
             city,
-            assetStateShare >= 0.999 ? 'state' : 'elites',
+            assetStateShare >= 1 ? 'state' : 'elites',
             sellerKey,
             rk,
             state,
