@@ -5730,6 +5730,7 @@ test('state sale reserve 997 protects 190 state steel without blocking 97 privat
     state.autoTradeRules![faction] = {
       steel: { sellBalancePct: 100, sellAboveStock: 997 },
     };
+    assert.equal(isStateWarehouseSaleEnabled(state, city, 'steel'), true);
     setPublicStock(city, 'steel', 190);
     setPrivateStockTotal(city, 'steel', 97);
     setPrivateStockTotal(city, 'hitech', 500);
