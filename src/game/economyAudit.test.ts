@@ -117,7 +117,7 @@ import {
   unwindAssetBufferRefund,
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
-import { isCityFoodOrWaterDeficit } from './security';
+import { classifyPoliceMaterialShortage, isCityFoodOrWaterDeficit } from './security';
 import { syncFactionStockpilesFromCities } from './logistics';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
 import {
@@ -5673,11 +5673,36 @@ test('state standard steel reserve never spills onto private stock or blocks pri
       { ...access, reason: `test_private_standard_reserve:${sector}` }
     );
     assert.equal(consumed.ok, true, `${sector}: private construction must consume its steel`);
-    assert.ok(
-      getWarehouseTotal(city, 'steel', 'privateTotal') < privateBefore,
-      `${sector}: private steel must actually be spent`
+    assert.equal(
+      Number((privateBefore - getWarehouseTotal(city, 'steel', 'privateTotal')).toFixed(2)),
+      check.cost.steel,
+      `${sector}: private construction must spend the exact steel cost from private stock`
     );
   }
+});
+
+test('police state_steel_below_reserve diagnostic includes the shortage details', () => {
+  const detail = classifyPoliceMaterialShortage({
+    classKey: 'elites',
+    isOpening: true,
+    chunkUnits: 1,
+    requiredSteel: 30,
+    requiredHitech: 0,
+    privateSteel: 30,
+    stateSteel: 40,
+    stateSteelReserve: 50,
+    stateSteelPurchasable: 0,
+    stateSaleEnabled: true,
+    remoteSteel: 0,
+    privateHitech: 0,
+    stateHitech: 0,
+    estimatedMaterialCostCents: 0,
+    estimatedBuildCostCents: 0,
+    investPoolCents: 0,
+  });
+  assert.equal(detail.cause, 'state_steel_below_reserve');
+  assert.ok(detail.message.includes('гос. доступно 0.0 из 40.0'));
+  assert.ok(detail.message.includes('причина: госсталь на складе не превышает резерв'));
 });
 
 test('steel-chain reserve is consumed sequentially against live owner-key balances', () => {
