@@ -1053,6 +1053,8 @@ export interface MaterialAccessOptions {
   privateKeysFirst?: boolean;
   /** Extra protected state steel reserve (in stock units) for pending critical openings (goods factory / steel mill). */
   criticalStateSteelReserveUnits?: number;
+  /** Steel-chain assets may consume the protected reserve; callers must reduce the remaining reserve. */
+  allowCriticalReserveSpend?: boolean;
 }
 
 /**
@@ -1088,20 +1090,39 @@ function getMaterialKeyAvailUnits(
   if (raw <= 0) return raw;
   if (key !== 'state') return raw;
   const extraReserveUnits =
-    resource === 'steel'
+    resource === 'steel' && !opts?.allowCriticalReserveSpend
       ? Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0))
       : 0;
-  if (owner === 'state') return Math.max(0, raw - extraReserveUnits);
-  if (!opts?.enforceStateSaleFlag) return Math.max(0, raw - extraReserveUnits);
-  const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
-  if (saleEnabled) {
-    // Always enforce the effective state reserve floor (explicit sellAboveStock or default reserve),
-    // whether sale mode is configured by percentage (sellBalancePct) or stock threshold.
-    // Critical-opening steel reserve is added on top so non-critical spending cannot consume it.
-    const reserveUnits = getStateMaterialReserveUnits(state, city, resource) + extraReserveUnits;
-    return Math.max(0, raw - reserveUnits);
+  if (owner === 'state') return raw;
+
+  // Allocate the critical reserve across the aggregate owner stock in deterministic order.
+  // This protects private stock too when the state warehouse alone cannot cover the reserve.
+  let criticalForKey = 0;
+  if (extraReserveUnits > 0) {
+    let remaining = extraReserveUnits;
+    const liveKeys = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
+    const reserveOrder = OWNER_STOCK_ORDER.filter(
+      (k) => k === 'state' ? city.owner >= 0 : liveKeys.includes(k)
+    );
+    for (const reserveKey of reserveOrder) {
+      const allocated = Math.min(
+        Math.max(0, getWarehouseQty(city, resource, reserveKey)),
+        remaining
+      );
+      if (reserveKey === key) criticalForKey = allocated;
+      remaining -= allocated;
+      if (remaining <= 0) break;
+    }
   }
-  return 0;
+
+  if (key !== 'state') return Math.max(0, raw - criticalForKey);
+  const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
+  if (opts?.enforceStateSaleFlag && !saleEnabled) return 0;
+  const standardReserve = saleEnabled
+    ? getStateMaterialReserveUnits(state, city, resource)
+    : 0;
+  // The ordinary public floor and critical reserve overlap; never add them together.
+  return Math.max(0, raw - Math.max(standardReserve, criticalForKey));
 }
 
 /**
@@ -3135,6 +3156,54 @@ export function runCityPropertyTurn(
     const eqTot = totalEquityCents(a.equityCents);
     return isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
   };
+
+  // Compute the steel protection before asset input purchases and village trade.
+  // The reserve is based on viable future supply, not on whether a deposit is already discovered.
+  const earlyOpeningSteelUnits = (sector: AssetSector): number => {
+    const starterUnits = SECTOR_DEFS[sector].starterUnits ?? 1;
+    return toStockUnits(computeAssetMaterialCost(sector, starterUnits, true, 0, 1).steel);
+  };
+  const earlyHasIronAsset = cityAssets.some((a) => a.sector === 'iron' && a.units > 0 && !a.paused);
+  const earlyIronSite = !earlyHasIronAsset && Boolean(findCandidateHexForSector(state, city, 'iron'));
+  const earlyRecyclerIronSource = cityAssets.some((a) => {
+    if (a.sector !== 'recycler' || a.units <= 0 || a.paused) return false;
+    if ((a.lastOutput ?? 0) > 0.05) return true;
+    const tile = getTileByHexId(state, a.hexId);
+    return Boolean(tile?.ruins && getRuinsRemaining(tile) > 0);
+  });
+  const earlyHasIronSupply = earlyHasIronAsset || earlyIronSite || earlyRecyclerIronSource;
+  const earlyHasCoalLink = cityAssets.some(
+    (a) => (a.sector === 'coal' || a.sector === 'charcoal_kiln') && a.units > 0 && !a.paused
+  );
+  const earlyHasMill = cityAssets.some((a) => a.sector === 'steel_mill' && a.units > 0 && !a.paused);
+  const earlyCoalSite = !earlyHasCoalLink && Boolean(findCandidateHexForSector(state, city, 'coal'));
+  const earlyKilnSite = !earlyHasCoalLink && Boolean(findCandidateHexForSector(state, city, 'charcoal_kiln'));
+  const earlySteelDemand = Math.max(getCitySteelBuildDemandAvg(city), STEEL_CHAIN_FORECAST_MIN_DEMAND);
+  let earlySteelChainReserveUnits = 0;
+  if (earlyHasIronSupply && earlySteelDemand > 1e-6) {
+    // Recycler inflow replaces the iron mine requirement; do not reserve steel for an impossible mine.
+    if (!earlyHasIronAsset && earlyIronSite) {
+      earlySteelChainReserveUnits += earlyOpeningSteelUnits('iron');
+    }
+    if (!earlyHasCoalLink) {
+      if (earlyCoalSite) earlySteelChainReserveUnits += earlyOpeningSteelUnits('coal');
+      else if (earlyKilnSite) earlySteelChainReserveUnits += earlyOpeningSteelUnits('charcoal_kiln');
+    }
+    if (!earlyHasMill) earlySteelChainReserveUnits += earlyOpeningSteelUnits('steel_mill');
+  }
+  const earlyHasCgf = cityAssets.some((a) => a.sector === 'consumer_goods_factory' && a.units > 0 && !a.paused);
+  const earlyCgfSteelNeed = earlyOpeningSteelUnits('consumer_goods_factory');
+  const earlyHasSteelChain = earlyHasMill || earlyHasIronAsset || earlyHasCoalLink;
+  const earlyGoodsNeed = !earlyHasCgf && (
+    isGoodsPriceNearCeiling(city) || getCityResourceTurnsCover(state, city, 'goods') < 3
+  );
+  const earlyTotalSteel = toStockUnits(getWarehouseTotal(city, 'steel', 'total'));
+  const earlyCgfReserveUnits = earlyGoodsNeed &&
+    (earlyHasSteelChain || earlyTotalSteel >= earlyCgfSteelNeed)
+    ? earlyCgfSteelNeed
+    : 0;
+  let criticalSteelReserveRemaining = earlySteelChainReserveUnits + earlyCgfReserveUnits;
+  const criticalSteelReserveUnits = criticalSteelReserveRemaining;
   const allocatedPubByAsset = new Map<string, number>();
   const allocatedPrivByAsset = new Map<string, number>();
   for (const a of cityAssets) {
@@ -5260,8 +5329,12 @@ export function runCityPropertyTurn(
     // Raw resources are forbidden and public/state stock is never sold to villages.
     for (const rk of VILLAGE_BUY_ALLOWLIST) {
       const privAvail = getWarehouseTotal(city, rk, 'privateTotal');
-      const privSafetyReserve = rk === 'steel' ? 20 : rk === 'goods' ? 10 : rk === 'hitech' ? 5 : 0;
-      const privExportable = Math.max(0, privAvail - privSafetyReserve);
+      const stateAvail = getWarehouseTotal(city, rk, 'state');
+      const criticalPrivateReserve = rk === 'steel'
+        ? Math.max(0, criticalSteelReserveRemaining - toStockUnits(stateAvail))
+        : 0;
+      const standardPrivateReserve = rk === 'steel' ? 20 : rk === 'goods' ? 10 : rk === 'hitech' ? 5 : 0;
+      const privExportable = Math.max(0, privAvail - Math.max(standardPrivateReserve, fromStockUnits(criticalPrivateReserve)));
       const exportable = privExportable;
       const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk];
       const buyQty = Math.min(exportable, demand);
@@ -5568,8 +5641,28 @@ export function runCityPropertyTurn(
         }
         for (const sellerKey of sellerOrder) {
           if (remainingUnits <= 0) break;
-          const avail = getWarehouseQty(city, rk, sellerKey);
-          const ask = Math.min(avail, remainingUnits);
+          const assetStateShare = getAssetStateShare(a);
+          const isCriticalSteelChainAsset = rk === 'steel' && STEEL_CHAIN_SECTORS.has(a.sector);
+          const stateDemandCap = sellerKey === 'state'
+            ? Math.floor(toStockUnits(amt) * assetStateShare)
+            : Number.MAX_SAFE_INTEGER;
+          const stateAlreadyBought = sellerKey === 'state' ? 0 : 0;
+          const materialAccess: MaterialAccessOptions = {
+            enforceStateSaleFlag: assetStateShare < 0.999,
+            allowStateSurplusAboveReserve: true,
+            privateKeysFirst: true,
+            criticalStateSteelReserveUnits: rk === 'steel' ? criticalSteelReserveRemaining : 0,
+            allowCriticalReserveSpend: isCriticalSteelChainAsset,
+          };
+          const avail = getMaterialKeyAvailUnits(
+            city,
+            assetStateShare >= 0.999 ? 'state' : 'elites',
+            sellerKey,
+            rk,
+            state,
+            materialAccess
+          );
+          const ask = Math.min(avail, remainingUnits, stateDemandCap);
           if (ask <= 0) continue;
           const res = tradeStockAtomic(state, {
             cityId: city.id,
@@ -5585,6 +5678,9 @@ export function runCityPropertyTurn(
           });
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
+          if (isCriticalSteelChainAsset) {
+            criticalSteelReserveRemaining = Math.max(0, criticalSteelReserveRemaining - res.movedUnits);
+          }
           releaseHoldUnits(rk, sellerKey, res.movedUnits);
           summary.totalInputSpendCents += res.paidCents;
           for (const ap of res.assetPayments) {
