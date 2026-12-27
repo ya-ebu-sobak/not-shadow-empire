@@ -853,6 +853,7 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
   setPublicStock(city, 'iron', 100);
   setPublicStock(city, 'coal', 100);
   setPublicStock(city, 'steel', 1000); // cover the solar plant input and critical steel reserve
+  setPrivateStockTotal(city, 'steel', 100); // the private iron mine must buy its own steel input
   setPrivateStockTotal(city, 'coal', 100); // the fully private mill cannot buy state coal
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
