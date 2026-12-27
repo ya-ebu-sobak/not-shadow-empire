@@ -1053,8 +1053,6 @@ export interface MaterialAccessOptions {
   privateKeysFirst?: boolean;
   /** Extra protected state steel reserve (in stock units) for pending critical openings (goods factory / steel mill). */
   criticalStateSteelReserveUnits?: number;
-  /** Steel-chain assets may consume the protected reserve; callers must reduce the remaining reserve. */
-  allowCriticalReserveSpend?: boolean;
 }
 
 /**
@@ -1089,7 +1087,7 @@ function getMaterialKeyAvailUnits(
   const raw = getWarehouseQty(city, resource, key);
   if (raw <= 0) return raw;
   const extraReserveUnits =
-    resource === 'steel' && !opts?.allowCriticalReserveSpend
+    resource === 'steel'
       ? Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0))
       : 0;
   // Allocate the critical reserve across all owner keys in deterministic order.
@@ -8989,9 +8987,17 @@ function runCityPaybackInvestment(
         });
         if (isCgf) {
           consumerGoodsOpened = true;
+          opts.earlyCgfReserveUnits = Math.max(
+            0,
+            (opts.earlyCgfReserveUnits ?? 0) - openingSteelUnits('consumer_goods_factory')
+          );
         }
         if (isChainPiece) {
           steelChainOpenedThisTurn = true;
+          opts.earlySteelChainReserveUnits = Math.max(
+            0,
+            (opts.earlySteelChainReserveUnits ?? 0) - openingSteelUnits(oc.sector)
+          );
         }
         recordNeedInvestment(oc.category);
         openCandidates.splice(i, 1);
