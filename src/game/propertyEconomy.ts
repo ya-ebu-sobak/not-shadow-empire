@@ -1318,6 +1318,7 @@ export function checkAssetMaterialCost(
     allowStateSurplusAboveReserve: Boolean(opts?.allowStateSurplusAboveReserve),
     privateKeysFirst: Boolean(opts?.privateKeysFirst),
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
+    preservePrivateSteel: Boolean(opts?.preservePrivateSteel),
   };
   const localSum = (rk: PhysicalResourceKey) => {
     let u = 0;
@@ -1401,6 +1402,7 @@ function planLocalMaterialSlices(
   const accessWithReserve: MaterialAccessOptions = {
     ...access,
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(access.criticalStateSteelReserveUnits ?? 0)),
+    preservePrivateSteel: Boolean(access.preservePrivateSteel),
   };
   const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }> = [];
   let missing = false;
@@ -1451,6 +1453,7 @@ export function consumeAssetMaterialCost(
     allowStateSurplusAboveReserve: Boolean(opts?.allowStateSurplusAboveReserve),
     privateKeysFirst: Boolean(opts?.privateKeysFirst),
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
+    preservePrivateSteel: Boolean(opts?.preservePrivateSteel),
   };
   const check = checkAssetMaterialCost(
     city,
@@ -7577,10 +7580,8 @@ function attemptPoliceInvestmentForClass(
       city.owner >= 0
         ? fromStockUnits(getMaterialKeyAvailUnits(city, ck, 'state', 'steel', state, policeMatAccess))
         : 0;
-    // Report the effective state floor, including the portion held by critical-chain
-    // protection. With state sales enabled this makes the displayed invariant exact:
-    // purchasable = max(0, state stock - effective reserve).
-    // Report the configured reserve itself. Inferring it from stock - purchasable
+    // Report the configured standard reserve itself, without clamping it to current stock.
+    // Critical steel protection is tracked separately and must not rewrite this diagnostic. Inferring it from stock - purchasable
     // incorrectly clamps a reserve larger than the current stock (e.g. 997 -> 190).
     const stateSteelReserve = ordinaryStateSteelReserve;
     const estMatCharge =
