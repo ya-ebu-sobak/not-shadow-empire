@@ -6158,7 +6158,7 @@ test('state:fresh input buy follows sale flag, with fully state-owned assets exe
     'mixed/private buyers cannot buy stored or same-turn fresh state steel when sale is disabled'
   );
 
-  const stateOwnedAccess = getInputBuyMaterialAccessOptions(1, isStateFreshPurchase && 1 < 1, 0);
+  const stateOwnedAccess = getInputBuyMaterialAccessOptions(1, false, 0);
   assert.equal(stateOwnedAccess.enforceStateSaleFlag, false);
   assert.ok(
     getMaterialKeyAvailUnits(city, 'state', 'state', 'steel', state, stateOwnedAccess) > 0,
