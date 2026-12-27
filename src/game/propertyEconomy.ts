@@ -3196,7 +3196,9 @@ export function runCityPropertyTurn(
     (earlyHasSteelChain || earlyTotalSteel >= earlyCgfSteelNeed)
     ? earlyCgfSteelNeed
     : 0;
-  let criticalSteelReserveRemaining = earlySteelChainReserveUnits + earlyCgfReserveUnits;
+  let earlySteelChainReserveRemaining = earlySteelChainReserveUnits;
+  let earlyCgfReserveRemaining = earlyCgfReserveUnits;
+  let criticalSteelReserveRemaining = earlySteelChainReserveRemaining + earlyCgfReserveRemaining;
   const allocatedPubByAsset = new Map<string, number>();
   const allocatedPrivByAsset = new Map<string, number>();
   for (const a of cityAssets) {
@@ -5643,8 +5645,9 @@ export function runCityPropertyTurn(
             enforceStateSaleFlag: assetStateShare < 0.999,
             allowStateSurplusAboveReserve: true,
             privateKeysFirst: true,
-            criticalStateSteelReserveUnits: rk === 'steel' ? criticalSteelReserveRemaining : 0,
-            allowCriticalReserveSpend: isCriticalSteelChainAsset,
+            criticalStateSteelReserveUnits: rk === 'steel'
+              ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
+              : 0,
           };
           const avail = getMaterialKeyAvailUnits(
             city,
@@ -5671,7 +5674,8 @@ export function runCityPropertyTurn(
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
           if (isCriticalSteelChainAsset) {
-            criticalSteelReserveRemaining = Math.max(0, criticalSteelReserveRemaining - res.movedUnits);
+            earlySteelChainReserveRemaining = Math.max(0, earlySteelChainReserveRemaining - res.movedUnits);
+            criticalSteelReserveRemaining = earlySteelChainReserveRemaining + earlyCgfReserveRemaining;
           }
           releaseHoldUnits(rk, sellerKey, res.movedUnits);
           summary.totalInputSpendCents += res.paidCents;
@@ -6634,6 +6638,8 @@ export function runCityPropertyTurn(
       ownerLossCallShortfallCents,
       freshOutput,
       civTier,
+      earlySteelChainReserveUnits: earlySteelChainReserveRemaining,
+      earlyCgfReserveUnits: earlyCgfReserveRemaining,
     });
     summary.totalInvestmentsCents = investResult.investedCents;
     summary.assetsExpanded = investResult.expandedCount;
@@ -7847,6 +7853,8 @@ function runCityPaybackInvestment(
     ownerLossCallShortfallCents?: Partial<Record<OwnerKey, number>>;
     freshOutput?: FreshOutputRegistry;
     civTier?: CivTier;
+    earlySteelChainReserveUnits?: number;
+    earlyCgfReserveUnits?: number;
   }
 ): { investedCents: number; expandedCount: number; openedCount: number } {
   let investedCents = 0;
@@ -8288,19 +8296,28 @@ function runCityPaybackInvestment(
     return cgfOpeningSteelUnits;
   };
   const getCriticalReserveUnitsForSector = (sector: AssetSector, isOpening: boolean): number => {
-    const cgfReserve = getCgfReserveUnits();
+    const earlyCgfReserve = Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0));
+    const earlyChainReserve = Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
+    const cgfReserve = Math.max(getCgfReserveUnits(), earlyCgfReserve);
     if (isOpening && sector === 'consumer_goods_factory') {
-      // Once the chain has started, preserve steel reserved for finishing the mill/links.
-      // An unstarted chain must not block the critical consumer goods factory opening.
-      return hasStartedSteelChain() ? getChainReserveUnits() : 0;
+      // Preserve the remaining steel-chain links, but not the factory's own opening cost.
+      return Math.max(getChainReserveUnits(), earlyChainReserve);
     }
     if (STEEL_CHAIN_SECTORS.has(sector)) {
-      return cgfReserve + getChainReserveUnits(sector);
+      const ownOpening = isOpening ? openingSteelUnits(sector) : 0;
+      return cgfReserve + Math.max(getChainReserveUnits(sector), Math.max(0, earlyChainReserve - ownOpening));
     }
-    return cgfReserve + getChainReserveUnits();
+    return Math.max(
+      getCgfReserveUnits() + getChainReserveUnits(),
+      cgfReserve + earlyChainReserve
+    );
   };
   const getTotalCriticalSteelReserveUnits = (): number =>
-    getCgfReserveUnits() + (hasStartedSteelChain() ? getChainReserveUnits() : 0);
+    Math.max(
+      getCgfReserveUnits() + (hasStartedSteelChain() ? getChainReserveUnits() : 0),
+      Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
+        Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0))
+    );
 
   let consumerGoodsBlockReason: string | undefined;
   let consumerGoodsCandidateAdded = false;
