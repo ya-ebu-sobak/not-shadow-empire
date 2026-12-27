@@ -4370,15 +4370,16 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
 test('runCityPropertyTurn preflights fuel inputs before calculating energy production', () => {
   const state = makeStartedTestState(767);
   state.turn = 16;
-  const { city, asset } = prepareLossTestAsset(state, 'nuclear_plant', 2, 'fuel-input-preflight');
+  const { city, asset } = prepareLossTestAsset(state, 'coal_power', 2, 'fuel-input-preflight');
   asset.cashCents = 100_000;
   asset.builtTurn = 15;
-  setPrivateStockTotal(city, 'uranium', 0.55);
+  setPrivateStockTotal(city, 'coal', 0.75);
   setPrivateStockTotal(city, 'water', 100);
   setPrivateStockTotal(city, 'steel', 100);
+  setPublicStock(city, 'steel', 10_000);
   setPublicStock(city, 'steel', 100);
 
-  const uraniumBefore = getWarehouseTotal(city, 'uranium', 'total');
+  const coalBefore = getWarehouseTotal(city, 'coal', 'total');
   const ledger: MoneyTransferRecord[] = [];
   const summary = runCityPropertyTurn(state, city, {
     allowAIExpansion: false,
@@ -4387,21 +4388,21 @@ test('runCityPropertyTurn preflights fuel inputs before calculating energy produ
   });
 
   assert.ok(Math.abs((asset.lastInputRatio ?? 0) - 0.5) <= 0.02);
-  const uraniumBought =
-    (summary.publicConsumed.uranium ?? 0) + (summary.privateConsumed.uranium ?? 0);
-  assert.ok(Math.abs((summary.consumed.uranium ?? 0) - uraniumBought) <= 0.02);
+  const coalBought =
+    (summary.publicConsumed.coal ?? 0) + (summary.privateConsumed.coal ?? 0);
+  assert.ok(Math.abs((summary.consumed.coal ?? 0) - coalBought) <= 0.02);
   assert.ok(
     Math.abs(
-      uraniumBefore - getWarehouseTotal(city, 'uranium', 'total') - uraniumBought
+      coalBefore - getWarehouseTotal(city, 'coal', 'total') - coalBought
     ) <= 0.02,
-    'uranium warehouse depletion must equal the paid fuel input'
+    'coal warehouse depletion must equal the paid fuel input'
   );
   const laborRatio =
     (asset.lastWorkersNeeded ?? 0) > 0
       ? (asset.lastWorkersAllocated ?? 0) / (asset.lastWorkersNeeded ?? 1)
       : 1;
   const expectedEnergy =
-    SECTOR_DEFS.nuclear_plant.energyProdPerUnit *
+    SECTOR_DEFS.coal_power.energyProdPerUnit *
     asset.units *
     laborRatio *
     (asset.lastInputRatio ?? 0);
@@ -4410,7 +4411,7 @@ test('runCityPropertyTurn preflights fuel inputs before calculating energy produ
     'energy output must scale with the amount of fuel actually purchased'
   );
   assert.ok(
-    ledger.some((entry) => entry.reason.startsWith('input_buy:nuclear_plant:uranium:')),
+    ledger.some((entry) => entry.reason.startsWith('input_buy:coal_power:coal:')),
     'fuel purchase must be settled through the normal input-buy ledger'
   );
 });
