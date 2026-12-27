@@ -5752,7 +5752,44 @@ export function runCityPropertyTurn(
             isStateFreshPurchase,
             maxStateRemaining
           );
-          if (ask <= 0) continue;
+          const inputDiagEnabled =
+            city.id === 'cap-0' && (rk === 'goods' || rk === 'steel' || rk === 'iron');
+          const inputDiagBase = {
+            cityId: city.id,
+            assetId: a.id,
+            sector: a.sector,
+            resource: rk,
+            requestedUnits: toStockUnits(amt),
+            remainingBeforeSellerUnits: remainingUnits,
+            sellerKey,
+            availableUnits: avail,
+            askUnits: ask,
+            stateUnitsBought,
+            maxStateUnits,
+            maxStateRemaining,
+            assetStateShare,
+            criticalReserveUnits:
+              rk === 'steel'
+                ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
+                : 0,
+            isStateFreshPurchase,
+          };
+          if (ask <= 0) {
+            if (inputDiagEnabled) {
+              console.info('[INPUT_BUY_DIAG]', {
+                ...inputDiagBase,
+                movedUnits: 0,
+                paidCents: 0,
+                stopReason:
+                  avail <= 0
+                    ? 'no_available_stock_after_access_and_reserve'
+                    : sellerKey === 'state' && maxStateRemaining <= 0
+                      ? 'state_equity_share_limit'
+                      : 'seller_ask_limited_to_zero',
+              });
+            }
+            continue;
+          }
           const res = tradeStockAtomic(state, {
             cityId: city.id,
             resource: rk,
@@ -5765,6 +5802,21 @@ export function runCityPropertyTurn(
             ledger,
             freshOutput,
           });
+          if (inputDiagEnabled) {
+            console.info('[INPUT_BUY_DIAG]', {
+              ...inputDiagBase,
+              movedUnits: res.movedUnits,
+              paidCents: res.paidCents,
+              remainingAfterSellerUnits: remainingUnits - res.movedUnits,
+              tradeResult: res,
+              stopReason:
+                res.movedUnits <= 0
+                  ? 'trade_stock_atomic_moved_zero'
+                  : res.movedUnits < ask
+                    ? 'trade_stock_atomic_partial_move'
+                    : 'filled_seller_ask',
+            });
+          }
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
           if (sellerKey === 'state') stateUnitsBought += res.movedUnits;
