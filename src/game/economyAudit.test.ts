@@ -5919,19 +5919,29 @@ test('state:fresh input buy enforces state-sale policy and exact 10% state-equit
 });
 
 
-test('ordinary state-warehouse inputs can pay the full remaining demand despite a private asset state-share cap', () => {
+test('all state-warehouse input purchases respect the asset state-share cap', () => {
   const required = toStockUnits(100);
   const stateShareCap = getAssetStateInputLimitUnits(required, 0.1);
   assert.equal(stateShareCap, toStockUnits(10));
   assert.equal(
     getAssetInputSellerAskUnits(toStockUnits(100), required, 'state', false, stateShareCap),
-    required,
-    'ordinary state stock must be allowed to cover the remaining input demand'
+    stateShareCap,
+    'ordinary state stock must respect the asset state-share cap'
   );
   assert.equal(
     getAssetInputSellerAskUnits(toStockUnits(100), required, 'state', true, stateShareCap),
     stateShareCap,
-    'the state-share cap remains in force for fresh state output'
+    'fresh state output must respect the same cap'
+  );
+  assert.equal(
+    getAssetInputSellerAskUnits(toStockUnits(100), required, 'state', false, 0),
+    0,
+    'a fully private asset cannot buy inputs from the state warehouse'
+  );
+  assert.equal(
+    getAssetInputSellerAskUnits(toStockUnits(100), required, 'workers', false, 0),
+    required,
+    'private sellers are not limited by the state equity share'
   );
 });
 
