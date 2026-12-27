@@ -4257,6 +4257,19 @@ export function runCityPropertyTurn(
     }
   }
 
+  // Include the projected fresh claims in the aggregate physical availability
+  // used by tier-level ratios. Seller-level preflight below still applies ownership,
+  // sale-policy, reserve, funding and shared-stock constraints.
+  for (const resource of ['iron', 'coal'] as const) {
+    const projectedUnits = Object.values(projectedFreshInputUnits[resource] ?? {}).reduce(
+      (sum, units) => sum + Math.max(0, Math.trunc(units ?? 0)),
+      0
+    );
+    if (projectedUnits > 0) {
+      availableInputs[resource] = (availableInputs[resource] ?? 0) + fromStockUnits(projectedUnits);
+    }
+  }
+
   // 2e. Physical inputs for non-energy assets (strictly priority-ordered 1 -> 5 from opening stock)
   for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
     const group = byPriority[p];
