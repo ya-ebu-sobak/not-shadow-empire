@@ -1141,6 +1141,10 @@ function buildCitySummary(
   if (wageSwitchedWorkers > 0) {
     issues.push(`переток кадров ${wageSwitchedWorkers}`);
   }
+  const cgfBlockReason = citySummary?.consumerGoodsOpenBlockReason ?? city.consumerGoodsOpenBlockReason;
+  if (cgfBlockReason) {
+    issues.push(`фабрика товаров заблокирована: ${cgfBlockReason}`);
+  }
 
   return {
     cityId: city.id,
@@ -1202,6 +1206,8 @@ function buildCitySummary(
     policeUpkeepRefundedCents: citySummary?.policeUpkeepRefundedCents,
     policeShortfallCents: citySummary?.policeShortfallCents,
     policeInvestStopReason: citySummary?.policeInvestStopReason ?? city.policeInvestStopReason,
+    policeInvestStopDetail: citySummary?.policeInvestStopDetail ?? city.policeInvestStopDetail,
+    consumerGoodsOpenBlockReason: cgfBlockReason,
     classes: (() => {
       const cls = ensureCityClasses(city);
       const out = {} as Record<SocialClassKey, DebugClassSnapshot>;
@@ -1966,6 +1972,12 @@ export function buildDebugLogJson(state: GameState): string {
         ...asset,
         cashCents: asset.cashCents,
         investmentBufferCents: asset.investmentBufferCents,
+        ...(asset.investmentBufferByOwnerCents
+          ? { investmentBufferByOwnerCents: { ...asset.investmentBufferByOwnerCents } }
+          : {}),
+        ...(asset.legacyBufferAlreadyInEquityCents
+          ? { legacyBufferAlreadyInEquityCents: { ...asset.legacyBufferAlreadyInEquityCents } }
+          : {}),
         equityCents: { ...asset.equityCents },
       })),
       neutrals: state.cities.filter((city) => city.owner === -1).map((city) => ({

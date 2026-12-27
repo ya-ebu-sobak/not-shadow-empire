@@ -23,6 +23,7 @@ import {
   SECTOR_DEFS,
   TERRAIN_FERTILITY,
   TERRAIN_NAMES,
+  getAssetHardCap,
   getCityBuildingDemolishRefund,
   getSectorUiCategory,
   hexOpenTotalCostCents,
@@ -42,7 +43,7 @@ import {
 } from '../game/economy';
 import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
-import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getReserveRatioForAsset } from '../game/propertyEconomy';
+import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getAssetExpandCooldownRemaining, getReserveRatioForAsset } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { getBuilderWageMultiplier } from '../game/wages';
 import { getWarehouseTotal } from '../game/warehouse';
@@ -511,14 +512,21 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       reserveRatio
     );
     const creditsOk = Boolean(wallet) && creditsHaveCents >= nextCostCents;
-    const cap = existing.hardCap ?? Number.POSITIVE_INFINITY;
+    const cap = existing.hardCap === null && existing.sector !== 'recycler'
+      ? Number.POSITIVE_INFINITY
+      : getAssetHardCap(existing);
     const belowCap = existing.units < cap;
-    const ok = belowCap && creditsOk && materials.ok;
-    const reason = !belowCap
-      ? `Достигнут лимит гекса (${existing.units}/${cap})`
-      : !creditsOk
-        ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)})`
-        : materials.reason;
+    const expandCd = getAssetExpandCooldownRemaining(existing, state.turn ?? 1);
+    const ok = expandCd <= 0 && belowCap && creditsOk && materials.ok;
+    const reason = expandCd > 0
+      ? `Расширение на перезарядке (ещё ${expandCd} ход.)`
+      : !belowCap
+        ? existing.sector === 'recycler'
+          ? `Достигнут лимит утилизатора (${existing.units}/${cap})`
+          : `Достигнут лимит гекса (${existing.units}/${cap})`
+        : !creditsOk
+          ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)})`
+          : materials.reason;
     const steelCost = materials.cost.steel ?? 0;
     const hitechCost = materials.cost.hitech ?? 0;
     return (
@@ -684,7 +692,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     };
 
     if (forCity && city) {
-      for (const sector of ['hitech_fab', 'heating_plant'] as AssetSector[]) {
+      for (const sector of ['hitech_fab', 'consumer_goods_factory', 'heating_plant'] as AssetSector[]) {
         out.push({
           kind: 'urban_sector',
           sector,

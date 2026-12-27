@@ -2354,6 +2354,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                           'coal',
                           'oil',
                           'steel',
+                          'goods',
                           'fuel',
                           'ammo',
                         ];

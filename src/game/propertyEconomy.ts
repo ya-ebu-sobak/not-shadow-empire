@@ -1,4 +1,6 @@
 import {
+  ASSET_EXPAND_COOLDOWN_TURNS,
+  ASSET_LOSS_GRACE_TURNS,
   ASSET_SECTOR_LIST,
   BASE_CITY_HOUSING_CAP,
   CIV_TIER_META,
@@ -16,13 +18,16 @@ import {
   PAYBACK_MAX_TURNS,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
+  RECYCLER_MAX_UNITS,
   RECYCLER_STEEL_OUTPUT_MULT,
   RECYCLER_WATER_OUTPUT_MULT,
   RICHNESS_MULT,
+  STEEL_MILL_MIN_UNITS,
   ROAD_META,
   ROAD_UPKEEP_WORKER_WAGE_RATIO,
   SECTOR_DEFS,
   SERVICE_KEYS,
+  SEED_STARTING_CONSUMER_GOODS_FACTORY,
   STARTING_BALANCE_BUFFER_MULT,
   STARTING_BALANCE_MAX_ITERATIONS,
   STARTING_BALANCE_STOCK_TURNS,
@@ -50,6 +55,7 @@ import {
   computeNextCityResourcePriceCents,
   computeNextCityServicePriceCents,
   expansionRangeCostCents,
+  getAssetHardCap,
   getBaseMarketPriceCents,
   getBaseServicePriceCents,
   getCityMarketPriceCents,
@@ -98,6 +104,7 @@ import {
   calcCostCents,
   cloneWarehouse,
   consumeStock,
+  discardFreshOutputForAsset,
   discardFreshOutputForOwner,
   ensureCityWarehouse,
   fromStockUnits,
@@ -137,6 +144,8 @@ import {
   applyCityPopDelta,
   classifyTreasuryIncomeReason,
   creditFromRuinsCents,
+  depositAssetBufferByOwner,
+  ensureAssetBufferByOwner,
   ensureCityClasses,
   ensureStateMoneyCents,
   fromCents,
@@ -150,7 +159,9 @@ import {
   normalizeEquityMap,
   privateEquityCents,
   refundBuilderWages,
+  spendAssetBufferForUnits,
   splitEquityCentsForCity,
+  unwindAssetBufferRefund,
   walletRefKey,
   resetCityClassTurnTelemetry,
   scaleEquityProportionally,
@@ -168,6 +179,7 @@ import {
 } from './money';
 import {
   POLICE_CAPACITY_PER_UNIT,
+  classifyPoliceMaterialShortage,
   computeCitySecurityBreakdown,
   getPoliceUpkeepAvailableCents,
   getSecurityTargetForClass,
@@ -195,6 +207,7 @@ import type {
   MoneyTransferRecord,
   OwnerKey,
   PhysicalResourceKey,
+  PoliceMaterialShortageDetail,
   PropertyAsset,
   PendingPropertyAssetOrder,
   QoLBreakdown,
@@ -512,6 +525,33 @@ const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
   'recycler', 'heating_plant',
 ]);
 
+const STEEL_CHAIN_SECTORS = new Set<AssetSector>([
+  'iron', 'coal', 'charcoal_kiln', 'steel_mill',
+]);
+
+/**
+ * True while a city's steel production chain is actively under construction
+ * (incomplete: missing iron, coal/charcoal_kiln, or steel_mill < STEEL_MILL_MIN_UNITS).
+ * Isolated single-sector loss tests with allowAIExpansion=false remain unprotected.
+ */
+function isSteelChainUnderConstruction(
+  cityAssets: PropertyAsset[],
+  allowAIExpansion: boolean
+): boolean {
+  const hasIron = cityAssets.some((a) => a.sector === 'iron' && a.units > 0 && !a.paused);
+  const hasCoalOrKiln = cityAssets.some(
+    (a) => (a.sector === 'coal' || a.sector === 'charcoal_kiln') && a.units > 0 && !a.paused
+  );
+  const steelMillUnits = cityAssets
+    .filter((a) => a.sector === 'steel_mill' && a.units > 0 && !a.paused)
+    .reduce((s, a) => s + a.units, 0);
+  const linkCount = Number(hasIron) + Number(hasCoalOrKiln) + Number(steelMillUnits > 0);
+  if (linkCount === 0) return false;
+  const chainComplete = hasIron && hasCoalOrKiln && steelMillUnits >= STEEL_MILL_MIN_UNITS;
+  if (chainComplete) return false;
+  return linkCount >= 2 || allowAIExpansion;
+}
+
 export function isAssetOperatingLoss(revenueCents: number, operatingCostCents: number): boolean {
   return revenueCents < operatingCostCents;
 }
@@ -783,6 +823,12 @@ export function getTreasuryPropertyFlowForecast(
     .map((a) => ({
       ...a,
       equityCents: { ...a.equityCents },
+      ...(a.investmentBufferByOwnerCents
+        ? { investmentBufferByOwnerCents: { ...a.investmentBufferByOwnerCents } }
+        : {}),
+      ...(a.legacyBufferAlreadyInEquityCents
+        ? { legacyBufferAlreadyInEquityCents: { ...a.legacyBufferAlreadyInEquityCents } }
+        : {}),
     }));
 
   const simTiles = state.tiles.slice();
@@ -870,6 +916,8 @@ export function getDefaultPublicStockReserve(
       return Math.max(30, Math.round(Math.max(avg, popK * 1.5) * 2));
     case 'steel':
       return Math.max(30, Math.round(avg * 2));
+    case 'goods':
+      return Math.max(20, Math.round(Math.max(avg, popK * 0.6) * 2));
     case 'coal':
     case 'ammo':
       return Math.max(20, Math.round(avg * 2));
@@ -938,6 +986,25 @@ export function isStateWarehouseSaleEnabled(
 }
 
 /**
+ * Market-tradable physical stock in `city` for pricing and shortage evaluation:
+ * private warehouse stock plus state stock strictly above the effective reserve
+ * floor ONLY when selling `resource` from the state warehouse is enabled.
+ * Locked state reserves are excluded so they never depress market prices or mask deficits.
+ */
+export function getCityTradableStock(
+  state: Pick<GameState, 'autoTradeRules'> | undefined,
+  city: City,
+  resource: PhysicalResourceKey
+): number {
+  const privStock = Math.max(0, getWarehouseTotal(city, resource, 'privateTotal'));
+  if (!state || city.owner < 0) return privStock;
+  if (!isStateWarehouseSaleEnabled(state, city, resource)) return privStock;
+  const stateStock = Math.max(0, getWarehouseTotal(city, resource, 'state'));
+  const stateReserve = fromStockUnits(getStateMaterialReserveUnits(state, city, resource));
+  return privStock + Math.max(0, stateStock - stateReserve);
+}
+
+/**
  * Deterministic owner key order for a purchaser: own key first, then
  * state -> workers -> specialists -> elites among live keys.
  */
@@ -959,22 +1026,85 @@ export function getOwnerWarehouseKeysForCustomer(
   return pref;
 }
 
+export interface MaterialAccessOptions {
+  /** When true and owner !== 'state', private buyers cannot take resources from state key unless sale flag is enabled. */
+  enforceStateSaleFlag?: boolean;
+  /** When true and state sale flag IS enabled, respects explicit `sellAboveStock` reserve floor on state stock. */
+  allowStateSurplusAboveReserve?: boolean;
+  /** When true, private buyers draw from private keys first and touch state stock only last. */
+  privateKeysFirst?: boolean;
+}
+
 /**
- * Filters warehouse keys for purchasing a specific construction material.
+ * State warehouse reserve floor (in stock units) protected from surplus buyouts.
+ * Uses explicit `sellAboveStock` if configured; otherwise falls back to `getDefaultPublicStockReserve`.
+ */
+export function getStateMaterialReserveUnits(
+  state: Pick<GameState, 'autoTradeRules'> | undefined,
+  city: Pick<City, 'owner' | 'pop' | 'avgConsumption'>,
+  resource: PhysicalResourceKey
+): number {
+  if (!state || city.owner < 0) return 0;
+  const rule = state.autoTradeRules?.[city.owner]?.[resource];
+  const rawThresh = rule?.sellAboveStock;
+  const hasExplicitThreshold =
+    rawThresh !== null && rawThresh !== undefined && Number.isFinite(rawThresh) && rawThresh > 0;
+  const reserve = hasExplicitThreshold
+    ? Math.max(0, rawThresh)
+    : getDefaultPublicStockReserve(city, resource);
+  return toStockUnits(reserve);
+}
+
+/** Maximum stock units drawable from `key` in `city` under the buyer's material access policy. */
+function getMaterialKeyAvailUnits(
+  city: City,
+  owner: OwnerKey,
+  key: OwnerKey,
+  resource: PhysicalResourceKey,
+  state?: Pick<GameState, 'assets' | 'autoTradeRules'>,
+  opts?: MaterialAccessOptions
+): number {
+  const raw = getWarehouseQty(city, resource, key);
+  if (raw <= 0 || key !== 'state' || owner === 'state') return raw;
+  if (!opts?.enforceStateSaleFlag) return raw;
+  const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
+  if (saleEnabled) {
+    // Always enforce the effective state reserve floor (explicit sellAboveStock or default reserve),
+    // whether sale mode is configured by percentage (sellBalancePct) or stock threshold.
+    const reserveUnits = getStateMaterialReserveUnits(state, city, resource);
+    return Math.max(0, raw - reserveUnits);
+  }
+  return 0;
+}
+
+/**
+ * Filters and orders warehouse keys for purchasing a specific construction material.
  * When `enforceStateSaleFlag` is true and `owner !== 'state'`, private buyers
- * may only draw from `state` if selling that resource from the state warehouse is enabled.
+ * may only draw from `state` if selling that resource from the state warehouse is enabled
+ * OR `allowStateSurplusAboveReserve` is enabled (strictly above reserve floor).
  */
 function getMaterialWarehouseKeysForResource(
   city: City,
   owner: OwnerKey,
   resource: PhysicalResourceKey,
   state?: Pick<GameState, 'assets' | 'autoTradeRules'>,
-  enforceStateSaleFlag = false
+  opts?: boolean | MaterialAccessOptions
 ): OwnerKey[] {
+  const access: MaterialAccessOptions =
+    typeof opts === 'boolean' ? { enforceStateSaleFlag: opts } : opts ?? {};
   const keys = getOwnerWarehouseKeysForCustomer(city, owner, state);
-  if (!enforceStateSaleFlag || owner === 'state') return keys;
-  if (isStateWarehouseSaleEnabled(state, city, resource)) return keys;
-  return keys.filter((k) => k !== 'state');
+  const filtered =
+    !access.enforceStateSaleFlag ||
+    owner === 'state' ||
+    isStateWarehouseSaleEnabled(state, city, resource)
+      ? keys
+      : keys.filter((k) => k !== 'state');
+  if (access.privateKeysFirst && owner !== 'state') {
+    const priv = filtered.filter((k) => k !== 'state');
+    const st = filtered.filter((k) => k === 'state');
+    return [...priv, ...st];
+  }
+  return filtered;
 }
 
 function getPrimaryPayoutClass(city: City): SocialClassKey {
@@ -1039,7 +1169,7 @@ function findAssetSteelDonors(
     let remainingFree = freeUnits;
     for (const key of orderedKeys) {
       if (remainingFree <= 0) break;
-      const avail = getWarehouseQty(donor, 'steel', key);
+      const avail = getMaterialKeyAvailUnits(donor, owner, key, 'steel', state, { enforceStateSaleFlag });
       const take = Math.min(avail, remainingFree);
       if (take <= 0) continue;
       candidates.push({
@@ -1077,14 +1207,25 @@ export function checkAssetMaterialCost(
   targetY = city.y,
   currentUnits = 0,
   reserveRatio = 1,
-  opts?: { enforceStateSaleFlag?: boolean }
-): { ok: boolean; cost: AssetMaterialCost; avail: AssetMaterialCost; remoteSteel?: number; reason?: string } {
+  opts?: MaterialAccessOptions
+): {
+  ok: boolean;
+  cost: AssetMaterialCost;
+  avail: AssetMaterialCost;
+  localAvail?: AssetMaterialCost;
+  remoteSteel?: number;
+  reason?: string;
+} {
   const cost = computeAssetMaterialCost(sector, units, isOpening, currentUnits, reserveRatio);
-  const enforceStateSaleFlag = Boolean(opts?.enforceStateSaleFlag);
+  const access: MaterialAccessOptions = {
+    enforceStateSaleFlag: Boolean(opts?.enforceStateSaleFlag),
+    allowStateSurplusAboveReserve: Boolean(opts?.allowStateSurplusAboveReserve),
+    privateKeysFirst: Boolean(opts?.privateKeysFirst),
+  };
   const localSum = (rk: PhysicalResourceKey) => {
     let u = 0;
-    for (const k of getMaterialWarehouseKeysForResource(city, owner, rk, state, enforceStateSaleFlag)) {
-      u += getWarehouseQty(city, rk, k);
+    for (const k of getMaterialWarehouseKeysForResource(city, owner, rk, state, access)) {
+      u += getMaterialKeyAvailUnits(city, owner, k, rk, state, access);
     }
     return u;
   };
@@ -1101,7 +1242,7 @@ export function checkAssetMaterialCost(
         targetX,
         targetY,
         Math.max(0, cost.steel - localSteel),
-        enforceStateSaleFlag
+        Boolean(access.enforceStateSaleFlag)
       )
     : [];
   const remoteSteelUnits = donors.reduce((sum, donor) => sum + donor.unitsFixed, 0);
@@ -1120,6 +1261,7 @@ export function checkAssetMaterialCost(
       ok: false,
       cost,
       avail: { steel: availSteel, hitech: availHitech },
+      localAvail: { steel: localSteel, hitech: availHitech },
       remoteSteel,
       reason: `Недостаточно материалов: ${missing.join(', ')}`,
     };
@@ -1128,6 +1270,7 @@ export function checkAssetMaterialCost(
     ok: true,
     cost,
     avail: { steel: availSteel, hitech: availHitech },
+    localAvail: { steel: localSteel, hitech: availHitech },
     remoteSteel,
   };
 }
@@ -1140,13 +1283,11 @@ export interface MaterialConsumeCharge {
   internal: boolean;
 }
 
-export interface MaterialConsumeOptions {
+export interface MaterialConsumeOptions extends MaterialAccessOptions {
   payerWallet?: WalletRef | null;
   ledger?: MoneyTransferRecord[];
   freshOutput?: FreshOutputRegistry;
   reason?: string;
-  /** When true and owner !== 'state', private buyers cannot take resources from state key unless sale flag is enabled. */
-  enforceStateSaleFlag?: boolean;
 }
 
 function planLocalMaterialSlices(
@@ -1156,8 +1297,10 @@ function planLocalMaterialSlices(
   state?: GameState,
   freshOutput?: FreshOutputRegistry,
   payerWallet?: WalletRef | null,
-  enforceStateSaleFlag = false
+  opts?: boolean | MaterialAccessOptions
 ): { slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }>; missing: boolean } {
+  const access: MaterialAccessOptions =
+    typeof opts === 'boolean' ? { enforceStateSaleFlag: opts } : opts ?? {};
   const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }> = [];
   let missing = false;
   const needs: Array<[PhysicalResourceKey, number]> = [
@@ -1167,11 +1310,11 @@ function planLocalMaterialSlices(
   for (const [resource, needUnits] of needs) {
     if (needUnits <= 0) continue;
     let remaining = needUnits;
-    const keys = getMaterialWarehouseKeysForResource(city, owner, resource, state, enforceStateSaleFlag);
+    const keys = getMaterialWarehouseKeysForResource(city, owner, resource, state, access);
     const priceCents = getCityMarketPriceCents(city, resource);
     for (const key of keys) {
       if (remaining <= 0) break;
-      const avail = getWarehouseQty(city, resource, key);
+      const avail = getMaterialKeyAvailUnits(city, owner, key, resource, state, access);
       const take = Math.min(avail, remaining);
       if (take <= 0) continue;
       const revenue = getOwnerRevenueWallet(city, key);
@@ -1202,7 +1345,11 @@ export function consumeAssetMaterialCost(
   reserveRatio = 1,
   opts?: MaterialConsumeOptions
 ): { ok: boolean; cost: AssetMaterialCost; reason?: string; charges?: MaterialConsumeCharge[] } {
-  const enforceStateSaleFlag = Boolean(opts?.enforceStateSaleFlag);
+  const access: MaterialAccessOptions = {
+    enforceStateSaleFlag: Boolean(opts?.enforceStateSaleFlag),
+    allowStateSurplusAboveReserve: Boolean(opts?.allowStateSurplusAboveReserve),
+    privateKeysFirst: Boolean(opts?.privateKeysFirst),
+  };
   const check = checkAssetMaterialCost(
     city,
     owner,
@@ -1214,7 +1361,7 @@ export function consumeAssetMaterialCost(
     targetY,
     currentUnits,
     reserveRatio,
-    { enforceStateSaleFlag }
+    access
   );
   if (!check.ok) return { ok: false, cost: check.cost, reason: check.reason };
   // Remote steel must arrive through the logistics order; never deduct it as if it were local.
@@ -1229,9 +1376,9 @@ export function consumeAssetMaterialCost(
     ];
     for (const [resource, needUnits] of zones) {
       let remaining = needUnits;
-      for (const key of getMaterialWarehouseKeysForResource(city, owner, resource, undefined, enforceStateSaleFlag)) {
+      for (const key of getMaterialWarehouseKeysForResource(city, owner, resource, undefined, access)) {
         if (remaining <= 0) break;
-        const take = Math.min(getWarehouseQty(city, resource, key), remaining);
+        const take = Math.min(getMaterialKeyAvailUnits(city, owner, key, resource, undefined, access), remaining);
         if (take <= 0) continue;
         addWarehouseQty(city, resource, key, -take);
         remaining -= take;
@@ -1247,7 +1394,7 @@ export function consumeAssetMaterialCost(
     state,
     opts?.freshOutput,
     payerWallet,
-    enforceStateSaleFlag
+    access
   );
   if (plan.missing) {
     return { ok: false, cost: check.cost, reason: 'Недостаточно материалов на складе' };
@@ -1292,7 +1439,7 @@ export function estimateLocalMaterialChargeCents(
   state?: GameState,
   payerWallet?: WalletRef | null,
   freshOutput?: FreshOutputRegistry,
-  opts?: { enforceStateSaleFlag?: boolean }
+  opts?: MaterialAccessOptions
 ): number {
   if (!state) return 0;
   const plan = planLocalMaterialSlices(
@@ -1302,7 +1449,7 @@ export function estimateLocalMaterialChargeCents(
     state,
     freshOutput,
     payerWallet,
-    Boolean(opts?.enforceStateSaleFlag)
+    opts
   );
   if (plan.missing) return Number.MAX_SAFE_INTEGER;
   return plan.slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.costCents), 0);
@@ -1686,9 +1833,13 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
       });
       state.log.push(`Сталь доставлена: открыт актив ${order.sector} в городе ${city.name}.`);
     } else if (asset) {
+      const cap = getAssetHardCap(asset);
+      const room = Math.max(0, cap - asset.units);
+      const added = Math.min(order.units, room);
       asset.equityCents[buyerOwner] += order.paidCents;
-      asset.units += order.units;
-      state.log.push(`Сталь доставлена: актив ${asset.id} расширен на ${order.units} ед.`);
+      asset.units += added;
+      if (added > 0) asset.lastExpandedTurn = state.turn ?? 1;
+      state.log.push(`Сталь доставлена: актив ${asset.id} расширен на ${added} ед.`);
     }
     completed.push(order);
     state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== order.id);
@@ -2146,17 +2297,22 @@ export function createPropertyAsset(
   if (!Array.isArray(state.assets)) state.assets = [];
   if (!Number.isInteger(state.nextAssetId)) state.nextAssetId = 1;
   const id = `asset-${state.nextAssetId++}`;
-  const maxU = params.hardCap ?? MAX_ASSET_UNITS;
+  const effectiveHardCap =
+    params.sector === 'recycler'
+      ? Math.min(RECYCLER_MAX_UNITS, params.hardCap ?? RECYCLER_MAX_UNITS)
+      : params.hardCap;
+  const maxU = effectiveHardCap ?? MAX_ASSET_UNITS;
   const asset: PropertyAsset = {
     id,
     cityId: params.cityId,
     hexId: params.hexId,
     sector: params.sector,
     units: Math.max(1, Math.min(maxU, Math.trunc(params.units))),
-    hardCap: params.hardCap,
+    hardCap: effectiveHardCap,
     cashCents: Math.trunc(params.cashCents ?? 0),
     equityCents: normalizeEquityMap(params.equityCents),
     investmentBufferCents: 0,
+    investmentBufferByOwnerCents: makeEmptyEquity(),
     resource: params.resource,
     builtTurn: state.turn ?? 1,
     ...(params.stateLoadPct !== undefined ? { stateLoadPct: Math.max(0, Math.min(100, Math.round(params.stateLoadPct / 10) * 10)) } : {}),
@@ -2380,6 +2536,8 @@ export interface CityTurnSummary {
   policeUpkeepRefundedCents?: number;
   policeShortfallCents?: number;
   policeInvestStopReason?: string;
+  policeInvestStopDetail?: PoliceMaterialShortageDetail;
+  consumerGoodsOpenBlockReason?: string;
 }
 
 export function getReserveRatioForAsset(state: GameState, asset: PropertyAsset): number {
@@ -2539,7 +2697,8 @@ function computeAssetCityCivTier(state: GameState, city: City): CivTier {
   const log = Math.max(b.city_logistics ?? 0, urbanCounts('city_logistics'));
   const wh = Math.max(b.warehouse ?? 0, urbanCounts('warehouse'));
   const ht = Math.max(b.hitech_fab ?? 0, urbanCounts('hitech_fab'));
-  const total = housing + hospital + security + ent + log + wh + ht;
+  const cg = Math.max(b.consumer_goods_factory ?? 0, urbanCounts('consumer_goods_factory'));
+  const total = housing + hospital + security + ent + log + wh + ht + cg;
   const socialDistinct = (hospital >= 1 ? 1 : 0) + (security >= 1 ? 1 : 0) + (ent >= 1 ? 1 : 0);
 
   const meets = (tier: CivTier, scale: number): boolean => {
@@ -2763,10 +2922,18 @@ export function runCityPropertyTurn(
   // Guard: neutral cities MUST have state equity === 0 (legacy state equity moves to a live private class)
   if (isNeutral) {
     for (const a of cityAssets) {
+      const target = neutralPrivateFallback();
       if (a.equityCents.state > 0) {
-        const target = neutralPrivateFallback();
         a.equityCents[target] += a.equityCents.state;
         a.equityCents.state = 0;
+      }
+      if (a.investmentBufferByOwnerCents && a.investmentBufferByOwnerCents.state > 0) {
+        a.investmentBufferByOwnerCents[target] += a.investmentBufferByOwnerCents.state;
+        a.investmentBufferByOwnerCents.state = 0;
+      }
+      if (a.legacyBufferAlreadyInEquityCents && a.legacyBufferAlreadyInEquityCents.state > 0) {
+        a.legacyBufferAlreadyInEquityCents[target] += a.legacyBufferAlreadyInEquityCents.state;
+        a.legacyBufferAlreadyInEquityCents.state = 0;
       }
     }
   }
@@ -3580,7 +3747,7 @@ export function runCityPropertyTurn(
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
       const inRatio = allocatedInputRatio.get(a.id) ?? 1;
       const lisGen = def.lisGenPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
-      const lisDem = def.lisDemandPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1);
+      const lisDem = def.lisDemandPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
       if (lisGen > 0) assetLisGen.set(a.id, lisGen);
       if (lisDem > 0) assetLisDemand.set(a.id, lisDem);
       summary.lisGenerated += lisGen;
@@ -3704,6 +3871,7 @@ export function runCityPropertyTurn(
       oil: 150,
       iron: 150,
       steel: 150,
+      goods: Math.max(80, popK * 4),
       rare: 100,
       uranium: 75,
       hitech: 50,
@@ -4065,13 +4233,24 @@ export function runCityPropertyTurn(
   const marketHeatNeed = marketPopK * tMeta.heatPer1k * climateHeatMult;
   const marketFuelNeed = marketPopK * tMeta.fuelPer1k;
   const classBaseWeights = (rk: PhysicalResourceKey): Record<SocialClassKey, number> => {
-    const w = classPopK.workers * (rk === 'food' ? CLASS_BASKET_MULT.workers.food : rk === 'water' ? CLASS_BASKET_MULT.workers.water : rk === 'fuel' ? CLASS_BASKET_MULT.workers.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.workers.hitechPer1k : CLASS_BASKET_MULT.workers.heat);
-    const s = classPopK.specialists * (rk === 'food' ? CLASS_BASKET_MULT.specialists.food : rk === 'water' ? CLASS_BASKET_MULT.specialists.water : rk === 'fuel' ? CLASS_BASKET_MULT.specialists.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.specialists.hitechPer1k : CLASS_BASKET_MULT.specialists.heat);
-    const e = classPopK.elites * (rk === 'food' ? CLASS_BASKET_MULT.elites.food : rk === 'water' ? CLASS_BASKET_MULT.elites.water : rk === 'fuel' ? CLASS_BASKET_MULT.elites.fuel : rk === 'hitech' ? CLASS_BASKET_MULT.elites.hitechPer1k : CLASS_BASKET_MULT.elites.heat);
-    return { workers: Math.max(0, w), specialists: Math.max(0, s), elites: Math.max(0, e) };
+    const pick = (ck: SocialClassKey) => {
+      const b = CLASS_BASKET_MULT[ck];
+      if (rk === 'food') return b.food;
+      if (rk === 'water') return b.water;
+      if (rk === 'fuel') return b.fuel;
+      if (rk === 'goods') return b.goodsPer1k;
+      if (rk === 'hitech') return b.hitechPer1k;
+      return b.heat;
+    };
+    return {
+      workers: Math.max(0, classPopK.workers * pick('workers')),
+      specialists: Math.max(0, classPopK.specialists * pick('specialists')),
+      elites: Math.max(0, classPopK.elites * pick('elites')),
+    };
   };
 
-  // Precompute each class's proportional base-basket compression ratio so shortfalls scale smoothly.
+  // Precompute each class's mandatory survival basket (food, water, fuel) separately
+  // so expensive or scarce consumer goods/HiTech NEVER compress basic survival purchases.
   const classBaseScale: Record<SocialClassKey, number> = { workers: 1, specialists: 1, elites: 1 };
   const classBaseEstimateCents: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
   const classExtraBudgetCents: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
@@ -4080,17 +4259,21 @@ export function runCityPropertyTurn(
     if (!cls) continue;
     const pk = classPopK[ck];
     const b = CLASS_BASKET_MULT[ck];
-    const estCostCents =
+    const mandatoryCostCents =
       Math.round(pk * 2.0 * b.food * getCityMarketPriceCents(city, 'food')) +
       Math.round(pk * 1.0 * b.water * getCityMarketPriceCents(city, 'water')) +
-      Math.round(pk * tMeta.fuelPer1k * b.fuel * getCityMarketPriceCents(city, 'fuel')) +
-      Math.round(pk * b.hitechPer1k * getCityMarketPriceCents(city, 'hitech'));
-    classBaseEstimateCents[ck] = estCostCents;
+      Math.round(pk * tMeta.fuelPer1k * b.fuel * getCityMarketPriceCents(city, 'fuel'));
+    classBaseEstimateCents[ck] = mandatoryCostCents;
     const avail = Math.max(0, Math.trunc(cls.walletCents));
-    classBaseScale[ck] = estCostCents > 0 ? Math.min(1, avail / estCostCents) : 1;
+    classBaseScale[ck] = mandatoryCostCents > 0 ? Math.min(1, avail / mandatoryCostCents) : 1;
   }
 
-  const buyCitizenGood = (rk: PhysicalResourceKey, qty: number, label: string) => {
+  const buyCitizenGood = (
+    rk: PhysicalResourceKey,
+    qty: number,
+    label: string,
+    opts?: { discretionaryAfterCushion?: boolean; housingCushionCents?: number }
+  ) => {
     if (qty <= 1e-6) return 0;
     const cw = classBaseWeights(rk);
     const cwSum = cw.workers + cw.specialists + cw.elites;
@@ -4103,7 +4286,14 @@ export function runCityPropertyTurn(
       if (clsQty <= 1e-6) continue;
       const wRef = classWalletRef(ck);
       const avail = Math.max(0, Math.trunc(cls.walletCents));
-      const maxSpend = Math.min(avail, Math.round(avail * Math.max(0.1, classBaseScale[ck])));
+      const maxSpend = opts?.discretionaryAfterCushion
+        ? Math.max(
+            0,
+            avail -
+              (classBaseEstimateCents[ck] ?? 0) -
+              (CLASS_BASKET_MULT[ck].usesHousing ? (opts.housingCushionCents ?? 0) : 0)
+          )
+        : Math.min(avail, Math.round(avail * Math.max(0.1, classBaseScale[ck])));
       if (maxSpend <= 0) continue;
       const res = settleResourceSale({
         buyer: wRef,
@@ -4405,12 +4595,34 @@ export function runCityPropertyTurn(
   if (marketFuelNeed > 1e-4 && fuelDelivered < marketFuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (marketFuelNeed - fuelDelivered);
   }
-  // Base HiTech demand from specialists & elites
+  const housingTariffEstimateCents = cityAssets
+    .filter((a) => a.sector === 'housing')
+    .reduce((sum, a) => sum + Math.round(a.units * getCityServicePriceCents(city, 'housing')), 0);
+  // Base consumer goods demand across all 3 classes — spent strictly from wallet remainder
+  // AFTER mandatory survival basket (food, water, heat, fuel + housing cushion for specialists).
+  const marketGoodsNeed =
+    classPopK.workers * CLASS_BASKET_MULT.workers.goodsPer1k +
+    classPopK.specialists * CLASS_BASKET_MULT.specialists.goodsPer1k +
+    classPopK.elites * CLASS_BASKET_MULT.elites.goodsPer1k;
+  let goodsDelivered = 0;
+  if (marketGoodsNeed > 1e-4) {
+    goodsDelivered = buyCitizenGood('goods', marketGoodsNeed, 'Потребительские товары', {
+      discretionaryAfterCushion: true,
+      housingCushionCents: housingTariffEstimateCents,
+    });
+    if (goodsDelivered < marketGoodsNeed * 0.99) {
+      summary.deficits.goods = (summary.deficits.goods ?? 0) + (marketGoodsNeed - goodsDelivered);
+    }
+  }
+  // Base HiTech demand from specialists & elites (also after mandatory survival cushion)
   const hitechBaseNeed =
     classPopK.specialists * CLASS_BASKET_MULT.specialists.hitechPer1k +
     classPopK.elites * CLASS_BASKET_MULT.elites.hitechPer1k;
   if (hitechBaseNeed > 1e-4) {
-    buyCitizenGood('hitech', hitechBaseNeed, 'Базовый спрос (HiTech)');
+    buyCitizenGood('hitech', hitechBaseNeed, 'Базовый спрос (HiTech)', {
+      discretionaryAfterCushion: true,
+      housingCushionCents: housingTariffEstimateCents,
+    });
   }
 
   // --- STEP 3b-police: Non-commercial Police Upkeep Collection ---
@@ -4585,9 +4797,7 @@ export function runCityPropertyTurn(
 
   // Smooth linear extra spending ABOVE next-turn base basket cushion (and housing for specialists),
   // so consumer luxury spend never drains wallets needed for essentials/downgrade protection.
-  const housingTariffEstimateCents = cityAssets
-    .filter((a) => a.sector === 'housing')
-    .reduce((sum, a) => sum + Math.round(a.units * getCityServicePriceCents(city, 'housing')), 0);
+  let goodsExtraDelivered = 0;
   for (const ck of activeClassKeys) {
     const cls = cityClasses[ck];
     if (!cls) continue;
@@ -4619,6 +4829,7 @@ export function runCityPropertyTurn(
         breakdownLabel: `Доп. спрос (${ck})`,
         breakdownDetail: city.name,
       });
+      if (g.resource === 'goods') goodsExtraDelivered += res.qtySettled;
       cls.lastExtraConsumptionCents += res.paidCents;
       summary.citizenRetailCents += res.paidCents;
     }
@@ -4638,7 +4849,7 @@ export function runCityPropertyTurn(
     // Raw resources are forbidden and public/state stock is never sold to villages.
     for (const rk of VILLAGE_BUY_ALLOWLIST) {
       const privAvail = getWarehouseTotal(city, rk, 'privateTotal');
-      const privSafetyReserve = rk === 'steel' ? 20 : rk === 'hitech' ? 5 : 0;
+      const privSafetyReserve = rk === 'steel' ? 20 : rk === 'goods' ? 10 : rk === 'hitech' ? 5 : 0;
       const privExportable = Math.max(0, privAvail - privSafetyReserve);
       const exportable = privExportable;
       const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk];
@@ -4963,6 +5174,10 @@ export function runCityPropertyTurn(
   let citizenGrossIncomeCents = 0;
   let anyLossDownsized = false;
   const closedAssetIds: string[] = [];
+  const steelChainUnderConstruction = isSteelChainUnderConstruction(
+    cityAssets,
+    options?.allowAIExpansion !== false
+  );
 
   // Road network upkeep distributed across truck_station assets proportionally to lisUsed.
   // Uses O(1) cached totalRoadLevel counter (no full-map scan) and skips charge when totalLisUsed === 0.
@@ -5197,7 +5412,7 @@ export function runCityPropertyTurn(
 
     const deficitCents = Math.max(0, totalDueCents - Math.max(0, a.cashCents));
     const hasInsolvencyLoss = Boolean(assetUncoveredLoss.get(a.id));
-    const pastGrace = (state.turn ?? 1) >= (a.builtTurn ?? 0) + 4;
+    const pastGrace = (state.turn ?? 1) >= (a.builtTurn ?? 0) + ASSET_LOSS_GRACE_TURNS;
     let lossDownsized = false;
     let savingsUsedInDeficit = 0;
     if (deficitCents > 0) {
@@ -5207,11 +5422,11 @@ export function runCityPropertyTurn(
         isMixedOwnership ? assetStateSavingsDueCents : 0
       );
       savingsUsedInDeficit = callRes.savingsUsed;
-      if (callRes.injected < deficitCents && a.lossStreak >= 2) {
+      if (pastGrace && callRes.injected < deficitCents && a.lossStreak >= 2) {
         lossDownsized = true;
       }
     }
-    if (hasInsolvencyLoss && a.lossStreak >= 2) {
+    if (pastGrace && hasInsolvencyLoss && a.lossStreak >= 2) {
       lossDownsized = true;
     }
     // Hysteresis: require 3 consecutive losing turns (and grace period after building)
@@ -5387,6 +5602,8 @@ export function runCityPropertyTurn(
         getTileByHexId(state, a.hexId),
         getWoodAssetRadius(a.units)
       ) <= 1e-6;
+    const steelChainProtected =
+      steelChainUnderConstruction && STEEL_CHAIN_SECTORS.has(a.sector);
     if (recyclerRuinsExhausted || woodAssetExhausted) {
       // Automatically dismiss recyclers on depleted ruins and wood_power/charcoal_kiln when
       // all forest timber within their radius is gone. Zero-drift liquidation returns cash/buffer.
@@ -5395,9 +5612,10 @@ export function runCityPropertyTurn(
         hostTile.buildings = hostTile.buildings.filter((b) => b.type !== a.sector);
       }
       closeAssetAndLiquidate(state, a.id, ledger);
+      discardFreshOutputForAsset(freshOutput, a.id);
       closedAssetIds.push(a.id);
       summary.assetsClosed++;
-    } else if (lossDownsized && !PROTECTED_CORE_SECTORS.has(a.sector)) {
+    } else if (lossDownsized && !PROTECTED_CORE_SECTORS.has(a.sector) && !steelChainProtected) {
       const prevUnits = a.units;
       const totalEq = totalEquityCents(a.equityCents);
       const stateEq = Math.max(0, Math.trunc(a.equityCents.state ?? 0));
@@ -5447,18 +5665,32 @@ export function runCityPropertyTurn(
         const remBuf = Math.max(0, a.investmentBufferCents);
         if (remBuf > 0) {
           const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
-          const liq = splitEquityCentsForCity(city, remBuf, a.equityCents, liveOwners, {
+          const bufByOwner = ensureAssetBufferByOwner(a, city, liveOwners);
+          const liq = splitEquityCentsForCity(city, remBuf, bufByOwner, liveOwners, {
             excludeState: isNeutral,
           });
+          let fallbackWallet: WalletRef | null = null;
+          let returned = 0;
           for (const owner of OWNER_STOCK_ORDER) {
             if (liq[owner] <= 0) continue;
             const wRef = getOwnerWallet(city, owner);
             if (!wRef) continue;
-            transfer(state, bufRef, wRef, liq[owner], `liquidate_buf:${a.id}:${owner}`, {
+            if (!fallbackWallet) fallbackWallet = wRef;
+            const paid = transfer(state, bufRef, wRef, liq[owner], `liquidate_buf:${a.id}:${owner}`, {
+              capToAvailable: true,
+              ledger,
+            });
+            returned += paid;
+            unwindAssetBufferRefund(a, owner, paid);
+          }
+          const rem = remBuf - returned;
+          if (rem > 0 && fallbackWallet) {
+            transfer(state, bufRef, fallbackWallet, rem, `liquidate_buf:${a.id}:fallback`, {
               capToAvailable: true,
               ledger,
             });
           }
+          ensureAssetBufferByOwner(a, city, liveOwners);
         }
         closedAssetIds.push(a.id);
         summary.assetsClosed++;
@@ -5506,6 +5738,9 @@ export function runCityPropertyTurn(
 
   if (closedAssetIds.length > 0) {
     const closedSet = new Set(closedAssetIds);
+    for (const id of closedAssetIds) {
+      discardFreshOutputForAsset(freshOutput, id);
+    }
     state.assets = state.assets.filter((a) => !closedSet.has(a.id));
   }
 
@@ -5639,10 +5874,19 @@ export function runCityPropertyTurn(
   const safety = secBreakdown.safety;
   city.securityCoverage = secBreakdown.coverage;
   summary.policeCoverage = secBreakdown.coverage;
+  const goodsBaseSat = marketGoodsNeed > 1e-4 ? Math.min(1, goodsDelivered / marketGoodsNeed) : 1;
+  const goodsExtraBonus = Math.min(10, goodsExtraDelivered * 1.5);
   const entertainment = Math.round(
     Math.max(
       4,
-      Math.min(100, 4 + ((entCount * 7500) / popScale) * 49.5 + Math.min(8, fromCents(city.privateEco.citizenCreditsCents) * 0.008))
+      Math.min(
+        100,
+        4 +
+          ((entCount * 7500) / popScale) * 49.5 +
+          Math.min(6, fromCents(city.privateEco.citizenCreditsCents) * 0.006) +
+          goodsBaseSat * 10 +
+          goodsExtraBonus
+      )
     )
   );
 
@@ -5800,17 +6044,31 @@ export function runCityPropertyTurn(
   // --- STEP 6: Police Non-Commercial Investment & Payback-Driven Commercial Investment ---
   const openJobsTotal = Math.max(0, summary.workersNeeded - summary.workersAllocated);
   if (options?.allowAIExpansion !== false) {
-    const policeInvest = runCityPoliceInvestment(state, city, {
-      civTier,
-      summary,
-      ledger,
-      freshOutput,
-    });
+    const steelChainPending =
+      getCitySteelChainPriority(state, city, {
+        logistics: options?.logistics,
+        summary,
+      }) !== null;
+    const policeInvest = steelChainPending
+      ? (() => {
+          city.policeInvestStopReason = 'steel_chain_priority';
+          city.policeInvestStopDetail = undefined;
+          summary.policeInvestStopReason = 'steel_chain_priority';
+          summary.policeInvestStopDetail = undefined;
+          return { investedCents: 0, openedCount: 0, expandedCount: 0 };
+        })()
+      : runCityPoliceInvestment(state, city, {
+          civTier,
+          summary,
+          ledger,
+          freshOutput,
+        });
     const investResult = runCityPaybackInvestment(state, city, {
       ledger,
       allowStateInvestment: Boolean(options?.allowStateInvestment && !isNeutral),
       openJobsTotal,
       summary,
+      logistics: options?.logistics,
       ownerLossCallShortfallCents,
       freshOutput,
     });
@@ -5827,6 +6085,8 @@ export function runCityPropertyTurn(
     const localProd = summary.produced[key] ?? 0;
     const localCons = summary.consumed[key] ?? 0;
     const localStock = getWarehouseTotal(city, key, 'total');
+    const tradableStock = getCityTradableStock(state, city, key);
+    const unmetDemand = summary.deficits[key] ?? 0;
     const avgCons = city.avgConsumption?.[key] ?? localCons;
     const prevStat = city.marketStats[key];
     const tradeVol =
@@ -5839,9 +6099,10 @@ export function runCityPropertyTurn(
       currentPriceCents: curCents,
       localProd,
       localCons,
-      localStock,
+      localStock: tradableStock,
       avgCons,
       tradeVol,
+      unmetDemand,
     });
     city.marketPricesCents![key] = nextPriceCents;
     city.marketPrices![key] = fromCents(nextPriceCents);
@@ -6059,6 +6320,7 @@ function getCityResourceStockTarget(
     oil: 150,
     iron: 150,
     steel: 150,
+    goods: Math.max(80, popK * 4),
     rare: 100,
     uranium: 75,
     hitech: 50,
@@ -6077,7 +6339,7 @@ function getCityResourceTurnsCover(
   city: City,
   resource: PhysicalResourceKey
 ): number {
-  const stock = getWarehouseTotal(city, resource, 'total');
+  const stock = getCityTradableStock(state, city, resource);
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
@@ -6087,7 +6349,15 @@ function getCityResourceTurnsCover(
   if (resource === 'food') popBase = popK * 2.0;
   else if (resource === 'water') popBase = popK * 1.0;
   else if (resource === 'fuel') popBase = popK * tMeta.fuelPer1k;
-  else if (resource === 'coal') popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
+  else if (resource === 'goods') {
+    const wK = (city.classes?.workers?.pop ?? city.pop) / 1000;
+    const sK = (city.classes?.specialists?.pop ?? 0) / 1000;
+    const eK = (city.classes?.elites?.pop ?? 0) / 1000;
+    popBase =
+      wK * CLASS_BASKET_MULT.workers.goodsPer1k +
+      sK * CLASS_BASKET_MULT.specialists.goodsPer1k +
+      eK * CLASS_BASKET_MULT.elites.goodsPer1k;
+  } else if (resource === 'coal') popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
   const prevCons = city.marketStats?.[resource]?.localCons ?? 0;
   const avgCons = city.avgConsumption?.[resource] ?? 0;
   const demand = Math.max(popBase, prevCons, avgCons);
@@ -6102,6 +6372,16 @@ function isAssetOverproducing(state: GameState, city: City, asset: PropertyAsset
   const stock = getWarehouseTotal(city, outRes, 'total');
   const target = getCityResourceStockTarget(state, city, outRes);
   return stock > target * OVERPRODUCTION_STOCK_TARGET_MULT;
+}
+
+/** Remaining turns before an asset can be expanded again (0 if ready). */
+export function getAssetExpandCooldownRemaining(
+  asset: Pick<PropertyAsset, 'lastExpandedTurn'>,
+  curTurn: number
+): number {
+  const last = asset.lastExpandedTurn;
+  if (last === undefined || !Number.isFinite(last)) return 0;
+  return Math.max(0, Math.trunc(last) + ASSET_EXPAND_COOLDOWN_TURNS - Math.trunc(curTurn));
 }
 
 function getAssetInvestmentIneligibilityReasons(
@@ -6120,8 +6400,10 @@ function getAssetInvestmentIneligibilityReasons(
   const lossStreak = asset.lossStreak ?? 0;
   if (lossStreak >= 3) reasons.push(`loss_streak=${lossStreak}`);
 
-  const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
+  const hardCap = getAssetHardCap(asset);
   if (asset.units >= hardCap) reasons.push(`hard_cap=${asset.units}/${hardCap}`);
+  const expandCd = getAssetExpandCooldownRemaining(asset, state.turn ?? 1);
+  if (expandCd > 0) reasons.push(`expand_cooldown=${expandCd}t`);
   if (asset.lastDividendCents === 0) reasons.push('zero_dividend');
 
   const outRes = getAssetOutputResource(asset);
@@ -6151,14 +6433,14 @@ function isAssetEligibleForInvestment(state: GameState, city: City, asset: Prope
 
 /** Maximum idle investmentBufferCents allowed for an asset: cost of 1-2 next expansions. */
 function getAssetInvestmentBufferCapCents(state: GameState, asset: PropertyAsset): number {
-  const hardCap = asset.hardCap ?? MAX_ASSET_UNITS;
+  const hardCap = getAssetHardCap(asset);
   if (asset.units >= hardCap) return 0;
   const stepCost = unitCostCents(asset.sector, asset.units, getReserveRatioForAsset(state, asset));
   const remainingSteps = hardCap - asset.units;
   return stepCost * Math.max(1, Math.min(INVEST_BUFFER_CAP_STEPS, remainingSteps));
 }
 
-/** Return idle buffer credits to owners proportionally (no credits are created or destroyed). */
+/** Return idle buffer credits to their actual depositing owners (no credits are created or destroyed). */
 function returnInvestmentBufferCents(
   state: GameState,
   city: City,
@@ -6173,36 +6455,46 @@ function returnInvestmentBufferCents(
   const wanted = Math.min(Math.max(0, Math.trunc(amountCents)), available);
   if (wanted <= 0) return 0;
   const liveOwners = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
-  const split = splitEquityCentsForCity(city, wanted, asset.equityCents, liveOwners, {
+  const bufByOwner = ensureAssetBufferByOwner(asset, city, liveOwners);
+  const split = splitEquityCentsForCity(city, wanted, bufByOwner, liveOwners, {
     excludeState: city.owner < 0,
   });
   let returned = 0;
   let fallbackWallet: WalletRef | null = null;
+  let fallbackOwner: OwnerKey | null = null;
   for (const owner of OWNER_STOCK_ORDER) {
     const share = split[owner];
     if (share <= 0) continue;
     const wRef = getOwnerWallet(city, owner);
     if (!wRef) continue;
-    if (!fallbackWallet) fallbackWallet = wRef;
+    if (!fallbackWallet) {
+      fallbackWallet = wRef;
+      fallbackOwner = owner;
+    }
     const transferReason = diagnosticReason
       ? `${reasonPrefix}:${asset.id}:${owner}:${diagnosticReason}`
       : `${reasonPrefix}:${asset.id}:${owner}`;
-    returned += transfer(state, bufRef, wRef, share, transferReason, {
+    const paid = transfer(state, bufRef, wRef, share, transferReason, {
       capToAvailable: true,
       ledger,
     });
+    returned += paid;
+    unwindAssetBufferRefund(asset, owner, paid);
   }
   const remainder = wanted - returned;
   if (remainder > 0 && fallbackWallet) {
     const fallbackReason = diagnosticReason
       ? `${reasonPrefix}:${asset.id}:fallback:${diagnosticReason}`
       : `${reasonPrefix}:${asset.id}:fallback`;
-    returned += transfer(state, bufRef, fallbackWallet, remainder, fallbackReason, {
+    const paid = transfer(state, bufRef, fallbackWallet, remainder, fallbackReason, {
       capToAvailable: true,
       ledger,
     });
+    returned += paid;
+    if (fallbackOwner) unwindAssetBufferRefund(asset, fallbackOwner, paid);
     state.log.push(`${reasonPrefix}: ${asset.id}; остаток буфера ${fromCents(remainder)} направлен в живой кошелёк владельца.`);
   }
+  ensureAssetBufferByOwner(asset, city, liveOwners);
   return returned;
 }
 
@@ -6260,17 +6552,26 @@ function runCityPoliceInvestment(
     ledger?: MoneyTransferRecord[];
     freshOutput?: FreshOutputRegistry;
   }
-): { investedCents: number; openedCount: number; expandedCount: number; stopReason?: string } {
+): {
+  investedCents: number;
+  openedCount: number;
+  expandedCount: number;
+  stopReason?: string;
+  stopDetail?: PoliceMaterialShortageDetail;
+} {
   let investedCents = 0;
   let openedCount = 0;
   let expandedCount = 0;
 
-  const setStopReason = (reason: string) => {
+  const setStopReason = (reason: string, detail?: PoliceMaterialShortageDetail) => {
     city.policeInvestStopReason = reason;
+    city.policeInvestStopDetail = detail;
     opts.summary.policeInvestStopReason = reason;
+    opts.summary.policeInvestStopDetail = detail;
     for (const a of state.assets) {
       if (a.cityId === city.id && isPrivatePoliceAsset(a)) {
         a.policeInvestStopReason = reason;
+        a.policeInvestStopDetail = detail;
       }
     }
   };
@@ -6285,12 +6586,70 @@ function runCityPoliceInvestment(
     return { investedCents, openedCount, expandedCount, stopReason: 'existing_police_shortfall' };
   }
 
+  const policeMatAccess: MaterialAccessOptions = {
+    enforceStateSaleFlag: true,
+    allowStateSurplusAboveReserve: true,
+    privateKeysFirst: true,
+  };
+
+  const sumLocalPrivateResource = (rk: PhysicalResourceKey): number => {
+    let units = 0;
+    for (const k of getLiveOwnerKeys(city, { includeState: false, state })) {
+      if (k === 'state') continue;
+      units += getWarehouseQty(city, rk, k);
+    }
+    return fromStockUnits(units);
+  };
+
+  const buildShortageDetail = (
+    ck: SocialClassKey,
+    isOpening: boolean,
+    chunkUnits: number,
+    costCents: number,
+    matCheck: ReturnType<typeof checkAssetMaterialCost>,
+    investPoolCents: number
+  ): PoliceMaterialShortageDetail => {
+    const privateSteel = sumLocalPrivateResource('steel');
+    const privateHitech = sumLocalPrivateResource('hitech');
+    const stateSteel = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'steel', 'state')) : 0;
+    const stateHitech = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'hitech', 'state')) : 0;
+    const stateSaleEnabled = isStateWarehouseSaleEnabled(state, city, 'steel');
+    const stateSteelReserve = city.owner >= 0
+      ? fromStockUnits(getStateMaterialReserveUnits(state, city, 'steel'))
+      : 0;
+    const stateSteelPurchasable = city.owner >= 0
+      ? fromStockUnits(getMaterialKeyAvailUnits(city, ck, 'state', 'steel', state, policeMatAccess))
+      : 0;
+    const estMatCharge =
+      matCheck.cost.steel * getCityMarketPriceCents(city, 'steel') +
+      matCheck.cost.hitech * getCityMarketPriceCents(city, 'hitech');
+    return classifyPoliceMaterialShortage({
+      classKey: ck,
+      isOpening,
+      chunkUnits,
+      requiredSteel: matCheck.cost.steel,
+      requiredHitech: matCheck.cost.hitech,
+      privateSteel,
+      stateSteel,
+      stateSteelReserve,
+      stateSteelPurchasable,
+      stateSaleEnabled,
+      remoteSteel: matCheck.remoteSteel ?? 0,
+      privateHitech,
+      stateHitech,
+      estimatedMaterialCostCents: Math.round(estMatCharge),
+      estimatedBuildCostCents: costCents,
+      investPoolCents,
+    });
+  };
+
   const activeClassKeys = (['workers', 'specialists', 'elites'] as SocialClassKey[]).filter(
     (ck) => Boolean(city.classes?.[ck])
   );
   const classOrder: SocialClassKey[] = ['elites', 'specialists', 'workers'];
   let extraUnitsAddedThisTurn = 0;
   let lastStopReason: string | undefined;
+  let lastStopDetail: PoliceMaterialShortageDetail | undefined;
 
   for (const ck of classOrder) {
     const cls = city.classes?.[ck];
@@ -6326,77 +6685,141 @@ function runCityPoliceInvestment(
     );
 
     const isOpening = !existingPrivate;
-    let chunkUnits: number;
+    let maxChunk: number;
     let prevUnits: number;
     if (isOpening) {
-      chunkUnits = Math.max(1, Math.min(neededUnits, SECTOR_DEFS.security_hq.starterUnits));
+      maxChunk = Math.max(1, Math.min(neededUnits, SECTOR_DEFS.security_hq.starterUnits));
       prevUnits = 0;
     } else {
-      const cap = existingPrivate.hardCap ?? MAX_ASSET_UNITS;
+      if (getAssetExpandCooldownRemaining(existingPrivate, state.turn ?? 1) > 0) {
+        lastStopReason = 'expand_cooldown';
+        lastStopDetail = undefined;
+        continue;
+      }
+      const cap = getAssetHardCap(existingPrivate);
       const roomCap = Math.max(0, cap - existingPrivate.units);
       if (roomCap <= 0) {
         lastStopReason = 'hard_cap';
+        lastStopDetail = undefined;
         continue;
       }
       // Single expansion step capped by remaining need so we never massively overshoot.
-      chunkUnits = Math.max(1, Math.min(neededUnits, 1, roomCap));
+      maxChunk = Math.max(1, Math.min(neededUnits, 1, roomCap));
       prevUnits = existingPrivate.units;
     }
 
     const wageMult = getBuilderWageMultiplier(city);
-    const costCents = expansionRangeCostCents('security_hq', prevUnits, chunkUnits, 1, wageMult);
     const investPoolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: ck };
-    const matCheck = checkAssetMaterialCost(
-      city,
-      ck,
-      'security_hq',
-      chunkUnits,
-      isOpening,
-      state,
-      city.x,
-      city.y,
-      prevUnits,
-      1,
-      { enforceStateSaleFlag: true }
-    );
-    if (!matCheck.ok) {
-      lastStopReason = 'insufficient_materials';
-      continue;
+    const investPoolAvailCents = getWalletBalanceCents(state, investPoolRef);
+    const walletAvailCents = getPoliceUpkeepAvailableCents(state, city, ck);
+
+    let chosenChunk = 0;
+    let chosenCostCents = 0;
+    let classStopReason: string | undefined;
+    let classStopDetail: PoliceMaterialShortageDetail | undefined;
+
+    // On opening, step down from maxChunk to 1 so partial steel/funds still open a smaller police unit
+    // instead of blocking permanently on the full 10-unit starter bundle (300 steel).
+    for (let candChunk = maxChunk; candChunk >= 1; candChunk--) {
+      const candCostCents = expansionRangeCostCents('security_hq', prevUnits, candChunk, 1, wageMult);
+      const matCheck = checkAssetMaterialCost(
+        city,
+        ck,
+        'security_hq',
+        candChunk,
+        isOpening,
+        state,
+        city.x,
+        city.y,
+        prevUnits,
+        1,
+        policeMatAccess
+      );
+      const localSteelAvail = matCheck.localAvail?.steel ?? matCheck.avail.steel;
+      const localHitechAvail = matCheck.localAvail?.hitech ?? matCheck.avail.hitech;
+      const localOk =
+        localSteelAvail + 1e-6 >= matCheck.cost.steel &&
+        localHitechAvail + 1e-6 >= matCheck.cost.hitech;
+      if (!matCheck.ok || !localOk) {
+        classStopReason = 'insufficient_materials';
+        classStopDetail = buildShortageDetail(
+          ck,
+          isOpening,
+          candChunk,
+          candCostCents,
+          matCheck,
+          investPoolAvailCents
+        );
+        continue;
+      }
+
+      const materialCharge = estimateLocalMaterialChargeCents(
+        city,
+        ck,
+        matCheck.cost,
+        state,
+        investPoolRef,
+        opts.freshOutput,
+        policeMatAccess
+      );
+      if (materialCharge === Number.MAX_SAFE_INTEGER) {
+        classStopReason = 'insufficient_materials';
+        classStopDetail = buildShortageDetail(
+          ck,
+          isOpening,
+          candChunk,
+          candCostCents,
+          matCheck,
+          investPoolAvailCents
+        );
+        continue;
+      }
+      if (investPoolAvailCents < candCostCents + materialCharge) {
+        if (!classStopReason || candChunk === 1) {
+          classStopReason = 'insufficient_invest_pool';
+          classStopDetail = undefined;
+        }
+        continue;
+      }
+
+      // Sustainability check: class MUST be able to carry its new upkeep share from its regular wallet
+      // (using the exact same helper as actual upkeep deduction — NOT investPool).
+      const nextUnits = prevUnits + candChunk;
+      const estFullUpkeep = estimatePoliceFullUpkeepCents(city, nextUnits, activeClassKeys);
+      let projectedShare = 1;
+      if (!isOpening && existingPrivate) {
+        const prevEqTotal = totalEquityCents(existingPrivate.equityCents);
+        const prevOwnerEq = Math.max(0, Math.trunc(existingPrivate.equityCents[ck] ?? 0));
+        projectedShare =
+          prevEqTotal + candCostCents > 0
+            ? (prevOwnerEq + candCostCents) / (prevEqTotal + candCostCents)
+            : 1;
+      }
+      const projectedDueCents = Math.ceil(estFullUpkeep * projectedShare);
+      if (walletAvailCents < projectedDueCents) {
+        if (!classStopReason || candChunk === 1) {
+          classStopReason = 'insufficient_wallet_for_upkeep';
+          classStopDetail = undefined;
+        }
+        continue;
+      }
+
+      chosenChunk = candChunk;
+      chosenCostCents = candCostCents;
+      classStopReason = undefined;
+      classStopDetail = undefined;
+      break;
     }
-    const materialCharge = estimateLocalMaterialChargeCents(
-      city,
-      ck,
-      matCheck.cost,
-      state,
-      investPoolRef,
-      opts.freshOutput,
-      { enforceStateSaleFlag: true }
-    );
-    if (
-      materialCharge === Number.MAX_SAFE_INTEGER ||
-      getWalletBalanceCents(state, investPoolRef) < costCents + materialCharge
-    ) {
-      lastStopReason = 'insufficient_invest_pool';
+
+    if (chosenChunk <= 0) {
+      lastStopReason = classStopReason ?? 'insufficient_materials';
+      lastStopDetail = classStopDetail;
       continue;
     }
 
-    // Sustainability check: class MUST be able to carry its new upkeep share from its regular wallet
-    // (using the exact same helper as actual upkeep deduction — NOT investPool).
+    const chunkUnits = chosenChunk;
+    const costCents = chosenCostCents;
     const nextUnits = prevUnits + chunkUnits;
-    const estFullUpkeep = estimatePoliceFullUpkeepCents(city, nextUnits, activeClassKeys);
-    let projectedShare = 1;
-    if (!isOpening && existingPrivate) {
-      const prevEqTotal = totalEquityCents(existingPrivate.equityCents);
-      const prevOwnerEq = Math.max(0, Math.trunc(existingPrivate.equityCents[ck] ?? 0));
-      projectedShare =
-        prevEqTotal + costCents > 0 ? (prevOwnerEq + costCents) / (prevEqTotal + costCents) : 1;
-    }
-    const projectedDueCents = Math.ceil(estFullUpkeep * projectedShare);
-    const walletAvailCents = getPoliceUpkeepAvailableCents(state, city, ck);
-    if (walletAvailCents < projectedDueCents) {
-      lastStopReason = 'insufficient_wallet_for_upkeep';
-      continue;
-    }
 
     const reason = isOpening
       ? `open_police:security_hq:${ck}`
@@ -6413,6 +6836,7 @@ function runCityPoliceInvestment(
         });
       }
       lastStopReason = 'insufficient_invest_pool';
+      lastStopDetail = undefined;
       continue;
     }
 
@@ -6432,14 +6856,35 @@ function runCityPoliceInvestment(
         ledger: opts.ledger,
         freshOutput: opts.freshOutput,
         reason: `${isOpening ? 'open_police_material' : 'expand_police_material'}:security_hq:${ck}`,
-        enforceStateSaleFlag: true,
+        ...policeMatAccess,
       }
     );
     if (!consumed.ok) {
       refundBuilderWages(state, city, investPoolRef, paidRes, `${isOpening ? 'open' : 'expand'}_police_rollback`, {
         ledger: opts.ledger,
       });
+      const fallbackCheck = checkAssetMaterialCost(
+        city,
+        ck,
+        'security_hq',
+        chunkUnits,
+        isOpening,
+        state,
+        city.x,
+        city.y,
+        prevUnits,
+        1,
+        policeMatAccess
+      );
       lastStopReason = 'insufficient_materials';
+      lastStopDetail = buildShortageDetail(
+        ck,
+        isOpening,
+        chunkUnits,
+        costCents,
+        fallbackCheck,
+        getWalletBalanceCents(state, investPoolRef)
+      );
       continue;
     }
 
@@ -6461,6 +6906,7 @@ function runCityPoliceInvestment(
       openedCount++;
     } else if (existingPrivate) {
       existingPrivate.units = nextUnits;
+      existingPrivate.lastExpandedTurn = state.turn ?? 1;
       existingPrivate.equityCents[ck] = Math.max(0, Math.trunc(existingPrivate.equityCents[ck] ?? 0)) + paid;
       existingPrivate.lastFundingSource = `investPool:${ck}`;
       expandedCount++;
@@ -6469,20 +6915,195 @@ function runCityPoliceInvestment(
     investedCents += paid;
     extraUnitsAddedThisTurn += chunkUnits;
     lastStopReason = undefined;
+    lastStopDetail = undefined;
   }
 
   if (lastStopReason) {
-    setStopReason(lastStopReason);
+    setStopReason(lastStopReason, lastStopDetail);
   } else {
     city.policeInvestStopReason = undefined;
+    city.policeInvestStopDetail = undefined;
     opts.summary.policeInvestStopReason = undefined;
+    opts.summary.policeInvestStopDetail = undefined;
     for (const a of state.assets) {
       if (a.cityId === city.id && isPrivatePoliceAsset(a)) {
         a.policeInvestStopReason = undefined;
+        a.policeInvestStopDetail = undefined;
       }
     }
   }
-  return { investedCents, openedCount, expandedCount, stopReason: lastStopReason };
+  return {
+    investedCents,
+    openedCount,
+    expandedCount,
+    stopReason: lastStopReason,
+    stopDetail: lastStopDetail,
+  };
+}
+
+type SteelChainPriorityAction =
+  | {
+      kind: 'open';
+      sector: 'iron' | 'coal' | 'charcoal_kiln' | 'steel_mill';
+      tile: HexTile | null;
+      dist: number;
+      hardCap: number | null;
+      openSpec: ReturnType<typeof hexOpenTotalCostCents>;
+    }
+  | {
+      kind: 'expand_steel_mill';
+      asset: PropertyAsset;
+      neededUnits: number;
+    };
+
+/**
+ * Estimate coal genuinely free for a new steel_mill (after existing consumption & unsatisfied coal deficit).
+ */
+export function computeCityFreeCoal(
+  city: City,
+  summary?: Pick<CityTurnSummary, 'produced' | 'consumed' | 'deficits'>
+): number {
+  const stock = getWarehouseTotal(city, 'coal', 'total');
+  const coalProd = summary
+    ? (summary.produced.coal ?? 0)
+    : (city.logisticsStats?.publicProd?.coal ?? 0) + (city.logisticsStats?.privateProd?.coal ?? 0);
+  const coalCons = summary
+    ? (summary.consumed.coal ?? 0)
+    : (city.logisticsStats?.publicCons?.coal ?? 0) + (city.logisticsStats?.privateCons?.coal ?? 0);
+  const coalDeficit = summary
+    ? (summary.deficits.coal ?? 0)
+    : (city.logisticsStats?.deficits?.coal ?? 0);
+  if (stock > 1e-6) {
+    return Math.max(0, stock - coalDeficit);
+  }
+  return Math.max(0, coalProd - coalCons - coalDeficit);
+}
+
+/**
+ * Verify that the city itself and at least one iron + one coal/charcoal_kiln link
+ * are connected to the city's logistics network before opening a steel_mill.
+ */
+export function isCitySteelChainConnected(
+  state: GameState,
+  city: City,
+  opts?: { logistics?: LogisticsSnapshot; summary?: Pick<CityTurnSummary, 'lisGenerated'> }
+): boolean {
+  const { logistics, summary } = opts ?? {};
+  if (summary && summary.lisGenerated <= 1e-6) return false;
+  if (logistics) {
+    if (logistics.unreachableCities?.includes(city.id)) return false;
+    const cityHex = logistics.hexes[hexKey(city.x, city.y)];
+    if (cityHex && (!cityHex.inSupply || cityHex.supplyRouteCut)) return false;
+  }
+
+  const activeAssets = state.assets.filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
+  const isAssetConnected = (a: PropertyAsset): boolean => {
+    if (SECTOR_DEFS[a.sector].isUrban || !a.hexId) return true;
+    const tile = getTileByHexId(state, a.hexId);
+    if (!tile) return false;
+    if (logistics) {
+      const info = logistics.hexes[a.hexId];
+      if (!info || !info.inSupply || info.supplyRouteCut) return false;
+    }
+    if (tile.x !== city.x || tile.y !== city.y) {
+      const route = findLogisticsRoute(state, [city.x, city.y], [tile.x, tile.y], city.owner);
+      if (!route) return false;
+    }
+    return true;
+  };
+
+  const hasConnectedIron = activeAssets.some((a) => a.sector === 'iron' && isAssetConnected(a));
+  const hasConnectedCoal = activeAssets.some(
+    (a) => (a.sector === 'coal' || a.sector === 'charcoal_kiln') && isAssetConnected(a)
+  );
+  return hasConnectedIron && hasConnectedCoal;
+}
+
+export function canOpenSteelMill(
+  state: GameState,
+  city: City,
+  opts?: { logistics?: LogisticsSnapshot; summary?: CityTurnSummary }
+): { ok: boolean; reason?: 'disconnected' | 'no_free_coal'; freeCoal: number } {
+  const freeCoal = computeCityFreeCoal(city, opts?.summary);
+  if (!isCitySteelChainConnected(state, city, { logistics: opts?.logistics, summary: opts?.summary })) {
+    return { ok: false, reason: 'disconnected', freeCoal };
+  }
+  if (freeCoal <= 1e-6) {
+    return { ok: false, reason: 'no_free_coal', freeCoal };
+  }
+  return { ok: true, freeCoal };
+}
+
+/**
+ * Determine the next hard-priority steel-chain action for a city in order:
+ * 1) iron mine, 2) coal mine (or charcoal_kiln if no valid coal deposit), 3) steel_mill (min 10 units).
+ * Returns null if the chain is complete or no missing link is currently allowed/valid to open.
+ */
+function getCitySteelChainPriority(
+  state: GameState,
+  city: City,
+  opts?: { logistics?: LogisticsSnapshot; summary?: CityTurnSummary }
+): SteelChainPriorityAction | null {
+  const activeAssets = state.assets.filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
+  const hasIron = activeAssets.some((a) => a.sector === 'iron');
+  const hasCoalOrKiln = activeAssets.some((a) => a.sector === 'coal' || a.sector === 'charcoal_kiln');
+  const steelMills = activeAssets.filter((a) => a.sector === 'steel_mill');
+  const steelMillUnits = steelMills.reduce((s, a) => s + a.units, 0);
+
+  const tryOpenCandidate = (
+    sector: 'iron' | 'coal' | 'charcoal_kiln' | 'steel_mill'
+  ): SteelChainPriorityAction | null => {
+    const def = SECTOR_DEFS[sector];
+    let tile: HexTile | null = null;
+    let dist = 0;
+    let hardCap: number | null = null;
+    if (!def.isUrban) {
+      const found = findCandidateHexForSector(state, city, sector);
+      if (!found) return null;
+      tile = found.tile;
+      dist = found.dist;
+      hardCap = found.hardCap;
+    }
+    const preview = computeCityPropertyPreview(state, city, sector, tile, null);
+    if (!preview.site.valid) return null;
+    return {
+      kind: 'open',
+      sector,
+      tile,
+      dist,
+      hardCap,
+      openSpec: preview.openCost,
+    };
+  };
+
+  if (!hasIron) {
+    const ironOpen = tryOpenCandidate('iron');
+    if (ironOpen) return ironOpen;
+  }
+  if (!hasCoalOrKiln) {
+    const coalOpen = tryOpenCandidate('coal');
+    if (coalOpen) return coalOpen;
+    const kilnOpen = tryOpenCandidate('charcoal_kiln');
+    if (kilnOpen) return kilnOpen;
+  }
+  if (hasIron && hasCoalOrKiln) {
+    if (steelMillUnits === 0) {
+      if (canOpenSteelMill(state, city, opts).ok) {
+        const millOpen = tryOpenCandidate('steel_mill');
+        if (millOpen) return millOpen;
+      }
+    } else if (steelMillUnits < STEEL_MILL_MIN_UNITS) {
+      const targetMill = steelMills.find((a) => a.units < getAssetHardCap(a));
+      if (targetMill) {
+        return {
+          kind: 'expand_steel_mill',
+          asset: targetMill,
+          neededUnits: STEEL_MILL_MIN_UNITS - steelMillUnits,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function runCityPaybackInvestment(
@@ -6493,6 +7114,7 @@ function runCityPaybackInvestment(
     allowStateInvestment: boolean;
     openJobsTotal?: number;
     summary?: CityTurnSummary;
+    logistics?: LogisticsSnapshot;
     ownerLossCallShortfallCents?: Partial<Record<OwnerKey, number>>;
     freshOutput?: FreshOutputRegistry;
   }
@@ -6554,6 +7176,7 @@ function runCityPaybackInvestment(
     'charcoal_kiln',
     'oil',
     'steel_mill',
+    'consumer_goods_factory',
     'refinery',
     'coal_power',
     'wood_power',
@@ -6572,27 +7195,88 @@ function runCityPaybackInvestment(
     payback: number;
   }> = [];
 
+  const hasConsumerGoodsFactory = hasSector('consumer_goods_factory');
+  let consumerGoodsBlockReason: string | undefined;
+  let consumerGoodsCandidateAdded = false;
+  const setConsumerGoodsBlock = (reason: string) => {
+    if (!hasConsumerGoodsFactory && !consumerGoodsBlockReason) {
+      consumerGoodsBlockReason = reason;
+    }
+  };
+  const describeSteelAccess = (requiredSteel: number): string => {
+    const privSteel = getWarehouseTotal(city, 'steel', 'privateTotal');
+    const stateSteel = getWarehouseTotal(city, 'steel', 'state');
+    const stateReserve = fromStockUnits(getStateMaterialReserveUnits(state, city, 'steel'));
+    const saleEnabled = city.owner >= 0 && isStateWarehouseSaleEnabled(state, city, 'steel');
+    const stateTradable = saleEnabled ? Math.max(0, stateSteel - stateReserve) : 0;
+    return `нужно ${requiredSteel.toFixed(1)}, частная ${privSteel.toFixed(1)}, гос. доступно ${stateTradable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${stateReserve.toFixed(1)}, продажа ${saleEnabled ? 'вкл' : 'выкл'})`;
+  };
+
+  const hasCoalOrKiln = hasSector('coal') || hasSector('charcoal_kiln');
+  const hasValidCoalSite = !hasCoalOrKiln && Boolean(findCandidateHexForSector(state, city, 'coal'));
+  const getSteelChainRank = (sector: AssetSector): number => {
+    if (sector === 'iron' && !hasSector('iron')) return 0;
+    if ((sector === 'coal' || sector === 'charcoal_kiln') && !hasCoalOrKiln) return 1;
+    if (sector === 'steel_mill' && hasSector('iron') && hasCoalOrKiln && !hasSector('steel_mill')) return 2;
+    return 3;
+  };
+
   for (const sector of CORE_MISSING_SECTORS) {
     if (hasSector(sector)) continue;
     if ((sector === 'water' || sector === 'glacier_water' || sector === 'wind_water') && hasAnyWater) {
       continue;
     }
-    if (sector === 'steel_mill' && (!hasSector('iron') || !hasSector('coal'))) continue;
+    if (
+      sector === 'steel_mill' &&
+      (!hasSector('iron') ||
+        !hasCoalOrKiln ||
+        !canOpenSteelMill(state, city, { logistics: opts.logistics, summary: opts.summary }).ok)
+    ) continue;
+    if (sector === 'consumer_goods_factory') {
+      const tradableSteel = getCityTradableStock(state, city, 'steel');
+      if (!hasSector('steel_mill') && tradableSteel <= 0) {
+        const reqSteel = computeAssetMaterialCost('consumer_goods_factory', 1, true, 0, 1).steel;
+        setConsumerGoodsBlock(`no_accessible_steel: ${describeSteelAccess(reqSteel)}`);
+        continue;
+      }
+    }
     if (sector === 'refinery' && !hasSector('oil')) continue;
     if (sector === 'coal_power' && !hasSector('coal')) continue;
     if (sector === 'heating_plant' && cityCivTier < 3) continue;
+
+    const isSteelChainMissing =
+      (sector === 'iron' && !hasSector('iron')) ||
+      (sector === 'coal' && !hasCoalOrKiln) ||
+      (sector === 'charcoal_kiln' && !hasCoalOrKiln && !hasValidCoalSite) ||
+      (sector === 'steel_mill' && hasSector('iron') && hasCoalOrKiln);
 
     const def = SECTOR_DEFS[sector];
     const activeDeficit = isActiveDeficitSector(sector);
     const powerOrLogi = isPowerOrLogistics(sector);
 
-    if (openJobsTotal > 0 && !powerOrLogi && !activeDeficit) continue;
-    const cooldownUntil = city.privateSectorCooldownUntil?.[sector] ?? 0;
-    if (cooldownUntil > curTurn && !activeDeficit) continue;
-    if (def.outputResource && getCityResourceTurnsCover(state, city, def.outputResource) > 15) {
-      continue;
+    if (!isSteelChainMissing) {
+      if (openJobsTotal > 0 && !powerOrLogi && !activeDeficit) {
+        if (sector === 'consumer_goods_factory') {
+          setConsumerGoodsBlock(`labor_shortage: открытых вакансий ${openJobsTotal}, дефицит goods не зафиксирован`);
+        }
+        continue;
+      }
+      const cooldownUntil = city.privateSectorCooldownUntil?.[sector] ?? 0;
+      if (cooldownUntil > curTurn && !activeDeficit) {
+        if (sector === 'consumer_goods_factory') {
+          setConsumerGoodsBlock(`cooldown: пауза сектора до хода ${cooldownUntil}`);
+        }
+        continue;
+      }
+      if (def.outputResource && getCityResourceTurnsCover(state, city, def.outputResource) > 15) {
+        if (sector === 'consumer_goods_factory') {
+          const cov = getCityResourceTurnsCover(state, city, def.outputResource);
+          setConsumerGoodsBlock(`overstocked: покрытие рынка ${Number.isFinite(cov) ? cov.toFixed(1) : '∞'} ходов (> 15)`);
+        }
+        continue;
+      }
+      if ((sector === 'wood_power' || sector === 'charcoal_kiln') && !activeDeficit) continue;
     }
-    if ((sector === 'wood_power' || sector === 'charcoal_kiln') && !activeDeficit) continue;
 
     let tile: HexTile | null = null;
     let dist = 0;
@@ -6605,11 +7289,31 @@ function runCityPaybackInvestment(
       hardCap = found.hardCap;
     }
     const preview = computeCityPropertyPreview(state, city, sector, tile, null);
-    if (!preview.site.valid) continue;
+    if (!preview.site.valid) {
+      if (sector === 'consumer_goods_factory') {
+        setConsumerGoodsBlock(`no_valid_site: ${preview.site.reason ?? 'участок недоступен'}`);
+      }
+      continue;
+    }
     const isVital = def.priority === 1;
-    if (preview.expectedNetPerUnitCents <= 0 && !activeDeficit && !powerOrLogi) continue;
-    const payback = preview.paybackTurns ?? (isVital ? PAYBACK_MAX_TURNS : 999);
-    if (!isVital && payback > PAYBACK_MAX_TURNS) continue;
+    if (!isSteelChainMissing) {
+      if (preview.expectedNetPerUnitCents <= 0 && !activeDeficit && !powerOrLogi) {
+        if (sector === 'consumer_goods_factory') {
+          setConsumerGoodsBlock(`unprofitable: ожидаемая маржа ${fromCents(preview.expectedNetPerUnitCents).toFixed(2)} Cr/ед.`);
+        }
+        continue;
+      }
+    }
+    const payback = preview.paybackTurns ?? (isVital || isSteelChainMissing ? PAYBACK_MAX_TURNS : 999);
+    if (!isVital && !isSteelChainMissing && payback > PAYBACK_MAX_TURNS) {
+      if (sector === 'consumer_goods_factory') {
+        setConsumerGoodsBlock(`payback_too_long: окупаемость ${payback.toFixed(1)} ходов (> ${PAYBACK_MAX_TURNS})`);
+      }
+      continue;
+    }
+    if (sector === 'consumer_goods_factory') {
+      consumerGoodsCandidateAdded = true;
+    }
     openCandidates.push({
       sector,
       tile,
@@ -6619,7 +7323,12 @@ function runCityPaybackInvestment(
       payback: isVital ? Math.min(payback, 5) : payback,
     });
   }
-  openCandidates.sort((x, y) => x.payback - y.payback);
+  openCandidates.sort((x, y) => {
+    const rx = getSteelChainRank(x.sector);
+    const ry = getSteelChainRank(y.sector);
+    if (rx !== ry) return rx - ry;
+    return x.payback - y.payback;
+  });
 
   const candidates: Array<{
     asset: PropertyAsset;
@@ -6629,7 +7338,7 @@ function runCityPaybackInvestment(
   }> = [];
 
   for (const a of cityAssets) {
-    const cap = a.hardCap ?? MAX_ASSET_UNITS;
+    const cap = getAssetHardCap(a);
     if (a.units >= cap) continue;
     if (!isAssetEligibleForInvestment(state, city, a)) continue;
     if (openJobsTotal > 0 && !isPowerOrLogistics(a.sector) && !isActiveDeficitSector(a.sector, a.resource)) {
@@ -6645,16 +7354,36 @@ function runCityPaybackInvestment(
   candidates.sort((x, y) => x.payback - y.payback);
   const top = candidates.slice(0, 5);
 
+  let consumerGoodsOpened = false;
+  const consumerGoodsAttemptReasons: string[] = [];
   const tryOpenSectorForOwner = (
     owner: OwnerKey,
-    budgetCents: number
+    budgetCents: number,
+    targetSector?: AssetSector
   ): { spentCents: number; opened: boolean } => {
     const payer = getOwnerWallet(city, owner);
     if (!payer) return { spentCents: 0, opened: false };
+    const walletBal = getWalletBalanceCents(state, payer);
     for (let i = 0; i < openCandidates.length; i++) {
       const oc = openCandidates[i];
-      if (budgetCents < oc.openSpec.totalCents) continue;
-      if (getWalletBalanceCents(state, payer) < oc.openSpec.totalCents) continue;
+      if (targetSector && oc.sector !== targetSector) continue;
+      const isCgf = oc.sector === 'consumer_goods_factory';
+      if (budgetCents < oc.openSpec.totalCents) {
+        if (isCgf) {
+          consumerGoodsAttemptReasons.push(
+            `${owner}: insufficient_budget (бюджет ${fromCents(budgetCents).toFixed(2)} < ${fromCents(oc.openSpec.totalCents).toFixed(2)} Cr)`
+          );
+        }
+        continue;
+      }
+      if (walletBal < oc.openSpec.totalCents) {
+        if (isCgf) {
+          consumerGoodsAttemptReasons.push(
+            `${owner}: insufficient_funds (баланс ${fromCents(walletBal).toFixed(2)} < ${fromCents(oc.openSpec.totalCents).toFixed(2)} Cr)`
+          );
+        }
+        continue;
+      }
       const enforceStateSaleFlag = owner !== 'state';
       const matCheck = checkAssetMaterialCost(
         city,
@@ -6669,7 +7398,14 @@ function runCityPaybackInvestment(
         1,
         { enforceStateSaleFlag }
       );
-      if (!matCheck.ok) continue;
+      if (!matCheck.ok) {
+        if (isCgf) {
+          consumerGoodsAttemptReasons.push(
+            `${owner}: insufficient_steel (${describeSteelAccess(matCheck.cost.steel)})`
+          );
+        }
+        continue;
+      }
       const materialCharge = estimateLocalMaterialChargeCents(
         city,
         owner,
@@ -6679,8 +7415,22 @@ function runCityPaybackInvestment(
         opts.freshOutput,
         { enforceStateSaleFlag }
       );
-      if (materialCharge === Number.MAX_SAFE_INTEGER) continue;
-      if (getWalletBalanceCents(state, payer) < oc.openSpec.totalCents + materialCharge) continue;
+      if (materialCharge === Number.MAX_SAFE_INTEGER) {
+        if (isCgf) {
+          consumerGoodsAttemptReasons.push(
+            `${owner}: insufficient_steel (материал недоступен: ${describeSteelAccess(matCheck.cost.steel)})`
+          );
+        }
+        continue;
+      }
+      if (walletBal < oc.openSpec.totalCents + materialCharge) {
+        if (isCgf) {
+          consumerGoodsAttemptReasons.push(
+            `${owner}: insufficient_funds (баланс ${fromCents(walletBal).toFixed(2)} < ${fromCents(oc.openSpec.totalCents + materialCharge).toFixed(2)} Cr с учетом стали)`
+          );
+        }
+        continue;
+      }
       const paidRes = transferBuilderWages(state, city, payer, oc.openSpec.totalCents, `open_core:${oc.sector}:${owner}`, {
         capToAvailable: true,
         ledger: opts.ledger,
@@ -6710,6 +7460,9 @@ function runCityPaybackInvestment(
           refundBuilderWages(state, city, payer, paidRes, 'open_core_rollback', {
             ledger: opts.ledger,
           });
+          if (isCgf) {
+            consumerGoodsAttemptReasons.push(`${owner}: material_consume_failed`);
+          }
           continue;
         }
         const eq = makeEmptyEquity();
@@ -6724,6 +7477,7 @@ function runCityPaybackInvestment(
           cashCents: 0,
           lastFundingSource: fundingTag(owner),
         });
+        if (isCgf) consumerGoodsOpened = true;
         openCandidates.splice(i, 1);
         return { spentCents: paid, opened: true };
       }
@@ -6736,8 +7490,10 @@ function runCityPaybackInvestment(
     reserveRatio: number,
     materialOwner: OwnerKey
   ): void => {
-    const cap = a.hardCap ?? MAX_ASSET_UNITS;
+    if (getAssetExpandCooldownRemaining(a, curTurn) > 0) return;
+    const cap = getAssetHardCap(a);
     const bufRef = { kind: 'assetBuffer' as const, assetId: a.id };
+    const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
     let stepsAdded = 0;
     while (a.units < cap && stepsAdded < INVEST_MAX_STEP_UNITS) {
       const stepCost = unitCostCents(a.sector, a.units, reserveRatio, getBuilderWageMultiplier(city));
@@ -6768,12 +7524,21 @@ function runCityPaybackInvestment(
       );
       if (materialCharge === Number.MAX_SAFE_INTEGER) break;
       if (a.investmentBufferCents < stepCost + materialCharge) break;
+      const bufBefore = getWalletBalanceCents(state, bufRef);
+      const preSpendByOwner: EquityMap = { ...ensureAssetBufferByOwner(a, city, liveOwners) };
       const paidRes = transferBuilderWages(state, city, bufRef, stepCost, `expand:${a.id}:${materialOwner}`, {
         capToAvailable: true,
         ledger: opts.ledger,
       });
       const paid = paidRes.paidCents;
-      if (paid < stepCost) break;
+      if (paid < stepCost) {
+        if (paid > 0) {
+          refundBuilderWages(state, city, bufRef, paidRes, 'expand_rollback', {
+            ledger: opts.ledger,
+          });
+        }
+        break;
+      }
       const consumed = consumeAssetMaterialCost(
         city,
         materialOwner,
@@ -6799,10 +7564,16 @@ function runCityPaybackInvestment(
         });
         break;
       }
+      // Credit equityCents strictly when buffer funds are actually spent and units increase.
+      const bufSpent = Math.max(0, bufBefore - getWalletBalanceCents(state, bufRef));
+      spendAssetBufferForUnits(a, bufSpent, paid, preSpendByOwner, city, liveOwners);
       a.units += 1;
       a.lastFundingSource = fundingTag(materialOwner);
       stepsAdded++;
       expandedCount++;
+    }
+    if (stepsAdded > 0) {
+      a.lastExpandedTurn = curTurn;
     }
   };
 
@@ -6814,10 +7585,11 @@ function runCityPaybackInvestment(
     reasonPrefix: string
   ): number => {
     if ((a.lossStreak ?? 0) >= 3) return 0;
-    const cap = a.hardCap ?? MAX_ASSET_UNITS;
+    if (getAssetExpandCooldownRemaining(a, curTurn) > 0) return 0;
+    const cap = getAssetHardCap(a);
     if (a.units >= cap) return 0;
     convertBufferToUnits(a, reserveRatio, owner);
-    if (a.units >= cap) return 0;
+    if (a.units >= cap || getAssetExpandCooldownRemaining(a, curTurn) > 0) return 0;
     const bufferCap = getAssetInvestmentBufferCapCents(state, a);
     const room = Math.max(0, bufferCap - a.investmentBufferCents);
     const alloc = Math.min(Math.max(0, Math.trunc(budgetCents)), room);
@@ -6830,7 +7602,8 @@ function runCityPaybackInvestment(
       ledger: opts.ledger,
     });
     if (transferred > 0) {
-      a.equityCents[owner] += transferred;
+      // Unspent deposits stay strictly in investmentBufferByOwnerCents; equityCents changes only when units are built.
+      depositAssetBufferByOwner(a, owner, transferred, city);
       a.lastFundingSource = fundingTag(owner);
       convertBufferToUnits(a, reserveRatio, owner);
     }
@@ -7011,9 +7784,155 @@ function runCityPaybackInvestment(
     const spendShare = owner === 'state' ? 0.25 : confidenceShare;
     const avail = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
     const maxBudget = Math.floor(avail * spendShare);
-    if (maxBudget < 200) continue;
 
-    let remainingBudget = maxBudget;
+    // 0b) Hard priority for private AI: complete steel chain (iron -> coal/charcoal_kiln -> steel_mill min 10 units).
+    // If budget or private steel is insufficient, hold investPool instead of draining it on secondary sectors.
+    if (owner !== 'state') {
+      let holdForSteelChain = false;
+      for (let chainIter = 0; chainIter < 4; chainIter++) {
+        const steelPriority = getCitySteelChainPriority(state, city, {
+          logistics: opts.logistics,
+          summary: opts.summary,
+        });
+        if (!steelPriority) break;
+        const priorityAvail = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
+        if (steelPriority.kind === 'open') {
+          if (!openCandidates.some((oc) => oc.sector === steelPriority.sector)) {
+            openCandidates.unshift({
+              sector: steelPriority.sector,
+              tile: steelPriority.tile,
+              dist: steelPriority.dist,
+              hardCap: steelPriority.hardCap,
+              openSpec: steelPriority.openSpec,
+              payback: 0,
+            });
+          }
+          const resOpen = tryOpenSectorForOwner(owner, priorityAvail, steelPriority.sector);
+          if (resOpen.opened) {
+            investedCents += resOpen.spentCents;
+            openedCount++;
+            continue;
+          }
+          holdForSteelChain = true;
+          break;
+        } else {
+          const mill = steelPriority.asset;
+          if (getAssetExpandCooldownRemaining(mill, curTurn) === 0 && mill.units < getAssetHardCap(mill)) {
+            const rRatio = getReserveRatioForAsset(state, mill);
+            const targetAdd = Math.max(
+              1,
+              Math.min(steelPriority.neededUnits, getAssetHardCap(mill) - mill.units)
+            );
+            const costCents = expansionRangeCostCents(
+              mill.sector,
+              mill.units,
+              targetAdd,
+              rRatio,
+              getBuilderWageMultiplier(city)
+            );
+            const matCheck = checkAssetMaterialCost(
+              city,
+              owner,
+              mill.sector,
+              targetAdd,
+              false,
+              state,
+              city.x,
+              city.y,
+              mill.units,
+              rRatio,
+              { enforceStateSaleFlag: true }
+            );
+            const stepCost = unitCostCents(mill.sector, mill.units, rRatio, getBuilderWageMultiplier(city));
+            const singleMatCheck = checkAssetMaterialCost(
+              city,
+              owner,
+              mill.sector,
+              1,
+              false,
+              state,
+              city.x,
+              city.y,
+              mill.units,
+              rRatio,
+              { enforceStateSaleFlag: true }
+            );
+            const canTryFull = matCheck.ok && priorityAvail >= costCents;
+            const canTrySingle = singleMatCheck.ok && priorityAvail >= stepCost;
+            const addUnits = canTryFull ? targetAdd : canTrySingle ? 1 : 0;
+            if (addUnits > 0) {
+              const useCost = addUnits === targetAdd ? costCents : stepCost;
+              const useMat = addUnits === targetAdd ? matCheck.cost : singleMatCheck.cost;
+              const matCharge = estimateLocalMaterialChargeCents(
+                city,
+                owner,
+                useMat,
+                state,
+                payer,
+                opts.freshOutput,
+                { enforceStateSaleFlag: true }
+              );
+              if (
+                matCharge !== Number.MAX_SAFE_INTEGER &&
+                getWalletBalanceCents(state, payer) >= useCost + matCharge
+              ) {
+                const paidRes = transferBuilderWages(state, city, payer, useCost, `expand_steel_chain:${mill.id}:${owner}`, {
+                  capToAvailable: true,
+                  ledger: opts.ledger,
+                });
+                const paid = paidRes.paidCents;
+                if (paid >= useCost) {
+                  const consumed = consumeAssetMaterialCost(
+                    city,
+                    owner,
+                    mill.sector,
+                    addUnits,
+                    false,
+                    state,
+                    city.x,
+                    city.y,
+                    mill.units,
+                    rRatio,
+                    {
+                      payerWallet: payer,
+                      ledger: opts.ledger,
+                      freshOutput: opts.freshOutput,
+                      reason: `expand_steel_chain_material:${mill.id}`,
+                      enforceStateSaleFlag: true,
+                    }
+                  );
+                  if (!consumed.ok) {
+                    refundBuilderWages(state, city, payer, paidRes, 'expand_steel_chain_rollback', {
+                      ledger: opts.ledger,
+                    });
+                  } else {
+                    mill.equityCents[owner] += paid;
+                    mill.units += addUnits;
+                    mill.lastExpandedTurn = curTurn;
+                    mill.lastFundingSource = fundingTag(owner);
+                    investedCents += paid;
+                    expandedCount++;
+                  }
+                }
+              }
+            }
+          }
+          if (getCitySteelChainPriority(state, city, { logistics: opts.logistics, summary: opts.summary })) {
+            holdForSteelChain = true;
+            break;
+          }
+        }
+      }
+      if (holdForSteelChain) {
+        continue;
+      }
+    }
+
+    const availAfterPriority = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
+    const remainingStart = Math.min(maxBudget, Math.floor(availAfterPriority * spendShare));
+    if (remainingStart < 200) continue;
+
+    let remainingBudget = remainingStart;
 
     // 1) Open a missing core sector with 100% own equity
     if (openCandidates.length > 0) {
@@ -7149,6 +8068,21 @@ function runCityPaybackInvestment(
         eligible ? undefined : reasons.join('|') || 'unknown'
       );
     }
+  }
+
+  if (hasConsumerGoodsFactory || consumerGoodsOpened) {
+    city.consumerGoodsOpenBlockReason = undefined;
+    if (opts.summary) opts.summary.consumerGoodsOpenBlockReason = undefined;
+  } else {
+    const finalCgfReason =
+      consumerGoodsBlockReason ??
+      (consumerGoodsAttemptReasons.length > 0
+        ? consumerGoodsAttemptReasons.join('; ')
+        : consumerGoodsCandidateAdded
+          ? 'no_investor_budget_or_other_sector_priority'
+          : undefined);
+    city.consumerGoodsOpenBlockReason = finalCgfReason;
+    if (opts.summary) opts.summary.consumerGoodsOpenBlockReason = finalCgfReason;
   }
 
   return { investedCents, expandedCount, openedCount };
@@ -7382,9 +8316,13 @@ export function expandAssetForOwner(
   if (owner === 'state' && city.owner < 0) {
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
-  const cap = asset.hardCap ?? MAX_ASSET_UNITS;
+  const expandCd = getAssetExpandCooldownRemaining(asset, state.turn ?? 1);
+  if (expandCd > 0) {
+    return { ok: false, reason: `Расширение на перезарядке (ещё ${expandCd} ход.)` };
+  }
+  const cap = getAssetHardCap(asset);
   const actualAdd = Math.max(0, Math.min(Math.trunc(addUnits), cap - asset.units));
-  if (actualAdd <= 0) return { ok: false, reason: 'Достигнут предел гекса (hardCap)' };
+  if (actualAdd <= 0) return { ok: false, reason: asset.sector === 'recycler' ? `Достигнут лимит утилизатора (${cap})` : 'Достигнут предел гекса (hardCap)' };
 
   const rRatio = getReserveRatioForAsset(state, asset);
   const costCents = expansionRangeCostCents(asset.sector, asset.units, actualAdd, rRatio, getBuilderWageMultiplier(city));
@@ -7441,6 +8379,7 @@ export function expandAssetForOwner(
   }
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
+  asset.lastExpandedTurn = state.turn ?? 1;
   asset.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
   return { ok: true, costCents: paid, addedUnits: actualAdd, materials: materialResult.cost };
 }
@@ -7532,34 +8471,46 @@ export function closeAssetAndLiquidate(
     const assetRef = { kind: 'asset' as const, assetId: asset.id };
     const bufRef = { kind: 'assetBuffer' as const, assetId: asset.id };
     const liveOwners = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
-    const payOwners = (source: WalletRef, amount: number, prefix: string) => {
+    const payOwners = (source: WalletRef, amount: number, prefix: string, weights: EquityMap, isBuffer: boolean) => {
       if (amount <= 0) return;
-      const split = splitEquityCentsForCity(city, amount, asset.equityCents, liveOwners, {
+      const split = splitEquityCentsForCity(city, amount, weights, liveOwners, {
         excludeState: city.owner < 0,
       });
       let fallbackWallet: WalletRef | null = null;
+      let fallbackOwner: OwnerKey | null = null;
       let paid = 0;
       for (const owner of OWNER_STOCK_ORDER) {
         const share = split[owner];
         if (share <= 0) continue;
         const wRef = getOwnerWallet(city, owner);
         if (!wRef) continue;
-        if (!fallbackWallet) fallbackWallet = wRef;
-        paid += transfer(state, source, wRef, share, `${prefix}:${asset.id}:${owner}`, {
+        if (!fallbackWallet) {
+          fallbackWallet = wRef;
+          fallbackOwner = owner;
+        }
+        const moved = transfer(state, source, wRef, share, `${prefix}:${asset.id}:${owner}`, {
           capToAvailable: true,
           ledger: transferLedger,
         });
+        paid += moved;
+        if (isBuffer) unwindAssetBufferRefund(asset, owner, moved);
       }
       const rem = amount - paid;
       if (rem > 0 && fallbackWallet) {
-        transfer(state, source, fallbackWallet, rem, `${prefix}:${asset.id}:fallback`, {
+        const moved = transfer(state, source, fallbackWallet, rem, `${prefix}:${asset.id}:fallback`, {
           capToAvailable: true,
           ledger: transferLedger,
         });
+        if (isBuffer && fallbackOwner) unwindAssetBufferRefund(asset, fallbackOwner, moved);
       }
     };
-    payOwners(assetRef, Math.max(0, asset.cashCents), 'close_liq');
-    payOwners(bufRef, Math.max(0, asset.investmentBufferCents), 'close_buf');
+    payOwners(assetRef, Math.max(0, asset.cashCents), 'close_liq', asset.equityCents, false);
+    const bufAmount = Math.max(0, asset.investmentBufferCents);
+    if (bufAmount > 0) {
+      const bufWeights = ensureAssetBufferByOwner(asset, city, liveOwners);
+      payOwners(bufRef, bufAmount, 'close_buf', bufWeights, true);
+      ensureAssetBufferByOwner(asset, city, liveOwners);
+    }
   }
   state.assets = state.assets.filter((a) => a.id !== assetId);
   return true;
@@ -7653,6 +8604,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
     city_logistics: 'city_logistics',
     warehouse: 'warehouse',
     hitech_fab: 'hitech_fab',
+    consumer_goods_factory: 'consumer_goods_factory',
   };
   const hexBuildingToSector: Record<string, AssetSector> = {
     iron_mine: 'iron',
@@ -7824,6 +8776,31 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
       const fuelHave = getWarehouseTotal(city, 'fuel', 'state');
       if (fuelHave < 60) {
         addWarehouseQty(city, 'fuel', 'state', toStockUnits(60 - fuelHave));
+      }
+      if (SEED_STARTING_CONSUMER_GOODS_FACTORY) {
+        const hasCgf = state.assets.some(
+          (a) => a.cityId === city.id && a.sector === 'consumer_goods_factory' && a.units > 0
+        );
+        if (!hasCgf) {
+          const bookVal = expansionRangeCostCents('consumer_goods_factory', 0, 1, 1);
+          const stateEq = Math.round(bookVal * 0.5);
+          const eliteEq = Math.round(bookVal * 0.3);
+          const specEq = Math.round(bookVal * 0.15);
+          createPropertyAsset(state, {
+            cityId: city.id,
+            hexId: null,
+            sector: 'consumer_goods_factory',
+            units: 1,
+            hardCap: null,
+            equityCents: {
+              state: stateEq,
+              elites: eliteEq,
+              specialists: specEq,
+              workers: bookVal - stateEq - eliteEq - specEq,
+            },
+            cashCents: computeStarterCashCents(city, 'consumer_goods_factory', 1),
+          });
+        }
       }
     }
 
@@ -8066,7 +9043,7 @@ export function balanceCityStartingEconomy(
           ? Math.max(1, Math.ceil(neededOutput / outputPerUnit))
           : 0;
     if (desiredAdd <= 0) return false;
-    const cap = asset.hardCap ?? MAX_ASSET_UNITS;
+    const cap = getAssetHardCap(asset);
     const roomCap = Math.max(0, cap - asset.units);
     if (roomCap <= 0) return false;
     const wPerUnit = SECTOR_DEFS[asset.sector].workersPerUnit;

@@ -12,6 +12,7 @@ export type DerivedResourceType =
   | 'food'
   | 'fuel'
   | 'steel'
+  | 'goods'
   | 'hitech'
   | 'ammo'
   | 'credits';
@@ -64,7 +65,8 @@ export type CityBuildingType =
   | 'entertainment_hub'
   | 'city_logistics'
   | 'warehouse'
-  | 'hitech_fab';
+  | 'hitech_fab'
+  | 'consumer_goods_factory';
 
 export type AssetSector =
   | 'farm'
@@ -88,6 +90,7 @@ export type AssetSector =
   | 'biofuel_plant'
   | 'ammo_plant'
   | 'hitech_fab'
+  | 'consumer_goods_factory'
   | 'truck_station'
   | 'depot'
   | 'city_logistics'
@@ -173,9 +176,15 @@ export interface PropertyAsset {
   cashCents: number; // integer cents working capital buffer
   equityCents: EquityMap; // integer cents capital contributions per owner
   investmentBufferCents: number; // integer cents accumulated toward next unit expansion
+  /** Per-owner unspent expansion buffer deposits (sum equals investmentBufferCents). Never included in equityCents or dividends until units are built. */
+  investmentBufferByOwnerCents?: EquityMap;
+  /** Portion of legacy investmentBufferCents already credited to equityCents in older saves (absorbed on spend/refund to prevent double counting). */
+  legacyBufferAlreadyInEquityCents?: EquityMap;
   resource?: RawResourceType; // for deep_extractor
   paused?: boolean;
   builtTurn: number;
+  /** Turn of the most recent expansion of this asset (blocks further expansion for ASSET_EXPAND_COOLDOWN_TURNS). */
+  lastExpandedTurn?: number;
   // Read-only last-turn telemetry (computed strictly during turn simulation)
   lastRevenueCents?: number;
   /** Full accrued operating cost (wages, upkeep, tax, inputs, energy and logistics). */
@@ -225,7 +234,40 @@ export interface PropertyAsset {
   policePaidByOwnerCents?: Partial<Record<OwnerKey, number>>;
   policeShortfallByOwnerCents?: Partial<Record<OwnerKey, number>>;
   policeInvestStopReason?: string;
+  policeInvestStopDetail?: PoliceMaterialShortageDetail;
   policeLegacyMigrated?: boolean;
+}
+
+export type PoliceMaterialShortageCause =
+  | 'private_partial_steel'
+  | 'state_steel_locked'
+  | 'state_steel_below_reserve'
+  | 'remote_steel_only'
+  | 'no_steel'
+  | 'missing_hitech'
+  | 'mixed';
+
+export interface PoliceMaterialShortageDetail {
+  classKey: SocialClassKey;
+  isOpening: boolean;
+  chunkUnits: number;
+  requiredSteel: number;
+  requiredHitech: number;
+  privateSteel: number;
+  stateSteel: number;
+  stateSteelReserve: number;
+  stateSteelPurchasable: number;
+  stateSaleEnabled: boolean;
+  remoteSteel: number;
+  privateHitech: number;
+  stateHitech: number;
+  missingSteel: number;
+  missingHitech: number;
+  estimatedMaterialCostCents: number;
+  estimatedBuildCostCents: number;
+  investPoolCents: number;
+  cause: PoliceMaterialShortageCause;
+  message: string;
 }
 
 export interface MoneyTransferRecord {
@@ -643,6 +685,10 @@ export interface City {
   securityCoverage?: number;
   /** Last-turn reason why private police investment stopped (if any). */
   policeInvestStopReason?: string;
+  /** Structured material shortage diagnostics for the last police investment stop. */
+  policeInvestStopDetail?: PoliceMaterialShortageDetail;
+  /** Last turn concrete reason why opening consumer_goods_factory was blocked (telemetry/diagnostic only). */
+  consumerGoodsOpenBlockReason?: string;
   entertainment: number; // 0..100
   qolBreakdown: QoLBreakdown;
   demographics: CityDemographics;
@@ -1468,6 +1514,8 @@ export interface DebugCitySummary {
   policeUpkeepRefundedCents?: number;
   policeShortfallCents?: number;
   policeInvestStopReason?: string;
+  policeInvestStopDetail?: PoliceMaterialShortageDetail;
+  consumerGoodsOpenBlockReason?: string;
   issues: string[];
 }
 

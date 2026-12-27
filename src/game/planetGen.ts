@@ -84,6 +84,7 @@ function makeInitialCity(
     city_logistics,
     warehouse,
     hitech_fab: 0,
+    consumer_goods_factory: 0,
   };
   const neutralJobs = 0;
   // Keep neutral starting stocks close to the old per-city scale despite larger populations.
@@ -113,6 +114,7 @@ function makeInitialCity(
       food: 65 * neutralStockScale,
       fuel: 10 * neutralStockScale,
       steel: Math.max(115, 105 * neutralStockScale),
+      goods: Math.max(10, 15 * neutralStockScale),
       ammo: 0,
       hitech: 0,
     };

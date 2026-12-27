@@ -400,6 +400,7 @@ export function getBuildingFamilyForSector(
     case 'biofuel_plant':
     case 'ammo_plant':
     case 'hitech_fab':
+    case 'consumer_goods_factory':
       return 'factory';
     case 'housing':
     case 'hospital':

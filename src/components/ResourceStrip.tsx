@@ -890,7 +890,7 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
           {renderEnergy()}
         </div>
         <div className="h-7 w-px bg-[#2A3441] hidden xl:block" />
-        {renderDerived('ammo')}
+        <div className="flex flex-col items-start gap-0.5">{renderDerived('goods')}{renderDerived('ammo')}</div>
       </div>
 
       {tooltip && tooltipAnchor && (

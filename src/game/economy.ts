@@ -24,6 +24,7 @@ import {
   RAW_RESOURCE_META,
   RESEARCH_ENABLED,
   RICHNESS_MULT,
+  STARTING_STATE_GOODS_RESERVE,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
   VILLAGE_DEMAND_PER_1K,
@@ -172,6 +173,7 @@ import {
   computePublicOffer,
   formatAssetSectorFlowTokens,
   getCityHousingPopCap,
+  getCityTradableStock,
   runFactionPropertyEconomyTurn,
   runNeutralPropertyEconomyTurn,
   seedInitialAssetsFromWorld,
@@ -197,6 +199,7 @@ function emptyDerived(): Record<DerivedResourceType, number> {
     food: 0,
     fuel: 0,
     steel: 0,
+    goods: 0,
     ammo: 0,
     hitech: 0,
     credits: 0,
@@ -260,6 +263,7 @@ export function createStarterStockpile(): FactionStockpile {
       food: 240,
       fuel: 100,
       steel: 140,
+      goods: STARTING_STATE_GOODS_RESERVE,
       ammo: 80,
       hitech: 0,
       credits: 500,
@@ -656,7 +660,8 @@ export function computeCityCivTier(city: City): CivTier {
     b.entertainment_hub +
     b.city_logistics +
     (b.warehouse ?? 0) +
-    b.hitech_fab;
+    b.hitech_fab +
+    (b.consumer_goods_factory ?? 0);
   const socialDistinct =
     (b.hospital > 0 ? 1 : 0) +
     (b.security_hq > 0 ? 1 : 0) +
@@ -1784,6 +1789,7 @@ function createDerivedDetailMap(): Record<DerivedResourceType, Map<string, numbe
     food: new Map(),
     fuel: new Map(),
     steel: new Map(),
+    goods: new Map(),
     ammo: new Map(),
     hitech: new Map(),
     credits: new Map(),
@@ -2045,10 +2051,10 @@ export function computeFactionEconomy(
     water: new Map(), uranium: new Map(),
   };
   const derivedSourceSubMaps: Record<DerivedResourceType, Map<string, Map<string, number>>> = {
-    food: new Map(), fuel: new Map(), steel: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
+    food: new Map(), fuel: new Map(), steel: new Map(), goods: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
   };
   const derivedSinkSubMaps: Record<DerivedResourceType, Map<string, Map<string, number>>> = {
-    food: new Map(), fuel: new Map(), steel: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
+    food: new Map(), fuel: new Map(), steel: new Map(), goods: new Map(), ammo: new Map(), hitech: new Map(), credits: new Map(),
   };
   const creditsSourceMeta = new Map<string, FlowDetailMeta>();
   const creditsSinkMeta = new Map<string, FlowDetailMeta>();
@@ -2350,6 +2356,7 @@ export function computeFactionEconomy(
     'city_logistics',
     'warehouse',
     'hitech_fab',
+    'consumer_goods_factory',
   ];
   for (const c of ownedCities) {
     for (const cb of cityEnergyTypes) {
@@ -3584,6 +3591,7 @@ export function computeFactionEconomy(
     steel: number;
     fuel: number;
     hitech: number;
+    goods: number;
   }[] = [];
   for (const v of state.villages) {
     const partner = villagePartnerMap.get(v.id);
@@ -3595,6 +3603,7 @@ export function computeFactionEconomy(
       steel: popK * VILLAGE_DEMAND_PER_1K.steel,
       fuel: popK * VILLAGE_DEMAND_PER_1K.fuel,
       hitech: popK * VILLAGE_DEMAND_PER_1K.hitech,
+      goods: popK * VILLAGE_DEMAND_PER_1K.goods,
     });
   }
 
@@ -3603,7 +3612,7 @@ export function computeFactionEconomy(
   const villageSalesTaxByCity = new Map<string, number>();
   const villageNetRevByCity = new Map<string, number>();
   const villageVolByCity = new Map<string, number>();
-  const villageTradeBreakdown = { steel: 0, fuel: 0, hitech: 0 };
+  const villageTradeBreakdown = { steel: 0, fuel: 0, hitech: 0, goods: 0 };
   let villageTradeVolume = 0;
   let villageTradeCredits = 0;
   let villageTradeNetCredits = 0;
@@ -3611,12 +3620,13 @@ export function computeFactionEconomy(
 
   if (pairedVillages.length > 0) {
     const tradeKeys: Array<{
-      key: 'steel' | 'fuel' | 'hitech';
+      key: 'steel' | 'fuel' | 'hitech' | 'goods';
       category: 'raw' | 'derived';
     }> = [
       { key: 'steel', category: 'derived' },
       { key: 'fuel', category: 'derived' },
       { key: 'hitech', category: 'derived' },
+      { key: 'goods', category: 'derived' },
     ];
     // Estimate all requested village purchases first, then allocate each city's
     // revenue cap proportionally across goods instead of prioritizing by loop order.
@@ -6349,8 +6359,10 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
         (c.logisticsStats?.publicProd[key] ?? 0) + (c.logisticsStats?.privateProd[key] ?? 0);
       const localCons =
         (c.logisticsStats?.publicCons[key] ?? 0) + (c.logisticsStats?.privateCons[key] ?? 0);
-      // Display actual on-hand warehouse stock in stats; pricing coverTurns also discounts half of inbound cargo.
+      // Display actual on-hand warehouse stock in stats; pricing uses tradable supply (private + enabled state surplus above reserve) and unmet demand.
       const localStock = getWarehouseTotal(c, key, 'total');
+      const tradableStock = getCityTradableStock(state, c, key);
+      const unmetDemand = c.logisticsStats?.deficits?.[key] ?? 0;
       const incomingStock = inbound[key] ?? 0;
       const avgCons = c.avgConsumption?.[key] ?? 0;
 
@@ -6359,9 +6371,10 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
         currentPrice: prevPrice,
         localProd,
         localCons,
-        localStock,
+        localStock: tradableStock,
         incomingStock,
         avgCons,
+        unmetDemand,
       });
 
       c.marketPrices![key] = nextPrice;

@@ -22,6 +22,8 @@ import type {
   MoneyTransferRecord,
   OwnerKey,
   PhysicalResourceKey,
+  PoliceMaterialShortageCause,
+  PoliceMaterialShortageDetail,
   PropertyAsset,
   SocialClassKey,
 } from './types';
@@ -233,6 +235,134 @@ export function isCityFoodOrWaterDeficit(
   return foodDef || waterDef;
 }
 
+const CLASS_LABEL_RU: Record<SocialClassKey, string> = {
+  workers: 'рабочие',
+  specialists: 'специалисты',
+  elites: 'элита',
+};
+
+/**
+ * Single authoritative formula for how much state-warehouse steel a private buyer
+ * may purchase: strictly max(0, stateStock - stateReserve) when state sale is enabled, else 0.
+ */
+export function computeStateSteelPurchasable(
+  stateSteel: number,
+  stateSteelReserve: number,
+  stateSaleEnabled: boolean
+): number {
+  if (!stateSaleEnabled) return 0;
+  return Math.max(0, Number((Math.max(0, stateSteel) - Math.max(0, stateSteelReserve)).toFixed(2)));
+}
+
+/**
+ * Produce an exact, human-readable diagnosis for why private security_hq construction
+ * failed its local material check (distinguishing partial private stock, locked state stock,
+ * state stock below reserve, remote-only donor steel, or missing electronics).
+ */
+export function classifyPoliceMaterialShortage(params: {
+  classKey: SocialClassKey;
+  isOpening: boolean;
+  chunkUnits: number;
+  requiredSteel: number;
+  requiredHitech: number;
+  privateSteel: number;
+  stateSteel: number;
+  stateSteelReserve: number;
+  stateSteelPurchasable?: number;
+  stateSaleEnabled: boolean;
+  remoteSteel: number;
+  privateHitech: number;
+  stateHitech: number;
+  estimatedMaterialCostCents: number;
+  estimatedBuildCostCents: number;
+  investPoolCents: number;
+}): PoliceMaterialShortageDetail {
+  const stateSteel = Math.max(0, params.stateSteel);
+  const stateSteelReserve = Math.max(0, params.stateSteelReserve);
+  const stateSteelPurchasable = computeStateSteelPurchasable(
+    stateSteel,
+    stateSteelReserve,
+    params.stateSaleEnabled
+  );
+  const localSteelAvail = Math.max(0, params.privateSteel) + stateSteelPurchasable;
+  const missingSteel = Math.max(0, Number((params.requiredSteel - localSteelAvail).toFixed(2)));
+  const missingHitech = Math.max(0, Number((params.requiredHitech - Math.max(0, params.privateHitech)).toFixed(2)));
+
+  let cause: PoliceMaterialShortageCause;
+  if (missingSteel <= 1e-6 && missingHitech > 1e-6) {
+    cause = 'missing_hitech';
+  } else if (missingSteel > 1e-6 && missingHitech > 1e-6) {
+    cause = 'mixed';
+  } else if (
+    !params.stateSaleEnabled &&
+    stateSteel > 0 &&
+    params.privateSteel + stateSteel >= params.requiredSteel - 1e-6
+  ) {
+    cause = stateSteel <= stateSteelReserve + 1e-6
+      ? 'state_steel_below_reserve'
+      : 'state_steel_locked';
+  } else if (params.remoteSteel > 0 && localSteelAvail + params.remoteSteel >= params.requiredSteel - 1e-6) {
+    cause = 'remote_steel_only';
+  } else if (params.privateSteel > 0 && params.privateSteel < params.requiredSteel - 1e-6) {
+    cause = 'private_partial_steel';
+  } else if (stateSteel > 0 && stateSteelPurchasable <= 1e-6 && stateSteel <= stateSteelReserve + 1e-6) {
+    cause = 'state_steel_below_reserve';
+  } else {
+    cause = 'no_steel';
+  }
+
+  const actionLabel = params.isOpening ? 'открытие' : 'расширение';
+  const clsLabel = CLASS_LABEL_RU[params.classKey] ?? params.classKey;
+  const parts: string[] = [
+    `Полиция (${actionLabel} +${params.chunkUnits} ед., ${clsLabel}):`,
+  ];
+  if (missingSteel > 1e-6) {
+    parts.push(
+      `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${stateSteelReserve.toFixed(1)}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
+    );
+    if (params.remoteSteel > 0.01) {
+      parts.push(`в др. городах ${params.remoteSteel.toFixed(1)}`);
+    }
+    if (cause === 'state_steel_locked') {
+      parts.push('причина: госсталь на складе закрыта для выкупа');
+    } else if (cause === 'state_steel_below_reserve') {
+      parts.push('причина: госсталь на складе не превышает резерв');
+    } else if (cause === 'private_partial_steel') {
+      parts.push(`причина: на складе есть только часть частной стали (не хватает ${missingSteel.toFixed(1)})`);
+    } else if (cause === 'remote_steel_only') {
+      parts.push('причина: локально стали нет, доступная сталь только в другом городе');
+    } else {
+      parts.push(`причина: не хватает ${missingSteel.toFixed(1)} стали`);
+    }
+  }
+  if (missingHitech > 1e-6) {
+    parts.push(`электроника: нужно ${params.requiredHitech}, частная ${params.privateHitech.toFixed(1)} (гос. ${params.stateHitech.toFixed(1)})`);
+  }
+
+  return {
+    classKey: params.classKey,
+    isOpening: params.isOpening,
+    chunkUnits: params.chunkUnits,
+    requiredSteel: params.requiredSteel,
+    requiredHitech: params.requiredHitech,
+    privateSteel: Number(params.privateSteel.toFixed(2)),
+    stateSteel: Number(stateSteel.toFixed(2)),
+    stateSteelReserve: Number(stateSteelReserve.toFixed(2)),
+    stateSteelPurchasable,
+    stateSaleEnabled: params.stateSaleEnabled,
+    remoteSteel: Number(params.remoteSteel.toFixed(2)),
+    privateHitech: Number(params.privateHitech.toFixed(2)),
+    stateHitech: Number(params.stateHitech.toFixed(2)),
+    missingSteel,
+    missingHitech,
+    estimatedMaterialCostCents: params.estimatedMaterialCostCents,
+    estimatedBuildCostCents: params.estimatedBuildCostCents,
+    investPoolCents: params.investPoolCents,
+    cause,
+    message: parts.join(' '),
+  };
+}
+
 /**
  * Explicit migration for legacy saves with police/security_hq buildings or assets.
  * Guarantees every police asset has explicit ownership and starts with policeLoad = 0 (never free security).
@@ -299,6 +429,7 @@ export function normalizeLegacyPoliceAssets(state: GameState): void {
       cashCents: 0,
       equityCents: eq,
       investmentBufferCents: 0,
+      investmentBufferByOwnerCents: makeEmptyEquity(),
       builtTurn: state.turn ?? 1,
       policeLoad: 0,
       policeLegacyMigrated: true,

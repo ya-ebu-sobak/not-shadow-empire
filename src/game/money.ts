@@ -190,6 +190,213 @@ export function totalEquityCents(equity: EquityMap): number {
   );
 }
 
+/**
+ * Ensure asset.investmentBufferByOwnerCents exists and sums strictly to asset.investmentBufferCents.
+ * For legacy saves that already have investmentBufferCents > 0 without investmentBufferByOwnerCents,
+ * attributes the buffer proportionally to equityCents (or live fallback owners) and records the
+ * overlapping amount in legacyBufferAlreadyInEquityCents so spending/refunding never double-counts equity
+ * and never alters total money balances (drift === 0).
+ */
+export function ensureAssetBufferByOwner(
+  asset: PropertyAsset,
+  city?: Pick<City, 'owner' | 'classes'>,
+  liveOwnerKeys?: readonly OwnerKey[]
+): EquityMap {
+  const buf = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
+  asset.investmentBufferCents = buf;
+  const isNeutral = city !== undefined && city.owner < 0;
+  const fallbackKeys: readonly OwnerKey[] =
+    liveOwnerKeys && liveOwnerKeys.length > 0
+      ? liveOwnerKeys
+      : city
+        ? ([
+            ...(city.owner >= 0 ? (['state'] as OwnerKey[]) : []),
+            ...getExistingClassKeys(city),
+          ] as OwnerKey[])
+        : OWNER_TIE_ORDER;
+
+  const splitForAsset = (amount: number, weights: EquityMap): EquityMap =>
+    city
+      ? splitEquityCentsForCity(city, amount, weights, fallbackKeys, { excludeState: isNeutral })
+      : splitProportionalCents(amount, weights, { order: OWNER_TIE_ORDER, fallbackOrder: fallbackKeys });
+
+  if (!asset.investmentBufferByOwnerCents) {
+    const migrated = buf > 0 ? splitForAsset(buf, asset.equityCents) : makeEmptyEquity();
+    asset.investmentBufferByOwnerCents = migrated;
+    if (buf > 0) {
+      const legacy = makeEmptyEquity();
+      let hasLegacyOverlap = false;
+      for (const k of OWNER_TIE_ORDER) {
+        const overlap = Math.min(
+          Math.max(0, Math.trunc(migrated[k] ?? 0)),
+          Math.max(0, Math.trunc(asset.equityCents[k] ?? 0))
+        );
+        legacy[k] = overlap;
+        if (overlap > 0) hasLegacyOverlap = true;
+      }
+      if (hasLegacyOverlap) {
+        asset.legacyBufferAlreadyInEquityCents = legacy;
+      }
+    }
+    return migrated;
+  }
+
+  const normalized = normalizeEquityMap(asset.investmentBufferByOwnerCents);
+  const sum = totalEquityCents(normalized);
+  if (sum !== buf) {
+    if (buf === 0) {
+      asset.investmentBufferByOwnerCents = makeEmptyEquity();
+    } else if (sum <= 0) {
+      asset.investmentBufferByOwnerCents = splitForAsset(buf, asset.equityCents);
+    } else if (buf > sum) {
+      const extra = splitForAsset(buf - sum, normalized);
+      for (const k of OWNER_TIE_ORDER) normalized[k] += extra[k];
+      asset.investmentBufferByOwnerCents = normalized;
+    } else {
+      asset.investmentBufferByOwnerCents = splitForAsset(buf, normalized);
+    }
+  } else {
+    asset.investmentBufferByOwnerCents = normalized;
+  }
+  if (asset.legacyBufferAlreadyInEquityCents) {
+    const leg = normalizeEquityMap(asset.legacyBufferAlreadyInEquityCents);
+    let any = false;
+    for (const k of OWNER_TIE_ORDER) {
+      leg[k] = Math.min(leg[k], asset.investmentBufferByOwnerCents[k]);
+      if (leg[k] > 0) any = true;
+    }
+    asset.legacyBufferAlreadyInEquityCents = any ? leg : undefined;
+  }
+  return asset.investmentBufferByOwnerCents;
+}
+
+/** Record a newly transferred buffer deposit for `owner` without touching equityCents. */
+export function depositAssetBufferByOwner(
+  asset: PropertyAsset,
+  owner: OwnerKey,
+  amountCents: number,
+  city?: Pick<City, 'owner' | 'classes'>
+): void {
+  const amt = Math.max(0, Math.trunc(amountCents));
+  if (amt <= 0) return;
+  if (!asset.investmentBufferByOwnerCents) {
+    // Migrate uninitialized legacy buffer using the pre-deposit balance so `amt` belongs strictly to `owner`.
+    const postBuf = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
+    asset.investmentBufferCents = Math.max(0, postBuf - amt);
+    const byOwner = ensureAssetBufferByOwner(asset, city);
+    asset.investmentBufferCents = postBuf;
+    byOwner[owner] = Math.max(0, Math.trunc(byOwner[owner] ?? 0)) + amt;
+    return;
+  }
+  const byOwner = normalizeEquityMap(asset.investmentBufferByOwnerCents);
+  byOwner[owner] = Math.max(0, Math.trunc(byOwner[owner] ?? 0)) + amt;
+  asset.investmentBufferByOwnerCents = byOwner;
+  ensureAssetBufferByOwner(asset, city);
+}
+
+/**
+ * Deduct `spentCents` from `investmentBufferByOwnerCents` proportionally to unspent deposits
+ * and credit `equityCreditCents` (builder wages book value) into `asset.equityCents` strictly
+ * when a unit is actually constructed. Any overlapping `legacyBufferAlreadyInEquityCents`
+ * is absorbed first to guarantee zero double counting on migrated saves.
+ */
+export function spendAssetBufferForUnits(
+  asset: PropertyAsset,
+  spentCents: number,
+  equityCreditCents: number,
+  preSpendByOwner: EquityMap,
+  city?: Pick<City, 'owner' | 'classes'>,
+  liveOwnerKeys?: readonly OwnerKey[]
+): EquityMap {
+  const spent = Math.max(0, Math.trunc(spentCents));
+  const eqCreditTotal = Math.max(0, Math.trunc(equityCreditCents));
+  const isNeutral = city !== undefined && city.owner < 0;
+  const fallbackKeys: readonly OwnerKey[] =
+    liveOwnerKeys && liveOwnerKeys.length > 0
+      ? liveOwnerKeys
+      : city
+        ? ([
+            ...(city.owner >= 0 ? (['state'] as OwnerKey[]) : []),
+            ...getExistingClassKeys(city),
+          ] as OwnerKey[])
+        : OWNER_TIE_ORDER;
+  const splitByWeights = (amount: number, weights: EquityMap): EquityMap =>
+    city
+      ? splitEquityCentsForCity(city, amount, weights, fallbackKeys, { excludeState: isNeutral })
+      : splitProportionalCents(amount, weights, { order: OWNER_TIE_ORDER, fallbackOrder: fallbackKeys });
+
+  const spentSplit = spent > 0 ? splitByWeights(spent, preSpendByOwner) : makeEmptyEquity();
+  const nextBuf = normalizeEquityMap(preSpendByOwner);
+  for (const k of OWNER_TIE_ORDER) {
+    nextBuf[k] = Math.max(0, nextBuf[k] - spentSplit[k]);
+  }
+  asset.investmentBufferByOwnerCents = nextBuf;
+
+  const equityAdded = makeEmptyEquity();
+  if (eqCreditTotal > 0) {
+    const creditWeights = totalEquityCents(spentSplit) > 0 ? spentSplit : preSpendByOwner;
+    const creditSplit = splitByWeights(eqCreditTotal, creditWeights);
+    const legacy = asset.legacyBufferAlreadyInEquityCents
+      ? normalizeEquityMap(asset.legacyBufferAlreadyInEquityCents)
+      : null;
+    let legacyRemaining = false;
+    for (const k of OWNER_TIE_ORDER) {
+      let toAdd = creditSplit[k];
+      if (toAdd <= 0) {
+        if (legacy && legacy[k] > 0) legacyRemaining = true;
+        continue;
+      }
+      if (legacy && legacy[k] > 0) {
+        const absorbed = Math.min(legacy[k], toAdd);
+        legacy[k] -= absorbed;
+        toAdd -= absorbed;
+        if (legacy[k] > 0) legacyRemaining = true;
+      }
+      if (toAdd > 0) {
+        asset.equityCents[k] = Math.max(0, Math.trunc(asset.equityCents[k] ?? 0)) + toAdd;
+        equityAdded[k] = toAdd;
+      }
+    }
+    if (legacy) {
+      asset.legacyBufferAlreadyInEquityCents = legacyRemaining ? legacy : undefined;
+    }
+  }
+  // Reconcile exact target balance & clamp any remaining legacy overlap strictly against remaining buffer.
+  ensureAssetBufferByOwner(asset, city, fallbackKeys);
+  return equityAdded;
+}
+
+/**
+ * Unwind a refunded buffer amount for `owner` from `investmentBufferByOwnerCents`.
+ * If part of that owner's buffer came from a legacy save where it had already been
+ * credited into `equityCents`, remove the matching portion from `legacyBufferAlreadyInEquityCents`
+ * and `equityCents` (clamped >= 0) so phantom equity does not remain.
+ */
+export function unwindAssetBufferRefund(
+  asset: PropertyAsset,
+  owner: OwnerKey,
+  refundedCents: number
+): void {
+  const amt = Math.max(0, Math.trunc(refundedCents));
+  if (amt <= 0) return;
+  if (asset.investmentBufferByOwnerCents) {
+    const prev = Math.max(0, Math.trunc(asset.investmentBufferByOwnerCents[owner] ?? 0));
+    asset.investmentBufferByOwnerCents[owner] = Math.max(0, prev - amt);
+  }
+  if (asset.legacyBufferAlreadyInEquityCents) {
+    const leg = Math.max(0, Math.trunc(asset.legacyBufferAlreadyInEquityCents[owner] ?? 0));
+    if (leg > 0) {
+      const unwind = Math.min(leg, amt);
+      asset.legacyBufferAlreadyInEquityCents[owner] = leg - unwind;
+      asset.equityCents[owner] = Math.max(0, Math.trunc(asset.equityCents[owner] ?? 0) - unwind);
+    }
+    const anyLeft = OWNER_TIE_ORDER.some(
+      (k) => Math.max(0, Math.trunc(asset.legacyBufferAlreadyInEquityCents?.[k] ?? 0)) > 0
+    );
+    if (!anyLeft) asset.legacyBufferAlreadyInEquityCents = undefined;
+  }
+}
+
 /** Ownership shares are NEVER stored; always derived on demand as equity_i / sum(equity). */
 export function getOwnershipShares(equity: EquityMap): {
   state: number;
@@ -592,6 +799,8 @@ export function ensureStateMoneyCents(state: GameState): void {
     asset.cashCents = Math.trunc(asset.cashCents ?? 0);
     asset.investmentBufferCents = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
     asset.equityCents = normalizeEquityMap(asset.equityCents);
+    const city = state.cities.find((c) => c.id === asset.cityId);
+    ensureAssetBufferByOwner(asset, city);
   }
   for (const village of state.villages ?? []) {
     if (!Number.isInteger(village.creditsCents)) {

@@ -389,6 +389,20 @@ export function discardFreshOutputForOwner(
   consumeFreshClaims(registry, resource, sellerKey, qtyUnitsFixed);
 }
 
+/** Remove all fresh-output claims belonging to a closed/liquidated asset so sales never pay a dead wallet. */
+export function discardFreshOutputForAsset(
+  registry: FreshOutputRegistry | undefined,
+  assetId: string
+): void {
+  if (!registry || !assetId) return;
+  for (const perResource of Object.values(registry.byResource)) {
+    if (!perResource) continue;
+    if (assetId in perResource) {
+      delete perResource[assetId];
+    }
+  }
+}
+
 export function getFreshClaimTotal(
   registry: FreshOutputRegistry | undefined,
   resource: PhysicalResourceKey,
@@ -573,6 +587,10 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
         ? remCents
         : Math.min(remCents, Math.floor((freshCents * c.units) / freshUnits));
       remCents -= share;
+      const assetExists = state.assets.some((a) => a.id === c.assetId);
+      if (!assetExists) {
+        continue;
+      }
       const assetWallet: WalletRef = { kind: 'asset', assetId: c.assetId };
       let paid = share;
       if (walletRefKey(buyerWallet) === walletRefKey(assetWallet)) {

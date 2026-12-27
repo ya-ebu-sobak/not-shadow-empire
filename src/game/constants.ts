@@ -424,6 +424,7 @@ export const RAW_RESOURCE_META: Record<
 export const PHYSICAL_DERIVED_LIST: PhysicalDerivedResourceType[] = [
   'food',
   'steel',
+  'goods',
   'fuel',
   'ammo',
   'hitech',
@@ -432,6 +433,7 @@ export const PHYSICAL_DERIVED_LIST: PhysicalDerivedResourceType[] = [
 export const DERIVED_RESOURCE_LIST: DerivedResourceType[] = [
   'food',
   'steel',
+  'goods',
   'fuel',
   'ammo',
   'hitech',
@@ -461,6 +463,7 @@ export const TRADABLE_RESOURCE_KEYS: TradableResourceKey[] = [
   ...RAW_RESOURCE_LIST,
   'food',
   'steel',
+  'goods',
   'fuel',
   'ammo',
   'hitech',
@@ -472,6 +475,7 @@ export const DERIVED_RESOURCE_META: Record<
 > = {
   food: { name: 'Продовольствие', short: 'Еда', color: '#4ADE80' },
   steel: { name: 'Сталь и конструкции', short: 'Сталь', color: '#CBD5E1' },
+  goods: { name: 'Потребительские товары', short: 'Тов', color: '#38BDF8' },
   fuel: { name: 'Топливо', short: 'Топл', color: '#FB923C' },
   ammo: { name: 'Боеприпасы', short: 'Боепр', color: '#F87171' },
   hitech: { name: 'Электроника Hi-Tech', short: 'HiTech', color: '#C084FC' },
@@ -490,6 +494,7 @@ export const RAW_MARKET_PRICES: Record<RawResourceType, number> = {
 export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits'>, number> = {
   food: 4.5,
   steel: 6.6,
+  goods: 6.2,
   fuel: 6.9,
   ammo: 6.0,
   hitech: 11.4,
@@ -498,7 +503,7 @@ export const DERIVED_MARKET_PRICES: Record<Exclude<DerivedResourceType, 'credits
 export const ENERGY_TARIFF_PRICE = 3.2;
 export const LOGISTICS_TARIFF_PRICE = 0.6;
 
-export const VILLAGE_BUY_ALLOWLIST = ['steel', 'fuel', 'hitech'] as const;
+export const VILLAGE_BUY_ALLOWLIST = ['steel', 'fuel', 'hitech', 'goods'] as const;
 export type VillageBuyResource = (typeof VILLAGE_BUY_ALLOWLIST)[number];
 export const VILLAGE_SELL_ALLOWLIST = ['food'] as const;
 export type VillageSellResource = (typeof VILLAGE_SELL_ALLOWLIST)[number];
@@ -508,6 +513,7 @@ export const VILLAGE_DEMAND_PER_1K: Record<VillageBuyResource, number> = {
   steel: 0.12,
   fuel: 0.2,
   hitech: 0.05,
+  goods: 0.25,
 };
 
 export const VILLAGE_TRADE_PRICE_MULT = 0.9;
@@ -589,6 +595,8 @@ export function computeNextCityResourcePrice(params: {
   incomingStock?: number;
   avgCons?: number;
   tradeVol?: number;
+  /** Unmet demand (deficit) recorded for this resource during the turn. */
+  unmetDemand?: number;
 }): {
   nextPrice: number;
   targetPrice: number;
@@ -603,11 +611,14 @@ export function computeNextCityResourcePrice(params: {
     incomingStock = 0,
     avgCons = 0,
     tradeVol,
+    unmetDemand = 0,
   } = params;
   const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
   const current = clampResourcePrice(base, currentPrice > 0 ? currentPrice : base);
 
-  const noFlow = localProd <= 0.01 && localCons <= 0.01;
+  const deficit = Math.max(0, unmetDemand);
+  const effectiveCons = localCons + deficit;
+  const noFlow = localProd <= 0.01 && effectiveCons <= 0.01;
   const frozen =
     (noFlow && incomingStock <= 0.01) ||
     (tradeVol !== undefined && tradeVol <= 0.01 && noFlow);
@@ -628,8 +639,8 @@ export function computeNextCityResourcePrice(params: {
   }
 
   let pressureScore = 0;
-  const demandScale = Math.max(localCons, avgCons, 2);
-  const netFlow = localProd - localCons;
+  const demandScale = Math.max(effectiveCons, avgCons, 2);
+  const netFlow = localProd - effectiveCons;
   const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
   const flowPressure = -flowRatio * 0.45;
 
@@ -639,8 +650,12 @@ export function computeNextCityResourcePrice(params: {
     coverTurns < targetBuffer
       ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
       : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
+  const deficitPressure = deficit > 0.01 ? Math.min(1, deficit / demandScale) * 0.35 : 0;
 
-  pressureScore = flowPressure + stockPressure;
+  pressureScore = flowPressure + stockPressure + deficitPressure;
+  if (localProd <= 0.01 && deficit > 0.01 && coverTurns < 1) {
+    pressureScore = Math.max(pressureScore, 0.25);
+  }
 
   const rawTarget = base * Math.exp(pressureScore);
   const targetPrice = clampResourcePrice(base, rawTarget);
@@ -1055,6 +1070,13 @@ export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
     cost: { derived: { steel: 95, credits: 200 } },
     energyNeed: 4,
   },
+  consumer_goods_factory: {
+    name: 'Фабрика товаров',
+    description: 'Перерабатывает сталь, труд и энергию в потребительские товары для населения и городской инфраструктуры.',
+    buildTurns: 2,
+    cost: { derived: { steel: 75, credits: 160 } },
+    energyNeed: 3,
+  },
 };
 
 export interface UnitDef {
@@ -1155,6 +1177,7 @@ export const PRIVATE_POOL_CITY_COST: Record<CityBuildingType, number> = {
   city_logistics: 240,
   warehouse: 180,
   hitech_fab: 400,
+  consumer_goods_factory: 280,
 };
 
 export function makeEmptyStockpile(): FactionStockpile {
@@ -1171,6 +1194,7 @@ export function makeEmptyStockpile(): FactionStockpile {
       food: 0,
       fuel: 0,
       steel: 0,
+      goods: 0,
       hitech: 0,
       ammo: 0,
       credits: 0,
@@ -1842,8 +1866,13 @@ export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
 
 export const ASSET_UNITS_PER_LEGACY_LV1 = 10;
 export const MAX_ASSET_UNITS = 1000;
+export const RECYCLER_MAX_UNITS = 50;
+export const ASSET_EXPAND_COOLDOWN_TURNS = 3;
+export const STEEL_MILL_MIN_UNITS = 5;
 export const SCALE_GROWTH_RATE = 0.5;
 export const LOSS_DOWNSIZE_STEP = 10;
+/** Grace period (turns after builtTurn) during which assets cannot be downsized or closed for losses. */
+export const ASSET_LOSS_GRACE_TURNS = 8;
 export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
 /** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
@@ -1965,6 +1994,7 @@ export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffin
   biofuel_plant: { workers: 0.70, specialists: 0.22, elites: 0.08 },
   ammo_plant: { workers: 0.68, specialists: 0.24, elites: 0.08 },
   hitech_fab: { workers: 0.32, specialists: 0.52, elites: 0.16 },
+  consumer_goods_factory: { workers: 0.72, specialists: 0.22, elites: 0.06 },
   truck_station: { workers: 0.78, specialists: 0.17, elites: 0.05 },
   depot: { workers: 0.74, specialists: 0.20, elites: 0.06 },
   city_logistics: { workers: 0.65, specialists: 0.27, elites: 0.08 },
@@ -1996,6 +2026,7 @@ export const CLASS_BASKET_MULT: Record<
     water: number;
     heat: number;
     fuel: number;
+    goodsPer1k: number;
     hitechPer1k: number;
     usesHousing: boolean;
     hospitalMult: number;
@@ -2009,15 +2040,17 @@ export const CLASS_BASKET_MULT: Record<
     water: 1.0,
     heat: 1.0,
     fuel: 0.35,
+    goodsPer1k: 0.2,
     hitechPer1k: 0,
     usesHousing: false,
     hospitalMult: 0.4,
     securityMult: 0.4,
     entertainmentMult: 0.3,
     extraGoods: [
-      { resource: 'food', weight: 0.55 },
-      { resource: 'water', weight: 0.20 },
-      { resource: 'fuel', weight: 0.25 },
+      { resource: 'goods', weight: 0.45 },
+      { resource: 'food', weight: 0.30 },
+      { resource: 'water', weight: 0.10 },
+      { resource: 'fuel', weight: 0.15 },
     ],
   },
   specialists: {
@@ -2025,16 +2058,17 @@ export const CLASS_BASKET_MULT: Record<
     water: 1.25,
     heat: 1.2,
     fuel: 1.15,
+    goodsPer1k: 0.45,
     hitechPer1k: 0.12,
     usesHousing: true,
     hospitalMult: 1.35,
     securityMult: 1.25,
     entertainmentMult: 1.4,
     extraGoods: [
-      { resource: 'hitech', weight: 0.35 },
-      { resource: 'fuel', weight: 0.25 },
-      { resource: 'food', weight: 0.22 },
-      { resource: 'steel', weight: 0.18 },
+      { resource: 'goods', weight: 0.45 },
+      { resource: 'hitech', weight: 0.25 },
+      { resource: 'fuel', weight: 0.15 },
+      { resource: 'food', weight: 0.15 },
     ],
   },
   elites: {
@@ -2042,17 +2076,18 @@ export const CLASS_BASKET_MULT: Record<
     water: 2.4,
     heat: 2.2,
     fuel: 3.0,
+    goodsPer1k: 1.0,
     hitechPer1k: 0.45,
     usesHousing: false,
     hospitalMult: 3.2,
     securityMult: 3.0,
     entertainmentMult: 3.6,
     extraGoods: [
-      { resource: 'hitech', weight: 0.40 },
-      { resource: 'fuel', weight: 0.25 },
-      { resource: 'rare', weight: 0.15 },
-      { resource: 'food', weight: 0.12 },
-      { resource: 'steel', weight: 0.08 },
+      { resource: 'goods', weight: 0.40 },
+      { resource: 'hitech', weight: 0.25 },
+      { resource: 'fuel', weight: 0.15 },
+      { resource: 'rare', weight: 0.10 },
+      { resource: 'food', weight: 0.10 },
     ],
   },
 };
@@ -2087,6 +2122,12 @@ export const STARTING_BALANCE_BUFFER_MULT = 1.05;
 export const STARTING_BALANCE_MAX_ITERATIONS = 12;
 /** Turns of produced physical goods seeded into city warehouses by the starting economy balance. */
 export const STARTING_BALANCE_STOCK_TURNS = 5;
+/** Starting consumer goods kept in the state warehouse reserve for each player faction. */
+export const STARTING_STATE_GOODS_RESERVE = 20;
+/** Moderate starting consumer goods seeded onto the private market so early turns do not instantly collapse. */
+export const STARTING_PRIVATE_GOODS_STOCK = 20;
+/** Whether to gift a free starter consumer_goods_factory on Turn 1 (disabled by default so private AI opens it). */
+export const SEED_STARTING_CONSUMER_GOODS_FACTORY = false;
 /** Survival-only starting bounds for player cities (food & water kept tight: 95%-110% of demand). */
 export const STARTING_SURVIVAL_MIN_RATIO = 0.95;
 export const STARTING_SURVIVAL_TARGET_RATIO = 1.02;
@@ -2223,9 +2264,9 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
+    inputsPerUnit: { goods: 0.04 },
     upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 240,
+    serviceTariffCentsPerUnit: 300,
     housingCapacityPerUnit: 2500,
     steelPer10Units: 240,
     iconKey: 'housing',
@@ -2250,7 +2291,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
+    inputsPerUnit: { goods: 0.04 },
     upkeepCentsPerUnit: 28,
     serviceTariffCentsPerUnit: 290,
     steelPer10Units: 120,
@@ -2276,7 +2317,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
+    inputsPerUnit: { goods: 0.04 },
     upkeepCentsPerUnit: 24,
     serviceTariffCentsPerUnit: 250,
     steelPer10Units: 120,
@@ -2304,7 +2345,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputResource: null,
     outputPerUnit: 0,
     heatOutputPerUnit: 0.45,
-    inputsPerUnit: { steel: 0.05 },
+    inputsPerUnit: { goods: 0.05 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: 300,
     steelPer10Units: 180,
@@ -2439,7 +2480,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 8.5,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.05 },
+    inputsPerUnit: { goods: 0.05 },
     upkeepCentsPerUnit: 22,
     serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 8.5),
     steelPer10Units: 160,
@@ -2465,7 +2506,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.03 },
+    inputsPerUnit: { goods: 0.03 },
     upkeepCentsPerUnit: 18,
     serviceTariffCentsPerUnit: 240,
     steelPer10Units: 100,
@@ -2869,6 +2910,31 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     steelPer10Units: 280,
     iconKey: 'hitech_fab',
   },
+  consumer_goods_factory: {
+    sector: 'consumer_goods_factory',
+    name: 'Фабрика товаров',
+    short: 'Тов',
+    category: 'industry',
+    priority: 4,
+    isUrban: true,
+    hasHexCap: false,
+    optimalUnits: 90,
+    starterUnits: 10,
+    setupCostCents: 0,
+    baseUnitCostCents: 2400,
+    distanceLogisticsFeeCentsPerHex: 0,
+    workersPerUnit: 180,
+    energyNeedPerUnit: 0.3,
+    energyProdPerUnit: 0,
+    lisDemandPerUnit: 0.8,
+    lisGenPerUnit: 0,
+    outputResource: 'goods',
+    outputPerUnit: 2.0,
+    inputsPerUnit: { steel: 0.65 },
+    upkeepCentsPerUnit: 22,
+    steelPer10Units: 140,
+    iconKey: 'consumer_goods_factory',
+  },
 
   // ---- Priority 5: Services & Defense ----
   entertainment_hub: {
@@ -2891,7 +2957,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisGenPerUnit: 0,
     outputResource: null,
     outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
+    inputsPerUnit: { goods: 0.04 },
     upkeepCentsPerUnit: 20,
     serviceTariffCentsPerUnit: 280,
     steelPer10Units: 100,
@@ -2961,6 +3027,7 @@ export const CITY_BUILDING_TO_SECTOR: Record<CityBuildingType, AssetSector> = {
   city_logistics: 'city_logistics',
   warehouse: 'warehouse',
   hitech_fab: 'hitech_fab',
+  consumer_goods_factory: 'consumer_goods_factory',
 };
 
 export function getSectorForHexBuilding(type: HexBuildingType): AssetSector {
@@ -3018,6 +3085,7 @@ const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
   biofuel_plant: 'industry',
   ammo_plant: 'industry',
   hitech_fab: 'industry',
+  consumer_goods_factory: 'industry',
   // Городская инфраструктура
   housing: 'urban_infra',
   hospital: 'urban_infra',
@@ -3094,6 +3162,8 @@ export function computeNextCityResourcePriceCents(params: {
   incomingStock?: number;
   avgCons?: number;
   tradeVol?: number;
+  /** Unmet demand (deficit) recorded for this resource during the turn. */
+  unmetDemand?: number;
 }): {
   nextPriceCents: number;
   targetPriceCents: number;
@@ -3106,7 +3176,9 @@ export function computeNextCityResourcePriceCents(params: {
 
   const incoming = params.incomingStock ?? 0;
   const avgCons = params.avgCons ?? 0;
-  const noFlow = params.localProd <= 0.01 && params.localCons <= 0.01;
+  const deficit = Math.max(0, params.unmetDemand ?? 0);
+  const effectiveCons = params.localCons + deficit;
+  const noFlow = params.localProd <= 0.01 && effectiveCons <= 0.01;
   const frozen =
     (noFlow && incoming <= 0.01) ||
     (params.tradeVol !== undefined && params.tradeVol <= 0.01 && noFlow);
@@ -3125,8 +3197,8 @@ export function computeNextCityResourcePriceCents(params: {
     return { nextPriceCents, targetPriceCents: base, pressure: 'balanced' };
   }
 
-  const demandScale = Math.max(params.localCons, avgCons, 2);
-  const netFlow = params.localProd - params.localCons;
+  const demandScale = Math.max(effectiveCons, avgCons, 2);
+  const netFlow = params.localProd - effectiveCons;
   const flowRatio = Math.max(-1.5, Math.min(1.5, netFlow / demandScale));
   const flowPressure = -flowRatio * 0.45;
   const targetBuffer = 8;
@@ -3135,7 +3207,11 @@ export function computeNextCityResourcePriceCents(params: {
     coverTurns < targetBuffer
       ? ((targetBuffer - coverTurns) / targetBuffer) * 0.55
       : -Math.min(1.3, (coverTurns - targetBuffer) / 20);
-  const pressureScore = flowPressure + stockPressure;
+  const deficitPressure = deficit > 0.01 ? Math.min(1, deficit / demandScale) * 0.35 : 0;
+  let pressureScore = flowPressure + stockPressure + deficitPressure;
+  if (params.localProd <= 0.01 && deficit > 0.01 && coverTurns < 1) {
+    pressureScore = Math.max(pressureScore, 0.25);
+  }
 
   const targetPriceCents = Math.min(maxC, Math.max(minC, Math.round(base * Math.exp(pressureScore))));
   const maxStep = Math.max(PRICE_STEP_MAX_CENTS, Math.round(current * PRICE_STEP_MAX_PCT));
@@ -3511,13 +3587,19 @@ export function computeHexHardCap(params: {
       const diffAdj = diff === 1 ? 80 : diff === 3 ? -80 : 0;
       return clampCap(base + diffAdj);
     }
-    case 'recycler': {
-      const maxR = params.ruinsMaxTotal ?? 300;
-      return clampCap(300 + Math.min(350, maxR * 0.25));
-    }
+    case 'recycler':
+      return RECYCLER_MAX_UNITS;
     default:
       return MAX_ASSET_UNITS;
   }
+}
+
+/** Effective max unit cap for an asset (always enforces RECYCLER_MAX_UNITS for recyclers, including older saves). */
+export function getAssetHardCap(asset: { sector: AssetSector; hardCap: number | null }): number {
+  if (asset.sector === 'recycler') {
+    return Math.min(RECYCLER_MAX_UNITS, asset.hardCap ?? RECYCLER_MAX_UNITS);
+  }
+  return asset.hardCap ?? MAX_ASSET_UNITS;
 }
 
 /** Shared payback calculation used by simulation, UI preview, and AI. */

@@ -14,6 +14,7 @@ import {
   READINESS_CFG,
   ROAD_META,
   STAGES_AT_FULL_AP,
+  STARTING_PRIVATE_GOODS_STOCK,
   STATE_VERSION,
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
@@ -141,6 +142,7 @@ import {
   getLiveOwnerKeys,
   getWarehouseQty,
   maxAffordableStockUnits,
+  splitStockUnits,
   toStockUnits,
   tradeStockAcrossOwners,
   tradeStockAtomic,
@@ -445,6 +447,16 @@ export function startGameState(state: GameState): GameState {
       const starter = createStarterStockpile();
       for (const r of PHYSICAL_RESOURCE_KEYS) {
         addWarehouseQty(capCity, r, 'state', toStockUnits(getStockpilePhysicalValue(starter, r)));
+      }
+      if (STARTING_PRIVATE_GOODS_STOCK > 0) {
+        const goodsSplit = splitStockUnits(
+          toStockUnits(STARTING_PRIVATE_GOODS_STOCK),
+          { workers: 75, specialists: 20, elites: 5 },
+          ['workers', 'specialists', 'elites']
+        );
+        addWarehouseQty(capCity, 'goods', 'workers', goodsSplit.workers);
+        addWarehouseQty(capCity, 'goods', 'specialists', goodsSplit.specialists);
+        addWarehouseQty(capCity, 'goods', 'elites', goodsSplit.elites);
       }
     }
   }
