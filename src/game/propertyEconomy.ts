@@ -1072,7 +1072,11 @@ export interface CriticalSteelReserveInputs {
 
 /** Steel needed to finish only the viable missing links in the local steel chain. */
 export function computeCriticalSteelReserveUnits(input: CriticalSteelReserveInputs): number {
-  if (!input.steelDemand || !(input.hasIronAsset || input.hasIronSite || input.hasRecyclerIronSupply)) return 0;
+  if (
+    !input.steelDemand ||
+    !(input.hasIronAsset || input.hasIronSite || input.hasRecyclerIronSupply) ||
+    !(input.hasCoalLink || input.hasCoalSite || input.hasKilnSite)
+  ) return 0;
   let reserve = 0;
   if (!input.hasIronAsset && !input.hasRecyclerIronSupply && input.hasIronSite && input.excludeSector !== 'iron') {
     reserve += input.openingSteelUnits('iron');
@@ -1090,6 +1094,23 @@ export function getAssetStateInputLimitUnits(requiredUnits: number, stateShare: 
   const required = Math.max(0, Math.trunc(requiredUnits));
   const share = Math.max(0, Math.min(1, Number.isFinite(stateShare) ? stateShare : 0));
   return Math.floor(required * share + 1e-9);
+}
+
+/** State-share cap applies only to purchases of fresh state output, not ordinary warehouse inputs. */
+export function getAssetInputSellerAskUnits(
+  availableUnits: number,
+  remainingUnits: number,
+  sellerKey: OwnerKey,
+  isStateFreshPurchase: boolean,
+  maxStateRemaining: number
+): number {
+  return Math.max(0, Math.min(
+    Math.max(0, Math.trunc(availableUnits)),
+    Math.max(0, Math.trunc(remainingUnits)),
+    sellerKey === 'state' && isStateFreshPurchase
+      ? Math.max(0, Math.trunc(maxStateRemaining))
+      : Number.MAX_SAFE_INTEGER
+  ));
 }
 
 export function getInputBuyMaterialAccessOptions(
@@ -1144,13 +1165,15 @@ export function getMaterialKeyAvailUnits(
     resource === 'steel' && city.owner >= 0
       ? Math.max(0, getWarehouseQty(city, resource, 'state'))
       : 0;
+  const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
 
   if (key !== 'state') {
     if (resource === 'steel' && opts?.preservePrivateSteel) return raw;
     // The ordinary state sale floor never spills onto private warehouses.
     // Only the critical chain reserve may spill over, and only the portion
     // not already covered by the live state-steel balance is protected here.
-    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - stateSteelUnits);
+    // Locked state steel cannot satisfy a private construction reserve.
+    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - (saleEnabled ? stateSteelUnits : 0));
     for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
         Math.max(0, getWarehouseQty(city, resource, privateKey)),
@@ -1163,7 +1186,6 @@ export function getMaterialKeyAvailUnits(
     return raw;
   }
 
-  const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
   if (owner !== 'state' && opts?.enforceStateSaleFlag && !saleEnabled) return 0;
   const standardReserve =
     owner !== 'state' && saleEnabled
@@ -5713,7 +5735,13 @@ export function runCityPropertyTurn(
             state,
             materialAccess
           );
-          const ask = Math.min(avail, remainingUnits, sellerKey === 'state' ? maxStateRemaining : Number.MAX_SAFE_INTEGER);
+          const ask = getAssetInputSellerAskUnits(
+            avail,
+            remainingUnits,
+            sellerKey,
+            isStateFreshPurchase,
+            maxStateRemaining
+          );
           if (ask <= 0) continue;
           const res = tradeStockAtomic(state, {
             cityId: city.id,
@@ -5730,10 +5758,6 @@ export function runCityPropertyTurn(
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
           if (sellerKey === 'state') stateUnitsBought += res.movedUnits;
-          if (isCriticalSteelChainAsset) {
-            earlySteelChainReserveRemaining = Math.max(0, earlySteelChainReserveRemaining - res.movedUnits);
-            criticalSteelReserveRemaining = earlySteelChainReserveRemaining + earlyCgfReserveRemaining;
-          }
           releaseHoldUnits(rk, sellerKey, res.movedUnits);
           summary.totalInputSpendCents += res.paidCents;
           for (const ap of res.assetPayments) {
@@ -9196,7 +9220,8 @@ function runCityPaybackInvestment(
         });
         break;
       }
-      releaseCriticalSteelReserveForConstruction(a.sector, consumed.charges);
+      // Expansion consumes operating capacity, but does not release the one-time reserve
+      // earmarked for opening missing steel-chain infrastructure.
       // Credit equityCents strictly when buffer funds are actually spent and units increase.
       const bufSpent = Math.max(0, bufBefore - getWalletBalanceCents(state, bufRef));
       spendAssetBufferForUnits(a, bufSpent, paid, preSpendByOwner, city, liveOwners);
