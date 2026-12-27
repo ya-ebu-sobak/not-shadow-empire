@@ -1116,8 +1116,10 @@ export function getAssetInputSellerAskUnits(
 /** Apply a construction-only reduction to the remaining critical steel reserve. */
 export function reduceCriticalSteelReserveForConstruction(
   reserveUnits: number,
-  steelSpentUnits: number
+  steelSpentUnits: number,
+  isNewConstruction = true
 ): number {
+  if (!isNewConstruction) return Math.max(0, Math.trunc(reserveUnits));
   return Math.max(0, Math.trunc(reserveUnits) - Math.max(0, Math.trunc(steelSpentUnits)));
 }
 
