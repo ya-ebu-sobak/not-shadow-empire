@@ -8302,8 +8302,8 @@ function runCityPaybackInvestment(
     );
   };
   const hasStartedSteelChain = (): boolean =>
-    // A recycler is only a supplemental iron source, not a launched steel chain.
-    // Do not let its presence reserve all private steel from an urgent goods factory.
+    // Only a live iron/coal/kiln/mill asset means the steel chain has actually started.
+    // Potential sites and a recycler's supplemental iron do not reserve steel from an urgent goods factory.
     hasLiveSector('steel_mill') || hasLiveSector('iron') || hasLiveCoalLink();
   // Reserve steel for the whole missing steel chain project (mill + missing iron/coal links)
   // while no working sustainable steel chain exists. Recycler steel and pubStock buffers
@@ -8391,8 +8391,8 @@ function runCityPaybackInvestment(
     const cgfReserve = Math.max(getCgfReserveUnits(), earlyCgfReserve);
     if (isOpening && sector === 'consumer_goods_factory') {
       // An urgent consumer-goods factory may use otherwise idle steel before a steel
-      // chain has actually been started. Once iron/coal/mill/recycler exists, preserve
-      // the remaining chain reserve so the factory cannot dismantle an active project.
+      // chain has actually been started. Once a live iron/coal/kiln/mill asset exists,
+      // preserve the remaining chain reserve so the factory cannot dismantle an active project.
       return hasStartedSteelChain()
         ? Math.max(getChainReserveUnits(), earlyChainReserve)
         : 0;
