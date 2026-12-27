@@ -473,11 +473,11 @@ export function buildLedgerFlowLines(
       ? 'militia'
       : /overflow_sell/i.test(transfer.reason)
         ? 'overflow'
-        : /^(invest|state_invest):/i.test(transfer.reason)
+        : /^(invest|state_invest|co_invest(?:_rollback)?):/i.test(transfer.reason)
           ? 'private_ai'
           : /intercity_|shipment_|b2g_supply_procure/i.test(transfer.reason)
             ? 'prep'
-            : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages)|expand_asset|open_asset|action/i.test(transfer.reason)
+            : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages|co_invest(?:_rollback)?)|expand_asset|open_asset|action/i.test(transfer.reason)
               ? 'action'
               : /private_project_buy_materials|private_build_/i.test(transfer.reason)
                 ? 'construction'
@@ -1145,6 +1145,15 @@ function buildCitySummary(
   if (cgfBlockReason) {
     issues.push(`фабрика товаров заблокирована: ${cgfBlockReason}`);
   }
+  const cottageStopReason = citySummary?.cottageStopReason ?? city.cottageStopReason;
+  if (cottageStopReason) {
+    issues.push(`кустарка не запущена: ${cottageStopReason}`);
+  }
+  const steelChainBlockReason =
+    citySummary?.steelChainOpenBlockReason ?? city.steelChainOpenBlockReason;
+  if (steelChainBlockReason) {
+    issues.push(`цепочка стали не запущена: ${steelChainBlockReason}`);
+  }
 
   return {
     cityId: city.id,
@@ -1183,6 +1192,13 @@ function buildCitySummary(
     subsistenceCapacity: citySummary?.subsistenceCapacity ?? city.subsistenceCapacity ?? 0,
     subsistenceCovered: citySummary?.subsistenceCovered ?? city.subsistenceCovered ?? 0,
     marketWorkers: citySummary?.marketWorkers ?? city.marketWorkers ?? city.classes?.workers?.pop ?? city.pop,
+    cottageWorkers: citySummary?.cottageWorkers ?? city.cottageWorkers ?? 0,
+    cottageInputResource: citySummary?.cottageInputResource ?? city.cottageInputResource ?? null,
+    cottageGoodsProduced:
+      citySummary?.cottageGoodsProduced ?? city.cottageGoodsProduced ?? 0,
+    cottageInputConsumed:
+      citySummary?.cottageInputConsumed ?? city.cottageInputConsumed ?? 0,
+    cottageStopReason,
     subsistenceWageCents:
       citySummary?.subsistenceWageCents ??
       city.subsistenceWageCents ??
@@ -1208,6 +1224,7 @@ function buildCitySummary(
     policeInvestStopReason: citySummary?.policeInvestStopReason ?? city.policeInvestStopReason,
     policeInvestStopDetail: citySummary?.policeInvestStopDetail ?? city.policeInvestStopDetail,
     consumerGoodsOpenBlockReason: cgfBlockReason,
+    steelChainOpenBlockReason: steelChainBlockReason,
     classes: (() => {
       const cls = ensureCityClasses(city);
       const out = {} as Record<SocialClassKey, DebugClassSnapshot>;
@@ -1293,7 +1310,7 @@ function extractFundingEvents(
 ): DebugFundingEvent[] {
   const out: DebugFundingEvent[] = [];
   for (const t of ledger ?? []) {
-    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|police_upkeep|police_refund|police_takeover|invest|state_invest|loss_call):/i.test(t.reason);
+    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|police_upkeep|police_refund|police_takeover|invest|state_invest|co_invest(?:_rollback)?|loss_call):/i.test(t.reason);
     if (!isFunding) continue;
     const belongs =
       [...cityIds].some((cid) => t.from.includes(cid) || t.to.includes(cid) || t.reason.includes(cid)) ||
