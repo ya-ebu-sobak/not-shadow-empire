@@ -1064,6 +1064,7 @@ export interface CriticalSteelReserveInputs {
   hasCoalSite: boolean;
   hasKilnSite: boolean;
   hasSteelMill: boolean;
+  excludeSector?: AssetSector;
   openingSteelUnits: (sector: AssetSector) => number;
 }
 
@@ -1071,14 +1072,14 @@ export interface CriticalSteelReserveInputs {
 export function computeCriticalSteelReserveUnits(input: CriticalSteelReserveInputs): number {
   if (!input.steelDemand || !(input.hasIronAsset || input.hasIronSite || input.hasRecyclerIronSupply)) return 0;
   let reserve = 0;
-  if (!input.hasIronAsset && !input.hasRecyclerIronSupply && input.hasIronSite) {
+  if (!input.hasIronAsset && !input.hasRecyclerIronSupply && input.hasIronSite && input.excludeSector !== 'iron') {
     reserve += input.openingSteelUnits('iron');
   }
-  if (!input.hasCoalLink) {
+  if (!input.hasCoalLink && input.excludeSector !== 'coal' && input.excludeSector !== 'charcoal_kiln') {
     if (input.hasCoalSite) reserve += input.openingSteelUnits('coal');
     else if (input.hasKilnSite) reserve += input.openingSteelUnits('charcoal_kiln');
   }
-  if (!input.hasSteelMill) reserve += input.openingSteelUnits('steel_mill');
+  if (!input.hasSteelMill && input.excludeSector !== 'steel_mill') reserve += input.openingSteelUnits('steel_mill');
   return Math.max(0, Math.trunc(reserve));
 }
 
@@ -8290,6 +8291,7 @@ function runCityPaybackInvestment(
       hasCoalSite: hasValidCoalSite,
       hasKilnSite: hasValidKilnSite,
       hasSteelMill: hasLiveSector('steel_mill'),
+      excludeSector,
       openingSteelUnits,
     });
     const hasMill = hasLiveSector('steel_mill');
@@ -8335,6 +8337,9 @@ function runCityPaybackInvestment(
     if (!hasChainPresence && totalSteel < cgfOpeningSteelUnits) return 0;
     return cgfOpeningSteelUnits;
   };
+  let criticalSteelReserveRemaining =
+    Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
+    Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
   const getCriticalReserveUnitsForSector = (sector: AssetSector, isOpening: boolean): number => {
     const earlyCgfReserve = Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0));
     const earlyChainReserve = Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
@@ -9016,6 +9021,23 @@ function runCityPaybackInvestment(
           }
           continue;
         }
+        const steelActuallyConsumed = (consumed.charges ?? [])
+          .filter((charge) => charge.resource === 'steel')
+          .reduce((sum, charge) => sum + charge.units, 0);
+        if (isChainPiece && steelActuallyConsumed > 0) {
+          opts.earlySteelChainReserveUnits = Math.max(
+            0,
+            (opts.earlySteelChainReserveUnits ?? 0) - steelActuallyConsumed
+          );
+        } else if (isCgf && steelActuallyConsumed > 0) {
+          opts.earlyCgfReserveUnits = Math.max(
+            0,
+            (opts.earlyCgfReserveUnits ?? 0) - steelActuallyConsumed
+          );
+        }
+        criticalSteelReserveRemaining =
+          Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
+          Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
         const eq = buildCoInvestEquity(owner, fundingPlan?.contributions ?? null, paid);
         createPropertyAsset(state, {
           cityId: city.id,
@@ -9027,20 +9049,8 @@ function runCityPaybackInvestment(
           cashCents: 0,
           lastFundingSource: hasCoInvestors ? 'investPool:co-invest' : fundingTag(owner),
         });
-        if (isCgf) {
-          consumerGoodsOpened = true;
-          opts.earlyCgfReserveUnits = Math.max(
-            0,
-            (opts.earlyCgfReserveUnits ?? 0) - openingSteelUnits('consumer_goods_factory')
-          );
-        }
-        if (isChainPiece) {
-          steelChainOpenedThisTurn = true;
-          opts.earlySteelChainReserveUnits = Math.max(
-            0,
-            (opts.earlySteelChainReserveUnits ?? 0) - openingSteelUnits(oc.sector)
-          );
-        }
+        if (isCgf) consumerGoodsOpened = true;
+        if (isChainPiece) steelChainOpenedThisTurn = true;
         recordNeedInvestment(oc.category);
         openCandidates.splice(i, 1);
         sortOpenCandidates();
