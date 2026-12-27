@@ -5753,19 +5753,6 @@ export function runCityPropertyTurn(
             maxStateRemaining
           );
           if (ask <= 0) {
-            if (inputDiagEnabled) {
-              inputDiagAttempts.push({
-                ...inputDiagBase,
-                movedUnits: 0,
-                paidCents: 0,
-                stopReason:
-                  avail <= 0
-                    ? 'no_available_stock_after_access_and_reserve'
-                    : sellerKey === 'state' && maxStateRemaining <= 0
-                      ? 'state_equity_share_limit'
-                      : 'seller_ask_limited_to_zero',
-              });
-            }
             continue;
           }
           const res = tradeStockAtomic(state, {
