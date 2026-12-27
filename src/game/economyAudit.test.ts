@@ -173,11 +173,22 @@ function setPrivateStockTotal(city: City, resource: PhysicalResourceKey, qty: nu
 }
 
 /** Remove every viable local iron/coal route so a test can isolate non-chain steel access. */
-function disableCriticalSteelReservesForPoliceTest(state: GameState, city: City): void {
+function disableCriticalSteelReservesForPoliceTest(
+  state: GameState,
+  city: City,
+  isolateSteelInputConsumption = false
+): void {
   const chainSectors = ['iron', 'coal', 'charcoal_kiln', 'steel_mill', 'recycler'] as const;
-  state.assets = state.assets.filter(
-    (asset) => asset.cityId !== city.id || !chainSectors.includes(asset.sector as (typeof chainSectors)[number])
-  );
+  state.assets = state.assets.filter((asset) => {
+    if (asset.cityId !== city.id) return true;
+    if (chainSectors.includes(asset.sector as (typeof chainSectors)[number])) return false;
+    // The police sizing test seeds a precise 45-steel budget. Existing farms,
+    // pumps, housing, etc. must not spend that budget before police construction.
+    if (isolateSteelInputConsumption && (SECTOR_DEFS[asset.sector].inputsPerUnit.steel ?? 0) > 0) {
+      return false;
+    }
+    return true;
+  });
   for (const tile of state.tiles) {
     if (tile.owner !== city.owner || (tile.regionCityId && tile.regionCityId !== city.id)) continue;
     // Remove the deposits entirely: an exhausted deposit should not be treated as a
@@ -3592,7 +3603,7 @@ test('security_hq private police construction handles partial steel, reports exa
   const state = makeStartedTestState(809);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
-  disableCriticalSteelReservesForPoliceTest(state, city);
+  disableCriticalSteelReservesForPoliceTest(state, city, true);
   state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
   state.villages = [];
   // Keep city healthy with zero food/water deficit
