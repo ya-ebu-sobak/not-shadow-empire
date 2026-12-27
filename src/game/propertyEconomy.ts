@@ -8373,8 +8373,12 @@ function runCityPaybackInvestment(
     const earlyChainReserve = Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
     const cgfReserve = Math.max(getCgfReserveUnits(), earlyCgfReserve);
     if (isOpening && sector === 'consumer_goods_factory') {
-      // Preserve the remaining steel-chain links, but not the factory's own opening cost.
-      return Math.max(getChainReserveUnits(), earlyChainReserve);
+      // An urgent consumer-goods factory may use otherwise idle steel before a steel
+      // chain has actually been started. Once iron/coal/mill/recycler exists, preserve
+      // the remaining chain reserve so the factory cannot dismantle an active project.
+      return hasStartedSteelChain()
+        ? Math.max(getChainReserveUnits(), earlyChainReserve)
+        : 0;
     }
     if (STEEL_CHAIN_SECTORS.has(sector)) {
       const ownOpening = isOpening ? openingSteelUnits(sector) : 0;
