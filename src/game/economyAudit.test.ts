@@ -1229,6 +1229,8 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
     setPublicStock(c, 'iron', 100);
     setPublicStock(c, 'coal', 100);
+    setPrivateStockTotal(c, 'iron', 100); // the private mill needs private inputs under the state-share rule
+    setPrivateStockTotal(c, 'coal', 100);
     setPublicStock(c, 'steel', 1000); // solar panels consume steel; keep this test about energy allocation
     c.privateEco.citizenCreditsCents = 200000;
     c.privateEco.regionalPoolCents = 200000;
