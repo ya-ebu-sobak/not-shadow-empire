@@ -1092,11 +1092,11 @@ export function getAssetStateInputLimitUnits(requiredUnits: number, stateShare: 
 
 export function getInputBuyMaterialAccessOptions(
   stateShare: number,
-  isStateFreshPurchase: boolean,
+  forceStateSaleFlag: boolean,
   criticalSteelReserveUnits = 0
 ): MaterialAccessOptions {
   return {
-    enforceStateSaleFlag: stateShare < 1 || isStateFreshPurchase,
+    enforceStateSaleFlag: stateShare < 1 || forceStateSaleFlag,
     allowStateSurplusAboveReserve: true,
     privateKeysFirst: true,
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(criticalSteelReserveUnits)),
@@ -5691,7 +5691,7 @@ export function runCityPropertyTurn(
           const maxStateRemaining = Math.max(0, maxStateUnits - stateUnitsBought);
           const materialAccess = getInputBuyMaterialAccessOptions(
             assetStateShare,
-            isStateFreshPurchase || hasPrivateEquity,
+            isStateFreshPurchase && hasPrivateEquity,
             rk === 'steel'
               ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
               : 0
