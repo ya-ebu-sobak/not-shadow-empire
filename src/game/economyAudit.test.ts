@@ -3659,9 +3659,22 @@ test('security_hq private police construction handles partial steel, reports exa
   setPublicStock(city, 'steel', 0);
   setPrivateStockTotal(city, 'steel', 45);
   const worldBeforeOpen = sumAllMoneyCents(state);
-  const sumOpen = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
+  const steelLedger: MoneyTransferRecord[] = [];
+  const sumOpen = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: false,
+    ledger: steelLedger,
+  });
   assert.equal(sumOpen.driftCents, 0);
   assert.equal(sumAllMoneyCents(state) - sumOpen.salvagedCreditsCents, worldBeforeOpen);
+  const steelMaterialEntries = steelLedger.filter(
+    (entry) =>
+      entry.reason.startsWith('expand_material:') ||
+      entry.reason.startsWith('open_core_material:')
+  );
+  const steelMaterialTrace = steelMaterialEntries.map(
+    (entry) => `${entry.reason} [${entry.from} -> ${entry.to}: ${entry.amountCents} cents]`
+  );
   const openedPolice = state.assets.find((a) => a.cityId === city.id && a.sector === 'security_hq' && a.units > 0);
   assert.ok(
     openedPolice,
@@ -3671,6 +3684,7 @@ test('security_hq private police construction handles partial steel, reports exa
       `stopDetail=${JSON.stringify(city.policeInvestStopDetail ?? null)}`,
       `privateSteelRemaining=${getWarehouseTotal(city, 'steel', 'privateTotal')}`,
       `stateSteel=${getWarehouseTotal(city, 'steel', 'state')}`,
+      `steelMaterialLedger=${JSON.stringify(steelMaterialTrace)}`,
     ].join('; ')
   );
   assert.equal(openedPolice!.units, 1);
