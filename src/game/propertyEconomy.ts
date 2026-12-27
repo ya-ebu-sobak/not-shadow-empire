@@ -3361,6 +3361,43 @@ export function runCityPropertyTurn(
   };
   const getReservedInputSellerUnits = (resource: PhysicalResourceKey, sellerKey: OwnerKey): number =>
     Math.max(0, Math.trunc(plannedInputSellerUnits[resource]?.[sellerKey] ?? 0));
+  const getProjectedFreshInputAvailableUnits = (
+    a: PropertyAsset,
+    resource: PhysicalResourceKey,
+    sellerKey: OwnerKey,
+    criticalReserveUnits: number,
+    access: MaterialAccessOptions
+  ): number => {
+    const projected = Math.max(0, Math.trunc(projectedFreshInputUnits[resource]?.[sellerKey] ?? 0));
+    if (projected <= 0) return 0;
+    if (sellerKey !== 'state') return projected;
+
+    const stateShare = getAssetStateShare(a);
+    const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
+    if (stateShare < 1 && access.enforceStateSaleFlag && !saleEnabled) return 0;
+
+    const openingRaw = Math.max(0, getWarehouseQty(city, resource, 'state'));
+    const standardReserve =
+      stateShare < 1 && saleEnabled
+        ? getStateMaterialReserveUnits(state, city, resource)
+        : 0;
+    const openingAvailable = getMaterialKeyAvailUnits(
+      city,
+      stateShare >= 1 ? 'state' : 'elites',
+      'state',
+      resource,
+      state,
+      access
+    );
+    const projectedRaw = openingRaw + projected;
+    const projectedCriticalReserve = Math.min(projectedRaw, Math.max(0, Math.trunc(criticalReserveUnits)));
+    const projectedAvailable = Math.max(
+      0,
+      projectedRaw - Math.max(standardReserve, projectedCriticalReserve)
+    );
+    return Math.max(0, projectedAvailable - openingAvailable);
+  };
+
   const getAssetInputPurchasableUnits = (
     a: PropertyAsset,
     resource: PhysicalResourceKey,
@@ -3377,12 +3414,13 @@ export function runCityPropertyTurn(
     let purchasable = 0;
     for (const sellerKey of getInputSellerOrder(a)) {
       if (remaining <= 0) break;
-      const projectedFresh = sellerKey === 'state' &&
-        stateShare < 1 &&
-        access.enforceStateSaleFlag &&
-        !isStateWarehouseSaleEnabled(state, city, resource)
-          ? 0
-          : Math.max(0, Math.trunc(projectedFreshInputUnits[resource]?.[sellerKey] ?? 0));
+      const projectedFresh = getProjectedFreshInputAvailableUnits(
+        a,
+        resource,
+        sellerKey,
+        criticalReserveUnits,
+        access
+      );
       const available = Math.max(
         0,
         getMaterialKeyAvailUnits(
@@ -3428,12 +3466,13 @@ export function runCityPropertyTurn(
     let reserved = 0;
     for (const sellerKey of getInputSellerOrder(a)) {
       if (remaining <= 0) break;
-      const projectedFresh = sellerKey === 'state' &&
-        stateShare < 1 &&
-        access.enforceStateSaleFlag &&
-        !isStateWarehouseSaleEnabled(state, city, resource)
-          ? 0
-          : Math.max(0, Math.trunc(projectedFreshInputUnits[resource]?.[sellerKey] ?? 0));
+      const projectedFresh = getProjectedFreshInputAvailableUnits(
+        a,
+        resource,
+        sellerKey,
+        criticalReserveUnits,
+        access
+      );
       const available = Math.max(
         0,
         getMaterialKeyAvailUnits(
@@ -4206,7 +4245,10 @@ export function runCityPropertyTurn(
     const outResource = producer.sector === 'deep_extractor' && producer.resource
       ? producer.resource
       : def.outputResource;
-    if (!outResource) return;
+    // Same-turn extractor output is useful for raw iron/coal consumers such as
+    // steel mills. Other resource chains are left on opening stock to avoid
+    // circular producer/consumer forecasts across the turn.
+    if (outResource !== 'iron' && outResource !== 'coal') return;
 
     const workersNeed = neededWorkers.get(producer.id) ?? 0;
     const workersHave = allocatedWorkers.get(producer.id) ?? 0;
