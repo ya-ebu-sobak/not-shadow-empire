@@ -4460,9 +4460,10 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
   const ironBought =
     (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
   assert.ok(Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02);
+  const ironAfter = getWarehouseTotal(city, 'iron', 'total');
   assert.ok(
-    Math.abs((summary.consumed.iron ?? 0) - ironBefore) <= 0.03,
-    'combined production must not consume more iron than the shared opening stock'
+    Math.abs(ironBefore - ironAfter - ironBought) <= 0.03,
+    'warehouse iron depletion must equal the purchases made by both mills'
   );
   assert.ok(first.lastOutput! > 0 && second.lastOutput! > 0, 'both mills must receive a share of the stock');
   assert.ok(
