@@ -8,21 +8,28 @@ import {
   DEEP_EXTRACTOR_YIELD,
   DEFAULT_TAX_RATE_PCT,
   DIFFICULTY_MULT,
+  ENERGY_PRIORITY_RATIO_THRESHOLD,
   FOREST_REGEN_PCT,
+  GOODS_CEILING_PRICE_RATIO,
   INVEST_BUFFER_CAP_STEPS,
   INVEST_MAX_STEP_UNITS,
   LABOR_WAGE_SWITCH_CAP_PCT,
+  LOSS_CALL_MAX_POOL_SHARE_PER_TURN,
+  LOSS_CALL_MAX_STREAK,
   LOSS_DOWNSIZE_STEP,
   MAX_ASSET_UNITS,
   OVERPRODUCTION_STOCK_TARGET_MULT,
   PAYBACK_MAX_TURNS,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
+  PRICE_MAX_MULT,
   RECYCLER_MAX_UNITS,
   RECYCLER_STEEL_OUTPUT_MULT,
   RECYCLER_WATER_OUTPUT_MULT,
   RICHNESS_MULT,
+  STEEL_MILL_EXPAND_MIN_INPUT_RATIO,
   STEEL_MILL_MIN_UNITS,
+  STEEL_RAW_DEFICIT_TURNS_COVER,
   ROAD_META,
   ROAD_UPKEEP_WORKER_WAGE_RATIO,
   SECTOR_DEFS,
@@ -118,7 +125,6 @@ import {
   getWarehouseTotalUnits,
   makeFreshOutputRegistry,
   maxAffordableStockUnits,
-  payFromLivePrivatePools,
   sinkStock,
   splitStockUnits,
   takeStockFromLiveKeys,
@@ -4443,8 +4449,26 @@ export function runCityPropertyTurn(
   summary.waterPhysicalDeficit = waterPhysicalShortfall > marketWaterNeed * 0.01 ? waterPhysicalShortfall : 0;
   summary.waterAffordabilityDeficit = waterAffordabilityShortfall > marketWaterNeed * 0.01 ? waterAffordabilityShortfall : 0;
 
+  const housingTariffEstimateCents = cityAssets
+    .filter((a) => a.sector === 'housing')
+    .reduce((sum, a) => sum + Math.round(a.units * getCityServicePriceCents(city, 'housing')), 0);
+
+  // Available discretionary wallet balance above a 2-turn survival basket cushion (+ housing for specialists).
+  // Used so service fees and private loss_call fallbacks draw from current income wallets first without starving essentials.
+  const getClassDiscretionaryWalletCents = (ck: SocialClassKey): number => {
+    const cls = cityClasses[ck];
+    if (!cls) return 0;
+    const baseCushion =
+      ((classBaseEstimateCents[ck] ?? 0) +
+        (CLASS_BASKET_MULT[ck].usesHousing ? housingTariffEstimateCents : 0)) *
+      2;
+    return Math.max(0, Math.trunc(cls.walletCents) - baseCushion);
+  };
+
   // Urban & Defense Service Assets
   // HOUSING is bound STRICTLY to specialists (workers and elites are excluded!).
+  // Strict rule: service:* fees are paid ONLY from customers' current income/wallets or state treasury —
+  // never directly from private investPool (which is reserved for construction, expansion, and capped loss_call).
   const payServiceAsset = (a: PropertyAsset, targetCents: number, primary: 'citizens' | 'state' | 'pool') => {
     if (targetCents <= 0) return;
     const assetRef = { kind: 'asset' as const, assetId: a.id };
@@ -4522,10 +4546,6 @@ export function runCityPropertyTurn(
           ledger,
         });
       }
-      const rem2 = targetCents - paid;
-      if (rem2 > 0) {
-        paid += payFromLivePrivatePools(state, city, assetRef, rem2, `service:${a.sector}:pool`, ledger).paidCents;
-      }
     } else if (primary === 'state') {
       if (stateRef) {
         paid += transfer(state, stateRef, assetRef, targetCents, `service:${a.sector}:state`, {
@@ -4533,15 +4553,26 @@ export function runCityPropertyTurn(
           ledger,
         });
       }
-      const rem = targetCents - paid;
-      if (rem > 0) {
-        paid += payFromLivePrivatePools(state, city, assetRef, rem, `service:${a.sector}:pool`, ledger).paidCents;
-      }
     } else {
-      paid += payFromLivePrivatePools(state, city, assetRef, targetCents, `service:${a.sector}:pool`, ledger).paidCents;
-      const rem = targetCents - paid;
-      if (rem > 0 && stateRef) {
-        paid += transfer(state, stateRef, assetRef, rem, `service:${a.sector}:state`, {
+      // warehouse: paid from state treasury (for state share) and live private class wallets
+      // (strictly above survival cushion, never directly from investPool).
+      const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
+      const eqSplit = splitEquityCentsForCity(city, targetCents, a.equityCents, liveOwners, {
+        excludeState: isNeutral,
+      });
+      if (stateRef && eqSplit.state > 0) {
+        paid += transfer(state, stateRef, assetRef, eqSplit.state, `service:${a.sector}:state`, {
+          capToAvailable: true,
+          ledger,
+        });
+      }
+      for (const ck of activeClassKeys) {
+        const share = eqSplit[ck] ?? 0;
+        if (share <= 0 || !cityClasses[ck]) continue;
+        const spendable = getClassDiscretionaryWalletCents(ck);
+        const ask = Math.min(share, spendable);
+        if (ask <= 0) continue;
+        paid += transfer(state, classWalletRef(ck), assetRef, ask, `service:${a.sector}:${ck}`, {
           capToAvailable: true,
           ledger,
         });
@@ -4595,9 +4626,6 @@ export function runCityPropertyTurn(
   if (marketFuelNeed > 1e-4 && fuelDelivered < marketFuelNeed * 0.99) {
     summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (marketFuelNeed - fuelDelivered);
   }
-  const housingTariffEstimateCents = cityAssets
-    .filter((a) => a.sector === 'housing')
-    .reduce((sum, a) => sum + Math.round(a.units * getCityServicePriceCents(city, 'housing')), 0);
   // Base consumer goods demand across all 3 classes — spent strictly from wallet remainder
   // AFTER mandatory survival basket (food, water, heat, fuel + housing cushion for specialists).
   const marketGoodsNeed =
@@ -4992,6 +5020,22 @@ export function runCityPropertyTurn(
     elites: 0,
   };
 
+  // Per-turn cap on private investPool draws for loss_call so one loss-maker cannot drain a class pool.
+  const privateLossCallRemainingCents: Record<SocialClassKey, number> = {
+    workers: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'workers' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+    specialists: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'specialists' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+    elites: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'elites' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+  };
+
   const callOwnersForDeficit = (
     a: PropertyAsset,
     deficitCents: number,
@@ -5010,23 +5054,76 @@ export function runCityPropertyTurn(
       savingsUsed = Math.min(callShares.state, stateWageSavingsCents);
       callShares.state = Math.max(0, callShares.state - savingsUsed);
     }
+    const allowPoolLossCall =
+      PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
     let injected = 0;
     for (const owner of OWNER_STOCK_ORDER) {
       const ask = callShares[owner];
       if (ask <= 0) continue;
-      const wRef = getOwnerWallet(city, owner);
-      if (!wRef) continue;
-      const paid = transfer(state, wRef, assetRef, ask, `loss_call:${a.id}:${owner}`, {
-        capToAvailable: true,
-        ledger,
-      });
-      if (paid < ask) {
-        ownerLossCallShortfallCents[owner] += ask - paid;
+      if (owner === 'state') {
+        const wRef = getOwnerWallet(city, owner);
+        if (!wRef) continue;
+        const paid = transfer(state, wRef, assetRef, ask, `loss_call:${a.id}:${owner}`, {
+          capToAvailable: true,
+          ledger,
+        });
+        if (paid < ask) {
+          ownerLossCallShortfallCents[owner] += ask - paid;
+        }
+        if (paid > 0) {
+          a.equityCents[owner] += paid;
+          a.lastFundingSource = 'treasury';
+          injected += paid;
+        }
+        continue;
       }
-      if (paid > 0) {
-        a.equityCents[owner] += paid;
-        a.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
-        injected += paid;
+      // Private owners: draw from surplus current income wallet FIRST (above survival cushion),
+      // then from investPool strictly capped per turn (and cut off for non-protected assets past LOSS_CALL_MAX_STREAK).
+      let remainingAsk = ask;
+      if (cityClasses[owner]) {
+        const walletFree = getClassDiscretionaryWalletCents(owner);
+        const walletAsk = Math.min(remainingAsk, walletFree);
+        if (walletAsk > 0) {
+          const paidWallet = transfer(
+            state,
+            classWalletRef(owner),
+            assetRef,
+            walletAsk,
+            `loss_call:${a.id}:${owner}:income`,
+            { capToAvailable: true, ledger }
+          );
+          if (paidWallet > 0) {
+            a.equityCents[owner] += paidWallet;
+            a.lastFundingSource = `classWallet:${owner}`;
+            injected += paidWallet;
+            remainingAsk = Math.max(0, remainingAsk - paidWallet);
+          }
+        }
+      }
+      if (remainingAsk > 0) {
+        if (!allowPoolLossCall) {
+          ownerLossCallShortfallCents[owner] += remainingAsk;
+          continue;
+        }
+        const poolCap = Math.max(0, privateLossCallRemainingCents[owner] ?? 0);
+        const poolAsk = Math.min(remainingAsk, poolCap);
+        let paidPool = 0;
+        const poolRef = getOwnerWallet(city, owner);
+        if (poolRef && poolAsk > 0) {
+          paidPool = transfer(state, poolRef, assetRef, poolAsk, `loss_call:${a.id}:${owner}`, {
+            capToAvailable: true,
+            ledger,
+          });
+        }
+        if (paidPool > 0) {
+          privateLossCallRemainingCents[owner] = Math.max(0, poolCap - paidPool);
+          a.equityCents[owner] += paidPool;
+          a.lastFundingSource = `investPool:${owner}`;
+          injected += paidPool;
+        }
+        if (paidPool < remainingAsk) {
+          ownerLossCallShortfallCents[owner] += remainingAsk - paidPool;
+        }
       }
     }
     summary.totalLossInjectionsCents += injected;
@@ -6384,6 +6481,83 @@ export function getAssetExpandCooldownRemaining(
   return Math.max(0, Math.trunc(last) + ASSET_EXPAND_COOLDOWN_TURNS - Math.trunc(curTurn));
 }
 
+const POWER_PLANT_SECTORS = new Set<AssetSector>([
+  'coal_power',
+  'wood_power',
+  'solar_panel',
+  'nuclear_plant',
+]);
+const isPowerPlantSector = (s: AssetSector): boolean => POWER_PLANT_SECTORS.has(s);
+const isFactorySector = (s: AssetSector): boolean =>
+  s === 'steel_mill' ||
+  s === 'refinery' ||
+  s === 'biofuel_plant' ||
+  s === 'ammo_plant' ||
+  s === 'hitech_fab' ||
+  s === 'consumer_goods_factory';
+
+function isSteelRawInDeficit(
+  state: GameState,
+  city: City,
+  resource: 'iron' | 'coal',
+  summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
+): boolean {
+  const baseCents = getBaseMarketPriceCents(resource);
+  const priceCents = getCityMarketPriceCents(city, resource);
+  if (priceCents > baseCents) return true;
+  if ((summary?.deficits?.[resource] ?? 0) > 0.05) return true;
+  const cover = getCityResourceTurnsCover(state, city, resource);
+  if (cover < STEEL_RAW_DEFICIT_TURNS_COVER) return true;
+  if (summary) {
+    const net = (summary.produced?.[resource] ?? 0) - (summary.consumed?.[resource] ?? 0);
+    if (net < -0.05 && cover < 8) return true;
+  }
+  return false;
+}
+
+function isSteelSupplyHealthy(
+  state: GameState,
+  city: City,
+  summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
+): boolean {
+  const steelProd = summary
+    ? (summary.produced?.steel ?? 0)
+    : (city.logisticsStats?.publicProd?.steel ?? 0) + (city.logisticsStats?.privateProd?.steel ?? 0);
+  const steelCons = summary
+    ? (summary.consumed?.steel ?? 0)
+    : (city.logisticsStats?.publicCons?.steel ?? 0) + (city.logisticsStats?.privateCons?.steel ?? 0);
+  const steelDeficit = summary
+    ? (summary.deficits?.steel ?? 0)
+    : (city.logisticsStats?.deficits?.steel ?? 0);
+  const steelCover = getCityResourceTurnsCover(state, city, 'steel');
+  const steelInPlus = steelDeficit <= 0.05 && steelProd > 0.05 && (steelProd >= steelCons || steelCover >= 8);
+  return (
+    steelInPlus &&
+    !isSteelRawInDeficit(state, city, 'iron', summary) &&
+    !isSteelRawInDeficit(state, city, 'coal', summary)
+  );
+}
+
+function isGoodsPriceNearCeiling(city: City): boolean {
+  const baseCents = getBaseMarketPriceCents('goods');
+  const maxCents = Math.round(baseCents * PRICE_MAX_MULT);
+  const curCents = getCityMarketPriceCents(city, 'goods');
+  return curCents >= Math.round(maxCents * GOODS_CEILING_PRICE_RATIO);
+}
+
+function isSteelMillRawBlocked(
+  state: GameState,
+  city: City,
+  mill: PropertyAsset,
+  summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
+): boolean {
+  if ((mill.lastInputRatio ?? 1) < STEEL_MILL_EXPAND_MIN_INPUT_RATIO) return true;
+  if ((mill.lossStreak ?? 0) > 0) return true;
+  if (isSteelRawInDeficit(state, city, 'iron', summary)) return true;
+  if (isSteelRawInDeficit(state, city, 'coal', summary)) return true;
+  return false;
+}
+
 function getAssetInvestmentIneligibilityReasons(
   state: GameState,
   city: City,
@@ -6399,6 +6573,16 @@ function getAssetInvestmentIneligibilityReasons(
 
   const lossStreak = asset.lossStreak ?? 0;
   if (lossStreak >= 3) reasons.push(`loss_streak=${lossStreak}`);
+
+  if (asset.sector === 'steel_mill') {
+    const inRatio = asset.lastInputRatio ?? 1;
+    if (inRatio < STEEL_MILL_EXPAND_MIN_INPUT_RATIO) {
+      reasons.push(`steel_raw_input_ratio=${inRatio.toFixed(2)}<${STEEL_MILL_EXPAND_MIN_INPUT_RATIO}`);
+    }
+    if (lossStreak > 0) reasons.push(`steel_mill_loss_streak=${lossStreak}`);
+    if (isSteelRawInDeficit(state, city, 'iron')) reasons.push('steel_raw_deficit:iron');
+    if (isSteelRawInDeficit(state, city, 'coal')) reasons.push('steel_raw_deficit:coal');
+  }
 
   const hardCap = getAssetHardCap(asset);
   if (asset.units >= hardCap) reasons.push(`hard_cap=${asset.units}/${hardCap}`);
@@ -6951,6 +7135,11 @@ type SteelChainPriorityAction =
       openSpec: ReturnType<typeof hexOpenTotalCostCents>;
     }
   | {
+      kind: 'expand_raw';
+      asset: PropertyAsset;
+      neededUnits: number;
+    }
+  | {
       kind: 'expand_steel_mill';
       asset: PropertyAsset;
       neededUnits: number;
@@ -7035,20 +7224,33 @@ export function canOpenSteelMill(
 }
 
 /**
- * Determine the next hard-priority steel-chain action for a city in order:
- * 1) iron mine, 2) coal mine (or charcoal_kiln if no valid coal deposit), 3) steel_mill (min 10 units).
- * Returns null if the chain is complete or no missing link is currently allowed/valid to open.
+ * Determine the next steel-chain priority action for a city:
+ * - Exits cleanly (returns null) when steel is in surplus and supplied with iron/coal,
+ *   or when goods is in severe deficit (price near ceiling) and consumer_goods_factory can open.
+ * - Opens missing iron / coal (or charcoal_kiln) links first.
+ * - While iron or coal is in deficit, prioritizes expanding/opening coal & iron instead of steel_mill.
+ * - Does not force steel_mill expansion to a fixed unit count regardless of inputs/losses.
  */
 function getCitySteelChainPriority(
   state: GameState,
   city: City,
   opts?: { logistics?: LogisticsSnapshot; summary?: CityTurnSummary }
 ): SteelChainPriorityAction | null {
+  const curTurn = state.turn ?? 1;
   const activeAssets = state.assets.filter((a) => a.cityId === city.id && a.units > 0 && !a.paused);
   const hasIron = activeAssets.some((a) => a.sector === 'iron');
   const hasCoalOrKiln = activeAssets.some((a) => a.sector === 'coal' || a.sector === 'charcoal_kiln');
+  const hasCgf = activeAssets.some((a) => a.sector === 'consumer_goods_factory');
   const steelMills = activeAssets.filter((a) => a.sector === 'steel_mill');
   const steelMillUnits = steelMills.reduce((s, a) => s + a.units, 0);
+
+  // Exit 1: steel supply is healthy and raw inputs are not in deficit.
+  if (isSteelSupplyHealthy(state, city, opts?.summary)) return null;
+
+  // Exit 2: severe goods deficit (price near ceiling) with accessible steel must not be blocked.
+  if (!hasCgf && isGoodsPriceNearCeiling(city) && getCityTradableStock(state, city, 'steel') > 0) {
+    return null;
+  }
 
   const tryOpenCandidate = (
     sector: 'iron' | 'coal' | 'charcoal_kiln' | 'steel_mill'
@@ -7087,19 +7289,84 @@ function getCitySteelChainPriority(
     if (kilnOpen) return kilnOpen;
   }
   if (hasIron && hasCoalOrKiln) {
+    const ironDeficit = isSteelRawInDeficit(state, city, 'iron', opts?.summary);
+    const coalDeficit = isSteelRawInDeficit(state, city, 'coal', opts?.summary);
+    if (ironDeficit || coalDeficit) {
+      const severity = (res: 'iron' | 'coal'): number => {
+        const base = Math.max(1, getBaseMarketPriceCents(res));
+        const priceRatio = getCityMarketPriceCents(city, res) / base;
+        const cover = getCityResourceTurnsCover(state, city, res);
+        return priceRatio * 10 - Math.min(10, cover);
+      };
+      const rawOrder: Array<'iron' | 'coal'> =
+        ironDeficit && coalDeficit
+          ? severity('iron') >= severity('coal')
+            ? ['iron', 'coal']
+            : ['coal', 'iron']
+          : ironDeficit
+            ? ['iron']
+            : ['coal'];
+
+      for (const res of rawOrder) {
+        const matchingSectors: AssetSector[] = res === 'iron' ? ['iron'] : ['coal', 'charcoal_kiln'];
+        const expandable = activeAssets
+          .filter(
+            (a) =>
+              matchingSectors.includes(a.sector) &&
+              a.units < getAssetHardCap(a) &&
+              getAssetExpandCooldownRemaining(a, curTurn) === 0 &&
+              (a.lossStreak ?? 0) < 3
+          )
+          .sort((x, y) => x.units - y.units);
+        if (expandable.length > 0) {
+          const targetMine = expandable[0];
+          return {
+            kind: 'expand_raw',
+            asset: targetMine,
+            neededUnits: Math.min(INVEST_MAX_STEP_UNITS, getAssetHardCap(targetMine) - targetMine.units),
+          };
+        }
+        for (const sec of res === 'iron' ? (['iron'] as const) : (['coal', 'charcoal_kiln'] as const)) {
+          const opened = tryOpenCandidate(sec);
+          if (opened) return opened;
+        }
+      }
+      // Raw is short and no mine can expand/open right now: release priority instead of deadlocking.
+      return null;
+    }
+
     if (steelMillUnits === 0) {
       if (canOpenSteelMill(state, city, opts).ok) {
         const millOpen = tryOpenCandidate('steel_mill');
         if (millOpen) return millOpen;
       }
-    } else if (steelMillUnits < STEEL_MILL_MIN_UNITS) {
-      const targetMill = steelMills.find((a) => a.units < getAssetHardCap(a));
-      if (targetMill) {
-        return {
-          kind: 'expand_steel_mill',
-          asset: targetMill,
-          neededUnits: STEEL_MILL_MIN_UNITS - steelMillUnits,
-        };
+    } else {
+      // Only expand steel_mill incrementally when steel itself is short and inputs/profitability are healthy.
+      const steelDeficit = opts?.summary
+        ? (opts.summary.deficits?.steel ?? 0)
+        : (city.logisticsStats?.deficits?.steel ?? 0);
+      const steelProd = opts?.summary
+        ? (opts.summary.produced?.steel ?? 0)
+        : (city.logisticsStats?.publicProd?.steel ?? 0) + (city.logisticsStats?.privateProd?.steel ?? 0);
+      const steelCons = opts?.summary
+        ? (opts.summary.consumed?.steel ?? 0)
+        : (city.logisticsStats?.publicCons?.steel ?? 0) + (city.logisticsStats?.privateCons?.steel ?? 0);
+      const steelCover = getCityResourceTurnsCover(state, city, 'steel');
+      const steelShort = steelDeficit > 0.05 || steelProd < steelCons || steelCover < STEEL_RAW_DEFICIT_TURNS_COVER;
+      if (steelShort) {
+        const targetMill = steelMills.find(
+          (a) =>
+            a.units < getAssetHardCap(a) &&
+            getAssetExpandCooldownRemaining(a, curTurn) === 0 &&
+            !isSteelMillRawBlocked(state, city, a, opts?.summary)
+        );
+        if (targetMill) {
+          return {
+            kind: 'expand_steel_mill',
+            asset: targetMill,
+            neededUnits: 1,
+          };
+        }
       }
     }
   }
@@ -7140,6 +7407,13 @@ function runCityPaybackInvestment(
   const curTurn = state.turn ?? 1;
   const fundingTag = (owner: OwnerKey) => (owner === 'state' ? 'treasury' : `investPool:${owner}`);
 
+  const currentEnergyRatio = opts.summary
+    ? opts.summary.energyRatio
+    : city.lastEnergyFlowBreakdowns && city.lastEnergyFlowBreakdowns.energyRequired > 0
+      ? Math.min(1, city.lastEnergyFlowBreakdowns.energyProduced / city.lastEnergyFlowBreakdowns.energyRequired)
+      : 1;
+  const needsEnergyPriority = currentEnergyRatio < ENERGY_PRIORITY_RATIO_THRESHOLD;
+
   const isPowerOrLogistics = (s: AssetSector) =>
     s === 'city_logistics' ||
     s === 'truck_station' ||
@@ -7148,8 +7422,8 @@ function runCityPaybackInvestment(
 
   const isActiveDeficitSector = (s: AssetSector, resource?: RawResourceType): boolean => {
     const def = SECTOR_DEFS[s];
-    if (s === 'coal_power' || s === 'wood_power' || s === 'solar_panel' || s === 'nuclear_plant') {
-      const enRatio = opts.summary?.energyRatio ?? 1;
+    if (isPowerPlantSector(s)) {
+      const enRatio = opts.summary?.energyRatio ?? currentEnergyRatio;
       return enRatio < 0.98 || (opts.summary !== undefined && opts.summary.energyProduced < opts.summary.energyRequired * 0.98);
     }
     if (s === 'heating_plant') {
@@ -7180,6 +7454,7 @@ function runCityPaybackInvestment(
     'refinery',
     'coal_power',
     'wood_power',
+    ...(needsEnergyPriority ? (['solar_panel'] as AssetSector[]) : []),
     'truck_station',
     'housing',
     'heating_plant',
@@ -7196,6 +7471,8 @@ function runCityPaybackInvestment(
   }> = [];
 
   const hasConsumerGoodsFactory = hasSector('consumer_goods_factory');
+  const urgentGoodsDeficit =
+    !hasConsumerGoodsFactory && isGoodsPriceNearCeiling(city) && getCityTradableStock(state, city, 'steel') > 0;
   let consumerGoodsBlockReason: string | undefined;
   let consumerGoodsCandidateAdded = false;
   const setConsumerGoodsBlock = (reason: string) => {
@@ -7214,6 +7491,9 @@ function runCityPaybackInvestment(
 
   const hasCoalOrKiln = hasSector('coal') || hasSector('charcoal_kiln');
   const hasValidCoalSite = !hasCoalOrKiln && Boolean(findCandidateHexForSector(state, city, 'coal'));
+  const steelRawInDeficit =
+    isSteelRawInDeficit(state, city, 'iron', opts.summary) ||
+    isSteelRawInDeficit(state, city, 'coal', opts.summary);
   const getSteelChainRank = (sector: AssetSector): number => {
     if (sector === 'iron' && !hasSector('iron')) return 0;
     if ((sector === 'coal' || sector === 'charcoal_kiln') && !hasCoalOrKiln) return 1;
@@ -7230,6 +7510,7 @@ function runCityPaybackInvestment(
       sector === 'steel_mill' &&
       (!hasSector('iron') ||
         !hasCoalOrKiln ||
+        steelRawInDeficit ||
         !canOpenSteelMill(state, city, { logistics: opts.logistics, summary: opts.summary }).ok)
     ) continue;
     if (sector === 'consumer_goods_factory') {
@@ -7251,7 +7532,7 @@ function runCityPaybackInvestment(
       (sector === 'steel_mill' && hasSector('iron') && hasCoalOrKiln);
 
     const def = SECTOR_DEFS[sector];
-    const activeDeficit = isActiveDeficitSector(sector);
+    const activeDeficit = isActiveDeficitSector(sector) || (urgentGoodsDeficit && sector === 'consumer_goods_factory');
     const powerOrLogi = isPowerOrLogistics(sector);
 
     if (!isSteelChainMissing) {
@@ -7324,6 +7605,16 @@ function runCityPaybackInvestment(
     });
   }
   openCandidates.sort((x, y) => {
+    if (needsEnergyPriority) {
+      const ex = isPowerPlantSector(x.sector) ? 0 : 1;
+      const ey = isPowerPlantSector(y.sector) ? 0 : 1;
+      if (ex !== ey) return ex - ey;
+    }
+    if (urgentGoodsDeficit) {
+      const gx = x.sector === 'consumer_goods_factory' ? 0 : 1;
+      const gy = y.sector === 'consumer_goods_factory' ? 0 : 1;
+      if (gx !== gy) return gx - gy;
+    }
     const rx = getSteelChainRank(x.sector);
     const ry = getSteelChainRank(y.sector);
     if (rx !== ry) return rx - ry;
@@ -7340,18 +7631,41 @@ function runCityPaybackInvestment(
   for (const a of cityAssets) {
     const cap = getAssetHardCap(a);
     if (a.units >= cap) continue;
-    if (!isAssetEligibleForInvestment(state, city, a)) continue;
-    if (openJobsTotal > 0 && !isPowerOrLogistics(a.sector) && !isActiveDeficitSector(a.sector, a.resource)) {
+    const energyPowerOverride =
+      needsEnergyPriority &&
+      isPowerPlantSector(a.sector) &&
+      !a.paused &&
+      a.units > 0 &&
+      (a.lossStreak ?? 0) < 3 &&
+      getAssetExpandCooldownRemaining(a, curTurn) === 0;
+    if (!energyPowerOverride && !isAssetEligibleForInvestment(state, city, a)) continue;
+    if (
+      openJobsTotal > 0 &&
+      !isPowerOrLogistics(a.sector) &&
+      !isActiveDeficitSector(a.sector, a.resource) &&
+      !energyPowerOverride
+    ) {
       continue;
     }
     const rRatio = getReserveRatioForAsset(state, a);
     const nextCost = unitCostCents(a.sector, a.units, rRatio, getBuilderWageMultiplier(city));
-    const payback = a.lastPaybackTurns ?? computeAssetPaybackTurns(nextCost, a.lastDividendPerUnitCents ?? 0);
-    if (payback !== null && payback > 0 && payback <= PAYBACK_MAX_TURNS) {
+    const computedPayback =
+      a.lastPaybackTurns ?? computeAssetPaybackTurns(nextCost, a.lastDividendPerUnitCents ?? 0);
+    const payback = energyPowerOverride
+      ? (computedPayback !== null && computedPayback > 0 ? computedPayback : PAYBACK_MAX_TURNS)
+      : computedPayback;
+    if (payback !== null && payback > 0 && (energyPowerOverride || payback <= PAYBACK_MAX_TURNS)) {
       candidates.push({ asset: a, payback, nextCost, reserveRatio: rRatio });
     }
   }
-  candidates.sort((x, y) => x.payback - y.payback);
+  candidates.sort((x, y) => {
+    if (needsEnergyPriority) {
+      const px = isPowerPlantSector(x.asset.sector) ? 0 : isFactorySector(x.asset.sector) ? 2 : 1;
+      const py = isPowerPlantSector(y.asset.sector) ? 0 : isFactorySector(y.asset.sector) ? 2 : 1;
+      if (px !== py) return px - py;
+    }
+    return x.payback - y.payback;
+  });
   const top = candidates.slice(0, 5);
 
   let consumerGoodsOpened = false;
@@ -7785,9 +8099,41 @@ function runCityPaybackInvestment(
     const avail = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
     const maxBudget = Math.floor(avail * spendShare);
 
-    // 0b) Hard priority for private AI: complete steel chain (iron -> coal/charcoal_kiln -> steel_mill min 10 units).
-    // If budget or private steel is insufficient, hold investPool instead of draining it on secondary sectors.
-    if (owner !== 'state') {
+    // 0a) Energy priority: when energyRatio < 0.95, try opening or expanding a power plant before expanding factories.
+    let energyActionDone = false;
+    if (needsEnergyPriority && owner !== 'state') {
+      const powerOpenIdx = openCandidates.findIndex((oc) => isPowerPlantSector(oc.sector));
+      if (powerOpenIdx >= 0) {
+        const resPower = tryOpenSectorForOwner(owner, maxBudget, openCandidates[powerOpenIdx].sector);
+        if (resPower.opened) {
+          investedCents += resPower.spentCents;
+          openedCount++;
+          energyActionDone = true;
+        }
+      }
+      if (!energyActionDone) {
+        const powerCand = candidates.find((c) => isPowerPlantSector(c.asset.sector));
+        if (powerCand) {
+          const transferred = fundAssetBuffer(
+            powerCand.asset,
+            powerCand.reserveRatio,
+            owner,
+            Math.min(maxBudget, powerCand.nextCost * INVEST_MAX_STEP_UNITS),
+            'invest'
+          );
+          if (transferred > 0) {
+            investedCents += transferred;
+            energyActionDone = true;
+          }
+        }
+      }
+    }
+
+    // 0b) Priority for private AI: complete steel chain (iron -> coal/charcoal_kiln -> steel_mill),
+    // prioritizing raw iron/coal expansion during raw shortages. Never blocks urgent goods deficit
+    // (price near ceiling) or energy priority (energyRatio < 0.95), and never forces steel_mill expansion
+    // when inputs/losses/raw supply are unhealthy.
+    if (owner !== 'state' && !urgentGoodsDeficit) {
       let holdForSteelChain = false;
       for (let chainIter = 0; chainIter < 4; chainIter++) {
         const steelPriority = getCitySteelChainPriority(state, city, {
@@ -7813,19 +8159,26 @@ function runCityPaybackInvestment(
             openedCount++;
             continue;
           }
-          holdForSteelChain = true;
+          if (!needsEnergyPriority) {
+            holdForSteelChain = true;
+          }
           break;
         } else {
-          const mill = steelPriority.asset;
-          if (getAssetExpandCooldownRemaining(mill, curTurn) === 0 && mill.units < getAssetHardCap(mill)) {
-            const rRatio = getReserveRatioForAsset(state, mill);
+          const targetAsset = steelPriority.asset;
+          const isMill = steelPriority.kind === 'expand_steel_mill';
+          if (
+            (!isMill || !isSteelMillRawBlocked(state, city, targetAsset, opts.summary)) &&
+            getAssetExpandCooldownRemaining(targetAsset, curTurn) === 0 &&
+            targetAsset.units < getAssetHardCap(targetAsset)
+          ) {
+            const rRatio = getReserveRatioForAsset(state, targetAsset);
             const targetAdd = Math.max(
               1,
-              Math.min(steelPriority.neededUnits, getAssetHardCap(mill) - mill.units)
+              Math.min(steelPriority.neededUnits, getAssetHardCap(targetAsset) - targetAsset.units)
             );
             const costCents = expansionRangeCostCents(
-              mill.sector,
-              mill.units,
+              targetAsset.sector,
+              targetAsset.units,
               targetAdd,
               rRatio,
               getBuilderWageMultiplier(city)
@@ -7833,27 +8186,27 @@ function runCityPaybackInvestment(
             const matCheck = checkAssetMaterialCost(
               city,
               owner,
-              mill.sector,
+              targetAsset.sector,
               targetAdd,
               false,
               state,
               city.x,
               city.y,
-              mill.units,
+              targetAsset.units,
               rRatio,
               { enforceStateSaleFlag: true }
             );
-            const stepCost = unitCostCents(mill.sector, mill.units, rRatio, getBuilderWageMultiplier(city));
+            const stepCost = unitCostCents(targetAsset.sector, targetAsset.units, rRatio, getBuilderWageMultiplier(city));
             const singleMatCheck = checkAssetMaterialCost(
               city,
               owner,
-              mill.sector,
+              targetAsset.sector,
               1,
               false,
               state,
               city.x,
               city.y,
-              mill.units,
+              targetAsset.units,
               rRatio,
               { enforceStateSaleFlag: true }
             );
@@ -7876,7 +8229,7 @@ function runCityPaybackInvestment(
                 matCharge !== Number.MAX_SAFE_INTEGER &&
                 getWalletBalanceCents(state, payer) >= useCost + matCharge
               ) {
-                const paidRes = transferBuilderWages(state, city, payer, useCost, `expand_steel_chain:${mill.id}:${owner}`, {
+                const paidRes = transferBuilderWages(state, city, payer, useCost, `expand_steel_chain:${targetAsset.id}:${owner}`, {
                   capToAvailable: true,
                   ledger: opts.ledger,
                 });
@@ -7885,19 +8238,19 @@ function runCityPaybackInvestment(
                   const consumed = consumeAssetMaterialCost(
                     city,
                     owner,
-                    mill.sector,
+                    targetAsset.sector,
                     addUnits,
                     false,
                     state,
                     city.x,
                     city.y,
-                    mill.units,
+                    targetAsset.units,
                     rRatio,
                     {
                       payerWallet: payer,
                       ledger: opts.ledger,
                       freshOutput: opts.freshOutput,
-                      reason: `expand_steel_chain_material:${mill.id}`,
+                      reason: `expand_steel_chain_material:${targetAsset.id}`,
                       enforceStateSaleFlag: true,
                     }
                   );
@@ -7906,21 +8259,20 @@ function runCityPaybackInvestment(
                       ledger: opts.ledger,
                     });
                   } else {
-                    mill.equityCents[owner] += paid;
-                    mill.units += addUnits;
-                    mill.lastExpandedTurn = curTurn;
-                    mill.lastFundingSource = fundingTag(owner);
+                    targetAsset.equityCents[owner] += paid;
+                    targetAsset.units += addUnits;
+                    targetAsset.lastExpandedTurn = curTurn;
+                    targetAsset.lastFundingSource = fundingTag(owner);
                     investedCents += paid;
                     expandedCount++;
+                    continue;
                   }
                 }
               }
             }
           }
-          if (getCitySteelChainPriority(state, city, { logistics: opts.logistics, summary: opts.summary })) {
-            holdForSteelChain = true;
-            break;
-          }
+          // Do not deadlock other sectors if steel_mill or raw mine cannot expand right now.
+          break;
         }
       }
       if (holdForSteelChain) {
@@ -7945,10 +8297,16 @@ function runCityPaybackInvestment(
     }
 
     // 2) Expand eligible existing assets (or open a new hex if cheaper per compareExpandVsOpen)
+    const hasActionablePowerCandidate =
+      openCandidates.some((oc) => isPowerPlantSector(oc.sector)) ||
+      candidates.some((c) => isPowerPlantSector(c.asset.sector));
     const perAssetCap = Math.max(500, Math.floor(maxBudget * (owner === 'state' ? 1.0 : 0.4)));
     for (const cand of owner === 'state' ? top.slice(0, 1) : top) {
       if (remainingBudget <= 0) break;
       const a = cand.asset;
+      if (needsEnergyPriority && hasActionablePowerCandidate && isFactorySector(a.sector)) {
+        continue;
+      }
       const tile = getTileByHexId(state, a.hexId);
       const def = SECTOR_DEFS[a.sector];
       if (owner !== 'state' && !def.isUrban && tile) {

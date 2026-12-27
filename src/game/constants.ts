@@ -1873,6 +1873,18 @@ export const SCALE_GROWTH_RATE = 0.5;
 export const LOSS_DOWNSIZE_STEP = 10;
 /** Grace period (turns after builtTurn) during which assets cannot be downsized or closed for losses. */
 export const ASSET_LOSS_GRACE_TURNS = 8;
+/** Max fraction of each private owner's investPool balance that loss_call may draw per turn. */
+export const LOSS_CALL_MAX_POOL_SHARE_PER_TURN = 0.25;
+/** Max consecutive operating losses funded by private investPool loss_call for non-protected assets. */
+export const LOSS_CALL_MAX_STREAK = 5;
+/** Energy ratio below which power plant construction/expansion takes priority over factory expansion. */
+export const ENERGY_PRIORITY_RATIO_THRESHOLD = 0.95;
+/** Minimum lastInputRatio required before steel_mill may be expanded. */
+export const STEEL_MILL_EXPAND_MIN_INPUT_RATIO = 0.9;
+/** Minimum turnsCover for iron/coal before steel_mill may be expanded. */
+export const STEEL_RAW_DEFICIT_TURNS_COVER = 4;
+/** Price fraction of PRICE_MAX_MULT ceiling considered a severe goods deficit (bypasses steel_chain_priority). */
+export const GOODS_CEILING_PRICE_RATIO = 0.95;
 export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
 /** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
