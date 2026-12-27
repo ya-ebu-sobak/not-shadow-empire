@@ -4226,7 +4226,7 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     id: 'test-nuke-power',
     cityId: city.id,
     hexId: asset.hexId,
-    sector: 'nuclear_plant',
+    sector: 'solar_panel',
     units: 2,
     hardCap: 100,
     investmentBufferCents: 0,
@@ -4235,8 +4235,6 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     builtTurn: 1,
     lossStreak: 0,
   });
-  setPrivateStockTotal(city, 'uranium', 100);
-  setPrivateStockTotal(city, 'water', 200);
   setPrivateStockTotal(city, 'steel', 100);
   city.marketPricesCents!.steel = 330; // 50% of 6.60 base price
   city.marketPrices!.steel = 3.3;
@@ -4305,8 +4303,6 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
       lossStreak: 0,
     });
 
-    setPrivateStockTotal(city, 'uranium', 100);
-    setPrivateStockTotal(city, 'water', 200);
     setPublicStock(city, 'iron', 100);
     setPublicStock(city, 'coal', 100);
     setPrivateStockTotal(city, 'iron', 0);
@@ -4371,6 +4367,54 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
   }
 });
 
+test('runCityPropertyTurn preflights fuel inputs before calculating energy production', () => {
+  const state = makeStartedTestState(767);
+  state.turn = 16;
+  const { city, asset } = prepareLossTestAsset(state, 'nuclear_plant', 2, 'fuel-input-preflight');
+  asset.cashCents = 100_000;
+  asset.builtTurn = 15;
+  setPrivateStockTotal(city, 'uranium', 0.55);
+  setPrivateStockTotal(city, 'water', 100);
+  setPrivateStockTotal(city, 'steel', 100);
+  setPublicStock(city, 'steel', 100);
+
+  const uraniumBefore = getWarehouseTotal(city, 'uranium', 'total');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok(Math.abs((asset.lastInputRatio ?? 0) - 0.5) <= 0.02);
+  const uraniumBought =
+    (summary.publicConsumed.uranium ?? 0) + (summary.privateConsumed.uranium ?? 0);
+  assert.ok(Math.abs((summary.consumed.uranium ?? 0) - uraniumBought) <= 0.02);
+  assert.ok(
+    Math.abs(
+      uraniumBefore - getWarehouseTotal(city, 'uranium', 'total') - uraniumBought
+    ) <= 0.02,
+    'uranium warehouse depletion must equal the paid fuel input'
+  );
+  const laborRatio =
+    (asset.lastWorkersNeeded ?? 0) > 0
+      ? (asset.lastWorkersAllocated ?? 0) / (asset.lastWorkersNeeded ?? 1)
+      : 1;
+  const expectedEnergy =
+    SECTOR_DEFS.nuclear_plant.energyProdPerUnit *
+    asset.units *
+    laborRatio *
+    (asset.lastInputRatio ?? 0);
+  assert.ok(
+    Math.abs((asset.lastOutput ?? 0) - expectedEnergy) <= 0.2,
+    'energy output must scale with the amount of fuel actually purchased'
+  );
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:nuclear_plant:uranium:')),
+    'fuel purchase must be settled through the normal input-buy ledger'
+  );
+});
+
 test('runCityPropertyTurn divides a shared input stock between two same-tier enterprises', () => {
   const state = makeStartedTestState(765);
   state.turn = 16;
@@ -4398,8 +4442,6 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
     lossStreak: 0,
   });
 
-  setPrivateStockTotal(city, 'uranium', 200);
-  setPrivateStockTotal(city, 'water', 400);
   setPublicStock(city, 'iron', 0);
   setPublicStock(city, 'coal', 0);
   setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit.iron);
