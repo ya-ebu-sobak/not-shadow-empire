@@ -4270,6 +4270,206 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
   assert.ok(sumNoCoal.lisUsed < sumWithCoal.lisUsed - 8, 'idle steel_mill with inputRatio=0 must drop its 9.0 LIS demand');
 });
 
+test('runCityPropertyTurn buys only the inputs that production is allowed to consume', () => {
+  const scenarios = [
+    { label: '0% state share', stateEquityCents: 0, saleEnabled: false, expectedRatio: 0 },
+    { label: '10% state share', stateEquityCents: 100_000, saleEnabled: true, expectedRatio: 0.1 },
+    { label: '10% state share with state sale disabled', stateEquityCents: 100_000, saleEnabled: false, expectedRatio: 0 },
+    { label: '100% state share with state sale disabled', stateEquityCents: 1_000_000, saleEnabled: false, expectedRatio: 1 },
+  ];
+
+  for (let i = 0; i < scenarios.length; i++) {
+    const scenario = scenarios[i];
+    const state = makeStartedTestState(760 + i);
+    state.turn = 16;
+    const faction = state.currentFaction;
+    const { city, asset } = prepareLossTestAsset(
+      state,
+      'steel_mill',
+      10,
+      `input-preflight-${i}`,
+      scenario.stateEquityCents
+    );
+    asset.builtTurn = 15;
+    state.assets.push({
+      id: `input-preflight-power-${i}`,
+      cityId: city.id,
+      hexId: asset.hexId,
+      sector: 'nuclear_plant',
+      units: 2,
+      hardCap: 100,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+      cashCents: 100_000,
+      builtTurn: 1,
+      lossStreak: 0,
+    });
+
+    setPrivateStockTotal(city, 'uranium', 100);
+    setPrivateStockTotal(city, 'water', 200);
+    setPublicStock(city, 'iron', 100);
+    setPublicStock(city, 'coal', 100);
+    setPrivateStockTotal(city, 'iron', 0);
+    setPrivateStockTotal(city, 'coal', 0);
+    state.autoTradeRules![faction] = scenario.saleEnabled
+      ? {
+          iron: { sellBalancePct: 100, sellAboveStock: 1 },
+          coal: { sellBalancePct: 100, sellAboveStock: 1 },
+        }
+      : {};
+
+    const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+      ledger,
+    });
+
+    assert.ok(
+      Math.abs((asset.lastInputRatio ?? 0) - scenario.expectedRatio) <= 0.02,
+      `${scenario.label}: expected input ratio ${scenario.expectedRatio}, got ${asset.lastInputRatio}`
+    );
+    const ironBought =
+      (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
+    assert.ok(
+      Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02,
+      `${scenario.label}: planned iron consumption must equal paid iron purchases`
+    );
+    const cottageIronUsed =
+      summary.cottageInputResource === 'iron' ? summary.cottageInputConsumed ?? 0 : 0;
+    const ironAfter = getWarehouseTotal(city, 'iron', 'total');
+    assert.ok(
+      Math.abs(ironBefore - ironAfter - ironBought - cottageIronUsed) <= 0.03,
+      `${scenario.label}: warehouse iron delta must equal purchases plus cottage use`
+    );
+
+    const inputPayment = ledger.some((entry) =>
+      entry.reason.startsWith(`input_buy:steel_mill:iron:`)
+    );
+    assert.equal(inputPayment, scenario.expectedRatio > 0, `${scenario.label}: input payment ledger`);
+
+    const laborRatio =
+      (asset.lastWorkersNeeded ?? 0) > 0
+        ? (asset.lastWorkersAllocated ?? 0) / (asset.lastWorkersNeeded ?? 1)
+        : 1;
+    const energyRatio =
+      (asset.lastEnergyNeeded ?? 0) > 0
+        ? (asset.lastEnergyAllocated ?? 0) / (asset.lastEnergyNeeded ?? 1)
+        : 1;
+    const expectedOutput =
+      SECTOR_DEFS.steel_mill.outputPerUnit *
+      asset.units *
+      laborRatio *
+      energyRatio *
+      (asset.lastInputRatio ?? 0) *
+      (asset.lastLisEff ?? 1);
+    assert.ok(
+      Math.abs((asset.lastOutput ?? 0) - expectedOutput) <= 0.2,
+      `${scenario.label}: output must be scaled by the actually purchasable input ratio`
+    );
+  }
+});
+
+test('runCityPropertyTurn divides a shared input stock between two same-tier enterprises', () => {
+  const state = makeStartedTestState(765);
+  state.turn = 16;
+  const { city, asset: first } = prepareLossTestAsset(state, 'steel_mill', 10, 'shared-input-mill-a');
+  first.builtTurn = 15;
+  const second: PropertyAsset = {
+    ...first,
+    id: 'shared-input-mill-b',
+    equityCents: { ...first.equityCents },
+    cashCents: 0,
+    investmentBufferCents: 0,
+  };
+  state.assets.push(second);
+  state.assets.push({
+    id: 'shared-input-power',
+    cityId: city.id,
+    hexId: first.hexId,
+    sector: 'nuclear_plant',
+    units: 4,
+    hardCap: 100,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+    cashCents: 200_000,
+    builtTurn: 1,
+    lossStreak: 0,
+  });
+
+  setPrivateStockTotal(city, 'uranium', 200);
+  setPrivateStockTotal(city, 'water', 400);
+  setPublicStock(city, 'iron', 0);
+  setPublicStock(city, 'coal', 0);
+  setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit.iron);
+  setPrivateStockTotal(city, 'coal', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit.coal);
+  const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok(Math.abs((first.lastInputRatio ?? 0) - 0.5) <= 0.02, `first mill input ratio ${first.lastInputRatio}`);
+  assert.ok(Math.abs((second.lastInputRatio ?? 0) - 0.5) <= 0.02, `second mill input ratio ${second.lastInputRatio}`);
+  const ironBought =
+    (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
+  assert.ok(Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02);
+  assert.ok(
+    Math.abs((summary.consumed.iron ?? 0) - ironBefore) <= 0.03,
+    'combined production must not consume more iron than the shared opening stock'
+  );
+  assert.ok(first.lastOutput! > 0 && second.lastOutput! > 0, 'both mills must receive a share of the stock');
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:iron:')),
+    'the shared iron must be paid for through normal input purchases'
+  );
+});
+
+test('runCityPropertyTurn does not consume inputs when neither the enterprise nor its owners can fund them', () => {
+  const state = makeStartedTestState(766);
+  state.turn = 16;
+  const faction = state.currentFaction;
+  const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 10, 'unfunded-input-mill', 1_000_000);
+  asset.builtTurn = 15;
+  state.treasuryCents[faction] = 0;
+  const cls = ensureCityClasses(city);
+  for (const owner of ['workers', 'specialists', 'elites'] as const) {
+    cls[owner].walletCents = 0;
+    cls[owner].investPoolCents = 0;
+  }
+  syncCityLegacyMirrors(city);
+  state.assets.push({
+    id: 'unfunded-input-power',
+    cityId: city.id,
+    hexId: asset.hexId,
+    sector: 'nuclear_plant',
+    units: 2,
+    hardCap: 100,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+    cashCents: 100_000,
+    builtTurn: 1,
+    lossStreak: 0,
+  });
+  setPrivateStockTotal(city, 'uranium', 100);
+  setPrivateStockTotal(city, 'water', 200);
+  setPublicStock(city, 'iron', 100);
+  setPublicStock(city, 'coal', 100);
+  const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+
+  assert.equal(asset.lastInputRatio, 0, 'unfunded state enterprise must not plan physical input consumption');
+  assert.equal(summary.consumed.iron ?? 0, 0);
+  assert.equal(getWarehouseTotal(city, 'iron', 'total'), ironBefore);
+  assert.equal(asset.lastOutput, 0, 'no paid iron means no steel output');
+});
+
 test('steel_mill opening requires logistics connectivity and positive free coal', () => {
   const state = makeStartedTestState(744);
   state.turn = 12;
