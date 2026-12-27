@@ -3322,17 +3322,20 @@ export function runCityPropertyTurn(
         LOSS_CALL_MAX_POOL_SHARE_PER_TURN
     ),
   };
+  const initialStateInputFundingCents = (() => {
+    const wallet = getOwnerWallet(city, 'state');
+    return !isNeutral && wallet
+      ? Math.max(0, Math.trunc(getWalletBalanceCents(state, wallet)))
+      : 0;
+  })();
   const plannedInputFundingRemainingCents: Record<OwnerKey, number> = {
-    state: (() => {
-      const wallet = getOwnerWallet(city, 'state');
-      return !isNeutral && wallet
-        ? Math.max(0, Math.trunc(getWalletBalanceCents(state, wallet)))
-        : 0;
-    })(),
+    state: initialStateInputFundingCents,
     workers: initialInputFundingPoolCapCents.workers,
     specialists: initialInputFundingPoolCapCents.specialists,
     elites: initialInputFundingPoolCapCents.elites,
   };
+  const getReservedStateInputFundingCents = (): number =>
+    Math.max(0, initialStateInputFundingCents - plannedInputFundingRemainingCents.state);
   const getReservedInputPoolBalanceCents = (owner: SocialClassKey): number => {
     const plannedPoolDraw = Math.max(
       0,
@@ -4615,7 +4618,14 @@ export function runCityPropertyTurn(
     );
     if (sellerKeys.length === 0) return { qtySettled: 0, paidCents: 0 };
 
-    const buyerAvail = Math.max(0, Math.trunc(getWalletBalanceCents(state, buyer)));
+    const reservedStateInputFunding =
+      buyer.kind === 'state' && buyer.faction === city.owner
+        ? getReservedStateInputFundingCents()
+        : 0;
+    const buyerAvail = Math.max(
+      0,
+      Math.trunc(getWalletBalanceCents(state, buyer)) - reservedStateInputFunding
+    );
     const debtCapCents = Math.max(
       0,
       Math.trunc(
@@ -4625,7 +4635,7 @@ export function runCityPropertyTurn(
     let remainingCapCents =
       params.maxBuyerSpendCents !== undefined
         ? debtCapCents > 0
-          ? Math.max(0, Math.trunc(params.maxBuyerSpendCents))
+          ? Math.max(0, Math.trunc(params.maxBuyerSpendCents) - reservedStateInputFunding)
           : Math.min(buyerAvail, Math.max(0, Math.trunc(params.maxBuyerSpendCents)))
         : buyerAvail + debtCapCents;
     let privateOfferUnitsRemaining = params.maxPrivOffer !== undefined
