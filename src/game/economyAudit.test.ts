@@ -6179,7 +6179,7 @@ test('state-warehouse input availability respects steel reserve but not asset eq
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.autoTradeRules![faction] = {
-    steel: { sellBalancePct: 100, sellAboveStock: 0 },
+    steel: { sellBalancePct: 100, sellAboveStock: 0.01 },
   };
   setPublicStock(city, 'steel', 100);
   const reserve = toStockUnits(20);
