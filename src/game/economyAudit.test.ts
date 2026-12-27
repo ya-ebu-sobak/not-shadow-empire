@@ -5971,12 +5971,14 @@ test('critical steel reserve is reduced only by explicit new-construction steel 
   const startingReserve = toStockUnits(80);
   const newBuildRemaining = reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20));
   assert.equal(newBuildRemaining, toStockUnits(60));
-  // Asset expansion and operational input purchases do not call the construction
-  // reserve reducer, so their tracked reserve remains at its pre-operation value.
-  assert.equal(startingReserve, toStockUnits(80));
   assert.equal(
-    reduceCriticalSteelReserveForConstruction(startingReserve, 0),
+    reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20), false),
     startingReserve,
-    'a turn with no construction spend must preserve the reserve'
+    'expanding an existing asset must not release construction reserve'
+  );
+  assert.equal(
+    reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20), false),
+    startingReserve,
+    'buying operational production inputs must not release construction reserve'
   );
 });
