@@ -4293,7 +4293,7 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
       id: `input-preflight-power-${i}`,
       cityId: city.id,
       hexId: asset.hexId,
-      sector: 'nuclear_plant',
+      sector: 'solar_panel',
       units: 2,
       hardCap: 100,
       investmentBufferCents: 0,
@@ -4432,7 +4432,7 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
     id: 'shared-input-power',
     cityId: city.id,
     hexId: first.hexId,
-    sector: 'nuclear_plant',
+    sector: 'solar_panel',
     units: 4,
     hardCap: 100,
     investmentBufferCents: 0,
@@ -4487,7 +4487,7 @@ test('runCityPropertyTurn does not consume inputs when neither the enterprise no
     id: 'unfunded-input-power',
     cityId: city.id,
     hexId: asset.hexId,
-    sector: 'nuclear_plant',
+    sector: 'solar_panel',
     units: 2,
     hardCap: 100,
     investmentBufferCents: 0,
@@ -4496,8 +4496,6 @@ test('runCityPropertyTurn does not consume inputs when neither the enterprise no
     builtTurn: 1,
     lossStreak: 0,
   });
-  setPrivateStockTotal(city, 'uranium', 100);
-  setPrivateStockTotal(city, 'water', 200);
   setPublicStock(city, 'iron', 100);
   setPublicStock(city, 'coal', 100);
   const ironBefore = getWarehouseTotal(city, 'iron', 'total');
