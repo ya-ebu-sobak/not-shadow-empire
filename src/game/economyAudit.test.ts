@@ -195,7 +195,7 @@ function disableCriticalSteelReservesForPoliceTest(
     if (tile.owner !== city.owner || (tile.regionCityId && tile.regionCityId !== city.id)) continue;
     // Remove the deposits entirely: an exhausted deposit should not be treated as a
     // latent candidate by any future site-selection/reserve path.
-    delete tile.deposit;
+    tile.deposit = null;
     // charcoal_kiln requires a viable forest site.
     tile.forestTimber = 0;
   }
