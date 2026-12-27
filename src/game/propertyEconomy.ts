@@ -1053,6 +1053,8 @@ export interface MaterialAccessOptions {
   privateKeysFirst?: boolean;
   /** Extra protected state steel reserve (in stock units) for pending critical openings (goods factory / steel mill). */
   criticalStateSteelReserveUnits?: number;
+  /** Steel-chain construction may use private steel without applying the critical reserve to private keys. */
+  preservePrivateSteel?: boolean;
 }
 
 export interface CriticalSteelReserveInputs {
@@ -1144,6 +1146,7 @@ export function getMaterialKeyAvailUnits(
       : 0;
 
   if (key !== 'state') {
+    if (resource === 'steel' && opts?.preservePrivateSteel) return raw;
     // The ordinary state sale floor never spills onto private warehouses.
     // Only the critical chain reserve may spill over, and only the portion
     // not already covered by the live state-steel balance is protected here.
@@ -7577,9 +7580,9 @@ function attemptPoliceInvestmentForClass(
     // Report the effective state floor, including the portion held by critical-chain
     // protection. With state sales enabled this makes the displayed invariant exact:
     // purchasable = max(0, state stock - effective reserve).
-    const stateSteelReserve = stateSaleEnabled
-      ? Math.max(ordinaryStateSteelReserve, Math.max(0, Number((stateSteel - stateSteelPurchasable).toFixed(2))))
-      : ordinaryStateSteelReserve;
+    // Report the configured reserve itself. Inferring it from stock - purchasable
+    // incorrectly clamps a reserve larger than the current stock (e.g. 997 -> 190).
+    const stateSteelReserve = ordinaryStateSteelReserve;
     const estMatCharge =
       matCheck.cost.steel * getCityMarketPriceCents(city, 'steel') +
       matCheck.cost.hitech * getCityMarketPriceCents(city, 'hitech');
@@ -8429,6 +8432,7 @@ function runCityPaybackInvestment(
       allowStateSurplusAboveReserve: true,
       privateKeysFirst: true,
       criticalStateSteelReserveUnits: criticalReserve,
+      preservePrivateSteel: true,
     };
     const stateTradable =
       city.owner >= 0
@@ -8437,7 +8441,7 @@ function runCityPaybackInvestment(
     const reserveTotal = fromStockUnits(
       Math.max(
         getStateMaterialReserveUnits(state, city, 'steel'),
-        Math.min(toStockUnits(stateSteel), criticalReserve)
+        criticalReserve
       )
     );
     return `нужно ${requiredSteel.toFixed(1)}, частная ${privSteel.toFixed(1)}, гос. доступно ${stateTradable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${reserveTotal.toFixed(1)}, продажа ${saleEnabled ? 'вкл' : 'выкл'})`;
@@ -8927,6 +8931,7 @@ function runCityPaybackInvestment(
         allowStateSurplusAboveReserve: true,
         privateKeysFirst: true,
         criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(oc.sector, true),
+        preservePrivateSteel: STEEL_CHAIN_SECTORS.has(oc.sector),
       };
       const matCheck = checkAssetMaterialCost(
         city,
@@ -9113,6 +9118,7 @@ function runCityPaybackInvestment(
       const expandMaterialAccess: MaterialAccessOptions = {
         enforceStateSaleFlag,
         criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(a.sector, false),
+        preservePrivateSteel: STEEL_CHAIN_SECTORS.has(a.sector),
       };
       const matCheck = checkAssetMaterialCost(
         city,
@@ -9220,6 +9226,7 @@ function runCityPaybackInvestment(
       const probeAccess: MaterialAccessOptions = {
         enforceStateSaleFlag: owner !== 'state',
         criticalStateSteelReserveUnits: criticalReserveUnits,
+        preservePrivateSteel: STEEL_CHAIN_SECTORS.has(a.sector),
       };
       const probe = checkAssetMaterialCost(
         city,
@@ -9249,6 +9256,7 @@ function runCityPaybackInvestment(
       const expandAccess: MaterialAccessOptions = {
         enforceStateSaleFlag: true,
         criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(a.sector, false),
+        preservePrivateSteel: STEEL_CHAIN_SECTORS.has(a.sector),
       };
       const matProbe = checkAssetMaterialCost(
         city,
@@ -9712,6 +9720,7 @@ function runCityPaybackInvestment(
             const newHexMaterialAccess: MaterialAccessOptions = {
               enforceStateSaleFlag: true,
               criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(a.sector, true),
+              preservePrivateSteel: STEEL_CHAIN_SECTORS.has(a.sector),
             };
             const matCheck = checkAssetMaterialCost(
               city,
