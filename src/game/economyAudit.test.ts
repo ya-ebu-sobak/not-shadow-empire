@@ -5634,6 +5634,52 @@ test('recycler iron supply without deposits reserves only coal link and steel mi
   assert.equal(reserve, 52, 'no steel should be reserved for an impossible iron mine');
 });
 
+test('state standard steel reserve never spills onto private stock or blocks private construction purchases', () => {
+  const sectors = ['consumer_goods_factory', 'iron', 'coal'] as const;
+  for (const sector of sectors) {
+    const state = makeStartedTestState(970);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.autoTradeRules![faction] = {
+      steel: { sellBalancePct: 100, sellAboveStock: 997 },
+    };
+    setPublicStock(city, 'steel', 200);
+    setPrivateStockTotal(city, 'steel', 100);
+    const criticalReserve = toStockUnits(36);
+    const access = {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: criticalReserve,
+    };
+
+    const privateKeys: OwnerKey[] = ['workers', 'specialists', 'elites'];
+    const privateAvailable = privateKeys.reduce(
+      (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+      0
+    );
+    assert.equal(privateAvailable, toStockUnits(100), `${sector}: state reserve must not reduce private steel`);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      0,
+      `${sector}: 997-unit state reserve must protect the 200 state steel`
+    );
+
+    const check = checkAssetMaterialCost(city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1, access);
+    assert.equal(check.ok, true, `${sector}: private construction must see the available 100 steel; ${check.reason ?? ''}`);
+    const privateBefore = getWarehouseTotal(city, 'steel', 'privateTotal');
+    const consumed = consumeAssetMaterialCost(
+      city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1,
+      { ...access, reason: `test_private_standard_reserve:${sector}` }
+    );
+    assert.equal(consumed.ok, true, `${sector}: private construction must consume its steel`);
+    assert.ok(
+      getWarehouseTotal(city, 'steel', 'privateTotal') < privateBefore,
+      `${sector}: private steel must actually be spent`
+    );
+  }
+});
+
 test('steel-chain reserve is consumed sequentially against live owner-key balances', () => {
   const state = makeStartedTestState(962);
   const city = state.cities.find((c) => c.owner === state.currentFaction)!;
