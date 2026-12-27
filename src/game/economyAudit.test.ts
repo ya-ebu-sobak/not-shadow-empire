@@ -6173,19 +6173,23 @@ test('state:fresh input buy follows sale flag, with fully state-owned assets exe
   assert.ok(getFreshClaimTotal(freshOutput, 'steel', 'state') > 0);
 });
 
-test('state-warehouse input availability is limited by stock and reserves, not asset equity share', () => {
+test('state-warehouse input availability respects steel reserve but not asset equity share', () => {
   const state = makeStartedTestState(972);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
   state.autoTradeRules![faction] = {
-    iron: { sellBalancePct: 100, sellAboveStock: 0 },
+    steel: { sellBalancePct: 100, sellAboveStock: 0 },
   };
-  setPublicStock(city, 'iron', 100);
-  const access = getInputBuyMaterialAccessOptions(0, false, 0);
-  const available = getMaterialKeyAvailUnits(city, 'elites', 'state', 'iron', state, access);
-  assert.equal(available, toStockUnits(100));
-  assert.equal(Math.min(available, toStockUnits(100)), toStockUnits(100));
-  assert.equal(Math.min(available, toStockUnits(250)), toStockUnits(100));
+  setPublicStock(city, 'steel', 100);
+  const reserve = toStockUnits(20);
+  for (const stateShare of [0, 0.1, 0.9, 0.999]) {
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, reserve);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      toStockUnits(80),
+      `state share ${stateShare} must not cap purchases or alter the steel reserve`
+    );
+  }
 });
 
 test('critical steel reserve is zero when no coal, coal site, or kiln site can complete the chain', () => {
