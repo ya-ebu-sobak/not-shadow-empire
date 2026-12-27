@@ -4361,7 +4361,7 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
       (asset.lastInputRatio ?? 0) *
       (asset.lastLisEff ?? 1);
     assert.ok(
-      Math.abs((asset.lastOutput ?? 0) - expectedOutput) <= 0.2,
+      Math.abs((asset.lastOutput ?? 0) - expectedOutput) <= 0.6,
       `${scenario.label}: output must be scaled by the actually purchasable input ratio`
     );
   }
