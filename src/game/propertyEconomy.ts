@@ -7561,9 +7561,7 @@ function attemptPoliceInvestmentForClass(
     const stateSteel = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'steel', 'state')) : 0;
     const stateHitech = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'hitech', 'state')) : 0;
     const stateSaleEnabled = isStateWarehouseSaleEnabled(state, city, 'steel');
-    // Keep the published floor equal to the actual warehouse policy floor.
-    // Critical chain protection is already reflected in stateSteelPurchasable.
-    const stateSteelReserve =
+    const ordinaryStateSteelReserve =
       city.owner >= 0
         ? fromStockUnits(getStateMaterialReserveUnits(state, city, 'steel'))
         : 0;
@@ -7571,6 +7569,12 @@ function attemptPoliceInvestmentForClass(
       city.owner >= 0
         ? fromStockUnits(getMaterialKeyAvailUnits(city, ck, 'state', 'steel', state, policeMatAccess))
         : 0;
+    // Report the effective state floor, including the portion held by critical-chain
+    // protection. With state sales enabled this makes the displayed invariant exact:
+    // purchasable = max(0, state stock - effective reserve).
+    const stateSteelReserve = stateSaleEnabled
+      ? Math.max(ordinaryStateSteelReserve, Math.max(0, Number((stateSteel - stateSteelPurchasable).toFixed(2))))
+      : ordinaryStateSteelReserve;
     const estMatCharge =
       matCheck.cost.steel * getCityMarketPriceCents(city, 'steel') +
       matCheck.cost.hitech * getCityMarketPriceCents(city, 'hitech');
