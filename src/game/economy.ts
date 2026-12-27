@@ -5267,7 +5267,7 @@ function commitPrivateCost(
         from: 'privatePool',
         to: 'treasury',
         amount: actualBuyCredits,
-        stage: 'private_ai',
+        stage: 'construction',
         note: city.name,
       });
     }
@@ -5277,7 +5277,7 @@ function commitPrivateCost(
         from: 'privatePool',
         to: 'citizens',
         amount: actualBuilderCredits,
-        stage: 'private_ai',
+        stage: 'construction',
         note: city.name,
       });
     }
