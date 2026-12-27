@@ -3307,13 +3307,7 @@ export function runCityPropertyTurn(
     const restKeys = OWNER_STOCK_ORDER.filter((key) => liveKeys.includes(key) && !ownKeys.includes(key));
     return ownKeys.length > 0 ? [...ownKeys, ...restKeys] : restKeys;
   };
-  const plannedInputFundingRemainingCents: Record<OwnerKey, number> = {
-    state: (() => {
-      const wallet = getOwnerWallet(city, 'state');
-      return !isNeutral && wallet
-        ? Math.max(0, Math.trunc(getWalletBalanceCents(state, wallet)))
-        : 0;
-    })(),
+  const initialInputFundingPoolCapCents: Record<SocialClassKey, number> = {
     workers: Math.floor(
       Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'workers' })) *
         LOSS_CALL_MAX_POOL_SHARE_PER_TURN
@@ -3326,6 +3320,32 @@ export function runCityPropertyTurn(
       Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'elites' })) *
         LOSS_CALL_MAX_POOL_SHARE_PER_TURN
     ),
+  };
+  const plannedInputFundingRemainingCents: Record<OwnerKey, number> = {
+    state: (() => {
+      const wallet = getOwnerWallet(city, 'state');
+      return !isNeutral && wallet
+        ? Math.max(0, Math.trunc(getWalletBalanceCents(state, wallet)))
+        : 0;
+    })(),
+    workers: initialInputFundingPoolCapCents.workers,
+    specialists: initialInputFundingPoolCapCents.specialists,
+    elites: initialInputFundingPoolCapCents.elites,
+  };
+  const getReservedInputPoolBalanceCents = (owner: SocialClassKey): number => {
+    const plannedPoolDraw = Math.max(
+      0,
+      initialInputFundingPoolCapCents[owner] - plannedInputFundingRemainingCents[owner]
+    );
+    if (plannedPoolDraw <= 0 || LOSS_CALL_MAX_POOL_SHARE_PER_TURN <= 0) return 0;
+    const poolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: owner };
+    const balance = Math.max(0, Math.trunc(getWalletBalanceCents(state, poolRef)));
+    const currentPoolCap = Math.floor(balance * LOSS_CALL_MAX_POOL_SHARE_PER_TURN);
+    const protectedPoolDraw = Math.min(plannedPoolDraw, currentPoolCap);
+    return Math.min(
+      balance,
+      Math.ceil(protectedPoolDraw / LOSS_CALL_MAX_POOL_SHARE_PER_TURN)
+    );
   };
   const getReservedInputSellerUnits = (resource: PhysicalResourceKey, sellerKey: OwnerKey): number =>
     Math.max(0, Math.trunc(plannedInputSellerUnits[resource]?.[sellerKey] ?? 0));
@@ -5721,11 +5741,13 @@ export function runCityPropertyTurn(
     const livePrivateBuyers = PRIVATE_OWNER_ORDER.filter(
       (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
     );
-    const totalPrivatePoolSpendable = livePrivateBuyers.reduce(
-      (sum, k) =>
-        sum + Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: k })),
-      0
-    );
+    const totalPrivatePoolSpendable = livePrivateBuyers.reduce((sum, k) => {
+      const balance = Math.max(
+        0,
+        Math.trunc(getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: k }))
+      );
+      return sum + Math.max(0, balance - getReservedInputPoolBalanceCents(k));
+    }, 0);
     if (totalPrivatePoolSpendable > 200) {
       for (const rk of VILLAGE_SELL_ALLOWLIST) {
         const cityStockNow = getWarehouseTotal(city, rk, 'total');
@@ -5740,7 +5762,10 @@ export function runCityPropertyTurn(
         for (const payerKey of livePrivateBuyers) {
           if (remainingUnits <= 0) break;
           const poolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: payerKey };
-          const av = Math.max(0, Math.trunc(getWalletBalanceCents(state, poolRef)));
+          const av = Math.max(
+            0,
+            Math.trunc(getWalletBalanceCents(state, poolRef)) - getReservedInputPoolBalanceCents(payerKey)
+          );
           const askUnits = Math.min(remainingUnits, maxAffordableStockUnits(av, unitPriceCents));
           if (askUnits <= 0) continue;
           const costCents = calcCostCents(askUnits, unitPriceCents);
