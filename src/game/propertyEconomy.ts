@@ -1092,17 +1092,12 @@ function getMaterialKeyAvailUnits(
     resource === 'steel' && !opts?.allowCriticalReserveSpend
       ? Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0))
       : 0;
-  if (owner === 'state') return raw;
-
-  // Allocate the critical reserve across the aggregate owner stock in deterministic order.
+  // Allocate the critical reserve across all owner keys in deterministic order.
   // This protects private stock too when the state warehouse alone cannot cover the reserve.
   let criticalForKey = 0;
   if (extraReserveUnits > 0) {
     let remaining = extraReserveUnits;
-    const liveKeys = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
-    const reserveOrder = OWNER_STOCK_ORDER.filter(
-      (k) => k === 'state' ? city.owner >= 0 : liveKeys.includes(k)
-    );
+    const reserveOrder = OWNER_STOCK_ORDER.filter((k) => k !== 'state' || city.owner >= 0);
     for (const reserveKey of reserveOrder) {
       const allocated = Math.min(
         Math.max(0, getWarehouseQty(city, resource, reserveKey)),
@@ -1116,8 +1111,8 @@ function getMaterialKeyAvailUnits(
 
   if (key !== 'state') return Math.max(0, raw - criticalForKey);
   const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
-  if (opts?.enforceStateSaleFlag && !saleEnabled) return 0;
-  const standardReserve = saleEnabled
+  if (owner !== 'state' && opts?.enforceStateSaleFlag && !saleEnabled) return 0;
+  const standardReserve = owner !== 'state' && saleEnabled
     ? getStateMaterialReserveUnits(state, city, resource)
     : 0;
   // The ordinary public floor and critical reserve overlap; never add them together.
