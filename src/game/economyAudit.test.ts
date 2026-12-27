@@ -6147,15 +6147,18 @@ test('state:fresh input buy follows sale flag, with fully state-owned assets exe
   state.autoTradeRules![faction] = {
     steel: { sellBalancePct: 0, sellAboveStock: null },
   };
-  const mixedAccess = getInputBuyMaterialAccessOptions(0.1, false, 0);
+  const freshOutput = makeFreshOutputRegistry();
+  recordFreshOutput(freshOutput, 'steel', 'fresh-state-asset', 'state', toStockUnits(5));
+  const isStateFreshPurchase = getFreshClaimTotal(freshOutput, 'steel', 'state') > 0;
+  const mixedAccess = getInputBuyMaterialAccessOptions(0.1, isStateFreshPurchase, 0);
   assert.equal(mixedAccess.enforceStateSaleFlag, true);
   assert.equal(
     getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, mixedAccess),
     0,
-    'mixed/private buyers cannot buy stored or fresh state steel when sale is disabled'
+    'mixed/private buyers cannot buy stored or same-turn fresh state steel when sale is disabled'
   );
 
-  const stateOwnedAccess = getInputBuyMaterialAccessOptions(1, false, 0);
+  const stateOwnedAccess = getInputBuyMaterialAccessOptions(1, isStateFreshPurchase && 1 < 1, 0);
   assert.equal(stateOwnedAccess.enforceStateSaleFlag, false);
   assert.ok(
     getMaterialKeyAvailUnits(city, 'state', 'state', 'steel', state, stateOwnedAccess) > 0,
@@ -6168,9 +6171,7 @@ test('state:fresh input buy follows sale flag, with fully state-owned assets exe
     'mixed/private buyers can buy state surplus once sale is enabled'
   );
 
-  const freshOutput = makeFreshOutputRegistry();
-  recordFreshOutput(freshOutput, 'steel', 'fresh-state-asset', 'state', toStockUnits(5));
-  assert.ok(getFreshClaimTotal(freshOutput, 'steel', 'state') > 0);
+  assert.ok(isStateFreshPurchase, 'same-turn state production must be identified as fresh output');
 });
 
 test('state-warehouse input availability respects steel reserve but not asset equity share', () => {
