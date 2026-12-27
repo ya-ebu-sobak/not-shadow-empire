@@ -3125,6 +3125,7 @@ export function runCityPropertyTurn(
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
+  const plannedStateInputCaps = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const inputPurchaseOrder: string[] = [];
   const inputPurchaseOrderSet = new Set<string>();
   const remainingInputCashCentsByAsset = new Map<string, number>();
@@ -3371,12 +3372,16 @@ export function runCityPropertyTurn(
     a: PropertyAsset,
     resource: PhysicalResourceKey,
     requestedUnits: number,
-    criticalReserveUnits: number
+    criticalReserveUnits: number,
+    maxStateUnitsOverride?: number
   ): number => {
     let remaining = Math.max(0, Math.trunc(requestedUnits));
     if (remaining <= 0) return 0;
     const stateShare = getAssetStateShare(a);
-    const maxStateUnits = getAssetStateInputLimitUnits(remaining, stateShare);
+    const maxStateUnits = Math.max(
+      0,
+      Math.trunc(maxStateUnitsOverride ?? getAssetStateInputLimitUnits(remaining, stateShare))
+    );
     const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits);
     let stateUnitsBought = 0;
     let reserved = 0;
@@ -3424,9 +3429,10 @@ export function runCityPropertyTurn(
       if (!perUnit || perUnit <= 0) continue;
       const resource = resourceKey as PhysicalResourceKey;
       const requestedAmount = baseScale * perUnit;
-      const requestedUnits = toStockUnits(requestedAmount);
+      const requestedUnits = toStockUnits(requestedAmount * externalRatio);
       if (requestedUnits <= 0) continue;
       const reserve = resource === 'steel' ? criticalSteelReserveUnits : 0;
+      const stateCapUnits = getAssetStateInputLimitUnits(requestedUnits, getAssetStateShare(a));
       const purchasableUnits = getAssetInputPurchasableUnits(
         a,
         resource,
@@ -3435,7 +3441,7 @@ export function runCityPropertyTurn(
       );
       ratio = Math.min(ratio, purchasableUnits / requestedUnits);
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
-      inputs.push({ resource, requestedUnits, requestedAmount });
+      inputs.push({ resource, requestedUnits, requestedAmount, stateCapUnits });
     }
     const cash = remainingInputCashCentsByAsset.has(a.id)
       ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
@@ -3478,11 +3484,19 @@ export function runCityPropertyTurn(
       const affordableBundleUnits = maxAffordableStockUnits(cash + affordableFunding, fullBundleCostCents);
       ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
     }
-    ratio = Math.max(0, Math.min(1, ratio, externalRatio));
+    ratio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
     for (const input of inputs) {
       const usedUnits = toStockUnits(input.requestedAmount * ratio);
       const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
-      const reservedUnits = reserveAssetInputSellerUnits(a, input.resource, usedUnits, reserve);
+      if (!plannedStateInputCaps.has(a.id)) plannedStateInputCaps.set(a.id, {});
+      plannedStateInputCaps.get(a.id)![input.resource] = input.stateCapUnits;
+      const reservedUnits = reserveAssetInputSellerUnits(
+        a,
+        input.resource,
+        usedUnits,
+        reserve,
+        input.stateCapUnits
+      );
       // Keep the production forecast bounded by the actual reservations even if
       // stock-unit rounding made a proportional allocation one unit too large.
       if (reservedUnits < usedUnits && usedUnits > 0) {
@@ -5978,7 +5992,9 @@ export function runCityPropertyTurn(
         }
         let stateUnitsBought = 0;
         const assetStateShare = getAssetStateShare(a);
-        const maxStateUnits = getAssetStateInputLimitUnits(toStockUnits(amt), assetStateShare);
+        const maxStateUnits =
+          plannedStateInputCaps.get(a.id)?.[rk] ??
+          getAssetStateInputLimitUnits(toStockUnits(amt), assetStateShare);
         const hasPrivateEquity = assetStateShare < 1;
         for (const sellerKey of sellerOrder) {
           if (remainingUnits <= 0) break;
