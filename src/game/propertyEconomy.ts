@@ -1090,6 +1090,19 @@ export function getAssetStateInputLimitUnits(requiredUnits: number, stateShare: 
   return Math.floor(required * share + 1e-9);
 }
 
+export function getInputBuyMaterialAccessOptions(
+  stateShare: number,
+  isStateFreshPurchase: boolean,
+  criticalSteelReserveUnits = 0
+): MaterialAccessOptions {
+  return {
+    enforceStateSaleFlag: stateShare < 1 || isStateFreshPurchase,
+    allowStateSurplusAboveReserve: true,
+    privateKeysFirst: true,
+    criticalStateSteelReserveUnits: Math.max(0, Math.trunc(criticalSteelReserveUnits)),
+  };
+}
+
 /**
  * State warehouse reserve floor (in stock units) protected from surplus buyouts.
  * Uses explicit `sellAboveStock` if configured; otherwise falls back to `getDefaultPublicStockReserve`.
@@ -5676,15 +5689,13 @@ export function runCityPropertyTurn(
           const stateFreshUnits = sellerKey === 'state' ? getFreshClaimTotal(freshOutput, rk, 'state') : 0;
           const isStateFreshPurchase = sellerKey === 'state' && stateFreshUnits > 0;
           const maxStateRemaining = Math.max(0, maxStateUnits - stateUnitsBought);
-          const materialAccess: MaterialAccessOptions = {
-            // A mixed asset has a private buyer component even when it is consuming state-owned fresh output.
-            enforceStateSaleFlag: hasPrivateEquity || isStateFreshPurchase,
-            allowStateSurplusAboveReserve: true,
-            privateKeysFirst: true,
-            criticalStateSteelReserveUnits: rk === 'steel'
+          const materialAccess = getInputBuyMaterialAccessOptions(
+            assetStateShare,
+            isStateFreshPurchase || hasPrivateEquity,
+            rk === 'steel'
               ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
-              : 0,
-          };
+              : 0
+          );
           const avail = getMaterialKeyAvailUnits(
             city,
             assetStateShare >= 0.999 ? 'state' : 'elites',
