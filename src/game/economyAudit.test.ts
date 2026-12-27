@@ -4108,7 +4108,10 @@ test('high goods deficit raises goods price despite locked state reserve, protec
   setPrivateStockTotal(city, 'goods', 0);
   setPublicStock(city, 'goods', 500); // huge locked state reserve must NOT depress price!
   setPrivateStockTotal(city, 'steel', 0);
-  setPrivateStockTotal(city, 'hitech', 500); // factory also needs electronics; keep this test focused on steel access.
+  // Keep electronics purchases internal to each attempted private owner so the
+  // low-wallet fixture tests steel access rather than hitech affordability.
+  setWarehouseQty(city, 'hitech', 'specialists', 500);
+  setWarehouseQty(city, 'hitech', 'elites', 500);
   setPublicStock(city, 'steel', 200); // locked state steel must block opening and log exact reason!
   syncDisplayCreditsFromCents(state);
 
