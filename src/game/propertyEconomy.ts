@@ -3405,7 +3405,8 @@ export function runCityPropertyTurn(
     for (const [resourceKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
       const resource = resourceKey as PhysicalResourceKey;
-      const requestedUnits = toStockUnits(baseScale * perUnit);
+      const requestedAmount = baseScale * perUnit;
+      const requestedUnits = toStockUnits(requestedAmount);
       if (requestedUnits <= 0) continue;
       const reserve = resource === 'steel' ? criticalSteelReserveUnits : 0;
       const purchasableUnits = getAssetInputPurchasableUnits(
@@ -3416,7 +3417,7 @@ export function runCityPropertyTurn(
       );
       ratio = Math.min(ratio, purchasableUnits / requestedUnits);
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
-      inputs.push({ resource, requestedUnits });
+      inputs.push({ resource, requestedUnits, requestedAmount });
     }
     if (fullBundleCostCents > 0) {
       const cash = remainingInputCashCentsByAsset.has(a.id)
@@ -3427,7 +3428,7 @@ export function runCityPropertyTurn(
     }
     ratio = Math.max(0, Math.min(1, ratio, externalRatio));
     for (const input of inputs) {
-      const usedUnits = toStockUnits(fromStockUnits(input.requestedUnits) * ratio);
+      const usedUnits = toStockUnits(input.requestedAmount * ratio);
       const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
       const reservedUnits = reserveAssetInputSellerUnits(a, input.resource, usedUnits, reserve);
       // Keep the production forecast bounded by the actual reservations even if
@@ -3439,7 +3440,7 @@ export function runCityPropertyTurn(
     if (fullBundleCostCents > 0) {
       const usedCost = inputs.reduce(
         (sum, input) =>
-          sum + calcCostCents(toStockUnits(fromStockUnits(input.requestedUnits) * ratio), getCityMarketPriceCents(city, input.resource)),
+          sum + calcCostCents(toStockUnits(input.requestedAmount * ratio), getCityMarketPriceCents(city, input.resource)),
         0
       );
       const currentCash = remainingInputCashCentsByAsset.has(a.id)
