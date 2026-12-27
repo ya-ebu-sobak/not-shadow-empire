@@ -1183,7 +1183,7 @@ export function getMaterialKeyAvailUnits(
     // Only the critical chain reserve may spill over, and only the portion
     // not already covered by the live state-steel balance is protected here.
     // Locked state steel cannot satisfy a private construction reserve.
-    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - (saleEnabled ? stateSteelUnits : 0));
+    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - stateSteelUnits);
     for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
         Math.max(0, getWarehouseQty(city, resource, privateKey)),
