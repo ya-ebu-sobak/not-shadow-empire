@@ -3125,6 +3125,10 @@ export function runCityPropertyTurn(
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const plannedInputTotals: Partial<Record<PhysicalResourceKey, number>> = {};
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
+  const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
+  const inputPurchaseOrder: string[] = [];
+  const inputPurchaseOrderSet = new Set<string>();
+  const remainingInputCashCentsByAsset = new Map<string, number>();
   const assetOutputQty = new Map<string, number>();
   const assetHeatCapacity = new Map<string, number>();
   const assetHeatSupplied = new Map<string, number>();
@@ -3132,6 +3136,10 @@ export function runCityPropertyTurn(
 
   const recordAssetInput = (assetId: string, rk: PhysicalResourceKey, amt: number) => {
     if (amt <= 0) return;
+    if (!inputPurchaseOrderSet.has(assetId)) {
+      inputPurchaseOrderSet.add(assetId);
+      inputPurchaseOrder.push(assetId);
+    }
     let map = assetInputConsumed.get(assetId);
     if (!map) {
       map = {};
@@ -3285,6 +3293,162 @@ export function runCityPropertyTurn(
   let earlySteelChainReserveRemaining = earlySteelChainReserveUnits;
   let earlyCgfReserveRemaining = earlyCgfReserveUnits;
   let criticalSteelReserveRemaining = earlySteelChainReserveRemaining + earlyCgfReserveRemaining;
+
+  // Preflight every physical input against the exact seller access rules used by
+  // tradeStockAtomic. Reservations are shared across assets, so the same stock
+  // cannot be promised to multiple producers during the production forecast.
+  const getInputSellerOrder = (a: PropertyAsset): OwnerKey[] => {
+    const liveKeys = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
+    const ownKeys = OWNER_STOCK_ORDER.filter(
+      (key) => liveKeys.includes(key) && Math.max(0, Math.trunc(a.equityCents[key] ?? 0)) > 0
+    );
+    const restKeys = OWNER_STOCK_ORDER.filter((key) => liveKeys.includes(key) && !ownKeys.includes(key));
+    return ownKeys.length > 0 ? [...ownKeys, ...restKeys] : restKeys;
+  };
+  const getReservedInputSellerUnits = (resource: PhysicalResourceKey, sellerKey: OwnerKey): number =>
+    Math.max(0, Math.trunc(plannedInputSellerUnits[resource]?.[sellerKey] ?? 0));
+  const getAssetInputPurchasableUnits = (
+    a: PropertyAsset,
+    resource: PhysicalResourceKey,
+    requestedUnits: number,
+    criticalReserveUnits: number
+  ): number => {
+    const requiredUnits = Math.max(0, Math.trunc(requestedUnits));
+    if (requiredUnits <= 0) return 0;
+    const stateShare = getAssetStateShare(a);
+    const maxStateUnits = getAssetStateInputLimitUnits(requiredUnits, stateShare);
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits);
+    let stateUnitsBought = 0;
+    let remaining = requiredUnits;
+    let purchasable = 0;
+    for (const sellerKey of getInputSellerOrder(a)) {
+      if (remaining <= 0) break;
+      const available = Math.max(
+        0,
+        getMaterialKeyAvailUnits(
+          city,
+          stateShare >= 1 ? 'state' : 'elites',
+          sellerKey,
+          resource,
+          state,
+          access
+        ) - getReservedInputSellerUnits(resource, sellerKey)
+      );
+      const maxStateRemaining = Math.max(0, maxStateUnits - stateUnitsBought);
+      const ask = getAssetInputSellerAskUnits(
+        available,
+        remaining,
+        sellerKey,
+        false,
+        maxStateRemaining
+      );
+      if (ask <= 0) continue;
+      purchasable += ask;
+      remaining -= ask;
+      if (sellerKey === 'state') stateUnitsBought += ask;
+    }
+    return purchasable;
+  };
+  const reserveAssetInputSellerUnits = (
+    a: PropertyAsset,
+    resource: PhysicalResourceKey,
+    requestedUnits: number,
+    criticalReserveUnits: number
+  ): number => {
+    let remaining = Math.max(0, Math.trunc(requestedUnits));
+    if (remaining <= 0) return 0;
+    const stateShare = getAssetStateShare(a);
+    const maxStateUnits = getAssetStateInputLimitUnits(remaining, stateShare);
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits);
+    let stateUnitsBought = 0;
+    let reserved = 0;
+    for (const sellerKey of getInputSellerOrder(a)) {
+      if (remaining <= 0) break;
+      const available = Math.max(
+        0,
+        getMaterialKeyAvailUnits(
+          city,
+          stateShare >= 1 ? 'state' : 'elites',
+          sellerKey,
+          resource,
+          state,
+          access
+        ) - getReservedInputSellerUnits(resource, sellerKey)
+      );
+      const ask = getAssetInputSellerAskUnits(
+        available,
+        remaining,
+        sellerKey,
+        false,
+        Math.max(0, maxStateUnits - stateUnitsBought)
+      );
+      if (ask <= 0) continue;
+      if (!plannedInputSellerUnits[resource]) plannedInputSellerUnits[resource] = {};
+      plannedInputSellerUnits[resource]![sellerKey] =
+        getReservedInputSellerUnits(resource, sellerKey) + ask;
+      remaining -= ask;
+      reserved += ask;
+      if (sellerKey === 'state') stateUnitsBought += ask;
+    }
+    return reserved;
+  };
+  const getAssetInputProcurementRatio = (
+    a: PropertyAsset,
+    baseScale: number,
+    criticalSteelReserveUnits: number
+  ): number => {
+    const def = SECTOR_DEFS[a.sector];
+    let ratio = 1;
+    let fullBundleCostCents = 0;
+    const inputs: Array<{ resource: PhysicalResourceKey; requestedUnits: number }> = [];
+    for (const [resourceKey, perUnit] of Object.entries(def.inputsPerUnit)) {
+      if (!perUnit || perUnit <= 0) continue;
+      const resource = resourceKey as PhysicalResourceKey;
+      const requestedUnits = toStockUnits(baseScale * perUnit);
+      if (requestedUnits <= 0) continue;
+      const reserve = resource === 'steel' ? criticalSteelReserveUnits : 0;
+      const purchasableUnits = getAssetInputPurchasableUnits(
+        a,
+        resource,
+        requestedUnits,
+        reserve
+      );
+      ratio = Math.min(ratio, purchasableUnits / requestedUnits);
+      fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
+      inputs.push({ resource, requestedUnits });
+    }
+    if (fullBundleCostCents > 0) {
+      const cash = remainingInputCashCentsByAsset.has(a.id)
+        ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
+        : Math.max(0, Math.trunc(a.cashCents ?? 0));
+      const affordableBundleUnits = maxAffordableStockUnits(cash, fullBundleCostCents);
+      ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
+    }
+    ratio = Math.max(0, Math.min(1, ratio));
+    for (const input of inputs) {
+      const usedUnits = toStockUnits(fromStockUnits(input.requestedUnits) * ratio);
+      const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
+      const reservedUnits = reserveAssetInputSellerUnits(a, input.resource, usedUnits, reserve);
+      // Keep the production forecast bounded by the actual reservations even if
+      // stock-unit rounding made a proportional allocation one unit too large.
+      if (reservedUnits < usedUnits && usedUnits > 0) {
+        ratio = Math.min(ratio, reservedUnits / input.requestedUnits);
+      }
+    }
+    if (fullBundleCostCents > 0) {
+      const usedCost = inputs.reduce(
+        (sum, input) =>
+          sum + calcCostCents(toStockUnits(fromStockUnits(input.requestedUnits) * ratio), getCityMarketPriceCents(city, input.resource)),
+        0
+      );
+      const currentCash = remainingInputCashCentsByAsset.has(a.id)
+        ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
+        : Math.max(0, Math.trunc(a.cashCents ?? 0));
+      remainingInputCashCentsByAsset.set(a.id, Math.max(0, currentCash - usedCost));
+    }
+    return ratio;
+  };
+
   const allocatedPubByAsset = new Map<string, number>();
   const allocatedPrivByAsset = new Map<string, number>();
   for (const a of cityAssets) {
