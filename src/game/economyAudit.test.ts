@@ -60,6 +60,7 @@ import {
   expandAssetForOwner,
   getCityTradableStock,
   getAssetStateInputLimitUnits,
+  getAssetInputSellerAskUnits,
   getInputBuyMaterialAccessOptions,
   getMaterialKeyAvailUnits,
   computeCriticalSteelReserveUnits,
