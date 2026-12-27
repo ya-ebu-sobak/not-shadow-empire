@@ -3303,6 +3303,26 @@ export function runCityPropertyTurn(
     const restKeys = OWNER_STOCK_ORDER.filter((key) => liveKeys.includes(key) && !ownKeys.includes(key));
     return ownKeys.length > 0 ? [...ownKeys, ...restKeys] : restKeys;
   };
+  const plannedInputFundingRemainingCents: Record<OwnerKey, number> = {
+    state: (() => {
+      const wallet = getOwnerWallet(city, 'state');
+      return !isNeutral && wallet
+        ? Math.max(0, Math.trunc(getWalletBalanceCents(state, wallet)))
+        : 0;
+    })(),
+    workers: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'workers' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+    specialists: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'specialists' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+    elites: Math.floor(
+      Math.max(0, getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: 'elites' })) *
+        LOSS_CALL_MAX_POOL_SHARE_PER_TURN
+    ),
+  };
   const getReservedInputSellerUnits = (resource: PhysicalResourceKey, sellerKey: OwnerKey): number =>
     Math.max(0, Math.trunc(plannedInputSellerUnits[resource]?.[sellerKey] ?? 0));
   const getAssetInputPurchasableUnits = (
@@ -3417,11 +3437,42 @@ export function runCityPropertyTurn(
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
       inputs.push({ resource, requestedUnits, requestedAmount });
     }
-    if (fullBundleCostCents > 0) {
-      const cash = remainingInputCashCentsByAsset.has(a.id)
-        ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
-        : Math.max(0, Math.trunc(a.cashCents ?? 0));
-      const affordableBundleUnits = maxAffordableStockUnits(cash, fullBundleCostCents);
+    const cash = remainingInputCashCentsByAsset.has(a.id)
+      ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
+      : Math.max(0, Math.trunc(a.cashCents ?? 0));
+    let fundingShares: Record<OwnerKey, number> = {
+      state: 0,
+      workers: 0,
+      specialists: 0,
+      elites: 0,
+    };
+    let fundingDeficitCents = 0;
+    if (fullBundleCostCents > cash) {
+      fundingDeficitCents = fullBundleCostCents - cash;
+      const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
+      fundingShares = splitEquityCentsForCity(
+        city,
+        fundingDeficitCents,
+        a.equityCents,
+        liveOwners,
+        { excludeState: isNeutral }
+      );
+      const allowPoolLossCall =
+        PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
+      let fundingRatio = 1;
+      for (const owner of OWNER_STOCK_ORDER) {
+        const share = Math.max(0, Math.trunc(fundingShares[owner] ?? 0));
+        if (share <= 0) continue;
+        const availableFunding =
+          owner === 'state'
+            ? plannedInputFundingRemainingCents.state
+            : allowPoolLossCall
+              ? plannedInputFundingRemainingCents[owner]
+              : 0;
+        fundingRatio = Math.min(fundingRatio, availableFunding / share);
+      }
+      const affordableFunding = Math.floor(fundingDeficitCents * Math.max(0, Math.min(1, fundingRatio)));
+      const affordableBundleUnits = maxAffordableStockUnits(cash + affordableFunding, fullBundleCostCents);
       ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
     }
     ratio = Math.max(0, Math.min(1, ratio, externalRatio));
@@ -3445,6 +3496,29 @@ export function runCityPropertyTurn(
         ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
         : Math.max(0, Math.trunc(a.cashCents ?? 0));
       remainingInputCashCentsByAsset.set(a.id, Math.max(0, currentCash - usedCost));
+      const fundingUsed = Math.max(0, usedCost - currentCash);
+      if (fundingUsed > 0 && fundingDeficitCents > 0) {
+        const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
+        const usedShares = splitEquityCentsForCity(
+          city,
+          fundingUsed,
+          a.equityCents,
+          liveOwners,
+          { excludeState: isNeutral }
+        );
+        const allowPoolLossCall =
+          PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
+        for (const owner of OWNER_STOCK_ORDER) {
+          if (owner !== 'state' && !allowPoolLossCall) continue;
+          const used = Math.max(0, Math.trunc(usedShares[owner] ?? 0));
+          if (used > 0) {
+            plannedInputFundingRemainingCents[owner] = Math.max(
+              0,
+              plannedInputFundingRemainingCents[owner] - used
+            );
+          }
+        }
+      }
     }
     return ratio;
   };
