@@ -5943,9 +5943,14 @@ export function runCityPropertyTurn(
     return { injected, savingsUsed };
   };
 
-  for (const assetId of inputPurchaseOrder) {
-    const a = assetById.get(assetId);
-    if (!a) continue;
+  const inputAssetIds = new Set(inputPurchaseOrder);
+  const inputSettlementOrder = [
+    ...inputPurchaseOrder
+      .map((assetId) => assetById.get(assetId))
+      .filter((asset): asset is PropertyAsset => Boolean(asset)),
+    ...cityAssets.filter((asset) => !inputAssetIds.has(asset.id)),
+  ];
+  for (const a of inputSettlementOrder) {
     const def = SECTOR_DEFS[a.sector];
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     const inputsUsed = assetInputConsumed.get(a.id);
