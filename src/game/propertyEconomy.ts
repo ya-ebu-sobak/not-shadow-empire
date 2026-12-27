@@ -4197,19 +4197,16 @@ export function runCityPropertyTurn(
     energyLeft = Math.max(0, energyLeft - used);
   }
 
-  // Project current-turn physical-resource output from input-free producers before
-  // reserving downstream factory inputs. These fresh claims are later created by
-  // depositProductionToCityWarehouse and settled by tradeStockAtomic; counting
-  // them here lets a mine sell to a same-turn steel mill without promising the
-  // same output to more than one buyer.
-  for (const producer of cityAssets) {
-    if (isNeutral || producer.paused || producer.units <= 0) continue;
+  // Project a producer's fresh output immediately after its own inputs are
+  // preflighted. Later-priority consumers can then reserve that output, while
+  // seller-key reservations prevent two buyers from claiming the same units.
+  const projectFreshOutputForAsset = (producer: PropertyAsset): void => {
+    if (isNeutral || producer.paused || producer.units <= 0) return;
     const def = SECTOR_DEFS[producer.sector];
     const outResource = producer.sector === 'deep_extractor' && producer.resource
       ? producer.resource
       : def.outputResource;
-    if (!outResource) continue;
-    if (Object.values(def.inputsPerUnit).some((amount) => (amount ?? 0) > 0)) continue;
+    if (!outResource) return;
 
     const workersNeed = neededWorkers.get(producer.id) ?? 0;
     const workersHave = allocatedWorkers.get(producer.id) ?? 0;
@@ -4217,15 +4214,17 @@ export function runCityPropertyTurn(
     const energyNeed = neededEnergy.get(producer.id) ?? 0;
     const energyHave = allocatedEnergy.get(producer.id) ?? 0;
     const energyRatio = energyNeed > 0 ? energyHave / energyNeed : 1;
+    const inputRatio = allocatedInputRatio.get(producer.id) ?? 1;
     const lisEff = assetLisEff.get(producer.id) ?? 1;
     const siteMult = assetSiteMult.get(producer.id) ?? 1;
-    let projected = def.outputPerUnit * siteMult * producer.units * laborRatio * energyRatio * lisEff;
+    let projected =
+      def.outputPerUnit * siteMult * producer.units * laborRatio * energyRatio * inputRatio * lisEff;
     const tile = getTileByHexId(state, producer.hexId);
-    if (def.depletable && tile?.deposit?.type === outResource) {
+    if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
       projected = Math.min(projected, Math.max(0, tile.deposit.reserves));
     }
     const totalUnits = toStockUnits(projected);
-    if (totalUnits <= 0) continue;
+    if (totalUnits <= 0) return;
 
     const liveKeys = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
     const order = OWNER_STOCK_ORDER.filter((key) => key === 'state' ? !isNeutral : liveKeys.includes(key));
@@ -4234,7 +4233,7 @@ export function runCityPropertyTurn(
     if (producer.equityCents.workers > 0) weights.workers = producer.equityCents.workers;
     if (producer.equityCents.specialists > 0) weights.specialists = producer.equityCents.specialists;
     if (producer.equityCents.elites > 0) weights.elites = producer.equityCents.elites;
-    const fallback: OwnerKey[] = liveKeys.length > 0 ? liveKeys : (isNeutral ? ['workers'] : ['state']);
+    const fallback: OwnerKey[] = liveKeys.length > 0 ? liveKeys : ['state'];
     const split = splitStockUnits(totalUnits, weights, order, fallback);
     if (!projectedFreshCapacityRemaining[outResource]) {
       projectedFreshCapacityRemaining[outResource] = {
@@ -4243,6 +4242,7 @@ export function runCityPropertyTurn(
       };
     }
     const capacity = projectedFreshCapacityRemaining[outResource]!;
+    let acceptedTotal = 0;
     for (const sellerKey of order) {
       const offered = Math.max(0, Math.trunc(split[sellerKey] ?? 0));
       if (offered <= 0) continue;
@@ -4251,24 +4251,15 @@ export function runCityPropertyTurn(
       if (accepted <= 0) continue;
       if (isStateSeller) capacity.state -= accepted;
       else capacity.private -= accepted;
+      acceptedTotal += accepted;
       if (!projectedFreshInputUnits[outResource]) projectedFreshInputUnits[outResource] = {};
       projectedFreshInputUnits[outResource]![sellerKey] =
         Math.max(0, Math.trunc(projectedFreshInputUnits[outResource]![sellerKey] ?? 0)) + accepted;
     }
-  }
-
-  // Include projected fresh claims in aggregate physical availability
-  // used by tier-level ratios. Seller-level preflight below still applies ownership,
-  // sale-policy, reserve, funding and shared-stock constraints.
-  for (const resource of PHYSICAL_RESOURCE_KEYS) {
-    const projectedUnits = Object.values(projectedFreshInputUnits[resource] ?? {}).reduce(
-      (sum, units) => sum + Math.max(0, Math.trunc(units ?? 0)),
-      0
-    );
-    if (projectedUnits > 0) {
-      availableInputs[resource] = (availableInputs[resource] ?? 0) + fromStockUnits(projectedUnits);
+    if (acceptedTotal > 0) {
+      availableInputs[outResource] = (availableInputs[outResource] ?? 0) + fromStockUnits(acceptedTotal);
     }
-  }
+  };
 
   // 2e. Physical inputs for non-energy assets (strictly priority-ordered 1 -> 5 from opening stock)
   for (const p of [1, 2, 3, 4, 5] as AssetPriority[]) {
@@ -4348,6 +4339,7 @@ export function runCityPropertyTurn(
         const radius = getWoodAssetRadius(a.units);
         consumeForestTimberInRadius(state, tile ?? undefined, radius, scale * forestPerUnit);
       }
+      projectFreshOutputForAsset(a);
     }
 
     for (const a of group) {
