@@ -172,6 +172,22 @@ function setPrivateStockTotal(city: City, resource: PhysicalResourceKey, qty: nu
   }
 }
 
+/** Remove every viable local iron/coal route so a test can isolate non-chain steel access. */
+function disableLocalSteelChainForTest(state: GameState, city: City): void {
+  const chainSectors = ['iron', 'coal', 'charcoal_kiln', 'steel_mill', 'recycler'] as const;
+  state.assets = state.assets.filter(
+    (asset) => asset.cityId !== city.id || !chainSectors.includes(asset.sector as (typeof chainSectors)[number])
+  );
+  for (const tile of state.tiles) {
+    if (tile.owner !== city.owner || (tile.regionCityId && tile.regionCityId !== city.id)) continue;
+    if (tile.deposit?.type === 'iron' || tile.deposit?.type === 'coal') {
+      tile.deposit.reserves = 0;
+    }
+    // charcoal_kiln requires a viable forest site.
+    tile.forestTimber = 0;
+  }
+}
+
 function seedPublicStock(city: City, resource: PhysicalResourceKey, qty: number): void {
   addWarehouseQty(city, resource, 'state', toStockUnits(Math.max(0, qty)));
 }
@@ -573,6 +589,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   const state = makeStartedTestState(76);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
+  disableLocalSteelChainForTest(state, city);
   state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
   state.villages = [];
   city.pop = 10000;
@@ -3662,6 +3679,7 @@ test('percentage-mode state steel sale enforces default reserve and police diagn
   state.assets = state.assets.filter(
     (a) => !(a.cityId === city.id && (a.sector === 'security_hq' || a.sector === 'recycler' || a.sector === 'steel_mill'))
   );
+  disableLocalSteelChainForTest(state, city);
   const cls = ensureCityClasses(city);
   cls.workers.walletCents = 200_000;
   cls.workers.investPoolCents = 0;
