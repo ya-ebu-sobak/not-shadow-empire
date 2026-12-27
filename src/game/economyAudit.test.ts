@@ -4141,6 +4141,20 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected no_accessible_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
+  // Keep this regression focused on the urgent goods-factory path. The first
+  // AI pass may start an iron/coal link using other available resources; that
+  // correctly activates the critical steel-chain reserve and would protect the
+  // private steel supplied below. Remove only those incidental chain assets so
+  // the later assertions test CGF access when no steel chain has been started.
+  const removeIncidentalSteelChainAssets = () => {
+    state.assets = state.assets.filter(
+      (asset) =>
+        asset.cityId !== city.id ||
+        !['iron', 'coal', 'charcoal_kiln', 'steel_mill'].includes(asset.sector)
+    );
+  };
+  removeIncidentalSteelChainAssets();
+
   // Partial private steel (20 display units) in each candidate owner's own warehouse.
   setWarehouseQty(city, 'steel', 'specialists', toStockUnits(20));
   setWarehouseQty(city, 'steel', 'elites', toStockUnits(20));
@@ -4150,6 +4164,7 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     city.consumerGoodsOpenBlockReason?.includes('insufficient_steel'),
     `expected insufficient_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
+  removeIncidentalSteelChainAssets();
 
   // Now provide ample private steel (200 display units) to each candidate owner and cash.
   setWarehouseQty(city, 'steel', 'specialists', toStockUnits(200));
