@@ -3125,6 +3125,7 @@ export function runCityPropertyTurn(
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
+  const plannedInputFundingByAsset = new Map<string, Partial<Record<SocialClassKey, number>>>();
   const plannedInputPurchasesByAsset = new Map<
     string,
     Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>>
@@ -3561,6 +3562,13 @@ export function runCityPropertyTurn(
               0,
               plannedInputFundingRemainingCents[owner] - used
             );
+            if (owner !== 'state') {
+              if (!plannedInputFundingByAsset.has(a.id)) {
+                plannedInputFundingByAsset.set(a.id, {});
+              }
+              const perAsset = plannedInputFundingByAsset.get(a.id)!;
+              perAsset[owner] = Math.max(0, Math.trunc(perAsset[owner] ?? 0)) + used;
+            }
           }
         }
       }
@@ -5692,6 +5700,13 @@ export function runCityPropertyTurn(
     }
   }
 
+  // Keep private pool funding already reserved for physical input purchases out of village trade.
+  const remainingInputFundingReserveCents: Record<SocialClassKey, number> = {
+    workers: Math.max(0, initialInputFundingPoolCapCents.workers - plannedInputFundingRemainingCents.workers),
+    specialists: Math.max(0, initialInputFundingPoolCapCents.specialists - plannedInputFundingRemainingCents.specialists),
+    elites: Math.max(0, initialInputFundingPoolCapCents.elites - plannedInputFundingRemainingCents.elites),
+  };
+
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
   const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
   for (const village of connectedVillages) {
@@ -5877,7 +5892,8 @@ export function runCityPropertyTurn(
   const callOwnersForDeficit = (
     a: PropertyAsset,
     deficitCents: number,
-    stateWageSavingsCents = 0
+    stateWageSavingsCents = 0,
+    preserveFutureInputFunding = false
   ): { injected: number; savingsUsed: number } => {
     if (deficitCents <= 0) return { injected: 0, savingsUsed: 0 };
     const assetRef = { kind: 'asset' as const, assetId: a.id };
@@ -5943,7 +5959,11 @@ export function runCityPropertyTurn(
           ownerLossCallShortfallCents[owner] += remainingAsk;
           continue;
         }
-        const poolCap = Math.max(0, privateLossCallRemainingCents[owner] ?? 0);
+        const rawPoolCap = Math.max(0, privateLossCallRemainingCents[owner] ?? 0);
+        const protectedForFutureInputs = preserveFutureInputFunding
+          ? Math.max(0, remainingInputFundingReserveCents[owner])
+          : 0;
+        const poolCap = Math.max(0, rawPoolCap - protectedForFutureInputs);
         const poolAsk = Math.min(remainingAsk, poolCap);
         let paidPool = 0;
         const poolRef = getOwnerWallet(city, owner);
@@ -5997,9 +6017,18 @@ export function runCityPropertyTurn(
 
     const b2bNeed = inDue + eDue + lDue;
     if (!isPoliceAsset(a)) {
+      const inputFundingForAsset = plannedInputFundingByAsset.get(a.id);
+      if (inputFundingForAsset) {
+        for (const owner of PRIVATE_OWNER_ORDER) {
+          remainingInputFundingReserveCents[owner] = Math.max(
+            0,
+            remainingInputFundingReserveCents[owner] - Math.max(0, Math.trunc(inputFundingForAsset[owner] ?? 0))
+          );
+        }
+      }
       const b2bShortfall = Math.max(0, b2bNeed - Math.max(0, a.cashCents));
       if (b2bShortfall > 0) {
-        const injected = callOwnersForDeficit(a, b2bShortfall).injected;
+        const injected = callOwnersForDeficit(a, b2bShortfall, 0, true).injected;
         if (injected < b2bShortfall) {
           assetUncoveredLoss.set(a.id, true);
         }
