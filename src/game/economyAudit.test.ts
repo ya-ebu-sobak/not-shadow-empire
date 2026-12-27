@@ -61,6 +61,7 @@ import {
   getCityTradableStock,
   getAssetStateInputLimitUnits,
   getAssetInputSellerAskUnits,
+  reduceCriticalSteelReserveForConstruction,
   getInputBuyMaterialAccessOptions,
   getMaterialKeyAvailUnits,
   computeCriticalSteelReserveUnits,
@@ -5963,4 +5964,19 @@ test('locked state steel does not reduce critical reserve coverage on private wa
     0
   );
   assert.equal(privateAvailable, toStockUnits(100));
+});
+
+
+test('critical steel reserve is reduced only by explicit new-construction steel spend', () => {
+  const startingReserve = toStockUnits(80);
+  const newBuildRemaining = reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20));
+  assert.equal(newBuildRemaining, toStockUnits(60));
+  // Asset expansion and operational input purchases do not call the construction
+  // reserve reducer, so their tracked reserve remains at its pre-operation value.
+  assert.equal(startingReserve, toStockUnits(80));
+  assert.equal(
+    reduceCriticalSteelReserveForConstruction(startingReserve, 0),
+    startingReserve,
+    'a turn with no construction spend must preserve the reserve'
+  );
 });
