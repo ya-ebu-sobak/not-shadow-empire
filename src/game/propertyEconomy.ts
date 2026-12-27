@@ -4635,7 +4635,10 @@ export function runCityPropertyTurn(
     let remainingCapCents =
       params.maxBuyerSpendCents !== undefined
         ? debtCapCents > 0
-          ? Math.max(0, Math.trunc(params.maxBuyerSpendCents) - reservedStateInputFunding)
+          ? Math.min(
+              buyerAvail + debtCapCents,
+              Math.max(0, Math.trunc(params.maxBuyerSpendCents))
+            )
           : Math.min(buyerAvail, Math.max(0, Math.trunc(params.maxBuyerSpendCents)))
         : buyerAvail + debtCapCents;
     let privateOfferUnitsRemaining = params.maxPrivOffer !== undefined
