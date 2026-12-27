@@ -4197,7 +4197,7 @@ export function runCityPropertyTurn(
     energyLeft = Math.max(0, energyLeft - used);
   }
 
-  // Project current-turn iron/coal output from input-free extractors before
+  // Project current-turn physical-resource output from input-free producers before
   // reserving downstream factory inputs. These fresh claims are later created by
   // depositProductionToCityWarehouse and settled by tradeStockAtomic; counting
   // them here lets a mine sell to a same-turn steel mill without promising the
@@ -4208,7 +4208,7 @@ export function runCityPropertyTurn(
     const outResource = producer.sector === 'deep_extractor' && producer.resource
       ? producer.resource
       : def.outputResource;
-    if (outResource !== 'iron' && outResource !== 'coal') continue;
+    if (!outResource) continue;
     if (Object.values(def.inputsPerUnit).some((amount) => (amount ?? 0) > 0)) continue;
 
     const workersNeed = neededWorkers.get(producer.id) ?? 0;
@@ -4257,10 +4257,10 @@ export function runCityPropertyTurn(
     }
   }
 
-  // Include the projected fresh claims in the aggregate physical availability
+  // Include projected fresh claims in aggregate physical availability
   // used by tier-level ratios. Seller-level preflight below still applies ownership,
   // sale-policy, reserve, funding and shared-stock constraints.
-  for (const resource of ['iron', 'coal'] as const) {
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
     const projectedUnits = Object.values(projectedFreshInputUnits[resource] ?? {}).reduce(
       (sum, units) => sum + Math.max(0, Math.trunc(units ?? 0)),
       0
