@@ -5724,9 +5724,6 @@ export function runCityPropertyTurn(
         const assetStateShare = getAssetStateShare(a);
         const maxStateUnits = getAssetStateInputLimitUnits(toStockUnits(amt), assetStateShare);
         const hasPrivateEquity = assetStateShare < 1;
-        const inputDiagEnabled =
-          import.meta.env.VITE_INPUT_BUY_DIAG === '1' && city.id === 'cap-0';
-        const inputDiagAttempts: unknown[] = [];
         for (const sellerKey of sellerOrder) {
           if (remainingUnits <= 0) break;
           const isCriticalSteelChainAsset = rk === 'steel' && STEEL_CHAIN_SECTORS.has(a.sector);
@@ -5755,21 +5752,6 @@ export function runCityPropertyTurn(
             isStateFreshPurchase,
             maxStateRemaining
           );
-          const inputDiagBase = {
-            sellerKey,
-            availableUnits: avail,
-            askUnits: ask,
-            remainingBeforeSellerUnits: remainingUnits,
-            stateUnitsBought,
-            maxStateUnits,
-            maxStateRemaining,
-            assetStateShare,
-            criticalReserveUnits:
-              rk === 'steel'
-                ? (isCriticalSteelChainAsset ? earlyCgfReserveRemaining : criticalSteelReserveRemaining)
-                : 0,
-            isStateFreshPurchase,
-          };
           if (ask <= 0) {
             if (inputDiagEnabled) {
               inputDiagAttempts.push({
@@ -5798,20 +5780,6 @@ export function runCityPropertyTurn(
             ledger,
             freshOutput,
           });
-          if (inputDiagEnabled) {
-            inputDiagAttempts.push({
-              ...inputDiagBase,
-              movedUnits: res.movedUnits,
-              paidCents: res.paidCents,
-              remainingAfterSellerUnits: remainingUnits - res.movedUnits,
-              stopReason:
-                res.movedUnits <= 0
-                  ? 'trade_stock_atomic_moved_zero'
-                  : res.movedUnits < ask
-                    ? 'trade_stock_atomic_partial_move'
-                    : 'filled_seller_ask',
-            });
-          }
           if (res.movedUnits <= 0) continue;
           remainingUnits -= res.movedUnits;
           if (sellerKey === 'state') stateUnitsBought += res.movedUnits;
@@ -5833,18 +5801,6 @@ export function runCityPropertyTurn(
           } else {
             recordFlow(flowBreakdowns.privateSinks, rk, def.name, detail, movedDisplay, 'neg');
           }
-        }
-        if (inputDiagEnabled && remainingUnits > 0) {
-          console.info('[INPUT_BUY_DIAG]', {
-            cityId: city.id,
-            assetId: a.id,
-            sector: a.sector,
-            resource: rk,
-            requestedUnits: toStockUnits(amt),
-            remainingAfterAllSellersUnits: remainingUnits,
-            priceCents,
-            sellerAttempts: inputDiagAttempts,
-          });
         }
       }
     }
