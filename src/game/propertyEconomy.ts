@@ -3123,7 +3123,6 @@ export function runCityPropertyTurn(
   const assetLisGen = new Map<string, number>();
   const assetLisDemand = new Map<string, number>();
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
-  const plannedInputTotals: Partial<Record<PhysicalResourceKey, number>> = {};
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const inputPurchaseOrder: string[] = [];
@@ -3146,7 +3145,6 @@ export function runCityPropertyTurn(
       assetInputConsumed.set(assetId, map);
     }
     map[rk] = (map[rk] ?? 0) + amt;
-    plannedInputTotals[rk] = (plannedInputTotals[rk] ?? 0) + amt;
   };
 
   const civTier = computeAssetCityCivTier(state, city);
@@ -4210,23 +4208,18 @@ export function runCityPropertyTurn(
     sinks: toEnergyFlowDetails(energySinkMap),
   } satisfies CityEnergyFlowBreakdowns;
 
-  // Reserve planned asset-input quantities from sale flows (settled atomically in Step 3c).
-  const holdKeysOrder = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
-  const orderedHoldKeys = OWNER_STOCK_ORDER.filter(
-    (k) => (k === 'state' ? !isNeutral && holdKeysOrder.includes(k) : holdKeysOrder.includes(k))
-  );
-  for (const key of PHYSICAL_RESOURCE_KEYS) {
-    const planned = toStockUnits(plannedInputTotals[key] ?? 0);
-    if (planned <= 0) continue;
-    let remaining = planned;
-    for (const ownerKey of orderedHoldKeys) {
-      if (remaining <= 0) break;
-      const avail = getWarehouseQty(city, key, ownerKey);
-      const hold = Math.min(avail, remaining);
+  // Hold only the exact seller-key stock reserved by the procurement preflight.
+  // Do not reserve state stock for inputs that the asset is not allowed to buy.
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
+    const reservations = plannedInputSellerUnits[resource];
+    if (!reservations) continue;
+    for (const ownerKey of OWNER_STOCK_ORDER) {
+      const planned = Math.max(0, Math.trunc(reservations[ownerKey] ?? 0));
+      if (planned <= 0) continue;
+      const hold = Math.min(getWarehouseQty(city, resource, ownerKey), planned);
       if (hold <= 0) continue;
-      if (!inputHoldUnits[key]) inputHoldUnits[key] = {};
-      inputHoldUnits[key]![ownerKey] = (inputHoldUnits[key]![ownerKey] ?? 0) + hold;
-      remaining -= hold;
+      if (!inputHoldUnits[resource]) inputHoldUnits[resource] = {};
+      inputHoldUnits[resource]![ownerKey] = hold;
     }
   }
   const getHoldUnits = (resource: PhysicalResourceKey, ownerKey: OwnerKey): number =>
