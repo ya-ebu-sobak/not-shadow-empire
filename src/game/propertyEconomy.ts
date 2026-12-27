@@ -3395,7 +3395,8 @@ export function runCityPropertyTurn(
   const getAssetInputProcurementRatio = (
     a: PropertyAsset,
     baseScale: number,
-    criticalSteelReserveUnits: number
+    criticalSteelReserveUnits: number,
+    externalRatio = 1
   ): number => {
     const def = SECTOR_DEFS[a.sector];
     let ratio = 1;
@@ -3424,7 +3425,7 @@ export function runCityPropertyTurn(
       const affordableBundleUnits = maxAffordableStockUnits(cash, fullBundleCostCents);
       ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
     }
-    ratio = Math.max(0, Math.min(1, ratio));
+    ratio = Math.max(0, Math.min(1, ratio, externalRatio));
     for (const input of inputs) {
       const usedUnits = toStockUnits(fromStockUnits(input.requestedUnits) * ratio);
       const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
@@ -3961,6 +3962,15 @@ export function runCityPropertyTurn(
         fuelRatio = Math.min(fuelRatio, forestAvail / forestNeed);
       }
     }
+    const fuelCriticalReserve = STEEL_CHAIN_SECTORS.has(a.sector)
+      ? earlyCgfReserveRemaining
+      : criticalSteelReserveRemaining;
+    fuelRatio = getAssetInputProcurementRatio(
+      a,
+      a.units * laborRatio,
+      fuelCriticalReserve,
+      fuelRatio
+    );
     fuelRatio = Math.max(0, Math.min(1, fuelRatio));
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
@@ -4091,6 +4101,15 @@ export function runCityPropertyTurn(
           minRatio = Math.min(minRatio, Math.max(0, forestAvail / forestNeed));
         }
       }
+      const inputCriticalReserve = STEEL_CHAIN_SECTORS.has(a.sector)
+        ? earlyCgfReserveRemaining
+        : criticalSteelReserveRemaining;
+      minRatio = getAssetInputProcurementRatio(
+        a,
+        a.units * laborRatio * enRatio,
+        inputCriticalReserve,
+        minRatio
+      );
       allocatedInputRatio.set(a.id, minRatio);
       const scale = a.units * laborRatio * enRatio * minRatio;
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
@@ -5831,7 +5850,9 @@ export function runCityPropertyTurn(
     return { injected, savingsUsed };
   };
 
-  for (const a of cityAssets) {
+  for (const assetId of inputPurchaseOrder) {
+    const a = assetById.get(assetId);
+    if (!a) continue;
     const def = SECTOR_DEFS[a.sector];
     const assetRef = { kind: 'asset' as const, assetId: a.id };
     const inputsUsed = assetInputConsumed.get(a.id);
