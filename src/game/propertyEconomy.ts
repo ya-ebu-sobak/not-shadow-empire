@@ -3125,7 +3125,7 @@ export function runCityPropertyTurn(
   const assetInputConsumed = new Map<string, Partial<Record<PhysicalResourceKey, number>>>();
   const inputHoldUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
   const plannedInputSellerUnits: Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>> = {};
-  const plannedInputFundingByAsset = new Map<string, Partial<Record<SocialClassKey, number>>>();
+  const plannedInputFundingByAsset = new Map<string, Partial<Record<OwnerKey, number>>>();
   const plannedInputPurchasesByAsset = new Map<
     string,
     Partial<Record<PhysicalResourceKey, Partial<Record<OwnerKey, number>>>>
@@ -3334,8 +3334,14 @@ export function runCityPropertyTurn(
     specialists: initialInputFundingPoolCapCents.specialists,
     elites: initialInputFundingPoolCapCents.elites,
   };
+  const remainingInputFundingReserveCents: Record<OwnerKey, number> = {
+    state: 0,
+    workers: 0,
+    specialists: 0,
+    elites: 0,
+  };
   const getReservedStateInputFundingCents = (): number =>
-    Math.max(0, initialStateInputFundingCents - plannedInputFundingRemainingCents.state);
+    Math.max(0, remainingInputFundingReserveCents.state);
   const getReservedInputPoolBalanceCents = (owner: SocialClassKey): number => {
     const plannedPoolDraw = Math.max(
       0,
@@ -3569,13 +3575,11 @@ export function runCityPropertyTurn(
               0,
               plannedInputFundingRemainingCents[owner] - used
             );
-            if (owner !== 'state') {
-              if (!plannedInputFundingByAsset.has(a.id)) {
-                plannedInputFundingByAsset.set(a.id, {});
-              }
-              const perAsset = plannedInputFundingByAsset.get(a.id)!;
-              perAsset[owner] = Math.max(0, Math.trunc(perAsset[owner] ?? 0)) + used;
+            if (!plannedInputFundingByAsset.has(a.id)) {
+              plannedInputFundingByAsset.set(a.id, {});
             }
+            const perAsset = plannedInputFundingByAsset.get(a.id)!;
+            perAsset[owner] = Math.max(0, Math.trunc(perAsset[owner] ?? 0)) + used;
           }
         }
       }
@@ -4560,6 +4564,23 @@ export function runCityPropertyTurn(
   // Reuses state.autoTradeRules[faction][rk] ("Продажа из госсклада").
   const remainingPubOffer: Partial<Record<PhysicalResourceKey, number>> = {};
   const effectivePubReserve: Partial<Record<PhysicalResourceKey, number>> = {};
+  remainingInputFundingReserveCents.state = Math.max(
+    0,
+    initialStateInputFundingCents - plannedInputFundingRemainingCents.state
+  );
+  remainingInputFundingReserveCents.workers = Math.max(
+    0,
+    initialInputFundingPoolCapCents.workers - plannedInputFundingRemainingCents.workers
+  );
+  remainingInputFundingReserveCents.specialists = Math.max(
+    0,
+    initialInputFundingPoolCapCents.specialists - plannedInputFundingRemainingCents.specialists
+  );
+  remainingInputFundingReserveCents.elites = Math.max(
+    0,
+    initialInputFundingPoolCapCents.elites - plannedInputFundingRemainingCents.elites
+  );
+
   const factionAutoRules = isNeutral ? undefined : state.autoTradeRules?.[city.owner];
   for (const rk of PHYSICAL_RESOURCE_KEYS) {
     const pubStock = getWarehouseTotal(city, rk, 'state');
@@ -5717,13 +5738,6 @@ export function runCityPropertyTurn(
     }
   }
 
-  // Keep private pool funding already reserved for physical input purchases out of village trade.
-  const remainingInputFundingReserveCents: Record<SocialClassKey, number> = {
-    workers: Math.max(0, initialInputFundingPoolCapCents.workers - plannedInputFundingRemainingCents.workers),
-    specialists: Math.max(0, initialInputFundingPoolCapCents.specialists - plannedInputFundingRemainingCents.specialists),
-    elites: Math.max(0, initialInputFundingPoolCapCents.elites - plannedInputFundingRemainingCents.elites),
-  };
-
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
   const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
   for (const village of connectedVillages) {
@@ -5934,10 +5948,22 @@ export function runCityPropertyTurn(
       if (owner === 'state') {
         const wRef = getOwnerWallet(city, owner);
         if (!wRef) continue;
-        const paid = transfer(state, wRef, assetRef, ask, `loss_call:${a.id}:${owner}`, {
-          capToAvailable: true,
-          ledger,
-        });
+        const stateBalance = Math.max(0, Math.trunc(getWalletBalanceCents(state, wRef)));
+        const protectedForFutureInputs = preserveFutureInputFunding
+          ? Math.max(0, remainingInputFundingReserveCents.state)
+          : 0;
+        const stateSpendable = Math.max(0, stateBalance - protectedForFutureInputs);
+        const paid = transfer(
+          state,
+          wRef,
+          assetRef,
+          Math.min(ask, stateSpendable),
+          `loss_call:${a.id}:${owner}`,
+          {
+            capToAvailable: true,
+            ledger,
+          }
+        );
         if (paid < ask) {
           ownerLossCallShortfallCents[owner] += ask - paid;
         }
@@ -6036,7 +6062,7 @@ export function runCityPropertyTurn(
     if (!isPoliceAsset(a)) {
       const inputFundingForAsset = plannedInputFundingByAsset.get(a.id);
       if (inputFundingForAsset) {
-        for (const owner of PRIVATE_OWNER_ORDER) {
+        for (const owner of OWNER_STOCK_ORDER) {
           remainingInputFundingReserveCents[owner] = Math.max(
             0,
             remainingInputFundingReserveCents[owner] - Math.max(0, Math.trunc(inputFundingForAsset[owner] ?? 0))
