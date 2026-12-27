@@ -5915,3 +5915,51 @@ test('state:fresh input buy enforces state-sale policy and exact 10% state-equit
     'state surplus may be purchased once sale is enabled'
   );
 });
+
+
+test('ordinary state-warehouse inputs can pay the full remaining demand despite a private asset state-share cap', () => {
+  const required = toStockUnits(100);
+  const stateShareCap = getAssetStateInputLimitUnits(required, 0.1);
+  assert.equal(stateShareCap, toStockUnits(10));
+  assert.equal(
+    getAssetInputSellerAskUnits(toStockUnits(100), required, 'state', false, stateShareCap),
+    required,
+    'ordinary state stock must be allowed to cover the remaining input demand'
+  );
+  assert.equal(
+    getAssetInputSellerAskUnits(toStockUnits(100), required, 'state', true, stateShareCap),
+    stateShareCap,
+    'the state-share cap remains in force for fresh state output'
+  );
+});
+
+test('critical steel reserve is zero when no coal, coal site, or kiln site can complete the chain', () => {
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: true,
+    hasIronSite: false,
+    hasRecyclerIronSupply: false,
+    hasCoalLink: false,
+    hasCoalSite: false,
+    hasKilnSite: false,
+    hasSteelMill: false,
+    openingSteelUnits: () => toStockUnits(50),
+  });
+  assert.equal(reserve, 0);
+});
+
+test('locked state steel does not reduce critical reserve coverage on private warehouses', () => {
+  const state = makeStartedTestState(964);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  state.autoTradeRules![city.owner] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  setPublicStock(city, 'steel', 200);
+  setPrivateStockTotal(city, 'steel', 100);
+  const access = { criticalStateSteelReserveUnits: toStockUnits(150) };
+  const privateAvailable = (['workers', 'specialists', 'elites'] as const).reduce(
+    (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+    0
+  );
+  assert.equal(privateAvailable, toStockUnits(100));
+});
