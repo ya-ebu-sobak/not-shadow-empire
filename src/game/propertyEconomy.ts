@@ -1088,7 +1088,6 @@ function getMaterialKeyAvailUnits(
 ): number {
   const raw = getWarehouseQty(city, resource, key);
   if (raw <= 0) return raw;
-  if (key !== 'state') return raw;
   const extraReserveUnits =
     resource === 'steel' && !opts?.allowCriticalReserveSpend
       ? Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0))
@@ -3203,7 +3202,6 @@ export function runCityPropertyTurn(
     ? earlyCgfSteelNeed
     : 0;
   let criticalSteelReserveRemaining = earlySteelChainReserveUnits + earlyCgfReserveUnits;
-  const criticalSteelReserveUnits = criticalSteelReserveRemaining;
   const allocatedPubByAsset = new Map<string, number>();
   const allocatedPrivByAsset = new Map<string, number>();
   for (const a of cityAssets) {
@@ -5646,7 +5644,6 @@ export function runCityPropertyTurn(
           const stateDemandCap = sellerKey === 'state'
             ? Math.floor(toStockUnits(amt) * assetStateShare)
             : Number.MAX_SAFE_INTEGER;
-          const stateAlreadyBought = sellerKey === 'state' ? 0 : 0;
           const materialAccess: MaterialAccessOptions = {
             enforceStateSaleFlag: assetStateShare < 0.999,
             allowStateSurplusAboveReserve: true,
