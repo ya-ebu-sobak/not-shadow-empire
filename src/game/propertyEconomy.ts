@@ -8351,6 +8351,23 @@ function runCityPaybackInvestment(
   let criticalSteelReserveRemaining =
     Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
     Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
+  const releaseCriticalSteelReserveForConstruction = (
+    sector: AssetSector,
+    charges: MaterialConsumeCharge[] | undefined
+  ): void => {
+    const steelSpent = (charges ?? [])
+      .filter((charge) => charge.resource === 'steel')
+      .reduce((sum, charge) => sum + charge.units, 0);
+    if (steelSpent <= 0) return;
+    if (STEEL_CHAIN_SECTORS.has(sector)) {
+      opts.earlySteelChainReserveUnits = Math.max(0, (opts.earlySteelChainReserveUnits ?? 0) - steelSpent);
+    } else if (sector === 'consumer_goods_factory') {
+      opts.earlyCgfReserveUnits = Math.max(0, (opts.earlyCgfReserveUnits ?? 0) - steelSpent);
+    }
+    criticalSteelReserveRemaining =
+      Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
+      Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
+  };
   const getCriticalReserveUnitsForSector = (sector: AssetSector, isOpening: boolean): number => {
     const earlyCgfReserve = Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0));
     const earlyChainReserve = Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
@@ -9031,23 +9048,7 @@ function runCityPaybackInvestment(
           }
           continue;
         }
-        const steelActuallyConsumed = (consumed.charges ?? [])
-          .filter((charge) => charge.resource === 'steel')
-          .reduce((sum, charge) => sum + charge.units, 0);
-        if (isChainPiece && steelActuallyConsumed > 0) {
-          opts.earlySteelChainReserveUnits = Math.max(
-            0,
-            (opts.earlySteelChainReserveUnits ?? 0) - steelActuallyConsumed
-          );
-        } else if (isCgf && steelActuallyConsumed > 0) {
-          opts.earlyCgfReserveUnits = Math.max(
-            0,
-            (opts.earlyCgfReserveUnits ?? 0) - steelActuallyConsumed
-          );
-        }
-        criticalSteelReserveRemaining =
-          Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
-          Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
+        releaseCriticalSteelReserveForConstruction(oc.sector, consumed.charges);
         const eq = buildCoInvestEquity(owner, fundingPlan?.contributions ?? null, paid);
         createPropertyAsset(state, {
           cityId: city.id,
@@ -9162,6 +9163,7 @@ function runCityPaybackInvestment(
         });
         break;
       }
+      releaseCriticalSteelReserveForConstruction(a.sector, consumed.charges);
       // Credit equityCents strictly when buffer funds are actually spent and units increase.
       const bufSpent = Math.max(0, bufBefore - getWalletBalanceCents(state, bufRef));
       spendAssetBufferForUnits(a, bufSpent, paid, preSpendByOwner, city, liveOwners);
@@ -9788,6 +9790,7 @@ function runCityPaybackInvestment(
                         rollbackCoInvestToLeadPool(leadClass, appliedCoInvest, `open_hex:${a.sector}:${owner}`);
                       }
                     } else {
+                      releaseCriticalSteelReserveForConstruction(a.sector, consumed.charges);
                       const eq = buildCoInvestEquity(leadClass, fundingPlan.contributions, paid);
                       createPropertyAsset(state, {
                         cityId: city.id,
