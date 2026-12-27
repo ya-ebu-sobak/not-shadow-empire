@@ -5718,6 +5718,61 @@ test('state standard steel reserve never spills onto private stock or blocks pri
   assert.equal(millCheck.localAvail?.steel, 100, 'steel_mill must see all 100 private steel');
 });
 
+test('state sale reserve 997 protects 190 state steel without blocking 97 private steel buyers', () => {
+  const sectors = ['security_hq', 'consumer_goods_factory', 'iron', 'coal'] as const;
+  for (const sector of sectors) {
+    const state = makeStartedTestState(971);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    const classes = ensureCityClasses(city);
+    classes.elites.walletCents = 5_000_000;
+    syncCityLegacyMirrors(city);
+    state.autoTradeRules![faction] = {
+      steel: { sellBalancePct: 100, sellAboveStock: 997 },
+    };
+    setPublicStock(city, 'steel', 190);
+    setPrivateStockTotal(city, 'steel', 97);
+    setPrivateStockTotal(city, 'hitech', 500);
+
+    const isSteelChain = sector === 'iron' || sector === 'coal';
+    const access = {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: toStockUnits(isSteelChain ? 300 : 36),
+      preservePrivateSteel: isSteelChain,
+    };
+    const privateKeys: OwnerKey[] = ['workers', 'specialists', 'elites'];
+    const privateAvailable = privateKeys.reduce(
+      (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+      0
+    );
+    assert.equal(privateAvailable, toStockUnits(97), `${sector}: all 97 private steel must remain available`);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      0,
+      `${sector}: the 997 state reserve must protect all 190 state steel`
+    );
+
+    const check = checkAssetMaterialCost(city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1, access);
+    assert.equal(check.ok, true, `${sector}: buyer must pass the local material check; ${check.reason ?? ''}`);
+    assert.equal(check.remoteSteel ?? 0, 0, `${sector}: this regression must not rely on remote steel`);
+    assert.equal(check.localAvail?.steel, 97, `${sector}: material check must see all 97 private steel`);
+
+    const privateBefore = getWarehouseTotal(city, 'steel', 'privateTotal');
+    const consumed = consumeAssetMaterialCost(
+      city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1,
+      { ...access, reason: `test_state_sale_reserve_997:${sector}` }
+    );
+    assert.equal(consumed.ok, true, `${sector}: buyer must be able to spend private steel; reason=${consumed.reason ?? 'none'}`);
+    assert.equal(
+      Number((privateBefore - getWarehouseTotal(city, 'steel', 'privateTotal')).toFixed(2)),
+      check.cost.steel,
+      `${sector}: steel cost must be deducted from private stock`
+    );
+  }
+});
+
 test('police state_steel_below_reserve diagnostic includes the shortage details', () => {
   const detail = classifyPoliceMaterialShortage({
     classKey: 'elites',
