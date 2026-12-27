@@ -3615,8 +3615,22 @@ test('security_hq private police construction handles partial steel, reports exa
   setPrivateStockTotal(city, 'water', 500);
   setPublicStock(city, 'hitech', 200);
   setPrivateStockTotal(city, 'hitech', 200);
-  // Remove existing police assets
+  // Remove existing police assets and provide enough fixed solar capacity so
+  // the energy-priority opening cannot consume the police test's steel budget.
   state.assets = state.assets.filter((a) => !(a.cityId === city.id && a.sector === 'security_hq'));
+  state.assets.push({
+    id: 'security-test-power',
+    cityId: city.id,
+    hexId: null,
+    sector: 'solar_panel',
+    units: 100,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    lossStreak: 0,
+  });
   // Fund elites richly
   const cls = ensureCityClasses(city);
   cls.elites.walletCents = 200_000;
@@ -3667,14 +3681,6 @@ test('security_hq private police construction handles partial steel, reports exa
   });
   assert.equal(sumOpen.driftCents, 0);
   assert.equal(sumAllMoneyCents(state) - sumOpen.salvagedCreditsCents, worldBeforeOpen);
-  const steelMaterialEntries = steelLedger.filter(
-    (entry) =>
-      entry.reason.startsWith('expand_material:') ||
-      entry.reason.startsWith('open_core_material:')
-  );
-  const steelMaterialTrace = steelMaterialEntries.map(
-    (entry) => `${entry.reason} [${entry.from} -> ${entry.to}: ${entry.amountCents} cents]`
-  );
   const openedPolice = state.assets.find((a) => a.cityId === city.id && a.sector === 'security_hq' && a.units > 0);
   assert.ok(
     openedPolice,
@@ -3684,7 +3690,7 @@ test('security_hq private police construction handles partial steel, reports exa
       `stopDetail=${JSON.stringify(city.policeInvestStopDetail ?? null)}`,
       `privateSteelRemaining=${getWarehouseTotal(city, 'steel', 'privateTotal')}`,
       `stateSteel=${getWarehouseTotal(city, 'steel', 'state')}`,
-      `steelMaterialLedger=${JSON.stringify(steelMaterialTrace)}`,
+      
     ].join('; ')
   );
   assert.equal(openedPolice!.units, 1);
