@@ -3486,34 +3486,38 @@ export function runCityPropertyTurn(
     let fundingDeficitCents = 0;
     if (fullBundleCostCents > cash) {
       fundingDeficitCents = fullBundleCostCents - cash;
-      const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
-      fundingShares = splitEquityCentsForCity(
-        city,
-        fundingDeficitCents,
-        a.equityCents,
-        liveOwners,
-        { excludeState: isNeutral }
-      );
-      const allowPoolLossCall =
-        PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
-      let fundingRatio =
-        OWNER_STOCK_ORDER.some((owner) => Math.max(0, Math.trunc(fundingShares[owner] ?? 0)) > 0)
-          ? 1
-          : 0;
-      for (const owner of OWNER_STOCK_ORDER) {
-        const share = Math.max(0, Math.trunc(fundingShares[owner] ?? 0));
-        if (share <= 0) continue;
-        const availableFunding =
-          owner === 'state'
-            ? plannedInputFundingRemainingCents.state
-            : allowPoolLossCall
-              ? plannedInputFundingRemainingCents[owner]
-              : 0;
-        fundingRatio = Math.min(fundingRatio, availableFunding / share);
+      if (isPoliceAsset(a)) {
+        ratio = 0;
+      } else {
+        const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
+        fundingShares = splitEquityCentsForCity(
+          city,
+          fundingDeficitCents,
+          a.equityCents,
+          liveOwners,
+          { excludeState: isNeutral }
+        );
+        const allowPoolLossCall =
+          PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
+        let fundingRatio =
+          OWNER_STOCK_ORDER.some((owner) => Math.max(0, Math.trunc(fundingShares[owner] ?? 0)) > 0)
+            ? 1
+            : 0;
+        for (const owner of OWNER_STOCK_ORDER) {
+          const share = Math.max(0, Math.trunc(fundingShares[owner] ?? 0));
+          if (share <= 0) continue;
+          const availableFunding =
+            owner === 'state'
+              ? plannedInputFundingRemainingCents.state
+              : allowPoolLossCall
+                ? plannedInputFundingRemainingCents[owner]
+                : 0;
+          fundingRatio = Math.min(fundingRatio, availableFunding / share);
+        }
+        const affordableFunding = Math.floor(fundingDeficitCents * Math.max(0, Math.min(1, fundingRatio)));
+        const affordableBundleUnits = maxAffordableStockUnits(cash + affordableFunding, fullBundleCostCents);
+        ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
       }
-      const affordableFunding = Math.floor(fundingDeficitCents * Math.max(0, Math.min(1, fundingRatio)));
-      const affordableBundleUnits = maxAffordableStockUnits(cash + affordableFunding, fullBundleCostCents);
-      ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
     }
     ratio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
     for (const input of inputs) {
