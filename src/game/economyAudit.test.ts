@@ -5612,6 +5612,11 @@ test('state:fresh input buy enforces state-sale policy and exact 10% state-equit
   const freshMixedAccess = getInputBuyMaterialAccessOptions(0.1, true, 0);
   assert.equal(freshMixedAccess.enforceStateSaleFlag, true);
   assert.equal(
+    getInputBuyMaterialAccessOptions(1, false, 0).enforceStateSaleFlag,
+    false,
+    'fully state-owned fresh inputs must remain internal to the state'
+  );
+  assert.equal(
     getAssetStateInputLimitUnits(toStockUnits(100), 0.1),
     toStockUnits(10),
     'a 10% state share may cover at most 10% of input demand'
