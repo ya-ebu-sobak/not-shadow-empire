@@ -1134,35 +1134,40 @@ export function getMaterialKeyAvailUnits(
 ): number {
   const raw = getWarehouseQty(city, resource, key);
   if (raw <= 0) return raw;
-  const extraReserveUnits =
+  const criticalReserveUnits =
     resource === 'steel'
       ? Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0))
       : 0;
-  // Allocate the critical reserve across all owner keys in deterministic order.
-  // This protects private stock too when the state warehouse alone cannot cover the reserve.
-  let criticalForKey = 0;
-  if (extraReserveUnits > 0) {
-    let remaining = extraReserveUnits;
-    const reserveOrder = OWNER_STOCK_ORDER.filter((k) => k !== 'state' || city.owner >= 0);
-    for (const reserveKey of reserveOrder) {
+  const stateSteelUnits =
+    resource === 'steel' && city.owner >= 0
+      ? Math.max(0, getWarehouseQty(city, resource, 'state'))
+      : 0;
+
+  if (key !== 'state') {
+    // The ordinary state sale floor never spills onto private warehouses.
+    // Only the critical chain reserve may spill over, and only the portion
+    // not already covered by the live state-steel balance is protected here.
+    let privateCriticalRemaining = Math.max(0, criticalReserveUnits - stateSteelUnits);
+    for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
-        Math.max(0, getWarehouseQty(city, resource, reserveKey)),
-        remaining
+        Math.max(0, getWarehouseQty(city, resource, privateKey)),
+        privateCriticalRemaining
       );
-      if (reserveKey === key) criticalForKey = allocated;
-      remaining -= allocated;
-      if (remaining <= 0) break;
+      if (privateKey === key) return Math.max(0, raw - allocated);
+      privateCriticalRemaining -= allocated;
+      if (privateCriticalRemaining <= 0) break;
     }
+    return raw;
   }
 
-  if (key !== 'state') return Math.max(0, raw - criticalForKey);
   const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
   if (owner !== 'state' && opts?.enforceStateSaleFlag && !saleEnabled) return 0;
-  const standardReserve = owner !== 'state' && saleEnabled
-    ? getStateMaterialReserveUnits(state, city, resource)
-    : 0;
-  // The ordinary public floor and critical reserve overlap; never add them together.
-  return Math.max(0, raw - Math.max(standardReserve, criticalForKey));
+  const standardReserve =
+    owner !== 'state' && saleEnabled
+      ? getStateMaterialReserveUnits(state, city, resource)
+      : 0;
+  const criticalForState = Math.min(raw, criticalReserveUnits);
+  return Math.max(0, raw - Math.max(standardReserve, criticalForState));
 }
 
 /**
