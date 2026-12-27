@@ -3210,7 +3210,6 @@ export function runCityPropertyTurn(
     cityAssets.some(
       (a) => a.sector === 'recycler' && a.units > 0 && !a.paused && (a.lastOutput ?? 0) > 0.05
     );
-  const earlyHasIronSupply = earlyHasIronAsset || earlyIronSite || earlyRecyclerIronSource;
   const earlyHasCoalLink = cityAssets.some(
     (a) => (a.sector === 'coal' || a.sector === 'charcoal_kiln') && a.units > 0 && !a.paused
   );
