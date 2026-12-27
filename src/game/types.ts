@@ -689,6 +689,8 @@ export interface City {
   policeInvestStopDetail?: PoliceMaterialShortageDetail;
   /** Last turn concrete reason why opening consumer_goods_factory was blocked (telemetry/diagnostic only). */
   consumerGoodsOpenBlockReason?: string;
+  /** Last turn concrete reason why the steel chain (steel_mill + iron/coal) was not launched (telemetry/diagnostic). */
+  steelChainOpenBlockReason?: string;
   entertainment: number; // 0..100
   qolBreakdown: QoLBreakdown;
   demographics: CityDemographics;
@@ -699,6 +701,8 @@ export interface City {
   lastHeatingSatisfied?: number;
   /** Cooldown turn per sector after private AI closes/downsizes an unprofitable asset. */
   privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
+  /** Soft repeat-penalty memory per investment need category (AI need equalization). */
+  investNeedRepeat?: Partial<Record<string, { streak: number; lastTurn: number }>>;
   /** Dynamic PAYG wage per 1,000 workers per turn (integer cents). */
   workerWageCents: number;
   /** Dynamic specialist wage per 1,000 specialists per turn (integer cents). */
@@ -709,6 +713,22 @@ export interface City {
   subsistenceCovered?: number;
   /** Workers remaining in market consumption this turn (totalWorkers - subsistenceCovered). */
   marketWorkers?: number;
+  /** Unemployed workers engaged in cottage/handicraft production this turn. */
+  cottageWorkers?: number;
+  /** Cottage input route used this turn (iron OR rare, never both). */
+  cottageInputResource?: 'iron' | 'rare' | null;
+  /** Cottage goods produced this turn (display units). */
+  cottageGoodsProduced?: number;
+  /** Cottage raw input consumed this turn (display units). */
+  cottageInputConsumed?: number;
+  /** Reason cottage production did not start this turn, if any. */
+  cottageStopReason?: string | null;
+  /** Unsold cottage goods stock (stock units) carried to next turn and still payable to workers. */
+  cottageGoodsCarryUnits?: number;
+  /** Rolling history of steel consumed by construction/upgrades per turn (display units). */
+  steelBuildConsumptionHistory?: number[];
+  /** Steel consumed by construction/upgrades during the current turn (display units). */
+  steelBuildConsumptionThisTurn?: number;
   /** Base subsistence income per 1,000 unemployed (integer cents). */
   subsistenceBaseIncomeCentsPer1k?: number;
   /** Effective subsistence wage floor per 1,000 workers (integer cents). */
@@ -1493,6 +1513,11 @@ export interface DebugCitySummary {
   subsistenceCapacity?: number;
   subsistenceCovered?: number;
   marketWorkers?: number;
+  cottageWorkers?: number;
+  cottageInputResource?: 'iron' | 'rare' | null;
+  cottageGoodsProduced?: number;
+  cottageInputConsumed?: number;
+  cottageStopReason?: string | null;
   subsistenceWageCents?: number;
   workerWageFloorCents?: number;
   privateWage: number;
@@ -1516,6 +1541,7 @@ export interface DebugCitySummary {
   policeInvestStopReason?: string;
   policeInvestStopDetail?: PoliceMaterialShortageDetail;
   consumerGoodsOpenBlockReason?: string;
+  steelChainOpenBlockReason?: string;
   issues: string[];
 }
 

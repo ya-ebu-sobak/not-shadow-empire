@@ -849,7 +849,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     short: 'Утл',
     category: 'scavenger',
     description:
-      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, топливо, редкозёмы, Hi-Tech, еду и воду (×45). Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
+      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, железо, топливо, редкозёмы, Hi-Tech, еду и воду (×45). Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
     requiresRuins: true,
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
@@ -1883,6 +1883,12 @@ export const ENERGY_PRIORITY_RATIO_THRESHOLD = 0.95;
 export const STEEL_MILL_EXPAND_MIN_INPUT_RATIO = 0.9;
 /** Minimum turnsCover for iron/coal before steel_mill may be expanded. */
 export const STEEL_RAW_DEFICIT_TURNS_COVER = 4;
+/** Recent-turn window used to average steel consumption by construction and upgrades. */
+export const STEEL_BUILD_DEMAND_HISTORY_TURNS = 5;
+/** Tolerance (steel units/turn) for comparing sustainable steel_mill inflow with average build demand. */
+export const STEEL_FLOW_DEFICIT_EPSILON = 0.05;
+/** Minimal forecast steel build demand (units/turn) used to score a missing steel chain before history exists. */
+export const STEEL_CHAIN_FORECAST_MIN_DEMAND = 1;
 /** Price fraction of PRICE_MAX_MULT ceiling considered a severe goods deficit (bypasses steel_chain_priority). */
 export const GOODS_CEILING_PRICE_RATIO = 0.95;
 export const INVEST_MIN_STEP_UNITS = 1;
@@ -1918,6 +1924,20 @@ export const SUBSISTENCE_BASE_INCOME_CENTS_PER_1K = 1000;
 export const SUBSISTENCE_CAPACITY_PER_RUIN_UNIT = 1;
 /** Share of basic food/water minimum covered directly by each subsistence-covered unemployed person (0..1). */
 export const SUBSISTENCE_SURVIVAL_COVERAGE = 0.6;
+/** Share of free unemployed workers (beyond subsistence coverage) engaged in cottage/handicraft production. */
+export const COTTAGE_FREE_UNEMPLOYED_LABOR_SHARE = 0.5;
+/** Cottage/handicraft goods output per engaged worker per turn (lower than consumer_goods_factory labor efficiency). */
+export const COTTAGE_GOODS_PER_WORKER = 0.004;
+/** Iron consumed per 1 goods in cottage production (only one input route per turn: iron OR rare). */
+export const COTTAGE_IRON_PER_GOODS = 0.25;
+/** Rare resources consumed per 1 goods in cottage production (only one input route per turn: iron OR rare). */
+export const COTTAGE_RARE_PER_GOODS = 0.12;
+/** Synthetic fresh-output producer id prefix for assetless cottage output (routes sale proceeds to workers). */
+export const COTTAGE_FRESH_ASSET_PREFIX = 'cottage:';
+/** Share of market goods demand cottage production aims to cover when prices are above base. */
+export const COTTAGE_GOODS_SCARCITY_TARGET_SHARE = 0.25;
+/** Max small postpaid (credit) input purchase for cottage production when workers have no cash. */
+export const COTTAGE_POSTPAID_MAX_CENTS = 2000;
 export const TARGET_WORKING_BUFFER_TURNS = 1;
 export const DEPLETION_COST_MULT_AT_ZERO = 1.5; // +150% expansion cost at 0% reserves
 export const DEPLETION_ENERGY_MULT_AT_ZERO = 1.0; // +100% energy use at 0% reserves
@@ -2122,6 +2142,8 @@ export const OWNER_LABELS: Record<'state' | 'workers' | 'specialists' | 'elites'
 export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
 /** Multiplier applied to recycler steel output without slowing ruin depletion. */
 export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
+/** Small direct iron output per recycler level/unit while ruins remain. */
+export const RECYCLER_IRON_OUTPUT_PER_UNIT = 0.5;
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
 /** Multiplier applied to initial hex/asset opening credit costs (setup, starter pack, logistics fee). */

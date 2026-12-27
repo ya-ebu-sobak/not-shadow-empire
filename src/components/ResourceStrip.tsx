@@ -338,6 +338,72 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
     },
   ];
 
+  const buildCottageSection = (
+    key: PhysicalResourceKey
+  ): TooltipSectionData | null => {
+    if (key !== 'goods' && key !== 'iron' && key !== 'rare') return null;
+    const rows: TooltipRowData[] = [];
+    for (const c of cities) {
+      if (key === 'goods') {
+        const produced = Math.max(0, c.cottageGoodsProduced ?? 0);
+        if (produced <= 1e-4 && !(c.cottageWorkers ?? 0)) continue;
+        rows.push({
+          label: `Кустарка: ${c.name}`,
+          amount: produced,
+          valuePrefix: '+',
+          tone: 'pos',
+          note: `${c.cottageWorkers ?? 0} раб. · сырьё: ${c.cottageInputResource ?? '—'}`,
+          subTitle: `Кустарное производство: ${c.name}`,
+          subDetails: [
+            {
+              label: 'Работники',
+              valueText: `${c.cottageWorkers ?? 0}`,
+              tone: (c.cottageWorkers ?? 0) > 0 ? 'pos' : 'neutral',
+            },
+            {
+              label: 'Сырьё',
+              valueText: c.cottageInputResource ?? '—',
+              tone: c.cottageInputResource ? 'pos' : 'neutral',
+            },
+            {
+              label: 'Потреблено сырья',
+              valueText: `${fmtDetail(c.cottageInputConsumed ?? 0)}`,
+              tone: 'neutral',
+            },
+            ...(c.cottageStopReason
+              ? [{ label: 'Причина остановки', valueText: c.cottageStopReason, tone: 'warn' as const }]
+              : []),
+          ],
+        });
+      } else {
+        if (c.cottageInputResource !== key) continue;
+        const consumed = Math.max(0, c.cottageInputConsumed ?? 0);
+        if (consumed <= 1e-4) continue;
+        rows.push({
+          label: `Кустарка: ${c.name}`,
+          amount: consumed,
+          valuePrefix: '−',
+          tone: 'neg',
+          note: `${c.cottageWorkers ?? 0} раб. · товары +${fmtDetail(c.cottageGoodsProduced ?? 0)}${c.cottageStopReason ? ` · причина: ${c.cottageStopReason}` : ''}`,
+        });
+      }
+    }
+    if (rows.length === 0) return null;
+    return {
+      title: key === 'goods' ? 'Кустарное производство' : 'Кустарный спрос',
+      titleColorClass: key === 'goods' ? 'text-[#38BDF8]' : 'text-[#F59E0B]',
+      rows,
+    };
+  };
+
+  const appendCottageSection = (
+    sections: TooltipSectionData[],
+    key: PhysicalResourceKey
+  ): TooltipSectionData[] => {
+    const cottage = buildCottageSection(key);
+    return cottage ? [...sections, cottage] : sections;
+  };
+
   const energyDelta = economy.energyProduced - economy.energyRequired;
   const totalBirths = economy.regions.reduce((s, r) => s + r.birthsEst, 0);
   const totalDeaths = economy.regions.reduce((s, r) => s + r.deathsEst, 0);
@@ -712,9 +778,12 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         title: `${meta.name} (${meta.symbol})`,
         subtitle: meta.role,
         summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
-        sections: flowSections(
-          buildAssetRows(rk, flow.publicProd, flow.privateProd, 'source'),
-          buildAssetRows(rk, flow.publicCons, flow.privateCons, 'sink')
+        sections: appendCottageSection(
+          flowSections(
+            buildAssetRows(rk, flow.publicProd, flow.privateProd, 'source'),
+            buildAssetRows(rk, flow.publicCons, flow.privateCons, 'sink')
+          ),
+          rk
         ),
         stockOwnerBar: buildStockOwnerBar(rk),
         extraNote: privAct
@@ -736,9 +805,12 @@ export const ResourceStrip: React.FC<ResourceStripProps> = ({
         key,
         title: meta.name,
         summary: `Госсклад: ${fmtDetail(val)} · Выпуск: +${fmtDetail(flow.publicProd)} · Расход: −${fmtDetail(flow.publicCons)} (${fmtDelta(net)}/ход)`,
-        sections: flowSections(
-          buildAssetRows(dk as PhysicalResourceKey, flow.publicProd, flow.privateProd, 'source'),
-          buildAssetRows(dk as PhysicalResourceKey, flow.publicCons, flow.privateCons, 'sink')
+        sections: appendCottageSection(
+          flowSections(
+            buildAssetRows(dk as PhysicalResourceKey, flow.publicProd, flow.privateProd, 'source'),
+            buildAssetRows(dk as PhysicalResourceKey, flow.publicCons, flow.privateCons, 'sink')
+          ),
+          dk as PhysicalResourceKey
         ),
         stockOwnerBar: buildStockOwnerBar(dk as PhysicalResourceKey),
         extraNote: privAct
