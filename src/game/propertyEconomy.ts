@@ -3401,7 +3401,7 @@ export function runCityPropertyTurn(
     const def = SECTOR_DEFS[a.sector];
     let ratio = 1;
     let fullBundleCostCents = 0;
-    const inputs: Array<{ resource: PhysicalResourceKey; requestedUnits: number }> = [];
+    const inputs: Array<{ resource: PhysicalResourceKey; requestedUnits: number; requestedAmount: number }> = [];
     for (const [resourceKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
       const resource = resourceKey as PhysicalResourceKey;
