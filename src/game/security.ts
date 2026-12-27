@@ -316,7 +316,7 @@ export function classifyPoliceMaterialShortage(params: {
   ];
   if (missingSteel > 1e-6 || cause === 'state_steel_below_reserve') {
     parts.push(
-      `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (резерв ${stateSteelReserve.toFixed(1)}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
+      `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (требуемый резерв ${stateSteelReserve.toFixed(1)}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
     );
     if (params.remoteSteel > 0.01) {
       parts.push(`в др. городах ${params.remoteSteel.toFixed(1)}`);
