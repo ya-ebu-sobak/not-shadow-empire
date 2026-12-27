@@ -4141,9 +4141,9 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected no_accessible_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
-  // Partial private steel (20) in each candidate owner's own warehouse.
-  setWarehouseQty(city, 'steel', 'specialists', 20);
-  setWarehouseQty(city, 'steel', 'elites', 20);
+  // Partial private steel (20 display units) in each candidate owner's own warehouse.
+  setWarehouseQty(city, 'steel', 'specialists', toStockUnits(20));
+  setWarehouseQty(city, 'steel', 'elites', toStockUnits(20));
   const summaryPartial = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summaryPartial.driftCents, 0, 'money must remain strictly conserved with partial steel');
   assert.ok(
@@ -4151,9 +4151,9 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected insufficient_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
-  // Now provide ample private steel (200) to each candidate owner and cash.
-  setWarehouseQty(city, 'steel', 'specialists', 200);
-  setWarehouseQty(city, 'steel', 'elites', 200);
+  // Now provide ample private steel (200 display units) to each candidate owner and cash.
+  setWarehouseQty(city, 'steel', 'specialists', toStockUnits(200));
+  setWarehouseQty(city, 'steel', 'elites', toStockUnits(200));
   const summary2 = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summary2.driftCents, 0, 'money must remain strictly conserved when AI opens factory');
   const openedCgf = state.assets.find((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory');
