@@ -4464,8 +4464,8 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
 
   setPublicStock(city, 'iron', 0);
   setPublicStock(city, 'coal', 0);
-  setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.iron);
-  setPrivateStockTotal(city, 'coal', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.coal);
+  setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.iron!);
+  setPrivateStockTotal(city, 'coal', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.coal!);
   setPublicStock(city, 'steel', 1000);
   setPrivateStockTotal(city, 'steel', 1000);
   const ironBefore = getWarehouseTotal(city, 'iron', 'total');
