@@ -5679,6 +5679,36 @@ test('state standard steel reserve never spills onto private stock or blocks pri
       `${sector}: private construction must spend the exact steel cost from private stock`
     );
   }
+
+  // steel_mill's opening cost exceeds 100, but its material check must still
+  // recognize the entire private balance instead of reporting 0/required.
+  const millState = makeStartedTestState(971);
+  const millFaction = millState.currentFaction;
+  const millCity = millState.cities.find((c) => c.owner === millFaction)!;
+  millState.autoTradeRules![millFaction] = {
+    steel: { sellBalancePct: 100, sellAboveStock: 997 },
+  };
+  setPublicStock(millCity, 'steel', 200);
+  setPrivateStockTotal(millCity, 'steel', 100);
+  const millCheck = checkAssetMaterialCost(
+    millCity,
+    'elites',
+    'steel_mill',
+    1,
+    true,
+    millState,
+    millCity.x,
+    millCity.y,
+    0,
+    1,
+    {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: toStockUnits(36),
+    }
+  );
+  assert.equal(millCheck.localAvail?.steel, 100, 'steel_mill must see all 100 private steel');
 });
 
 test('police state_steel_below_reserve diagnostic includes the shortage details', () => {
