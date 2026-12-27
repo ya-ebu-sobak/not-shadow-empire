@@ -4108,8 +4108,10 @@ test('high goods deficit raises goods price despite locked state reserve, protec
   setPrivateStockTotal(city, 'goods', 0);
   setPublicStock(city, 'goods', 500); // huge locked state reserve must NOT depress price!
   setPrivateStockTotal(city, 'steel', 0);
-  // Keep electronics purchases internal to each attempted private owner so the
-  // low-wallet fixture tests steel access rather than hitech affordability.
+  // Each candidate owner must have its own private materials: construction
+  // purchases are owner-keyed, so an aggregate private balance is not enough.
+  setWarehouseQty(city, 'steel', 'specialists', 0);
+  setWarehouseQty(city, 'steel', 'elites', 0);
   setWarehouseQty(city, 'hitech', 'specialists', 500);
   setWarehouseQty(city, 'hitech', 'elites', 500);
   setPublicStock(city, 'steel', 200); // locked state steel must block opening and log exact reason!
@@ -4138,8 +4140,9 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected no_accessible_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
-  // Partial private steel (20): verify concrete insufficient_steel diagnostic with exact breakdown.
-  setPrivateStockTotal(city, 'steel', 20);
+  // Partial private steel (20) in each candidate owner's own warehouse.
+  setWarehouseQty(city, 'steel', 'specialists', 20);
+  setWarehouseQty(city, 'steel', 'elites', 20);
   const summaryPartial = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summaryPartial.driftCents, 0, 'money must remain strictly conserved with partial steel');
   assert.ok(
@@ -4147,8 +4150,9 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected insufficient_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
-  // Now provide ample private steel (200) and cash: private AI must open consumer_goods_factory itself with zero drift.
-  setPrivateStockTotal(city, 'steel', 200);
+  // Now provide ample private steel (200) to each candidate owner and cash.
+  setWarehouseQty(city, 'steel', 'specialists', 200);
+  setWarehouseQty(city, 'steel', 'elites', 200);
   const summary2 = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summary2.driftCents, 0, 'money must remain strictly conserved when AI opens factory');
   const openedCgf = state.assets.find((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory');
@@ -5733,15 +5737,19 @@ test('state sale reserve 997 protects 190 state steel without blocking 97 privat
     const faction = state.currentFaction;
     const city = state.cities.find((c) => c.owner === faction)!;
     const classes = ensureCityClasses(city);
-    classes.elites.walletCents = 5_000_000_000;
+    classes.workers.walletCents = 5_000_000_000_000;
+    classes.specialists.walletCents = 5_000_000_000_000;
+    classes.elites.walletCents = 5_000_000_000_000;
     syncCityLegacyMirrors(city);
     state.autoTradeRules![faction] = {
       steel: { sellBalancePct: 100, sellAboveStock: 997 },
     };
     assert.equal(isStateWarehouseSaleEnabled(state, city, 'steel'), true);
     setPublicStock(city, 'steel', 190);
-    setPrivateStockTotal(city, 'steel', 97);
-    setPrivateStockTotal(city, 'hitech', 500);
+    // Keep purchased materials in the buyer's own warehouse so the test
+    // isolates steel availability, not cross-class seller affordability.
+    setWarehouseQty(city, 'steel', 'elites', toStockUnits(97));
+    setWarehouseQty(city, 'hitech', 'elites', toStockUnits(500));
 
     const isSteelChain = sector === 'iron' || sector === 'coal';
     const access = {
