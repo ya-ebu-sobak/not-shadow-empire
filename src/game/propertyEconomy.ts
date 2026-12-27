@@ -5974,7 +5974,7 @@ export function runCityPropertyTurn(
           });
         }
         if (paidPool > 0) {
-          privateLossCallRemainingCents[owner] = Math.max(0, poolCap - paidPool);
+          privateLossCallRemainingCents[owner] = Math.max(0, rawPoolCap - paidPool);
           a.equityCents[owner] += paidPool;
           a.lastFundingSource = `investPool:${owner}`;
           injected += paidPool;
