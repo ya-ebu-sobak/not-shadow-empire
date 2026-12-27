@@ -8360,8 +8360,7 @@ function runCityPaybackInvestment(
   const getTotalCriticalSteelReserveUnits = (): number =>
     Math.max(
       getCgfReserveUnits() + (hasStartedSteelChain() ? getChainReserveUnits() : 0),
-      Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0)) +
-        Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0))
+      criticalSteelReserveRemaining
     );
 
   let consumerGoodsBlockReason: string | undefined;
