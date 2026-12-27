@@ -180,9 +180,9 @@ function disableCriticalSteelReservesForPoliceTest(state: GameState, city: City)
   );
   for (const tile of state.tiles) {
     if (tile.owner !== city.owner || (tile.regionCityId && tile.regionCityId !== city.id)) continue;
-    if (tile.deposit?.type === 'iron' || tile.deposit?.type === 'coal') {
-      tile.deposit.reserves = 0;
-    }
+    // Remove the deposits entirely: an exhausted deposit should not be treated as a
+    // latent candidate by any future site-selection/reserve path.
+    tile.deposit = undefined;
     // charcoal_kiln requires a viable forest site.
     tile.forestTimber = 0;
   }
