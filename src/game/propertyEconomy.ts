@@ -7561,12 +7561,11 @@ function attemptPoliceInvestmentForClass(
     const stateSteel = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'steel', 'state')) : 0;
     const stateHitech = city.owner >= 0 ? fromStockUnits(getWarehouseQty(city, 'hitech', 'state')) : 0;
     const stateSaleEnabled = isStateWarehouseSaleEnabled(state, city, 'steel');
+    // Keep the published floor equal to the actual warehouse policy floor.
+    // Critical chain protection is already reflected in stateSteelPurchasable.
     const stateSteelReserve =
       city.owner >= 0
-        ? fromStockUnits(
-            getStateMaterialReserveUnits(state, city, 'steel') +
-              Math.max(0, Math.trunc(policeMatAccess.criticalStateSteelReserveUnits ?? 0))
-          )
+        ? fromStockUnits(getStateMaterialReserveUnits(state, city, 'steel'))
         : 0;
     const stateSteelPurchasable =
       city.owner >= 0
