@@ -4638,6 +4638,23 @@ export function runCityPropertyTurn(
     }
   }
 
+  // Refresh holds after production has deposited this turn's fresh output.
+  // The earlier pre-production holds could cover only opening warehouse stock;
+  // without this refresh, village/consumer trades could take a projected fresh
+  // claim before the downstream factory's already-planned purchase is settled.
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
+    const reservations = plannedInputSellerUnits[resource];
+    if (!reservations) continue;
+    if (!inputHoldUnits[resource]) inputHoldUnits[resource] = {};
+    for (const ownerKey of OWNER_STOCK_ORDER) {
+      const planned = Math.max(0, Math.trunc(reservations[ownerKey] ?? 0));
+      inputHoldUnits[resource]![ownerKey] = Math.min(
+        Math.max(0, getWarehouseQty(city, resource, ownerKey)),
+        planned
+      );
+    }
+  }
+
   // Helper: settle a resource sale via PAY-ON-SALE.
   // Pays current-turn producer assets proportionally up to their unsold output FIRST;
   // any remainder drawn from pre-existing warehouse stock pays state/privatePool.
