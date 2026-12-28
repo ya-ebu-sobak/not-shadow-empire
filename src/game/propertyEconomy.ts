@@ -3509,7 +3509,7 @@ export function runCityPropertyTurn(
       );
       const stockRatio = Math.max(0, Math.min(1, purchasableUnits / requestedUnits));
       ratio = Math.min(ratio, stockRatio);
-      physicalRatio = Math.min(physicalRatio, stockRatio);
+      physicalRatio = Math.min(physicalRatio, externalRatio * stockRatio);
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
       inputs.push({ resource, requestedUnits, requestedAmount });
     }
