@@ -59,6 +59,7 @@ import {
   evaluateAssetSite,
   expandAssetForOwner,
   getCityTradableStock,
+  getAssetOperationalIssues,
   reduceCriticalSteelReserveForConstruction,
   getInputBuyMaterialAccessOptions,
   getMaterialKeyAvailUnits,
@@ -3466,6 +3467,47 @@ test('farm with lossStreak >= 3 and overstocked food throttles targetUtilization
   const sum2 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   assert.equal(farm.targetUtilization, 1, 'farm must recover targetUtilization once food cover drops below 12');
   assert.equal(sum2.driftCents, 0, 'money drift must remain 0');
+});
+
+test('low target utilization scales input demand and cash-limited procurement is not reported as raw shortage', () => {
+  const state = makeStartedTestState(966);
+  const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 1, 'low-util-cash-limited-mill');
+  asset.targetUtilization = 0.1;
+  asset.lossStreak = LOSS_CALL_MAX_STREAK + 1;
+  asset.lastRevenueCents = 0;
+  asset.lastOperatingCostCents = 10_000;
+  asset.cashCents = 0;
+
+  const classes = ensureCityClasses(city);
+  for (const key of ['workers', 'specialists', 'elites'] as const) {
+    classes[key].walletCents = 0;
+    classes[key].investPoolCents = 0;
+  }
+  syncCityLegacyMirrors(city);
+
+  // At 10% utilization the mill needs about 1.6 iron + 0.8 coal, not its
+  // full-capacity 16 iron + 8 coal. Keep enough stock for the reduced load.
+  setPrivateStockTotal(city, 'iron', 2);
+  setPrivateStockTotal(city, 'coal', 1);
+  setPrivateStockTotal(city, 'steel', 100);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), steel: 1 };
+
+  const ironBefore = getWarehouseTotal(city, 'iron', 'privateTotal');
+  const coalBefore = getWarehouseTotal(city, 'coal', 'privateTotal');
+  const ledger: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+
+  assert.equal(asset.targetUtilization, 0.1, 'persistent overstock loss keeps the 10% target');
+  assert.ok((asset.lastInputPhysicalRatio ?? 0) > 0.95, 'the reduced operating load is physically supplied');
+  assert.equal(asset.lastInputRatio, 0, 'zero cash and exhausted loss-call eligibility block procurement');
+  assert.equal(asset.lastOutput, 0, 'unfunded inputs must not be consumed or converted into output');
+  assert.equal(getWarehouseTotal(city, 'iron', 'privateTotal'), ironBefore);
+  assert.equal(getWarehouseTotal(city, 'coal', 'privateTotal'), coalBefore);
+  assert.ok(!ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:')), 'no input_buy occurs without funding');
+
+  const issues = getAssetOperationalIssues(state, asset);
+  assert.ok(issues.some((issue) => issue.message.includes('бюджетом/финансированием')), 'UI must identify the funding block');
+  assert.ok(!issues.some((issue) => issue.message.includes('Не хватает сырья')), 'UI must not claim raw-material shortage when physical stock covers the reduced load');
 });
 
 test('isCityFoodOrWaterDeficit ignores subsistence-diluted QoL scores when real deficits are zero', () => {
