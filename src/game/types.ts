@@ -204,6 +204,8 @@ export interface PropertyAsset {
   lastEnergyAllocated?: number;
   lastEnergyNeeded?: number;
   lastInputRatio?: number;
+  /** Fraction of requested inputs physically available before cash/funding limits. */
+  lastInputPhysicalRatio?: number;
   lastLisEff?: number;
   lastLossDownsize?: boolean;
   lastPaybackTurns?: number | null;
@@ -255,6 +257,7 @@ export interface PoliceMaterialShortageDetail {
   requiredHitech: number;
   privateSteel: number;
   stateSteel: number;
+  /** Required reserve threshold (ordinary floor or critical chain reserve), not physical warehouse stock. */
   stateSteelReserve: number;
   stateSteelPurchasable: number;
   stateSaleEnabled: boolean;

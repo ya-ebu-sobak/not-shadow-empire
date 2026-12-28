@@ -59,6 +59,11 @@ import {
   evaluateAssetSite,
   expandAssetForOwner,
   getCityTradableStock,
+  getAssetOperationalIssues,
+  reduceCriticalSteelReserveForConstruction,
+  getInputBuyMaterialAccessOptions,
+  getMaterialKeyAvailUnits,
+  computeCriticalSteelReserveUnits,
   getTotalForestTimberInRadius,
   getTreasuryPropertyFlowForecast,
   getWoodAssetRadius,
@@ -113,7 +118,7 @@ import {
   unwindAssetBufferRefund,
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
-import { isCityFoodOrWaterDeficit } from './security';
+import { classifyPoliceMaterialShortage, isCityFoodOrWaterDeficit } from './security';
 import { syncFactionStockpilesFromCities } from './logistics';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
 import {
@@ -123,13 +128,16 @@ import {
   getLiveOwnerKeys,
   getWarehouseQty,
   getWarehouseTotal,
+  getFreshClaimTotal,
+  makeFreshOutputRegistry,
+  recordFreshOutput,
   maxAffordableStockUnits,
   setWarehouseQty,
   splitStockUnits,
   toStockUnits,
   tradeStockAtomic,
 } from './warehouse';
-import type { AssetSector, City, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset } from './types';
+import type { AssetSector, City, GameState, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
@@ -163,6 +171,38 @@ function setPrivateStockTotal(city: City, resource: PhysicalResourceKey, qty: nu
     const q = split[k] ?? 0;
     if (q > 0) addWarehouseQty(city, resource, k, q);
   }
+}
+
+/** Remove every viable local iron/coal route so a test can isolate non-chain steel access. */
+function disableCriticalSteelReservesForPoliceTest(
+  state: GameState,
+  city: City,
+  isolateSteelInputConsumption = false
+): void {
+  const chainSectors = ['iron', 'coal', 'charcoal_kiln', 'steel_mill', 'recycler'] as const;
+  state.assets = state.assets.filter((asset) => {
+    if (asset.cityId !== city.id) return true;
+    if (chainSectors.includes(asset.sector as (typeof chainSectors)[number])) return false;
+    // The police sizing test seeds a precise 45-steel budget. Existing farms,
+    // pumps, housing, etc. must not spend that budget before police construction.
+    if (isolateSteelInputConsumption && (SECTOR_DEFS[asset.sector].inputsPerUnit.steel ?? 0) > 0) {
+      return false;
+    }
+    return true;
+  });
+  for (const tile of state.tiles) {
+    if (tile.owner !== city.owner || (tile.regionCityId && tile.regionCityId !== city.id)) continue;
+    // Remove the deposits entirely: an exhausted deposit should not be treated as a
+    // latent candidate by any future site-selection/reserve path.
+    tile.deposit = null;
+    // charcoal_kiln requires a viable forest site.
+    tile.forestTimber = 0;
+  }
+  // Keep the consumer-goods factory's higher-priority reserve out of police-only tests.
+  setPrivateStockTotal(city, 'goods', 1000);
+  const baseGoodsPrice = getBaseMarketPriceCents('goods');
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), goods: baseGoodsPrice };
+  city.marketPrices = { ...(city.marketPrices ?? {}), goods: baseGoodsPrice / 100 };
 }
 
 function seedPublicStock(city: City, resource: PhysicalResourceKey, qty: number): void {
@@ -811,6 +851,9 @@ test('steel_mill pays iron_mine for real inputs consumed and preserves zero drif
   tile.deposit = { type: 'iron', reserves: 5000, maxReserves: 5000, richness: 2, difficulty: 1 };
   setPublicStock(city, 'iron', 100);
   setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'steel', 1000); // cover the solar plant input and critical steel reserve
+  setPrivateStockTotal(city, 'steel', 100); // the private iron mine must buy its own steel input
+  setPrivateStockTotal(city, 'coal', 100); // the fully private mill cannot buy state coal
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
@@ -1185,6 +1228,13 @@ test('regression #3: energy shortage cuts production and updates pubEnergyRatio 
     s.cities = s.cities.filter((ct) => ct.owner !== f || ct.id === c.id);
     setPublicStock(c, 'iron', 100);
     setPublicStock(c, 'coal', 100);
+    setPrivateStockTotal(c, 'iron', 0);
+    setPrivateStockTotal(c, 'coal', 0);
+    s.autoTradeRules![f] = {
+      iron: { sellBalancePct: 100, sellAboveStock: 1 },
+      coal: { sellBalancePct: 100, sellAboveStock: 1 },
+    };
+    setPublicStock(c, 'steel', 1000); // solar panels consume steel; keep this test about energy allocation
     c.privateEco.citizenCreditsCents = 200000;
     c.privateEco.regionalPoolCents = 200000;
     s.treasuryCents[f] = 200000;
@@ -3419,6 +3469,54 @@ test('farm with lossStreak >= 3 and overstocked food throttles targetUtilization
   assert.equal(sum2.driftCents, 0, 'money drift must remain 0');
 });
 
+test('low target utilization scales input demand and cash-limited procurement is not reported as raw shortage', () => {
+  const state = makeStartedTestState(966);
+  const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 1, 'low-util-cash-limited-mill');
+  asset.targetUtilization = 0.1;
+  asset.lossStreak = LOSS_CALL_MAX_STREAK + 1;
+  asset.lastRevenueCents = 0;
+  asset.lastOperatingCostCents = 10_000;
+  asset.cashCents = 0;
+
+  const classes = ensureCityClasses(city);
+  for (const key of ['workers', 'specialists', 'elites'] as const) {
+    classes[key].walletCents = 0;
+    classes[key].investPoolCents = 0;
+  }
+  syncCityLegacyMirrors(city);
+
+  // At 10% utilization the mill needs about 1.6 iron + 0.8 coal, not its
+  // full-capacity 16 iron + 8 coal. Keep enough stock for the reduced load.
+  setPrivateStockTotal(city, 'iron', 2);
+  setPrivateStockTotal(city, 'coal', 1);
+  setPrivateStockTotal(city, 'steel', 100);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), steel: 1 };
+
+  const ironBefore = getWarehouseTotal(city, 'iron', 'privateTotal');
+  const ledger: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+
+  assert.equal(asset.targetUtilization, 0.1, 'persistent overstock loss keeps the 10% target');
+  assert.ok((asset.lastInputPhysicalRatio ?? 0) > 0.95, 'the reduced operating load is physically supplied');
+  assert.equal(asset.lastInputRatio, 0, 'zero cash and exhausted loss-call eligibility block procurement');
+  assert.equal(asset.lastOutput, 0, 'unfunded inputs must not be consumed or converted into output');
+  assert.equal(getWarehouseTotal(city, 'iron', 'privateTotal'), ironBefore);
+  // Private coal may still be bought by the state for essential household
+  // heating, so verify the mill itself did not consume any coal.
+  const millCoalConsumption = (state.stockLedger ?? []).filter(
+    (entry) =>
+      entry.cityId === city.id &&
+      entry.resource === 'coal' &&
+      entry.reason.startsWith('input_buy:steel_mill:')
+  );
+  assert.equal(millCoalConsumption.length, 0, 'unfunded steel_mill must not consume coal');
+  assert.ok(!ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:')), 'no input_buy occurs without funding');
+
+  const issues = getAssetOperationalIssues(state, asset);
+  assert.ok(issues.some((issue) => issue.message.includes('бюджетом/финансированием')), 'UI must identify the funding block');
+  assert.ok(!issues.some((issue) => issue.message.includes('Не хватает сырья')), 'UI must not claim raw-material shortage when physical stock covers the reduced load');
+});
+
 test('isCityFoodOrWaterDeficit ignores subsistence-diluted QoL scores when real deficits are zero', () => {
   const state = makeStartedTestState(42);
   const city = state.cities.find((c) => c.owner === state.currentFaction)!;
@@ -3564,6 +3662,7 @@ test('security_hq private police construction handles partial steel, reports exa
   const state = makeStartedTestState(809);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
+  disableCriticalSteelReservesForPoliceTest(state, city, true);
   state.cities = state.cities.filter((c) => c.owner !== faction || c.id === city.id);
   state.villages = [];
   // Keep city healthy with zero food/water deficit
@@ -3575,8 +3674,22 @@ test('security_hq private police construction handles partial steel, reports exa
   setPrivateStockTotal(city, 'water', 500);
   setPublicStock(city, 'hitech', 200);
   setPrivateStockTotal(city, 'hitech', 200);
-  // Remove existing police assets
+  // Remove existing police assets and provide enough fixed solar capacity so
+  // the energy-priority opening cannot consume the police test's steel budget.
   state.assets = state.assets.filter((a) => !(a.cityId === city.id && a.sector === 'security_hq'));
+  state.assets.push({
+    id: 'security-test-power',
+    cityId: city.id,
+    hexId: null,
+    sector: 'solar_panel',
+    units: 100,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    lossStreak: 0,
+  });
   // Fund elites richly
   const cls = ensureCityClasses(city);
   cls.elites.walletCents = 200_000;
@@ -3619,11 +3732,26 @@ test('security_hq private police construction handles partial steel, reports exa
   setPublicStock(city, 'steel', 0);
   setPrivateStockTotal(city, 'steel', 45);
   const worldBeforeOpen = sumAllMoneyCents(state);
-  const sumOpen = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
+  const steelLedger: MoneyTransferRecord[] = [];
+  const sumOpen = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: false,
+    ledger: steelLedger,
+  });
   assert.equal(sumOpen.driftCents, 0);
   assert.equal(sumAllMoneyCents(state) - sumOpen.salvagedCreditsCents, worldBeforeOpen);
   const openedPolice = state.assets.find((a) => a.cityId === city.id && a.sector === 'security_hq' && a.units > 0);
-  assert.ok(openedPolice, 'adaptive step sizing must open a 1-unit private police asset with 45 private steel');
+  assert.ok(
+    openedPolice,
+    [
+      'adaptive step sizing must open a 1-unit private police asset with 45 private steel',
+      `stopReason=${city.policeInvestStopReason ?? 'none'}`,
+      `stopDetail=${JSON.stringify(city.policeInvestStopDetail ?? null)}`,
+      `privateSteelRemaining=${getWarehouseTotal(city, 'steel', 'privateTotal')}`,
+      `stateSteel=${getWarehouseTotal(city, 'steel', 'state')}`,
+      
+    ].join('; ')
+  );
   assert.equal(openedPolice!.units, 1);
 
   // Case 4: state sale flag ON with sellAboveStock = 100, state steel = 130 (surplus 30), private steel = 0 -> expands using surplus, keeps reserve >= 100
@@ -3655,6 +3783,7 @@ test('percentage-mode state steel sale enforces default reserve and police diagn
   state.assets = state.assets.filter(
     (a) => !(a.cityId === city.id && (a.sector === 'security_hq' || a.sector === 'recycler' || a.sector === 'steel_mill'))
   );
+  disableCriticalSteelReservesForPoliceTest(state, city);
   const cls = ensureCityClasses(city);
   cls.workers.walletCents = 200_000;
   cls.workers.investPoolCents = 0;
@@ -4038,6 +4167,13 @@ test('high goods deficit raises goods price despite locked state reserve, protec
   setPrivateStockTotal(city, 'goods', 0);
   setPublicStock(city, 'goods', 500); // huge locked state reserve must NOT depress price!
   setPrivateStockTotal(city, 'steel', 0);
+  // Each candidate owner must have its own private materials: construction
+  // purchases are owner-keyed, so an aggregate private balance is not enough.
+  setWarehouseQty(city, 'steel', 'workers', 0);
+  setWarehouseQty(city, 'steel', 'specialists', 0);
+  setWarehouseQty(city, 'steel', 'elites', 0);
+  setWarehouseQty(city, 'hitech', 'specialists', 500);
+  setWarehouseQty(city, 'hitech', 'elites', 500);
   setPublicStock(city, 'steel', 200); // locked state steel must block opening and log exact reason!
   syncDisplayCreditsFromCents(state);
 
@@ -4064,17 +4200,34 @@ test('high goods deficit raises goods price despite locked state reserve, protec
     `expected no_accessible_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
 
-  // Partial private steel (20): verify concrete insufficient_steel diagnostic with exact breakdown.
-  setPrivateStockTotal(city, 'steel', 20);
+  // Keep this regression focused on the urgent goods-factory path. The first
+  // AI pass may start an iron/coal link using other available resources; that
+  // correctly activates the critical steel-chain reserve and would protect the
+  // private steel supplied below. Remove only those incidental chain assets so
+  // the later assertions test CGF access when no steel chain has been started.
+  const removeIncidentalSteelChainAssets = () => {
+    state.assets = state.assets.filter(
+      (asset) =>
+        asset.cityId !== city.id ||
+        !['iron', 'coal', 'charcoal_kiln', 'steel_mill'].includes(asset.sector)
+    );
+  };
+  removeIncidentalSteelChainAssets();
+
+  // Partial private steel (20 display units) in each candidate owner's own warehouse.
+  setWarehouseQty(city, 'steel', 'specialists', toStockUnits(20));
+  setWarehouseQty(city, 'steel', 'elites', toStockUnits(20));
   const summaryPartial = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summaryPartial.driftCents, 0, 'money must remain strictly conserved with partial steel');
   assert.ok(
     city.consumerGoodsOpenBlockReason?.includes('insufficient_steel'),
     `expected insufficient_steel block reason, got: ${city.consumerGoodsOpenBlockReason}`
   );
+  removeIncidentalSteelChainAssets();
 
-  // Now provide ample private steel (200) and cash: private AI must open consumer_goods_factory itself with zero drift.
-  setPrivateStockTotal(city, 'steel', 200);
+  // Now provide ample private steel (200 display units) to each candidate owner and cash.
+  setWarehouseQty(city, 'steel', 'specialists', toStockUnits(200));
+  setWarehouseQty(city, 'steel', 'elites', toStockUnits(200));
   const summary2 = runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
   assert.equal(summary2.driftCents, 0, 'money must remain strictly conserved when AI opens factory');
   const openedCgf = state.assets.find((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory');
@@ -4130,8 +4283,8 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     id: 'test-nuke-power',
     cityId: city.id,
     hexId: asset.hexId,
-    sector: 'nuclear_plant',
-    units: 2,
+    sector: 'solar_panel',
+    units: 10,
     hardCap: 100,
     investmentBufferCents: 0,
     equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
@@ -4139,8 +4292,7 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     builtTurn: 1,
     lossStreak: 0,
   });
-  setPrivateStockTotal(city, 'uranium', 100);
-  setPrivateStockTotal(city, 'water', 200);
+  setPublicStock(city, 'steel', 1000); // cover the critical reserve so private solar can consume its steel input
   setPrivateStockTotal(city, 'steel', 100);
   city.marketPricesCents!.steel = 330; // 50% of 6.60 base price
   city.marketPrices!.steel = 3.3;
@@ -4172,6 +4324,333 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
     'steel_mill must not consume iron without coal'
   );
   assert.ok(sumNoCoal.lisUsed < sumWithCoal.lisUsed - 8, 'idle steel_mill with inputRatio=0 must drop its 9.0 LIS demand');
+});
+
+test('private solar buys operational steel while the steel-chain construction reserve is active', () => {
+  const state = makeStartedTestState(965);
+  state.turn = 16;
+  const { city, asset } = prepareLossTestAsset(state, 'solar_panel', 10, 'solar-operational-steel');
+  asset.builtTurn = 15;
+  asset.cashCents = 100_000;
+
+  // A live iron + coal link and positive steel demand activate the reserve
+  // for the missing steel mill, while the solar panel remains fully private.
+  state.assets.push(
+    {
+      id: 'solar-reserve-iron',
+      cityId: city.id,
+      hexId: null,
+      sector: 'iron',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    },
+    {
+      id: 'solar-reserve-coal',
+      cityId: city.id,
+      hexId: null,
+      sector: 'coal',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    }
+  );
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), steel: 100 };
+  state.autoTradeRules![city.owner] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  setPrivateStockTotal(city, 'steel', 100);
+  setPublicStock(city, 'steel', 0);
+
+  const beforePrivateSteel = getWarehouseTotal(city, 'steel', 'privateTotal');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok((summary.consumed.steel ?? 0) > 0, 'solar must consume operational steel');
+  assert.ok((asset.lastInputRatio ?? 0) > 0.95, 'the active construction reserve must not throttle solar inputs');
+  assert.ok((asset.lastOutput ?? 0) > 0, 'solar must continue generating energy');
+  assert.ok(
+    getWarehouseTotal(city, 'steel', 'privateTotal') < beforePrivateSteel,
+    'the solar panel must pay for its private steel input'
+  );
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:solar_panel:steel:')),
+    'operational steel must be purchased through the normal input trade'
+  );
+});
+
+test('runCityPropertyTurn buys only the inputs that production is allowed to consume', () => {
+  const scenarios = [
+    { label: 'fully private, state sale disabled', stateEquityCents: 0, saleEnabled: false, expectedRatio: 0 },
+    { label: 'fully private, state sale enabled', stateEquityCents: 0, saleEnabled: true, expectedRatio: 1 },
+    { label: '10% state share, state sale enabled', stateEquityCents: 100_000, saleEnabled: true, expectedRatio: 1 },
+    { label: '10% state share with state sale disabled', stateEquityCents: 100_000, saleEnabled: false, expectedRatio: 0 },
+    { label: '100% state share with state sale disabled', stateEquityCents: 1_000_000, saleEnabled: false, expectedRatio: 1 },
+  ];
+
+  for (let i = 0; i < scenarios.length; i++) {
+    const scenario = scenarios[i];
+    const state = makeStartedTestState(760 + i);
+    state.turn = 16;
+    const faction = state.currentFaction;
+    const { city, asset } = prepareLossTestAsset(
+      state,
+      'steel_mill',
+      10,
+      `input-preflight-${i}`,
+      scenario.stateEquityCents
+    );
+    asset.builtTurn = 15;
+    state.assets.push({
+      id: `input-preflight-power-${i}`,
+      cityId: city.id,
+      hexId: asset.hexId,
+      sector: 'solar_panel',
+      units: 10,
+      hardCap: 100,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+      cashCents: 100_000,
+      builtTurn: 1,
+      lossStreak: 0,
+    });
+
+    setPublicStock(city, 'iron', 100);
+    setPublicStock(city, 'coal', 100);
+    setPublicStock(city, 'steel', 1000);
+    setPrivateStockTotal(city, 'steel', 1000);
+    setPrivateStockTotal(city, 'iron', 0);
+    setPrivateStockTotal(city, 'coal', 0);
+    state.autoTradeRules![faction] = scenario.saleEnabled
+      ? {
+          iron: { sellBalancePct: 100, sellAboveStock: 1 },
+          coal: { sellBalancePct: 100, sellAboveStock: 1 },
+        }
+      : {};
+
+    const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+      ledger,
+    });
+
+    assert.ok(
+      Math.abs((asset.lastInputRatio ?? 0) - scenario.expectedRatio) <= 0.02,
+      `${scenario.label}: expected input ratio ${scenario.expectedRatio}, got ${asset.lastInputRatio}`
+    );
+    const ironBought =
+      (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
+    assert.ok(
+      Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02,
+      `${scenario.label}: planned iron consumption must equal paid iron purchases`
+    );
+    const cottageIronUsed =
+      summary.cottageInputResource === 'iron' ? summary.cottageInputConsumed ?? 0 : 0;
+    const ironAfter = getWarehouseTotal(city, 'iron', 'total');
+    assert.ok(
+      Math.abs(ironBefore - ironAfter - ironBought - cottageIronUsed) <= 0.03,
+      `${scenario.label}: warehouse iron delta must equal purchases plus cottage use`
+    );
+
+    if (scenario.expectedRatio > 0 && scenario.stateEquityCents < 1_000_000) {
+      assert.ok(
+        ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:iron:')),
+        `${scenario.label}: external input purchase must be paid through the ledger`
+      );
+    } else if (scenario.expectedRatio > 0) {
+      assert.ok(
+        (summary.publicConsumed.iron ?? 0) > 0,
+        `${scenario.label}: state-owned production must still settle its internal input transfer`
+      );
+    } else {
+      assert.equal(ironBought, 0, `${scenario.label}: no input should be consumed without an accessible seller`);
+    }
+
+    // lastWorkersNeeded is already reduced by targetUtilization. Output is
+    // calculated against full-capacity labor, so use the same denominator here.
+    const fullWorkersNeeded = asset.units * SECTOR_DEFS.steel_mill.workersPerUnit;
+    const laborRatio =
+      fullWorkersNeeded > 0
+        ? (asset.lastWorkersAllocated ?? 0) / fullWorkersNeeded
+        : 1;
+    const energyRatio =
+      (asset.lastEnergyNeeded ?? 0) > 0
+        ? (asset.lastEnergyAllocated ?? 0) / (asset.lastEnergyNeeded ?? 1)
+        : 1;
+    const expectedOutput =
+      SECTOR_DEFS.steel_mill.outputPerUnit *
+      asset.units *
+      laborRatio *
+      energyRatio *
+      (asset.lastInputRatio ?? 0) *
+      (asset.lastLisEff ?? 1);
+    assert.ok(
+      Math.abs((asset.lastOutput ?? 0) - expectedOutput) <= 0.6,
+      `${scenario.label}: output must be scaled by the actually purchasable input ratio`
+    );
+  }
+});
+
+test('runCityPropertyTurn preflights fuel inputs before calculating energy production', () => {
+  const state = makeStartedTestState(767);
+  state.turn = 16;
+  const { city, asset } = prepareLossTestAsset(state, 'coal_power', 2, 'fuel-input-preflight');
+  asset.cashCents = 100_000;
+  asset.builtTurn = 15;
+  setPrivateStockTotal(city, 'coal', 0.75);
+  setPrivateStockTotal(city, 'water', 100);
+  setPrivateStockTotal(city, 'steel', 100);
+  setPublicStock(city, 'steel', 10_000);
+  setPublicStock(city, 'steel', 100);
+
+  const coalBefore = getWarehouseTotal(city, 'coal', 'total');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok(Math.abs((asset.lastInputRatio ?? 0) - 0.5) <= 0.02);
+  const coalBought =
+    (summary.publicConsumed.coal ?? 0) + (summary.privateConsumed.coal ?? 0);
+  assert.ok(Math.abs((summary.consumed.coal ?? 0) - coalBought) <= 0.02);
+  assert.ok(
+    Math.abs(
+      coalBefore - getWarehouseTotal(city, 'coal', 'total') - coalBought
+    ) <= 0.02,
+    'coal warehouse depletion must equal the paid fuel input'
+  );
+  const laborRatio =
+    (asset.lastWorkersNeeded ?? 0) > 0
+      ? (asset.lastWorkersAllocated ?? 0) / (asset.lastWorkersNeeded ?? 1)
+      : 1;
+  const expectedEnergy =
+    SECTOR_DEFS.coal_power.energyProdPerUnit *
+    asset.units *
+    laborRatio *
+    (asset.lastInputRatio ?? 0);
+  assert.ok(
+    Math.abs((asset.lastOutput ?? 0) - expectedEnergy) <= 0.2,
+    'energy output must scale with the amount of fuel actually purchased'
+  );
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:coal_power:coal:')),
+    'fuel purchase must be settled through the normal input-buy ledger'
+  );
+});
+
+test('runCityPropertyTurn divides a shared input stock between two same-tier enterprises', () => {
+  const state = makeStartedTestState(765);
+  state.turn = 16;
+  const { city, asset: first } = prepareLossTestAsset(state, 'steel_mill', 10, 'shared-input-mill-a');
+  first.builtTurn = 15;
+  first.cashCents = 100_000;
+  const second: PropertyAsset = {
+    ...first,
+    id: 'shared-input-mill-b',
+    equityCents: { ...first.equityCents },
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+  };
+  state.assets.push(second);
+  state.assets.push({
+    id: 'shared-input-power',
+    cityId: city.id,
+    hexId: first.hexId,
+    sector: 'solar_panel',
+    units: 10,
+    hardCap: 100,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+    cashCents: 200_000,
+    builtTurn: 1,
+    lossStreak: 0,
+  });
+
+  setPublicStock(city, 'iron', 0);
+  setPublicStock(city, 'coal', 0);
+  setPrivateStockTotal(city, 'iron', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.iron!);
+  setPrivateStockTotal(city, 'coal', 10 * SECTOR_DEFS.steel_mill.inputsPerUnit!.coal!);
+  setPublicStock(city, 'steel', 1000);
+  setPrivateStockTotal(city, 'steel', 1000);
+  const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok(Math.abs((first.lastInputRatio ?? 0) - 0.67) <= 0.02, `first mill input ratio ${first.lastInputRatio}`);
+  assert.ok(Math.abs((second.lastInputRatio ?? 0) - 0.33) <= 0.02, `second mill input ratio ${second.lastInputRatio}`);
+  const ironBought =
+    (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
+  assert.ok(Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02);
+  const ironAfter = getWarehouseTotal(city, 'iron', 'total');
+  assert.ok(
+    Math.abs(ironBefore - ironAfter - ironBought) <= 0.03,
+    'warehouse iron depletion must equal the purchases made by both mills'
+  );
+  assert.ok(first.lastOutput! > 0 && second.lastOutput! > 0, 'both mills must receive a share of the stock');
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:iron:')),
+    'the shared iron must be paid for through normal input purchases'
+  );
+});
+
+test('runCityPropertyTurn does not consume inputs when neither the enterprise nor its owners can fund them', () => {
+  const state = makeStartedTestState(766);
+  state.turn = 16;
+  const faction = state.currentFaction;
+  const { city, asset } = prepareLossTestAsset(state, 'steel_mill', 10, 'unfunded-input-mill', 1_000_000);
+  asset.builtTurn = 15;
+  state.treasuryCents[faction] = 0;
+  const cls = ensureCityClasses(city);
+  for (const owner of ['workers', 'specialists', 'elites'] as const) {
+    cls[owner].walletCents = 0;
+    cls[owner].investPoolCents = 0;
+  }
+  syncCityLegacyMirrors(city);
+  state.assets.push({
+    id: 'unfunded-input-power',
+    cityId: city.id,
+    hexId: asset.hexId,
+    sector: 'solar_panel',
+    units: 10,
+    hardCap: 100,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 120_000 },
+    cashCents: 100_000,
+    builtTurn: 1,
+    lossStreak: 0,
+  });
+  setPublicStock(city, 'iron', 100);
+  setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'steel', 1000);
+  setPrivateStockTotal(city, 'steel', 1000);
+  const ironBefore = getWarehouseTotal(city, 'iron', 'total');
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+
+  assert.equal(asset.lastInputRatio, 0, 'unfunded state enterprise must not plan physical input consumption');
+  assert.equal(summary.consumed.iron ?? 0, 0);
+  assert.equal(getWarehouseTotal(city, 'iron', 'total'), ironBefore);
+  assert.equal(asset.lastOutput, 0, 'no paid iron means no steel output');
 });
 
 test('steel_mill opening requires logistics connectivity and positive free coal', () => {
@@ -5510,3 +5989,394 @@ test('private co-investment funds an eligible expansion from all class investPoo
 
 
 
+
+
+test('critical steel reserve includes undiscovered iron deposits before exploration', () => {
+  const state = makeStartedTestState(960);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  const tile = state.tiles.find(
+    (candidate) =>
+      candidate.owner === city.owner &&
+      (!candidate.regionCityId || candidate.regionCityId === city.id) &&
+      candidate.x !== city.x &&
+      candidate.y !== city.y
+  )!;
+  tile.deposit = {
+    type: 'iron',
+    reserves: 5000,
+    maxReserves: 5000,
+    richness: 2,
+    difficulty: 1,
+  };
+  const hiddenSite = evaluateAssetSite(state, city, 'iron', tile);
+  assert.equal(hiddenSite.valid, true, 'an undiscovered deposit must still be a viable reserve target');
+  const openingSteel = (sector: AssetSector) =>
+    sector === 'iron' ? 11 : sector === 'coal' ? 17 : sector === 'steel_mill' ? 23 : 29;
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: false,
+    hasIronSite: hiddenSite.valid,
+    hasRecyclerIronSupply: false,
+    hasCoalLink: false,
+    hasCoalSite: true,
+    hasKilnSite: false,
+    hasSteelMill: false,
+    openingSteelUnits: openingSteel,
+  });
+  assert.equal(reserve, 51, 'reserve must include the iron mine, coal link and steel mill');
+});
+
+test('recycler iron supply without deposits reserves only coal link and steel mill', () => {
+  const openingSteel = (sector: AssetSector) =>
+    sector === 'iron' ? 11 : sector === 'coal' ? 17 : sector === 'steel_mill' ? 23 : 29;
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: false,
+    hasIronSite: false,
+    hasRecyclerIronSupply: true,
+    hasCoalLink: false,
+    hasCoalSite: false,
+    hasKilnSite: true,
+    hasSteelMill: false,
+    openingSteelUnits: openingSteel,
+  });
+  assert.equal(reserve, 52, 'no steel should be reserved for an impossible iron mine');
+});
+
+test('state standard steel reserve never spills onto private stock or blocks private construction purchases', () => {
+  const sectors = ['consumer_goods_factory', 'iron', 'coal'] as const;
+  for (const sector of sectors) {
+    const state = makeStartedTestState(970);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    // Material consumption also charges the buyer for private stock. Keep the
+    // test focused on steel access/consumption rather than fixture insolvency.
+    const classes = ensureCityClasses(city);
+    // The consumer-goods factory also purchases hitech; fund every possible
+    // private seller/buyer class so this regression isolates material access.
+    classes.workers.walletCents = 5_000_000_000_000;
+    classes.specialists.walletCents = 5_000_000_000_000;
+    classes.elites.walletCents = 5_000_000_000_000;
+    syncCityLegacyMirrors(city);
+    state.autoTradeRules![faction] = {
+      steel: { sellBalancePct: 100, sellAboveStock: 997 },
+    };
+    setPublicStock(city, 'steel', 200);
+    setPrivateStockTotal(city, 'steel', 500);
+    const criticalReserve = toStockUnits(36);
+    const access = {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: criticalReserve,
+    };
+
+    const privateKeys: OwnerKey[] = ['workers', 'specialists', 'elites'];
+    const privateAvailable = privateKeys.reduce(
+      (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+      0
+    );
+    assert.equal(privateAvailable, toStockUnits(500), `${sector}: state reserve must not reduce private steel`);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      0,
+      `${sector}: 997-unit state reserve must protect the 200 state steel`
+    );
+
+    const check = checkAssetMaterialCost(city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1, access);
+    assert.equal(check.ok, true, `${sector}: private construction must see local private steel; ${check.reason ?? ''}`);
+    assert.equal(check.remoteSteel ?? 0, 0, `${sector}: this test must not rely on undelivered remote steel`);
+    assert.ok((check.localAvail?.steel ?? 0) >= check.cost.steel, `${sector}: local stock must cover the full material cost`);
+    const privateBefore = getWarehouseTotal(city, 'steel', 'privateTotal');
+    const consumed = consumeAssetMaterialCost(
+      city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1,
+      { ...access, reason: `test_private_standard_reserve:${sector}` }
+    );
+    assert.equal(consumed.ok, true, `${sector}: private construction must consume its steel; reason=${consumed.reason ?? 'none'}`);
+    assert.equal(
+      Number((privateBefore - getWarehouseTotal(city, 'steel', 'privateTotal')).toFixed(2)),
+      check.cost.steel,
+      `${sector}: private construction must spend the exact steel cost from private stock`
+    );
+  }
+
+  // steel_mill's opening cost exceeds 100, but its material check must still
+  // recognize the entire private balance instead of reporting 0/required.
+  const millState = makeStartedTestState(971);
+  const millFaction = millState.currentFaction;
+  const millCity = millState.cities.find((c) => c.owner === millFaction)!;
+  millState.autoTradeRules![millFaction] = {
+    steel: { sellBalancePct: 100, sellAboveStock: 997 },
+  };
+  setPublicStock(millCity, 'steel', 200);
+  setPrivateStockTotal(millCity, 'steel', 100);
+  const millCheck = checkAssetMaterialCost(
+    millCity,
+    'elites',
+    'steel_mill',
+    1,
+    true,
+    millState,
+    millCity.x,
+    millCity.y,
+    0,
+    1,
+    {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: toStockUnits(36),
+    }
+  );
+  assert.equal(millCheck.localAvail?.steel, 100, 'steel_mill must see all 100 private steel');
+});
+
+test('state sale reserve 997 protects 190 state steel without blocking 97 private steel buyers', () => {
+  const sectors = ['security_hq', 'consumer_goods_factory', 'iron', 'coal'] as const;
+  for (const sector of sectors) {
+    const state = makeStartedTestState(971);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    const classes = ensureCityClasses(city);
+    classes.workers.walletCents = 5_000_000_000_000;
+    classes.specialists.walletCents = 5_000_000_000_000;
+    classes.elites.walletCents = 5_000_000_000_000;
+    syncCityLegacyMirrors(city);
+    state.autoTradeRules![faction] = {
+      steel: { sellBalancePct: 100, sellAboveStock: 997 },
+    };
+    assert.equal(isStateWarehouseSaleEnabled(state, city, 'steel'), true);
+    setPublicStock(city, 'steel', 190);
+    // Clear fixture starting stock, then put exact balances on the buyer.
+    // setWarehouseQty accepts integer stock units, not display units.
+    setWarehouseQty(city, 'steel', 'workers', 0);
+    setWarehouseQty(city, 'steel', 'specialists', 0);
+    setWarehouseQty(city, 'steel', 'elites', toStockUnits(97));
+    setWarehouseQty(city, 'hitech', 'workers', 0);
+    setWarehouseQty(city, 'hitech', 'specialists', 0);
+    setWarehouseQty(city, 'hitech', 'elites', toStockUnits(500));
+
+    const isSteelChain = sector === 'iron' || sector === 'coal';
+    const access = {
+      enforceStateSaleFlag: true,
+      allowStateSurplusAboveReserve: true,
+      privateKeysFirst: true,
+      criticalStateSteelReserveUnits: toStockUnits(isSteelChain ? 300 : 36),
+      preservePrivateSteel: isSteelChain,
+    };
+    const privateKeys: OwnerKey[] = ['workers', 'specialists', 'elites'];
+    const privateAvailable = privateKeys.reduce(
+      (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+      0
+    );
+    assert.equal(privateAvailable, toStockUnits(97), `${sector}: all 97 private steel must remain available`);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      0,
+      `${sector}: the 997 state reserve must protect all 190 state steel`
+    );
+
+    const check = checkAssetMaterialCost(city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1, access);
+    assert.equal(check.ok, true, `${sector}: buyer must pass the local material check; ${check.reason ?? ''}`);
+    assert.equal(check.remoteSteel ?? 0, 0, `${sector}: this regression must not rely on remote steel`);
+    assert.equal(check.localAvail?.steel, 97, `${sector}: material check must see all 97 private steel`);
+
+    const privateBefore = getWarehouseTotal(city, 'steel', 'privateTotal');
+    const consumed = consumeAssetMaterialCost(
+      city, 'elites', sector, 1, true, state, city.x, city.y, 0, 1,
+      { ...access, reason: `test_state_sale_reserve_997:${sector}` }
+    );
+    assert.equal(consumed.ok, true, `${sector}: buyer must be able to spend private steel; reason=${consumed.reason ?? 'none'}`);
+    assert.equal(
+      Number((privateBefore - getWarehouseTotal(city, 'steel', 'privateTotal')).toFixed(2)),
+      check.cost.steel,
+      `${sector}: steel cost must be deducted from private stock`
+    );
+  }
+});
+
+test('police state_steel_below_reserve diagnostic includes the shortage details', () => {
+  const detail = classifyPoliceMaterialShortage({
+    classKey: 'elites',
+    isOpening: true,
+    chunkUnits: 1,
+    requiredSteel: 30,
+    requiredHitech: 0,
+    privateSteel: 97,
+    stateSteel: 190,
+    stateSteelReserve: 997,
+    stateSteelPurchasable: 0,
+    stateSaleEnabled: true,
+    remoteSteel: 0,
+    privateHitech: 0,
+    stateHitech: 0,
+    estimatedMaterialCostCents: 0,
+    estimatedBuildCostCents: 0,
+    investPoolCents: 0,
+  });
+  assert.equal(detail.cause, 'state_steel_below_reserve');
+  assert.ok(detail.message.includes('гос. доступно 0.0 из 190.0'));
+  assert.ok(detail.message.includes('требуемый резерв 997.0'));
+  assert.ok(detail.message.includes('причина: госсталь на складе не превышает резерв'));
+});
+
+test('locked state steel still covers the private critical steel reserve', () => {
+  const state = makeStartedTestState(961);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  setPublicStock(city, 'steel', 100);
+  setPrivateStockTotal(city, 'steel', 100);
+  const reserve = toStockUnits(150);
+  const availablePrivate = () =>
+    (['workers', 'specialists', 'elites'] as const).reduce(
+      (sum, key) =>
+        sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, {
+          criticalStateSteelReserveUnits: reserve,
+        }),
+      0
+    );
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 0, sellAboveStock: 0 };
+  assert.equal(availablePrivate(), toStockUnits(50),
+    'locked state steel counts toward the physical critical reserve even though private buyers cannot purchase it');
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 100, sellAboveStock: 0.01 };
+  assert.equal(availablePrivate(), toStockUnits(50),
+    'when state sales are enabled, the 100 state steel covers that part of the 150 reserve');
+});
+
+test('steel-chain reserve is consumed sequentially against live owner-key balances', () => {
+  const state = makeStartedTestState(962);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  const keys: OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
+  for (const key of keys) setWarehouseQty(city, 'steel', key, 100);
+  const availableTotal = (reserve: number) =>
+    keys.reduce(
+      (sum, key) =>
+        sum + getMaterialKeyAvailUnits(city, 'state', key, 'steel', state, {
+          criticalStateSteelReserveUnits: reserve,
+        }),
+      0
+    );
+  let reserveRemaining = 250;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Chain link #1 consumes the state portion of the protected reserve.
+  addWarehouseQty(city, 'steel', 'state', -100);
+  reserveRemaining -= 100;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Chain link #2 consumes the next live key; the remaining reserve follows current stock.
+  addWarehouseQty(city, 'steel', 'workers', -100);
+  reserveRemaining -= 100;
+  assert.equal(availableTotal(reserveRemaining), 150);
+
+  // Final chain input consumes the last protected slice without subtracting it twice.
+  addWarehouseQty(city, 'steel', 'specialists', -50);
+  reserveRemaining -= 50;
+  assert.equal(reserveRemaining, 0);
+  assert.equal(availableTotal(reserveRemaining), 150);
+});
+
+test('state:fresh input buy follows sale flag, with fully state-owned assets exempt', () => {
+  const state = makeStartedTestState(963);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  setPublicStock(city, 'steel', 100);
+
+  state.autoTradeRules![faction] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  const freshOutput = makeFreshOutputRegistry();
+  recordFreshOutput(freshOutput, 'steel', 'fresh-state-asset', 'state', toStockUnits(5));
+  const isStateFreshPurchase = getFreshClaimTotal(freshOutput, 'steel', 'state') > 0;
+  const mixedAccess = getInputBuyMaterialAccessOptions(0.1, isStateFreshPurchase, 0);
+  assert.equal(mixedAccess.enforceStateSaleFlag, true);
+  assert.equal(
+    getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, mixedAccess),
+    0,
+    'mixed/private buyers cannot buy stored or same-turn fresh state steel when sale is disabled'
+  );
+
+  const stateOwnedAccess = getInputBuyMaterialAccessOptions(1, false, 0);
+  assert.equal(stateOwnedAccess.enforceStateSaleFlag, false);
+  assert.ok(
+    getMaterialKeyAvailUnits(city, 'state', 'state', 'steel', state, stateOwnedAccess) > 0,
+    'fully state-owned assets can take state stock regardless of the sale flag'
+  );
+
+  state.autoTradeRules![faction]!.steel = { sellBalancePct: 100, sellAboveStock: 0.01 };
+  assert.ok(
+    getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, mixedAccess) > 0,
+    'mixed/private buyers can buy state surplus once sale is enabled'
+  );
+
+  assert.ok(isStateFreshPurchase, 'same-turn state production must be identified as fresh output');
+});
+
+test('state-warehouse input availability respects steel reserve but not asset equity share', () => {
+  const state = makeStartedTestState(972);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.autoTradeRules![faction] = {
+    steel: { sellBalancePct: 100, sellAboveStock: 0.01 },
+  };
+  setPublicStock(city, 'steel', 100);
+  const reserve = toStockUnits(20);
+  for (const stateShare of [0, 0.1, 0.9, 0.999]) {
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, reserve);
+    assert.equal(
+      getMaterialKeyAvailUnits(city, 'elites', 'state', 'steel', state, access),
+      toStockUnits(80),
+      `state share ${stateShare} must not cap purchases or alter the steel reserve`
+    );
+  }
+});
+
+test('critical steel reserve is zero when no coal, coal site, or kiln site can complete the chain', () => {
+  const reserve = computeCriticalSteelReserveUnits({
+    steelDemand: true,
+    hasIronAsset: true,
+    hasIronSite: false,
+    hasRecyclerIronSupply: false,
+    hasCoalLink: false,
+    hasCoalSite: false,
+    hasKilnSite: false,
+    hasSteelMill: false,
+    openingSteelUnits: () => toStockUnits(50),
+  });
+  assert.equal(reserve, 0);
+});
+
+test('locked state steel does not reduce critical reserve coverage on private warehouses', () => {
+  const state = makeStartedTestState(964);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  state.autoTradeRules![city.owner] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  setPublicStock(city, 'steel', 200);
+  setPrivateStockTotal(city, 'steel', 100);
+  const access = { criticalStateSteelReserveUnits: toStockUnits(150) };
+  const privateAvailable = (['workers', 'specialists', 'elites'] as const).reduce(
+    (sum, key) => sum + getMaterialKeyAvailUnits(city, 'elites', key, 'steel', state, access),
+    0
+  );
+  assert.equal(privateAvailable, toStockUnits(100));
+});
+
+
+test('critical steel reserve is reduced only by explicit new-construction steel spend', () => {
+  const startingReserve = toStockUnits(80);
+  const newBuildRemaining = reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20));
+  assert.equal(newBuildRemaining, toStockUnits(60));
+  assert.equal(
+    reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20), false),
+    startingReserve,
+    'expanding an existing asset must not release construction reserve'
+  );
+  assert.equal(
+    reduceCriticalSteelReserveForConstruction(startingReserve, toStockUnits(20), false),
+    startingReserve,
+    'buying operational production inputs must not release construction reserve'
+  );
+});
