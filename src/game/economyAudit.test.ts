@@ -4277,6 +4277,69 @@ test('steel_mill consumes iron and produces steel at 50% steel price, and drops 
   assert.ok(sumNoCoal.lisUsed < sumWithCoal.lisUsed - 8, 'idle steel_mill with inputRatio=0 must drop its 9.0 LIS demand');
 });
 
+test('private solar buys operational steel while the steel-chain construction reserve is active', () => {
+  const state = makeStartedTestState(965);
+  state.turn = 16;
+  const { city, asset } = prepareLossTestAsset(state, 'solar_panel', 10, 'solar-operational-steel');
+  asset.builtTurn = 15;
+  asset.cashCents = 100_000;
+
+  // A live iron + coal link and positive steel demand activate the reserve
+  // for the missing steel mill, while the solar panel remains fully private.
+  state.assets.push(
+    {
+      id: 'solar-reserve-iron',
+      cityId: city.id,
+      hexId: null,
+      sector: 'iron',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    },
+    {
+      id: 'solar-reserve-coal',
+      cityId: city.id,
+      hexId: null,
+      sector: 'coal',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    }
+  );
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), steel: 100 };
+  state.autoTradeRules![city.owner] = {
+    steel: { sellBalancePct: 0, sellAboveStock: null },
+  };
+  setPrivateStockTotal(city, 'steel', 100);
+  setPublicStock(city, 'steel', 0);
+
+  const beforePrivateSteel = getWarehouseTotal(city, 'steel', 'privateTotal');
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.ok((summary.consumed.steel ?? 0) > 0, 'solar must consume operational steel');
+  assert.ok((asset.lastInputRatio ?? 0) > 0.95, 'the active construction reserve must not throttle solar inputs');
+  assert.ok((asset.lastOutput ?? 0) > 0, 'solar must continue generating energy');
+  assert.ok(
+    getWarehouseTotal(city, 'steel', 'privateTotal') < beforePrivateSteel,
+    'the solar panel must pay for its private steel input'
+  );
+  assert.ok(
+    ledger.some((entry) => entry.reason.startsWith('input_buy:solar_panel:steel:')),
+    'operational steel must be purchased through the normal input trade'
+  );
+});
+
 test('runCityPropertyTurn buys only the inputs that production is allowed to consume', () => {
   const scenarios = [
     { label: 'fully private, state sale disabled', stateEquityCents: 0, saleEnabled: false, expectedRatio: 0 },
@@ -6105,7 +6168,7 @@ test('police state_steel_below_reserve diagnostic includes the shortage details'
   assert.ok(detail.message.includes('причина: госсталь на складе не превышает резерв'));
 });
 
-test('locked state steel does not cover the private critical steel reserve', () => {
+test('locked state steel still covers the private critical steel reserve', () => {
   const state = makeStartedTestState(961);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -6122,8 +6185,8 @@ test('locked state steel does not cover the private critical steel reserve', () 
     );
 
   state.autoTradeRules![faction]!.steel = { sellBalancePct: 0, sellAboveStock: 0 };
-  assert.equal(availablePrivate(), toStockUnits(0),
-    'locked state steel must not cover any part of the private critical reserve');
+  assert.equal(availablePrivate(), toStockUnits(50),
+    'locked state steel counts toward the physical critical reserve even though private buyers cannot purchase it');
 
   state.autoTradeRules![faction]!.steel = { sellBalancePct: 100, sellAboveStock: 0.01 };
   assert.equal(availablePrivate(), toStockUnits(50),
