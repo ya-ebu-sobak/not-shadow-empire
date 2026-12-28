@@ -4104,8 +4104,6 @@ export function runCityPropertyTurn(
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
     if (def.energyProdPerUnit <= 0) continue;
-    const wNeed = neededWorkers.get(a.id) ?? 0;
-    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = getAssetLaborRatio(a);
     const tile = getTileByHexId(state, a.hexId);
 
@@ -4170,8 +4168,6 @@ export function runCityPropertyTurn(
       const def = SECTOR_DEFS[a.sector];
       if (def.energyNeedPerUnit <= 0) continue;
       const rRatio = assetReserveRatio.get(a.id) ?? 1;
-      const wNeed = neededWorkers.get(a.id) ?? 0;
-      const wAlloc = allocatedWorkers.get(a.id) ?? 0;
       const laborRatio = getAssetLaborRatio(a);
       const eNeed = a.units * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
       neededEnergy.set(a.id, eNeed);
@@ -4191,8 +4187,6 @@ export function runCityPropertyTurn(
   const coreEnergyNeed = coreEnergyAssets.reduce((sum, a) => {
     const def = SECTOR_DEFS[a.sector];
     if (def.energyNeedPerUnit <= 0) return sum;
-    const wNeed = neededWorkers.get(a.id) ?? 0;
-    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = getAssetLaborRatio(a);
     const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
     return sum + a.units * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
@@ -4289,8 +4283,6 @@ export function runCityPropertyTurn(
     const tierInputNeed: Partial<Record<PhysicalResourceKey, number>> = {};
     for (const a of inputAssets) {
       const def = SECTOR_DEFS[a.sector];
-      const wNeed = neededWorkers.get(a.id) ?? 0;
-      const wAlloc = allocatedWorkers.get(a.id) ?? 0;
       const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
@@ -4321,8 +4313,6 @@ export function runCityPropertyTurn(
       }
       const forestPerUnit = def.forestTimberPerUnit ?? 0;
       const tile = getTileByHexId(state, a.hexId);
-      const wNeed = neededWorkers.get(a.id) ?? 0;
-      const wAlloc = allocatedWorkers.get(a.id) ?? 0;
       const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
@@ -4361,8 +4351,6 @@ export function runCityPropertyTurn(
 
     for (const a of group) {
       const def = SECTOR_DEFS[a.sector];
-      const wNeed = neededWorkers.get(a.id) ?? 0;
-      const wAlloc = allocatedWorkers.get(a.id) ?? 0;
       const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
@@ -4501,8 +4489,6 @@ export function runCityPropertyTurn(
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
     const tile = getTileByHexId(state, a.hexId);
-    const wNeed = neededWorkers.get(a.id) ?? 0;
-    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = getAssetLaborRatio(a);
     const eNeed = neededEnergy.get(a.id) ?? 0;
     const eAlloc = allocatedEnergy.get(a.id) ?? 0;
@@ -5976,8 +5962,6 @@ export function runCityPropertyTurn(
     const def = SECTOR_DEFS[a.sector];
     if (!def.serviceTariffCentsPerUnit || def.energyProdPerUnit > 0 || def.lisGenPerUnit > 0) continue;
     if (a.sector === 'heating_plant' || a.sector === 'recycler' || a.sector === 'security_hq') continue; // heat paid separately; police is non-commercial
-    const wNeed = neededWorkers.get(a.id) ?? 0;
-    const wAlloc = allocatedWorkers.get(a.id) ?? 0;
     const laborRatio = getAssetLaborRatio(a);
     const eNeed = neededEnergy.get(a.id) ?? 0;
     const eAlloc = allocatedEnergy.get(a.id) ?? 0;
