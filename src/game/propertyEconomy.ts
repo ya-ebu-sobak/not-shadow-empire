@@ -1155,13 +1155,12 @@ export function getMaterialKeyAvailUnits(
 
   if (key !== 'state') {
     if (resource === 'steel' && opts?.preservePrivateSteel) return raw;
-    // The ordinary state sale floor never spills onto private warehouses.
-    // Only the critical chain reserve may spill over onto private warehouses.
-    // State steel covers that reserve only while state-warehouse sales are enabled;
-    // locked state steel cannot satisfy a private construction reserve.
+    // The critical steel reserve is a city-wide physical buffer: state stock counts
+    // toward covering it even when state sales are locked. The sale flag still blocks
+    // private buyers from purchasing state stock in the key === 'state' branch below.
     let privateCriticalRemaining = Math.max(
       0,
-      criticalReserveUnits - (saleEnabled ? stateSteelUnits : 0)
+      criticalReserveUnits - stateSteelUnits
     );
     for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
@@ -4106,13 +4105,11 @@ export function runCityPropertyTurn(
         fuelRatio = Math.min(fuelRatio, forestAvail / forestNeed);
       }
     }
-    const fuelCriticalReserve = STEEL_CHAIN_SECTORS.has(a.sector)
-      ? earlyCgfReserveRemaining
-      : criticalSteelReserveRemaining;
+    // Construction reserves must not throttle operational input purchases.
     fuelRatio = getAssetInputProcurementRatio(
       a,
       a.units * laborRatio,
-      fuelCriticalReserve,
+      0,
       fuelRatio
     );
     fuelRatio = Math.max(0, Math.min(1, fuelRatio));
@@ -4312,13 +4309,11 @@ export function runCityPropertyTurn(
           minRatio = Math.min(minRatio, Math.max(0, forestAvail / forestNeed));
         }
       }
-      const inputCriticalReserve = STEEL_CHAIN_SECTORS.has(a.sector)
-        ? earlyCgfReserveRemaining
-        : criticalSteelReserveRemaining;
+      // Construction reserves protect steel for new buildings, not ongoing production.
       minRatio = getAssetInputProcurementRatio(
         a,
         a.units * laborRatio * enRatio,
-        inputCriticalReserve,
+        0,
         minRatio
       );
       allocatedInputRatio.set(a.id, minRatio);
@@ -8913,9 +8908,7 @@ function runCityPaybackInvestment(
     const privSteel = getWarehouseTotal(city, 'steel', 'privateTotal');
     const stateSteel = getWarehouseTotal(city, 'steel', 'state');
     const saleEnabled = city.owner >= 0 && isStateWarehouseSaleEnabled(state, city, 'steel');
-    const criticalReserve = isStateWarehouseSaleEnabled(state, city, 'steel')
-      ? getCriticalReserveUnitsForSector('consumer_goods_factory', true)
-      : 0;
+    const criticalReserve = getCriticalReserveUnitsForSector('consumer_goods_factory', true);
     const access: MaterialAccessOptions = {
       enforceStateSaleFlag: true,
       allowStateSurplusAboveReserve: true,
