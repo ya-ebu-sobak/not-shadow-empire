@@ -204,6 +204,8 @@ export interface PropertyAsset {
   lastEnergyAllocated?: number;
   lastEnergyNeeded?: number;
   lastInputRatio?: number;
+  /** Fraction of requested inputs physically available before cash/funding limits. */
+  lastInputPhysicalRatio?: number;
   lastLisEff?: number;
   lastLossDownsize?: boolean;
   lastPaybackTurns?: number | null;
