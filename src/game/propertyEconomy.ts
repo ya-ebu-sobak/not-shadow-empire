@@ -3501,13 +3501,20 @@ export function runCityPropertyTurn(
       const requestedUnits = toStockUnits(requestedAmount * externalRatio);
       if (requestedUnits <= 0) continue;
       const reserve = resource === 'steel' ? criticalSteelReserveUnits : 0;
-      const purchasableUnits = getAssetInputPurchasableUnits(
-        a,
-        resource,
-        requestedUnits,
-        reserve
-      );
-      const stockRatio = Math.max(0, Math.min(1, purchasableUnits / requestedUnits));
+      // externalRatio is already the shared tier allocation (and may include
+      // a physical stock limit). Rechecking against stock after earlier peers
+      // have reserved their same-tier shares would apply that limit twice.
+      // The reservation below remains authoritative and can still reduce ratio
+      // if seller-specific availability/rounding makes the planned share fail.
+      const stockRatio = externalRatio < 1 - 1e-9
+        ? 1
+        : Math.max(
+            0,
+            Math.min(
+              1,
+              getAssetInputPurchasableUnits(a, resource, requestedUnits, reserve) / requestedUnits
+            )
+          );
       ratio = Math.min(ratio, stockRatio);
       physicalRatio = Math.min(physicalRatio, externalRatio * stockRatio);
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
@@ -3516,6 +3523,34 @@ export function runCityPropertyTurn(
     const cash = remainingInputCashCentsByAsset.has(a.id)
       ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
       : Math.max(0, Math.trunc(a.cashCents ?? 0));
+
+    // A zero-priced/rounded input bundle must not bypass the financing gate:
+    // an asset with no cash and no eligible owner funding cannot reserve stock.
+    const fundingProbeCents = Math.max(1, fullBundleCostCents - cash);
+    const fundingProbeOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
+    const fundingProbeShares = splitEquityCentsForCity(
+      city,
+      fundingProbeCents,
+      a.equityCents,
+      fundingProbeOwners,
+      { excludeState: isNeutral }
+    );
+    const allowPoolLossCall =
+      PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
+    const hasEligibleInputFunding = OWNER_STOCK_ORDER.some((owner) => {
+      const share = Math.max(0, Math.trunc(fundingProbeShares[owner] ?? 0));
+      if (share <= 0) return false;
+      const available = owner === 'state'
+        ? plannedInputFundingRemainingCents.state
+        : allowPoolLossCall
+          ? plannedInputFundingRemainingCents[owner]
+          : 0;
+      return available > 0;
+    });
+    if (inputs.length > 0 && cash <= 0 && !hasEligibleInputFunding) {
+      ratio = 0;
+    }
+
     let fundingShares: Record<OwnerKey, number> = {
       state: 0,
       workers: 0,
@@ -4369,7 +4404,9 @@ export function runCityPropertyTurn(
       const lisGen = def.lisGenPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
       const lisDem = def.lisDemandPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
       if (lisGen > 0) assetLisGen.set(a.id, lisGen);
-      if (lisDem > 0) assetLisDemand.set(a.id, lisDem);
+      // Store zero explicitly too: an asset that lost all input access must
+      // clear any earlier same-turn LIS demand instead of leaving it stale.
+      assetLisDemand.set(a.id, lisDem);
       summary.lisGenerated += lisGen;
       summary.lisUsed += lisDem;
     }
@@ -12345,7 +12382,8 @@ export function computeAssetTurnFlows(
       lisGen = def.lisGenPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
     }
     if (def.lisDemandPerUnit > 0) {
-      lisDemand = def.lisDemandPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
+      lisDemand = def.lisDemandPerUnit * units * laborRatio *
+        (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
     }
 
     // Physical inputs
