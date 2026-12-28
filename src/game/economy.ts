@@ -453,6 +453,7 @@ export function ruinsTotal(ruins: RuinsDeposit | null): number {
     (
       (ruins.credits ?? 0) +
       (ruins.steel ?? 0) +
+      (ruins.iron ?? 0) +
       (ruins.fuel ?? 0) +
       (ruins.rare ?? 0) +
       (ruins.water ?? 0) +
@@ -919,6 +920,7 @@ function computeRegionLabor(
 export interface RecyclerYield {
   credits: number;
   steel: number;
+  iron: number;
   fuel: number;
   rare: number;
   water: number;
@@ -940,6 +942,7 @@ export function computeRecyclerForecast(
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -954,6 +957,7 @@ export function computeRecyclerForecast(
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -973,6 +977,7 @@ export function computeRecyclerForecast(
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -990,6 +995,10 @@ export function computeRecyclerForecast(
   const st = Math.min(
     tile.ruins.steel ?? 0,
     Number((delivered * ((tile.ruins.steel ?? 0) / rem)).toFixed(1))
+  );
+  const ir = Math.min(
+    tile.ruins.iron ?? 0,
+    Number((delivered * ((tile.ruins.iron ?? 0) / rem)).toFixed(1))
   );
   const fu = Math.min(
     tile.ruins.fuel ?? 0,
@@ -1011,10 +1020,11 @@ export function computeRecyclerForecast(
     tile.ruins.hitech ?? 0,
     Number((delivered * ((tile.ruins.hitech ?? 0) / rem)).toFixed(1))
   );
-  const total = Number((c + st + fu + r + w + fo + ht).toFixed(1));
+  const total = Number((c + st + ir + fu + r + w + fo + ht).toFixed(1));
   return {
     credits: c,
     steel: st,
+    iron: ir,
     fuel: fu,
     rare: r,
     water: w,
@@ -1316,6 +1326,7 @@ export function getHexBuildingPreview(
     const deliv = Math.min(rem, def.baseOutput);
     const c = Number((deliv * ((tile.ruins.credits ?? 0) / rem)).toFixed(1));
     const st = Number((deliv * ((tile.ruins.steel ?? 0) / rem)).toFixed(1));
+    const ir = Number((deliv * ((tile.ruins.iron ?? 0) / rem)).toFixed(1));
     const fu = Number((deliv * ((tile.ruins.fuel ?? 0) / rem)).toFixed(1));
     const r = Number((deliv * ((tile.ruins.rare ?? 0) / rem)).toFixed(1));
     const w = Number((deliv * ((tile.ruins.water ?? 0) / rem)).toFixed(1));
@@ -1324,6 +1335,7 @@ export function getHexBuildingPreview(
     const flows: ResourceFlowToken[] = [
       ...(c > 0 ? [{ label: `+${fmtFlowNum(c)} Кред`, direction: 'in' as const }] : []),
       ...(st > 0 ? [{ label: `+${fmtFlowNum(st)} Сталь`, direction: 'in' as const }] : []),
+      ...(ir > 0 ? [{ label: `+${fmtFlowNum(ir)} Железо`, direction: 'in' as const }] : []),
       ...(fu > 0 ? [{ label: `+${fmtFlowNum(fu)} Топл`, direction: 'in' as const }] : []),
       ...(r > 0 ? [{ label: `+${fmtFlowNum(r)} La`, direction: 'in' as const }] : []),
       ...(w > 0 ? [{ label: `+${fmtFlowNum(w)} H₂O`, direction: 'in' as const }] : []),

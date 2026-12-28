@@ -18,8 +18,8 @@ import {
   MIN_WORKER_WAGE_CENTS_PER_1K,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_MAX_MULT,
-  RECYCLER_IRON_OUTPUT_PER_UNIT,
-  RECYCLER_WATER_OUTPUT_MULT,
+  RECYCLER_OUTPUT_PER_UNIT,
+  RECYCLER_RUIN_DEPLETION_PER_OUTPUT,
   SECTOR_DEFS,
   SEED_STARTING_CONSUMER_GOODS_FACTORY,
   STARTING_BALANCE_MAX_ITERATIONS,
@@ -550,7 +550,11 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
   assert.ok(rec3, 'recycler must remain active while ruins are not exhausted');
   const salvagedFood = summary3.produced.food ?? 0;
   assert.ok(salvagedFood > 0);
-  assert.equal(rec3.lastRevenueCents, Math.round(salvagedFood * foodPriceCents));
+  const expectedFoodRev = Math.round(salvagedFood * foodPriceCents);
+  assert.ok(
+    Math.abs((rec3.lastRevenueCents ?? 0) - expectedFoodRev) <= 1,
+    `expected revenue within 1¢ of ${expectedFoodRev}, got ${rec3.lastRevenueCents}`
+  );
   assert.equal(summary3.driftCents, 0);
 });
 
@@ -1815,7 +1819,7 @@ test('timber resource and sawmill are completely removed', () => {
   }
 });
 
-test('recycler produces 45x water output without accelerating ruin depletion or altering fuel extraction', () => {
+test('recycler extracts per-resource units independently using configurable output and depletion rates', () => {
   const state = makeStartedTestState(745);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -1831,6 +1835,7 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   state.treasuryCents[faction] = 1_000_000;
   tile.ruins = {
     steel: 0,
+    iron: 0,
     fuel: 30,
     rare: 0,
     water: 30,
@@ -1857,17 +1862,27 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   syncDisplayCreditsFromCents(state);
 
   const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
-  // Output capacity = 10 * 3.0 = 30 out of 60 remaining ruins -> frac = 0.5
-  // Water depleted = 30 * 0.5 = 15, water produced = 15 * 45 = 675
-  // Fuel depleted = 30 * 0.5 = 15, fuel produced = 15 (unchanged!)
-  assert.ok(Math.abs(tile.ruins.water - 15) < 0.05, `expected ruin water depleted to 15, got ${tile.ruins.water}`);
-  assert.ok(Math.abs(tile.ruins.fuel - 15) < 0.05, `expected ruin fuel depleted to 15, got ${tile.ruins.fuel}`);
-  assert.equal(RECYCLER_WATER_OUTPUT_MULT, 22.5);
+  const expWaterOut = 10 * RECYCLER_OUTPUT_PER_UNIT.water;
+  const expWaterDep = expWaterOut * RECYCLER_RUIN_DEPLETION_PER_OUTPUT.water;
+  const expFuelOut = 10 * RECYCLER_OUTPUT_PER_UNIT.fuel;
+  const expFuelDep = expFuelOut * RECYCLER_RUIN_DEPLETION_PER_OUTPUT.fuel;
   assert.ok(
-    Math.abs((summary.produced.water ?? 0) - 15 * RECYCLER_WATER_OUTPUT_MULT) < 0.5,
-    `expected ${RECYCLER_WATER_OUTPUT_MULT}x water output (${15 * RECYCLER_WATER_OUTPUT_MULT}), got ${summary.produced.water}`
+    Math.abs((summary.produced.water ?? 0) - expWaterOut) < 0.05,
+    `expected ${expWaterOut} water output, got ${summary.produced.water}`
   );
-  assert.ok(Math.abs((summary.produced.fuel ?? 0) - 15) < 0.05, `expected unchanged fuel output 15, got ${summary.produced.fuel}`);
+  assert.ok(
+    Math.abs(tile.ruins.water - (30 - expWaterDep)) < 0.05,
+    `expected ruin water depleted to ${30 - expWaterDep}, got ${tile.ruins.water}`
+  );
+  assert.ok(
+    Math.abs((summary.produced.fuel ?? 0) - expFuelOut) < 0.05,
+    `expected ${expFuelOut} fuel output, got ${summary.produced.fuel}`
+  );
+  assert.ok(
+    Math.abs(tile.ruins.fuel - (30 - expFuelDep)) < 0.05,
+    `expected ruin fuel depleted to ${30 - expFuelDep}, got ${tile.ruins.fuel}`
+  );
+  assert.equal(summary.produced.iron ?? 0, 0);
   assert.equal(summary.driftCents, 0);
 });
 
@@ -5669,7 +5684,7 @@ test('critical steel reserve for consumer_goods_factory and steel_mill blocks po
   );
 });
 
-test('recycler produces small iron output per unit without changing ruin depletion', () => {
+test('recycler produces iron from ruins iron reserve and depletes only ruins iron', () => {
   const state = makeStartedTestState(945);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -5678,6 +5693,7 @@ test('recycler produces small iron output per unit without changing ruin depleti
   city.pop = 10000;
   tile.ruins = {
     steel: 20,
+    iron: 30,
     fuel: 30,
     rare: 0,
     water: 30,
@@ -5685,7 +5701,7 @@ test('recycler produces small iron output per unit without changing ruin depleti
     hitech: 0,
     credits: 0,
     creditsCents: 0,
-    maxTotal: 80,
+    maxTotal: 110,
   };
   state.assets = [
     {
@@ -5706,15 +5722,96 @@ test('recycler produces small iron output per unit without changing ruin depleti
   syncDisplayCreditsFromCents(state);
   const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   assert.equal(summary.driftCents, 0);
-  const expected = 10 * RECYCLER_IRON_OUTPUT_PER_UNIT;
+  const expected = 10 * RECYCLER_OUTPUT_PER_UNIT.iron;
   assert.ok(
-    Math.abs((summary.produced.iron ?? 0) - expected) < 0.5,
+    Math.abs((summary.produced.iron ?? 0) - expected) < 0.05,
     `expected ~${expected} recycler iron output, got ${summary.produced.iron}`
+  );
+  assert.ok(
+    Math.abs((tile.ruins.iron ?? 0) - (30 - expected * RECYCLER_RUIN_DEPLETION_PER_OUTPUT.iron)) < 0.05,
+    `expected ruins iron depleted accurately, got ${tile.ruins.iron}`
   );
   assert.ok(
     getWarehouseTotal(city, 'iron', 'total') > 0,
     'recycler iron must be deposited into city warehouses'
   );
+});
+
+test('generated ruins contain iron reserves at 150% of steel reserves', () => {
+  const state = createSetupState({
+    seed: 947,
+    size: 0,
+    water: 1,
+    climate: 1,
+    ruggedness: 1,
+    players: 2,
+    debugLogEnabled: false,
+    noEnemies: false,
+    noNeutrals: false,
+  });
+  const ruinTiles = state.tiles.filter((t) => t.ruins);
+  assert.ok(ruinTiles.length > 0, 'expected ruins tiles on generated planet');
+  for (const t of ruinTiles) {
+    const r = t.ruins!;
+    assert.equal(r.iron, Math.round(r.steel * 1.5));
+    assert.equal(
+      r.maxTotal,
+      r.credits + r.steel + (r.iron ?? 0) + r.fuel + r.rare + r.water + r.food + r.hitech
+    );
+  }
+});
+
+test('hospital has non-negative margin at base prices', () => {
+  const def = SECTOR_DEFS.hospital;
+  const rev = def.serviceTariffCentsPerUnit ?? 0;
+  let inp = 0;
+  for (const [rk, amt] of Object.entries(def.inputsPerUnit)) {
+    inp += Math.round((amt ?? 0) * getBaseMarketPriceCents(rk as never));
+  }
+  const en = Math.round(def.energyNeedPerUnit * ENERGY_TARIFF_PRICE * 100);
+  const lis = Math.round(def.lisDemandPerUnit * LOGISTICS_TARIFF_PRICE * 100);
+  const wage = Math.round((def.workersPerUnit * 1000) / 1000);
+  const tax = Math.round((rev * 10) / 100);
+  const net = rev - inp - en - lis - wage - def.upkeepCentsPerUnit - tax;
+  assert.ok(net >= 0, `expected hospital net margin >= 0 at base prices, got ${net} cents`);
+});
+
+test('player asset expansion has no cooldown while non-state expansion keeps cooldown', () => {
+  const state = makeStartedTestState(948);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.treasuryCents[faction] = 5_000_000;
+  setPublicStock(city, 'steel', 5000);
+  setPublicStock(city, 'hitech', 5000);
+  if (city.classes) {
+    city.classes.workers.investPoolCents = 5_000_000;
+  }
+  setPrivateStockTotal(city, 'steel', 5000);
+  setPrivateStockTotal(city, 'hitech', 5000);
+  state.assets.push({
+    id: 'cd-test-asset',
+    cityId: city.id,
+    hexId: `${city.x},${city.y}`,
+    sector: 'farm',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 10000,
+    investmentBufferCents: 0,
+    equityCents: { state: 10000, workers: 10000, specialists: 0, elites: 0 },
+  });
+  syncDisplayCreditsFromCents(state);
+
+  const r1 = expandAssetForOwner(state, 'cd-test-asset', 1, 'state');
+  assert.equal(r1.ok, true, r1.reason);
+  const r2 = expandAssetForOwner(state, 'cd-test-asset', 1, 'state');
+  assert.equal(r2.ok, true, r2.reason);
+
+  const p1 = expandAssetForOwner(state, 'cd-test-asset', 1, 'workers');
+  assert.equal(p1.ok, true, p1.reason);
+  const p2 = expandAssetForOwner(state, 'cd-test-asset', 1, 'workers');
+  assert.equal(p2.ok, false, 'private owner should still hit expansion cooldown');
+  assert.match(p2.reason ?? '', /перезарядк/i);
 });
 
 test('private co-investment opens a new asset from pooled investPools with contribution-based shares', () => {

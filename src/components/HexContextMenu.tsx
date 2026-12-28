@@ -43,7 +43,7 @@ import {
 } from '../game/economy';
 import { hexKey, tileHasRiver, tileHasSeaNeighbor } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
-import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getAssetExpandCooldownRemaining, getReserveRatioForAsset } from '../game/propertyEconomy';
+import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getReserveRatioForAsset } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { getBuilderWageMultiplier } from '../game/wages';
 import { getWarehouseTotal } from '../game/warehouse';
@@ -516,17 +516,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       ? Number.POSITIVE_INFINITY
       : getAssetHardCap(existing);
     const belowCap = existing.units < cap;
-    const expandCd = getAssetExpandCooldownRemaining(existing, state.turn ?? 1);
-    const ok = expandCd <= 0 && belowCap && creditsOk && materials.ok;
-    const reason = expandCd > 0
-      ? `Расширение на перезарядке (ещё ${expandCd} ход.)`
-      : !belowCap
-        ? existing.sector === 'recycler'
-          ? `Достигнут лимит утилизатора (${existing.units}/${cap})`
-          : `Достигнут лимит гекса (${existing.units}/${cap})`
-        : !creditsOk
-          ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)})`
-          : materials.reason;
+    const ok = belowCap && creditsOk && materials.ok;
+    const reason = !belowCap
+      ? existing.sector === 'recycler'
+        ? `Достигнут лимит утилизатора (${existing.units}/${cap})`
+        : `Достигнут лимит гекса (${existing.units}/${cap})`
+      : !creditsOk
+        ? `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(nextCostCents)})`
+        : materials.reason;
     const steelCost = materials.cost.steel ?? 0;
     const hitechCost = materials.cost.hitech ?? 0;
     return (

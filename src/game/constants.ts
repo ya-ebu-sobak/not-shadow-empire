@@ -2138,12 +2138,53 @@ export const OWNER_LABELS: Record<'state' | 'workers' | 'specialists' | 'elites'
 };
 
 
-/** Multiplier applied to recycler water output without accelerating ruin depletion. */
-export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
-/** Multiplier applied to recycler steel output without slowing ruin depletion. */
-export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
-/** Small direct iron output per recycler level/unit while ruins remain. */
-export const RECYCLER_IRON_OUTPUT_PER_UNIT = 0.5;
+export interface RecyclerUnitOutputs {
+  steel: number;
+  iron: number;
+  fuel: number;
+  rare: number;
+  water: number;
+  food: number;
+  hitech: number;
+  credits: number;
+}
+
+export const RECYCLER_PHYSICAL_KEYS = [
+  'steel',
+  'iron',
+  'fuel',
+  'rare',
+  'water',
+  'food',
+  'hitech',
+] as const;
+
+/** Concrete per-unit, per-turn output of each resource from recycler (manually tunable). */
+export const RECYCLER_OUTPUT_PER_UNIT: RecyclerUnitOutputs = {
+  steel: 0.25,
+  iron: 0.5,
+  fuel: 0.55,
+  rare: 0.18,
+  water: 1.6,
+  food: 0.07,
+  hitech: 0.06,
+  credits: 1.15,
+};
+
+/**
+ * Ruin stockpile depletion per 1 produced unit of each resource.
+ * 1.0 = 1:1 extraction; >1 depletes faster than produced; <1 stretches limited ruin stocks; 0 = non-depleting.
+ */
+export const RECYCLER_RUIN_DEPLETION_PER_OUTPUT: RecyclerUnitOutputs = {
+  steel: 4.0,
+  iron: 1.0,
+  fuel: 1.0,
+  rare: 1.0,
+  water: 0.045,
+  food: 1.0,
+  hitech: 1.0,
+  credits: 1.0,
+};
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
 /** Multiplier applied to initial hex/asset opening credit costs (setup, starter pack, logistics fee). */
@@ -2327,7 +2368,7 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     outputPerUnit: 0,
     inputsPerUnit: { goods: 0.04 },
     upkeepCentsPerUnit: 28,
-    serviceTariffCentsPerUnit: 290,
+    serviceTariffCentsPerUnit: 350,
     steelPer10Units: 120,
     iconKey: 'hospital',
   },
@@ -3297,7 +3338,7 @@ export function getBaseServicePriceCents(service: ServiceKey): number {
     case 'housing':
       return Math.max(1, Math.round(SECTOR_DEFS.housing.serviceTariffCentsPerUnit ?? 240));
     case 'hospital':
-      return Math.max(1, Math.round(SECTOR_DEFS.hospital.serviceTariffCentsPerUnit ?? 290));
+      return Math.max(1, Math.round(SECTOR_DEFS.hospital.serviceTariffCentsPerUnit ?? 350));
     case 'security':
       return Math.max(1, Math.round(SECTOR_DEFS.security_hq.serviceTariffCentsPerUnit ?? 250));
     case 'entertainment':

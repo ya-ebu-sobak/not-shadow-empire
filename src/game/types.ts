@@ -297,6 +297,7 @@ export interface RuinsDeposit {
   credits: number; // display compatibility; canonical balance is creditsCents
   creditsCents?: number; // integer cents, migrated from credits for older saves
   steel: number;
+  iron?: number; // +50% of steel in newly generated ruins; defaults to 0 on legacy saves
   fuel: number;
   rare: number;
   water: number;
