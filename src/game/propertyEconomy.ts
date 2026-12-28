@@ -3571,11 +3571,9 @@ export function runCityPropertyTurn(
       // Keep the production forecast bounded by the actual reservations even if
       // stock-unit rounding made a proportional allocation one unit too large.
       if (reservedUnits < usedUnits && usedUnits > 0) {
-        {
-          const reservationRatio = (externalRatio * reservedUnits) / input.requestedUnits;
-          ratio = Math.min(ratio, reservationRatio);
-          physicalRatio = Math.min(physicalRatio, reservationRatio);
-        }
+        const reservationRatio = (externalRatio * reservedUnits) / input.requestedUnits;
+        ratio = Math.min(ratio, reservationRatio);
+        physicalRatio = Math.min(physicalRatio, reservationRatio);
       }
     }
     if (fullBundleCostCents > 0) {
