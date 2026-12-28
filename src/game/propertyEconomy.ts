@@ -3554,8 +3554,18 @@ export function runCityPropertyTurn(
           fundingRatio = Math.min(fundingRatio, availableFunding / share);
         }
         const affordableFunding = Math.floor(fundingDeficitCents * Math.max(0, Math.min(1, fundingRatio)));
-        const affordableBundleUnits = maxAffordableStockUnits(cash + affordableFunding, fullBundleCostCents);
-        ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
+        const availableInputBudgetCents = cash + affordableFunding;
+        if (availableInputBudgetCents <= 0) {
+          // A physically available seller is not enough: without cash or an
+          // eligible loss call, the asset cannot reserve or consume any input.
+          ratio = 0;
+        } else {
+          const affordableBundleUnits = maxAffordableStockUnits(
+            availableInputBudgetCents,
+            fullBundleCostCents
+          );
+          ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
+        }
       }
     }
     ratio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
@@ -4364,6 +4374,9 @@ export function runCityPropertyTurn(
       summary.lisUsed += lisDem;
     }
   }
+  // Keep the public summary in sync with the final per-asset LIS demand map.
+  // In particular, an asset with inputRatio=0 must contribute no logistics demand.
+  summary.lisUsed = Array.from(assetLisDemand.values()).reduce((sum, demand) => sum + demand, 0);
   summary.energyRatio =
     summary.energyRequired > 0 ? Math.min(1, summary.energyProduced / summary.energyRequired) : 1;
 
