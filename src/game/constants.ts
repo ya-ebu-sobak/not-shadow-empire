@@ -695,7 +695,7 @@ export const ROAD_META: Record<
   1: {
     name: 'Грунтовая дорога',
     decayMultiplier: 0.45,
-    baseDecay: 12,
+    baseDecay: 8,
     moveCost: 1,
     buildTurns: 1,
     cost: { derived: { credits: 35 } },
@@ -703,7 +703,7 @@ export const ROAD_META: Record<
   2: {
     name: 'Шоссе',
     decayMultiplier: 0.25,
-    baseDecay: 5,
+    baseDecay: 4,
     moveCost: 0.5,
     buildTurns: 2,
     cost: { derived: { credits: 80 } },
