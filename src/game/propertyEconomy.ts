@@ -2745,8 +2745,12 @@ export function getAssetOperationalIssues(
     });
   }
 
+  // lastWorkersNeeded is already scaled by targetUtilization/stateLoadPct.
+  // Compare allocated workers with full-capacity demand so reduced utilization
+  // also reduces the expected physical input volume.
+  const fullWorkersNeeded = Math.max(0, asset.units * def.workersPerUnit);
   const laborRatio =
-    workersNeeded > 0 ? Math.max(0, Math.min(1, workersAllocated / workersNeeded)) : 1;
+    fullWorkersNeeded > 0 ? Math.max(0, Math.min(1, workersAllocated / fullWorkersNeeded)) : 1;
   const energyRatio =
     energyNeeded > 0 ? Math.max(0, Math.min(1, energyAllocated / energyNeeded)) : 1;
   const inputRatio = asset.lastInputRatio ?? 1;
@@ -2754,24 +2758,32 @@ export function getAssetOperationalIssues(
     ([, perUnit]) => (perUnit ?? 0) > 0
   ) as Array<[PhysicalResourceKey, number]>;
   if (inputEntries.length > 0 && inputRatio < 0.99 && city) {
+    const physicalInputRatio = Math.max(
+      0,
+      Math.min(1, asset.lastInputPhysicalRatio ?? inputRatio)
+    );
+    const budgetLimited = inputRatio + 0.01 < physicalInputRatio;
     const scale = asset.units * laborRatio * energyRatio;
     const missingInputs: string[] = [];
-    for (const [rk, perUnit] of inputEntries) {
-      const need = scale * perUnit;
-      if (need <= 1e-6) continue;
-      const have = getWarehouseTotal(city, rk, 'total');
-      if (have + 1e-6 < need) {
-        missingInputs.push(
-          `${getPhysicalResourceName(rk)} (на складе ${have.toFixed(1)}, нужно ${need.toFixed(1)})`
-        );
+    if (!budgetLimited) {
+      for (const [rk, perUnit] of inputEntries) {
+        const need = scale * perUnit;
+        if (need <= 1e-6) continue;
+        const have = getWarehouseTotal(city, rk, 'total');
+        if (have + 1e-6 < need) {
+          missingInputs.push(
+            `${getPhysicalResourceName(rk)} (на складе ${have.toFixed(1)}, нужно ${need.toFixed(1)})`
+          );
+        }
       }
     }
     issues.push({
       severity: inputRatio <= 0.01 ? 'blocked' : 'partial',
-      message:
-        missingInputs.length > 0
+      message: budgetLimited
+        ? `Закупка сырья ограничена бюджетом/финансированием: обеспеченность ${Math.round(inputRatio * 100)}%`
+        : missingInputs.length > 0
           ? `Не хватает сырья: ${missingInputs.join(', ')}`
-          : `Не хватает сырья: обеспеченность ${Math.round(inputRatio * 100)}%`,
+          : `Не хватает доступного сырья: обеспеченность ${Math.round(physicalInputRatio * 100)}%`,
     });
   }
 
@@ -3092,6 +3104,14 @@ export function runCityPropertyTurn(
   const allocatedWorkers = new Map<string, number>();
   const neededWorkers = new Map<string, number>();
   const allocatedInputRatio = new Map<string, number>();
+  // Physical stock availability before affordability limits; persisted separately so
+  // the UI never reports a cash/funding block as a raw-material shortage.
+  const allocatedInputPhysicalRatio = new Map<string, number>();
+  const getAssetLaborRatio = (a: PropertyAsset): number => {
+    const fullWorkersNeeded = Math.max(0, a.units * SECTOR_DEFS[a.sector].workersPerUnit);
+    if (fullWorkersNeeded <= 0) return 1;
+    return Math.max(0, Math.min(1, (allocatedWorkers.get(a.id) ?? 0) / fullWorkersNeeded));
+  };
   const allocatedEnergy = new Map<string, number>();
   const neededEnergy = new Map<string, number>();
   const assetSiteMult = new Map<string, number>();
@@ -3471,6 +3491,7 @@ export function runCityPropertyTurn(
   ): number => {
     const def = SECTOR_DEFS[a.sector];
     let ratio = 1;
+    let physicalRatio = Math.max(0, Math.min(1, externalRatio));
     let fullBundleCostCents = 0;
     const inputs: Array<{ resource: PhysicalResourceKey; requestedUnits: number; requestedAmount: number }> = [];
     for (const [resourceKey, perUnit] of Object.entries(def.inputsPerUnit)) {
@@ -3486,7 +3507,9 @@ export function runCityPropertyTurn(
         requestedUnits,
         reserve
       );
-      ratio = Math.min(ratio, purchasableUnits / requestedUnits);
+      const stockRatio = Math.max(0, Math.min(1, purchasableUnits / requestedUnits));
+      ratio = Math.min(ratio, stockRatio);
+      physicalRatio = Math.min(physicalRatio, stockRatio);
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
       inputs.push({ resource, requestedUnits, requestedAmount });
     }
@@ -3548,7 +3571,11 @@ export function runCityPropertyTurn(
       // Keep the production forecast bounded by the actual reservations even if
       // stock-unit rounding made a proportional allocation one unit too large.
       if (reservedUnits < usedUnits && usedUnits > 0) {
-        ratio = Math.min(ratio, (externalRatio * reservedUnits) / input.requestedUnits);
+        {
+          const reservationRatio = (externalRatio * reservedUnits) / input.requestedUnits;
+          ratio = Math.min(ratio, reservationRatio);
+          physicalRatio = Math.min(physicalRatio, reservationRatio);
+        }
       }
     }
     if (fullBundleCostCents > 0) {
@@ -3590,6 +3617,7 @@ export function runCityPropertyTurn(
         }
       }
     }
+    allocatedInputPhysicalRatio.set(a.id, Math.max(0, Math.min(1, physicalRatio)));
     return ratio;
   };
 
@@ -4080,7 +4108,7 @@ export function runCityPropertyTurn(
     if (def.energyProdPerUnit <= 0) continue;
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const laborRatio = getAssetLaborRatio(a);
     const tile = getTileByHexId(state, a.hexId);
 
     let fuelRatio = 1;
@@ -4146,7 +4174,7 @@ export function runCityPropertyTurn(
       const rRatio = assetReserveRatio.get(a.id) ?? 1;
       const wNeed = neededWorkers.get(a.id) ?? 0;
       const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-      const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+      const laborRatio = getAssetLaborRatio(a);
       const eNeed = a.units * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
       neededEnergy.set(a.id, eNeed);
       summary.energyRequired += eNeed;
@@ -4167,7 +4195,7 @@ export function runCityPropertyTurn(
     if (def.energyNeedPerUnit <= 0) return sum;
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const laborRatio = getAssetLaborRatio(a);
     const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
     return sum + a.units * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
   }, 0);
@@ -4265,7 +4293,7 @@ export function runCityPropertyTurn(
       const def = SECTOR_DEFS[a.sector];
       const wNeed = neededWorkers.get(a.id) ?? 0;
       const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-      const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+      const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
@@ -4297,7 +4325,7 @@ export function runCityPropertyTurn(
       const tile = getTileByHexId(state, a.hexId);
       const wNeed = neededWorkers.get(a.id) ?? 0;
       const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-      const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+      const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
@@ -4337,7 +4365,7 @@ export function runCityPropertyTurn(
       const def = SECTOR_DEFS[a.sector];
       const wNeed = neededWorkers.get(a.id) ?? 0;
       const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-      const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+      const laborRatio = getAssetLaborRatio(a);
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
@@ -4477,7 +4505,7 @@ export function runCityPropertyTurn(
     const tile = getTileByHexId(state, a.hexId);
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const laborRatio = getAssetLaborRatio(a);
     const eNeed = neededEnergy.get(a.id) ?? 0;
     const eAlloc = allocatedEnergy.get(a.id) ?? 0;
     const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
@@ -5952,7 +5980,7 @@ export function runCityPropertyTurn(
     if (a.sector === 'heating_plant' || a.sector === 'recycler' || a.sector === 'security_hq') continue; // heat paid separately; police is non-commercial
     const wNeed = neededWorkers.get(a.id) ?? 0;
     const wAlloc = allocatedWorkers.get(a.id) ?? 0;
-    const laborRatio = wNeed > 0 ? wAlloc / wNeed : 1;
+    const laborRatio = getAssetLaborRatio(a);
     const eNeed = neededEnergy.get(a.id) ?? 0;
     const eAlloc = allocatedEnergy.get(a.id) ?? 0;
     const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
@@ -6445,6 +6473,8 @@ export function runCityPropertyTurn(
       a.lastEnergyAllocated = Number(eAlloc.toFixed(1));
       a.lastEnergyNeeded = Number(eNeed.toFixed(1));
       a.lastInputRatio = Number(inRatio.toFixed(2));
+    a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
+      a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
       a.lastLisEff = Number(lisEff.toFixed(2));
       a.lastLossDownsize = false;
       a.lossStreak = 0;
