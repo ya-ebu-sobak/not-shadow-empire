@@ -6473,7 +6473,6 @@ export function runCityPropertyTurn(
       a.lastEnergyAllocated = Number(eAlloc.toFixed(1));
       a.lastEnergyNeeded = Number(eNeed.toFixed(1));
       a.lastInputRatio = Number(inRatio.toFixed(2));
-    a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
       a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
       a.lastLisEff = Number(lisEff.toFixed(2));
       a.lastLossDownsize = false;
@@ -6860,6 +6859,7 @@ export function runCityPropertyTurn(
     a.lastEnergyAllocated = Number(eAlloc.toFixed(1));
     a.lastEnergyNeeded = Number(eNeed.toFixed(1));
     a.lastInputRatio = Number(inRatio.toFixed(2));
+    a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
     a.lastLisEff = Number(lisEff.toFixed(2));
     a.lastLossDownsize = didDownsize;
     const nextUnitCost = unitCostCents(a.sector, a.units, getReserveRatioForAsset(state, a));
