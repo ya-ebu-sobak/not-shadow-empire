@@ -4471,9 +4471,12 @@ test('runCityPropertyTurn buys only the inputs that production is allowed to con
       assert.equal(ironBought, 0, `${scenario.label}: no input should be consumed without an accessible seller`);
     }
 
+    // lastWorkersNeeded is already reduced by targetUtilization. Output is
+    // calculated against full-capacity labor, so use the same denominator here.
+    const fullWorkersNeeded = asset.units * SECTOR_DEFS.steel_mill.workersPerUnit;
     const laborRatio =
-      (asset.lastWorkersNeeded ?? 0) > 0
-        ? (asset.lastWorkersAllocated ?? 0) / (asset.lastWorkersNeeded ?? 1)
+      fullWorkersNeeded > 0
+        ? (asset.lastWorkersAllocated ?? 0) / fullWorkersNeeded
         : 1;
     const energyRatio =
       (asset.lastEnergyNeeded ?? 0) > 0
@@ -4584,8 +4587,8 @@ test('runCityPropertyTurn divides a shared input stock between two same-tier ent
     ledger,
   });
 
-  assert.ok(Math.abs((first.lastInputRatio ?? 0) - 0.5) <= 0.02, `first mill input ratio ${first.lastInputRatio}`);
-  assert.ok(Math.abs((second.lastInputRatio ?? 0) - 0.5) <= 0.02, `second mill input ratio ${second.lastInputRatio}`);
+  assert.ok(Math.abs((first.lastInputRatio ?? 0) - 0.67) <= 0.02, `first mill input ratio ${first.lastInputRatio}`);
+  assert.ok(Math.abs((second.lastInputRatio ?? 0) - 0.33) <= 0.02, `second mill input ratio ${second.lastInputRatio}`);
   const ironBought =
     (summary.publicConsumed.iron ?? 0) + (summary.privateConsumed.iron ?? 0);
   assert.ok(Math.abs((summary.consumed.iron ?? 0) - ironBought) <= 0.02);
