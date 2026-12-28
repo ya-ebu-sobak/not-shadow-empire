@@ -3490,6 +3490,9 @@ export function runCityPropertyTurn(
     externalRatio = 1
   ): number => {
     const def = SECTOR_DEFS[a.sector];
+    const hasDefinedInputs = Object.values(def.inputsPerUnit).some(
+      (perUnit) => (perUnit ?? 0) > 0
+    );
     let ratio = 1;
     let physicalRatio = Math.max(0, Math.min(1, externalRatio));
     let fullBundleCostCents = 0;
@@ -3547,7 +3550,7 @@ export function runCityPropertyTurn(
           : 0;
       return available > 0;
     });
-    if (inputs.length > 0 && cash <= 0 && !hasEligibleInputFunding) {
+    if (hasDefinedInputs && cash <= 0 && !hasEligibleInputFunding) {
       ratio = 0;
     }
 
@@ -4339,12 +4342,10 @@ export function runCityPropertyTurn(
         tierInputNeed[rk] = (tierInputNeed[rk] ?? 0) + scale * perUnit;
       }
     }
-    const tierInputRatio: Partial<Record<PhysicalResourceKey, number>> = {};
     for (const [resKey, need] of Object.entries(tierInputNeed)) {
       if (!need || need <= 0) continue;
       const rk = resKey as PhysicalResourceKey;
       const avail = availableInputs[rk] ?? 0;
-      tierInputRatio[rk] = avail >= need ? 1 : Math.max(0, avail / need);
       if (avail < need) {
         summary.deficits[rk] = (summary.deficits[rk] ?? 0) + (need - avail);
       }
@@ -4354,8 +4355,16 @@ export function runCityPropertyTurn(
       let minRatio = 1;
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
         if (!perUnit || perUnit <= 0) continue;
-        minRatio = Math.min(minRatio, tierInputRatio[resKey as PhysicalResourceKey] ?? 1);
+        const rk = resKey as PhysicalResourceKey;
+        const tierNeed = tierInputNeed[rk] ?? 0;
+        if (tierNeed <= 0) continue;
+        // Allocate each same-tier enterprise from the remaining shared stock
+        // relative to the tier's original need, so peers receive distinct,
+        // sequential shares instead of the same optimistic ratio.
+        const avail = availableInputs[rk] ?? 0;
+        minRatio = Math.min(minRatio, Math.max(0, avail / tierNeed));
       }
+      minRatio = Math.max(0, Math.min(1, minRatio));
       const forestPerUnit = def.forestTimberPerUnit ?? 0;
       const tile = getTileByHexId(state, a.hexId);
       const laborRatio = getAssetLaborRatio(a);
@@ -4402,7 +4411,7 @@ export function runCityPropertyTurn(
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
       const inRatio = allocatedInputRatio.get(a.id) ?? 1;
       const lisGen = def.lisGenPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
-      const lisDem = def.lisDemandPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
+      const lisDem = def.lisDemandPerUnit * a.units * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
       if (lisGen > 0) assetLisGen.set(a.id, lisGen);
       // Store zero explicitly too: an asset that lost all input access must
       // clear any earlier same-turn LIS demand instead of leaving it stale.
@@ -12382,7 +12391,7 @@ export function computeAssetTurnFlows(
       lisGen = def.lisGenPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
     }
     if (def.lisDemandPerUnit > 0) {
-      lisDemand = def.lisDemandPerUnit * units * laborRatio *
+      lisDemand = def.lisDemandPerUnit * units *
         (def.energyNeedPerUnit > 0 ? energyRatio : 1) * inputRatio;
     }
 

@@ -1285,7 +1285,8 @@ export function computeFactionLogistics(
       const tIdx = ay * width + ax;
       const t = tiles[tIdx];
       if (!t || t.owner !== faction) continue;
-      const dem = def.lisDemandPerUnit * a.units;
+      const inputRatio = Math.max(0, Math.min(1, a.lastInputRatio ?? 1));
+      const dem = def.lisDemandPerUnit * a.units * inputRatio;
       localDemand[tIdx] += dem;
       const eqState = Math.max(0, a.equityCents?.state ?? 0);
       const eqTotal = a.equityCents ? totalEquityCents(a.equityCents) : eqState;

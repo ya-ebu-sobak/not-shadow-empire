@@ -3493,7 +3493,6 @@ test('low target utilization scales input demand and cash-limited procurement is
   city.avgConsumption = { ...(city.avgConsumption ?? {}), steel: 1 };
 
   const ironBefore = getWarehouseTotal(city, 'iron', 'privateTotal');
-  const coalBefore = getWarehouseTotal(city, 'coal', 'privateTotal');
   const ledger: MoneyTransferRecord[] = [];
   runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
 
@@ -3502,7 +3501,15 @@ test('low target utilization scales input demand and cash-limited procurement is
   assert.equal(asset.lastInputRatio, 0, 'zero cash and exhausted loss-call eligibility block procurement');
   assert.equal(asset.lastOutput, 0, 'unfunded inputs must not be consumed or converted into output');
   assert.equal(getWarehouseTotal(city, 'iron', 'privateTotal'), ironBefore);
-  assert.equal(getWarehouseTotal(city, 'coal', 'privateTotal'), coalBefore);
+  // Private coal may still be bought by the state for essential household
+  // heating, so verify the mill itself did not consume any coal.
+  const millCoalConsumption = (state.stockLedger ?? []).filter(
+    (entry) =>
+      entry.cityId === city.id &&
+      entry.resource === 'coal' &&
+      entry.reason.startsWith('input_buy:steel_mill:')
+  );
+  assert.equal(millCoalConsumption.length, 0, 'unfunded steel_mill must not consume coal');
   assert.ok(!ledger.some((entry) => entry.reason.startsWith('input_buy:steel_mill:')), 'no input_buy occurs without funding');
 
   const issues = getAssetOperationalIssues(state, asset);
