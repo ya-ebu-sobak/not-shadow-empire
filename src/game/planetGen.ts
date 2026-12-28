@@ -243,6 +243,7 @@ function makeRuins(r: () => number, tier: 'capital' | 'city' | 'wild'): RuinsDep
   const mult = (tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9) * 10;
   const credits = Math.round((380 + r() * 400) * mult);
   const steel = Math.round((300 + r() * 340) * mult);
+  const iron = Math.round(steel * 1.5);
   const fuel = Math.round((160 + r() * 240) * mult);
   const rare = Math.round((50 + r() * 80) * mult);
   const water = Math.round((24 + r() * 26) * mult);
@@ -251,12 +252,13 @@ function makeRuins(r: () => number, tier: 'capital' | 'city' | 'wild'): RuinsDep
   return {
     credits,
     steel,
+    iron,
     fuel,
     rare,
     water,
     food,
     hitech,
-    maxTotal: credits + steel + fuel + rare + water + food + hitech,
+    maxTotal: credits + steel + iron + fuel + rare + water + food + hitech,
   };
 }
 

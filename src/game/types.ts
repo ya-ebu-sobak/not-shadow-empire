@@ -183,7 +183,7 @@ export interface PropertyAsset {
   resource?: RawResourceType; // for deep_extractor
   paused?: boolean;
   builtTurn: number;
-  /** Turn of the most recent expansion of this asset (blocks further expansion for ASSET_EXPAND_COOLDOWN_TURNS). */
+  /** Turn of the most recent private expansion (blocks private AI expansion for ASSET_EXPAND_COOLDOWN_TURNS; player expansion has no cooldown). */
   lastExpandedTurn?: number;
   // Read-only last-turn telemetry (computed strictly during turn simulation)
   lastRevenueCents?: number;
@@ -297,6 +297,8 @@ export interface RuinsDeposit {
   credits: number; // display compatibility; canonical balance is creditsCents
   creditsCents?: number; // integer cents, migrated from credits for older saves
   steel: number;
+  /** Salvageable iron in ruins; generated at ~1.5x steel reserves. */
+  iron: number;
   fuel: number;
   rare: number;
   water: number;

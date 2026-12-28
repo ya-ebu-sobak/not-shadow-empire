@@ -1452,6 +1452,10 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                   <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.steel ?? 0).toFixed(0)}</div>
                 </div>
                 <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                  <div className="text-[10px] text-[#8B98A8]">Железо</div>
+                  <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.iron ?? 0).toFixed(0)}</div>
+                </div>
+                <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
                   <div className="text-[10px] text-[#8B98A8]">Топл</div>
                   <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.fuel ?? 0).toFixed(0)}</div>
                 </div>
@@ -1836,6 +1840,10 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                         <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
                           <div className="text-[10px] text-[#8B98A8]">Сталь</div>
                           <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.steel ?? 0).toFixed(0)}</div>
+                        </div>
+                        <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
+                          <div className="text-[10px] text-[#8B98A8]">Железо</div>
+                          <div className="text-[#E6EDF3] font-semibold">{(tile.ruins.iron ?? 0).toFixed(0)}</div>
                         </div>
                         <div className="bg-[#141A21] border border-[#2A3441] rounded px-2 py-1">
                           <div className="text-[10px] text-[#8B98A8]">Топл</div>

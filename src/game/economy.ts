@@ -24,6 +24,7 @@ import {
   RAW_RESOURCE_META,
   RESEARCH_ENABLED,
   RICHNESS_MULT,
+  SECTOR_DEFS,
   STARTING_STATE_GOODS_RESERVE,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
@@ -128,6 +129,7 @@ import type {
 } from './types';
 
 import { getUnitModel } from './design';
+import { computeRecyclerTurnOutput, getRuinsUnits } from './recycler';
 import {
   getClassWageRateCents,
   getPublicClassWageRateCents,
@@ -448,18 +450,7 @@ export function resolveCostWithProcurement(
 }
 
 export function ruinsTotal(ruins: RuinsDeposit | null): number {
-  if (!ruins) return 0;
-  return Number(
-    (
-      (ruins.credits ?? 0) +
-      (ruins.steel ?? 0) +
-      (ruins.fuel ?? 0) +
-      (ruins.rare ?? 0) +
-      (ruins.water ?? 0) +
-      (ruins.food ?? 0) +
-      (ruins.hitech ?? 0)
-    ).toFixed(1)
-  );
+  return Number(getRuinsUnits(ruins).toFixed(1));
 }
 
 export function canAffordCost(stockpile: FactionStockpile, cost: ResourceCost): boolean {
@@ -919,6 +910,7 @@ function computeRegionLabor(
 export interface RecyclerYield {
   credits: number;
   steel: number;
+  iron: number;
   fuel: number;
   rare: number;
   water: number;
@@ -926,6 +918,7 @@ export interface RecyclerYield {
   hitech: number;
   total: number;
   lisEff: number;
+  ruinFraction: number;
 }
 
 export function computeRecyclerForecast(
@@ -940,6 +933,7 @@ export function computeRecyclerForecast(
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -947,6 +941,7 @@ export function computeRecyclerForecast(
       hitech: 0,
       total: 0,
       lisEff: 1,
+      ruinFraction: 0,
     };
   }
   const rem = ruinsTotal(tile.ruins);
@@ -954,6 +949,7 @@ export function computeRecyclerForecast(
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -961,18 +957,26 @@ export function computeRecyclerForecast(
       hitech: 0,
       total: 0,
       lisEff: 1,
+      ruinFraction: 0,
     };
   }
   const logi = logistics.hexes[hexKey(tile.x, tile.y)];
   const lisEff = logi ? logi.efficiency : 0;
   const def = HEX_BUILDING_DEFS.recycler;
+  const outputPerUnit = SECTOR_DEFS.recycler.outputPerUnit;
   const potential =
     def.baseOutput * getHexLevelOutputMult(building.level) * rate * energyRatio * workforceRatio;
-  const delivered = Math.min(rem, potential * lisEff);
-  if (delivered <= 0) {
+  const effectiveUnits = outputPerUnit > 0 ? (potential / outputPerUnit) * lisEff : 0;
+  const recOut = computeRecyclerTurnOutput({
+    ruins: tile.ruins,
+    effectiveUnits,
+    ruinsPerUnit: outputPerUnit,
+  });
+  if (recOut.ruinsConsumed <= 0) {
     return {
       credits: 0,
       steel: 0,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -980,41 +984,23 @@ export function computeRecyclerForecast(
       hitech: 0,
       total: 0,
       lisEff,
+      ruinFraction: 0,
     };
   }
 
-  const c = Math.min(
-    tile.ruins.credits ?? 0,
-    Number((delivered * ((tile.ruins.credits ?? 0) / rem)).toFixed(1))
-  );
-  const st = Math.min(
-    tile.ruins.steel ?? 0,
-    Number((delivered * ((tile.ruins.steel ?? 0) / rem)).toFixed(1))
-  );
-  const fu = Math.min(
-    tile.ruins.fuel ?? 0,
-    Number((delivered * ((tile.ruins.fuel ?? 0) / rem)).toFixed(1))
-  );
-  const r = Math.min(
-    tile.ruins.rare ?? 0,
-    Number((delivered * ((tile.ruins.rare ?? 0) / rem)).toFixed(1))
-  );
-  const w = Math.min(
-    tile.ruins.water ?? 0,
-    Number((delivered * ((tile.ruins.water ?? 0) / rem)).toFixed(1))
-  );
-  const fo = Math.min(
-    tile.ruins.food ?? 0,
-    Number((delivered * ((tile.ruins.food ?? 0) / rem)).toFixed(1))
-  );
-  const ht = Math.min(
-    tile.ruins.hitech ?? 0,
-    Number((delivered * ((tile.ruins.hitech ?? 0) / rem)).toFixed(1))
-  );
-  const total = Number((c + st + fu + r + w + fo + ht).toFixed(1));
+  const c = Number((recOut.creditsCents / 100).toFixed(2));
+  const st = Number((recOut.goods.steel ?? 0).toFixed(2));
+  const fe = Number((recOut.goods.iron ?? 0).toFixed(2));
+  const fu = Number((recOut.goods.fuel ?? 0).toFixed(2));
+  const r = Number((recOut.goods.rare ?? 0).toFixed(2));
+  const w = Number((recOut.goods.water ?? 0).toFixed(2));
+  const fo = Number((recOut.goods.food ?? 0).toFixed(2));
+  const ht = Number((recOut.goods.hitech ?? 0).toFixed(2));
+  const total = Number((c + st + fe + fu + r + w + fo + ht).toFixed(1));
   return {
     credits: c,
     steel: st,
+    iron: fe,
     fuel: fu,
     rare: r,
     water: w,
@@ -1022,6 +1008,7 @@ export function computeRecyclerForecast(
     hitech: ht,
     total,
     lisEff,
+    ruinFraction: recOut.ruinFraction,
   };
 }
 
@@ -1313,27 +1300,36 @@ export function getHexBuildingPreview(
         note: 'Истощено',
       };
     }
-    const deliv = Math.min(rem, def.baseOutput);
-    const c = Number((deliv * ((tile.ruins.credits ?? 0) / rem)).toFixed(1));
-    const st = Number((deliv * ((tile.ruins.steel ?? 0) / rem)).toFixed(1));
-    const fu = Number((deliv * ((tile.ruins.fuel ?? 0) / rem)).toFixed(1));
-    const r = Number((deliv * ((tile.ruins.rare ?? 0) / rem)).toFixed(1));
-    const w = Number((deliv * ((tile.ruins.water ?? 0) / rem)).toFixed(1));
-    const fo = Number((deliv * ((tile.ruins.food ?? 0) / rem)).toFixed(1));
-    const ht = Number((deliv * ((tile.ruins.hitech ?? 0) / rem)).toFixed(1));
+    const outputPerUnit = SECTOR_DEFS.recycler.outputPerUnit;
+    const rec = computeRecyclerTurnOutput({
+      ruins: tile.ruins,
+      effectiveUnits: outputPerUnit > 0 ? def.baseOutput / outputPerUnit : 0,
+      ruinsPerUnit: outputPerUnit,
+    });
+    const flowLabels: Array<[PhysicalResourceKey, string]> = [
+      ['steel', 'Сталь'],
+      ['iron', 'Железо'],
+      ['fuel', 'Топл'],
+      ['rare', 'La'],
+      ['water', 'H₂O'],
+      ['food', 'Еда'],
+      ['hitech', 'HiTech'],
+    ];
     const flows: ResourceFlowToken[] = [
-      ...(c > 0 ? [{ label: `+${fmtFlowNum(c)} Кред`, direction: 'in' as const }] : []),
-      ...(st > 0 ? [{ label: `+${fmtFlowNum(st)} Сталь`, direction: 'in' as const }] : []),
-      ...(fu > 0 ? [{ label: `+${fmtFlowNum(fu)} Топл`, direction: 'in' as const }] : []),
-      ...(r > 0 ? [{ label: `+${fmtFlowNum(r)} La`, direction: 'in' as const }] : []),
-      ...(w > 0 ? [{ label: `+${fmtFlowNum(w)} H₂O`, direction: 'in' as const }] : []),
-      ...(fo > 0 ? [{ label: `+${fmtFlowNum(fo)} Еда`, direction: 'in' as const }] : []),
-      ...(ht > 0 ? [{ label: `+${fmtFlowNum(ht)} HiTech`, direction: 'in' as const }] : []),
+      ...(rec.creditsCents > 0
+        ? [{ label: `+${fmtFlowNum(Number((rec.creditsCents / 100).toFixed(2)))} Кред`, direction: 'in' as const }]
+        : []),
+      ...flowLabels.flatMap(([rk, label]) => {
+        const value = rec.goods[rk] ?? 0;
+        return value > 0
+          ? [{ label: `+${fmtFlowNum(Number(value.toFixed(2)))} ${label}`, direction: 'in' as const }]
+          : [];
+      }),
       ...energyFlow,
     ];
     return {
-      outputText: `+${fmtFlowNum(deliv)} сумм.`,
-      factorsText: `Остаток руин: ${rem} (до ${fmtFlowNum(deliv)}/ход суммарно)`,
+      outputText: `+${fmtFlowNum(Number(rec.ruinsConsumed.toFixed(1)))} руин/ход`,
+      factorsText: `Остаток руин: ${rem} (до ${fmtFlowNum(Number(rec.ruinsConsumed.toFixed(1)))} ед. руин/ход)`,
       quality: 'good',
       flows,
       workers,
@@ -2133,6 +2129,7 @@ export function computeFactionEconomy(
           estPrivateOutputValue +=
             rec.credits +
             rec.steel * getCityPrice(c.id, 'derived', 'steel') +
+            rec.iron * getCityPrice(c.id, 'raw', 'iron') +
             rec.fuel * getCityPrice(c.id, 'derived', 'fuel') +
             rec.rare * getCityPrice(c.id, 'raw', 'rare') +
             rec.water * getCityPrice(c.id, 'raw', 'water') +
@@ -2749,18 +2746,25 @@ export function computeFactionEconomy(
         wf
       );
       if (rec.total > 0) {
-        remR.credits = Math.max(0, (remR.credits ?? 0) - rec.credits);
-        remR.steel = Math.max(0, (remR.steel ?? 0) - rec.steel);
-        remR.fuel = Math.max(0, (remR.fuel ?? 0) - rec.fuel);
-        remR.rare = Math.max(0, (remR.rare ?? 0) - rec.rare);
-        remR.water = Math.max(0, (remR.water ?? 0) - rec.water);
-        remR.food = Math.max(0, (remR.food ?? 0) - rec.food);
-        remR.hitech = Math.max(0, (remR.hitech ?? 0) - rec.hitech);
+        const frac = rec.ruinFraction;
+        remR.credits = Math.max(0, (remR.credits ?? 0) - (remR.credits ?? 0) * frac);
+        remR.steel = Math.max(0, (remR.steel ?? 0) - (remR.steel ?? 0) * frac);
+        remR.iron = Math.max(0, (remR.iron ?? 0) - (remR.iron ?? 0) * frac);
+        remR.fuel = Math.max(0, (remR.fuel ?? 0) - (remR.fuel ?? 0) * frac);
+        remR.rare = Math.max(0, (remR.rare ?? 0) - (remR.rare ?? 0) * frac);
+        remR.water = Math.max(0, (remR.water ?? 0) - (remR.water ?? 0) * frac);
+        remR.food = Math.max(0, (remR.food ?? 0) - (remR.food ?? 0) * frac);
+        remR.hitech = Math.max(0, (remR.hitech ?? 0) - (remR.hitech ?? 0) * frac);
+        remR.creditsCents = Math.max(
+          0,
+          (remR.creditsCents ?? Math.round(remR.credits * 100)) - rec.credits * 100
+        );
         remRuinsMap.set(tk, remR);
 
         ruinsCreditsTotal += rec.credits;
         const rItems: [PhysicalResourceKey, number][] = [
           ['steel', rec.steel],
+          ['iron', rec.iron],
           ['fuel', rec.fuel],
           ['rare', rec.rare],
           ['water', rec.water],

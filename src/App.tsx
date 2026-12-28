@@ -247,11 +247,17 @@ function normalizeGameState(parsed: GameState): GameState {
     ? parsed.tiles.map((t) => {
         if (!t.ruins) return t;
         const raw = t.ruins as unknown as Record<string, number | undefined>;
-        if (raw.steel !== undefined && raw.fuel !== undefined && raw.water !== undefined) {
+        if (
+          raw.steel !== undefined &&
+          raw.iron !== undefined &&
+          raw.fuel !== undefined &&
+          raw.water !== undefined
+        ) {
           return t;
         }
         const credits = raw.credits ?? 0;
-        const steel = raw.steel ?? raw.iron ?? 0;
+        const steel = raw.steel ?? 0;
+        const iron = raw.iron !== undefined ? raw.iron : Math.round(steel * 1.5);
         const fuel = raw.fuel ?? raw.oil ?? 0;
         const rare = raw.rare !== undefined ? Number((raw.rare * 0.5).toFixed(1)) : 0;
         const water = raw.water ?? Math.round((credits + steel + fuel) * 0.028);
@@ -262,6 +268,7 @@ function normalizeGameState(parsed: GameState): GameState {
           ruins: {
             credits,
             steel,
+            iron,
             fuel,
             rare,
             water,
@@ -269,7 +276,7 @@ function normalizeGameState(parsed: GameState): GameState {
             hitech,
             maxTotal: Math.max(
               raw.maxTotal ?? 0,
-              Math.round(credits + steel + fuel + rare + water + food + hitech)
+              Math.round(credits + steel + iron + fuel + rare + water + food + hitech)
             ),
           },
         };

@@ -106,6 +106,7 @@ export function computeCitySubsistenceCapacity(
     ruinsRemaining +=
       Math.max(0, r.credits ?? 0) +
       Math.max(0, r.steel ?? 0) +
+      Math.max(0, r.iron ?? 0) +
       Math.max(0, r.fuel ?? 0) +
       Math.max(0, r.rare ?? 0) +
       Math.max(0, r.water ?? 0) +

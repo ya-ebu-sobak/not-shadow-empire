@@ -33,7 +33,6 @@ import {
   computeCityPropertyPreview,
   evaluateAssetSite,
   formatAssetSectorFlow,
-  getAssetExpandCooldownRemaining,
   getAssetOperationalIssues,
   getReserveRatioForAsset,
   getTotalForestTimberInRadius,
@@ -431,7 +430,6 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const shares = getOwnershipShares(asset.equityCents);
           const cap = getAssetHardCap(asset);
           const capText = asset.hardCap === null && asset.sector !== 'recycler' ? '∞' : String(cap);
-          const expandCd = getAssetExpandCooldownRemaining(asset, state.turn ?? 1);
           const totalEq = totalEquityCents(asset.equityCents);
           const add10 = Math.min(10, Math.max(0, cap - asset.units));
           const reserveRatio = getReserveRatioForAsset(state, asset);
@@ -445,9 +443,9 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
             ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false, state, tile.x, tile.y, asset.units, reserveRatio)
             : null;
           const canExpand1 =
-            expandCd <= 0 && asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
+            asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
           const canExpand10 =
-            expandCd <= 0 && add10 > 0 && treasuryCents >= nextCost10 && Boolean(matCheck10?.ok);
+            add10 > 0 && treasuryCents >= nextCost10 && Boolean(matCheck10?.ok);
           const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.hitech) : '';
           const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.hitech) : '';
           const dist =
@@ -486,26 +484,22 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
 
           const reason1 = isNeutral
             ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
-            : expandCd > 0
-              ? `Расширение на перезарядке (ещё ${expandCd} ход.)`
-              : asset.units >= cap
-                ? asset.sector === 'recycler'
-                  ? `Достигнут лимит утилизатора (${cap})`
-                  : 'Достигнут предел гекса'
-                : treasuryCents < nextCost1
-                  ? 'Недостаточно средств'
-                  : matCheck1?.reason ?? undefined;
+            : asset.units >= cap
+              ? asset.sector === 'recycler'
+                ? `Достигнут лимит утилизатора (${cap})`
+                : 'Достигнут предел гекса'
+              : treasuryCents < nextCost1
+                ? 'Недостаточно средств'
+                : matCheck1?.reason ?? undefined;
           const reason10 = isNeutral
             ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
-            : expandCd > 0
-              ? `Расширение на перезарядке (ещё ${expandCd} ход.)`
-              : add10 <= 0
-                ? asset.sector === 'recycler'
-                  ? `Достигнут лимит утилизатора (${cap})`
-                  : 'Достигнут предел гекса'
-                : treasuryCents < nextCost10
-                  ? 'Недостаточно средств'
-                  : matCheck10?.reason ?? undefined;
+            : add10 <= 0
+              ? asset.sector === 'recycler'
+                ? `Достигнут лимит утилизатора (${cap})`
+                : 'Достигнут предел гекса'
+              : treasuryCents < nextCost10
+                ? 'Недостаточно средств'
+                : matCheck10?.reason ?? undefined;
 
           const expanded = isAssetExpanded(asset.id);
 

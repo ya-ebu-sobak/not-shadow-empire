@@ -18,8 +18,7 @@ import {
   MIN_WORKER_WAGE_CENTS_PER_1K,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_MAX_MULT,
-  RECYCLER_IRON_OUTPUT_PER_UNIT,
-  RECYCLER_WATER_OUTPUT_MULT,
+  RECYCLER_OUTPUTS_PER_UNIT,
   SECTOR_DEFS,
   SEED_STARTING_CONSUMER_GOODS_FACTORY,
   STARTING_BALANCE_MAX_ITERATIONS,
@@ -46,6 +45,7 @@ import {
   unitCostCents,
 } from './constants';
 import { computeUnitReach, getUnitStepCost, isTileNearRoad } from './movement';
+import { computeRecyclerTurnOutput } from './recycler';
 import {
   balanceCityStartingEconomy,
   canOpenSteelMill,
@@ -496,6 +496,7 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
   city.civTier = 0;
   tile.ruins = {
     steel: 0,
+    iron: 0,
     fuel: 0,
     rare: 0,
     water: 0,
@@ -532,7 +533,7 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
 
   // Salvaged steel with NO buyer stays unsold on warehouse shelf (pay-on-sale = 0 revenue!)
   // Keep extra ruins (ancient credits) so the host ruins are not exhausted and the recycler stays active.
-  tile.ruins = { steel: 20, fuel: 0, rare: 0, water: 0, food: 0, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
+  tile.ruins = { steel: 20, iron: 0, fuel: 0, rare: 0, water: 0, food: 0, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
   const summary2 = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   const rec2 = state.assets.find((a) => a.id === 'rec-test')!;
   assert.ok(rec2, 'recycler must remain active while ruins are not exhausted');
@@ -541,7 +542,7 @@ test('recycler charges only for actually sold salvaged goods and never double-ch
   assert.equal(summary2.driftCents, 0);
 
   // Salvaged food bought by citizens pays recycler exact market value
-  tile.ruins = { steel: 0, fuel: 0, rare: 0, water: 0, food: 20, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
+  tile.ruins = { steel: 0, iron: 0, fuel: 0, rare: 0, water: 0, food: 20, hitech: 0, credits: 40, creditsCents: 4000, maxTotal: 60 };
   setPublicStock(city, 'food', 0);
   setPrivateStockTotal(city, 'food', 0);
   const foodPriceCents = getCityMarketPriceCents(city, 'food');
@@ -567,6 +568,7 @@ test('recycler auto-dismisses once host ruins are exhausted and conserves all mo
   state.treasuryCents[faction] = 100000;
   tile.ruins = {
     steel: 0,
+    iron: 0,
     fuel: 0,
     rare: 0,
     water: 0,
@@ -1815,7 +1817,7 @@ test('timber resource and sawmill are completely removed', () => {
   }
 });
 
-test('recycler produces 45x water output without accelerating ruin depletion or altering fuel extraction', () => {
+test('recycler outputs explicit per-unit water and fuel while depleting ruins proportionally', () => {
   const state = makeStartedTestState(745);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -1831,6 +1833,7 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   state.treasuryCents[faction] = 1_000_000;
   tile.ruins = {
     steel: 0,
+    iron: 0,
     fuel: 30,
     rare: 0,
     water: 30,
@@ -1857,17 +1860,20 @@ test('recycler produces 45x water output without accelerating ruin depletion or 
   syncDisplayCreditsFromCents(state);
 
   const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
-  // Output capacity = 10 * 3.0 = 30 out of 60 remaining ruins -> frac = 0.5
-  // Water depleted = 30 * 0.5 = 15, water produced = 15 * 45 = 675
-  // Fuel depleted = 30 * 0.5 = 15, fuel produced = 15 (unchanged!)
+  // Ruin capacity = 10 * 3.0 = 30 out of 60 remaining ruins -> frac = 0.5
+  // Ruin water and fuel are both depleted from 30 to 15.
   assert.ok(Math.abs(tile.ruins.water - 15) < 0.05, `expected ruin water depleted to 15, got ${tile.ruins.water}`);
   assert.ok(Math.abs(tile.ruins.fuel - 15) < 0.05, `expected ruin fuel depleted to 15, got ${tile.ruins.fuel}`);
-  assert.equal(RECYCLER_WATER_OUTPUT_MULT, 22.5);
+  assert.equal(RECYCLER_OUTPUTS_PER_UNIT.water, 1.5);
+  assert.equal(RECYCLER_OUTPUTS_PER_UNIT.fuel, 0.5);
   assert.ok(
-    Math.abs((summary.produced.water ?? 0) - 15 * RECYCLER_WATER_OUTPUT_MULT) < 0.5,
-    `expected ${RECYCLER_WATER_OUTPUT_MULT}x water output (${15 * RECYCLER_WATER_OUTPUT_MULT}), got ${summary.produced.water}`
+    Math.abs((summary.produced.water ?? 0) - 10 * RECYCLER_OUTPUTS_PER_UNIT.water) < 0.05,
+    `expected ${10 * RECYCLER_OUTPUTS_PER_UNIT.water} water output, got ${summary.produced.water}`
   );
-  assert.ok(Math.abs((summary.produced.fuel ?? 0) - 15) < 0.05, `expected unchanged fuel output 15, got ${summary.produced.fuel}`);
+  assert.ok(
+    Math.abs((summary.produced.fuel ?? 0) - 10 * RECYCLER_OUTPUTS_PER_UNIT.fuel) < 0.05,
+    `expected ${10 * RECYCLER_OUTPUTS_PER_UNIT.fuel} fuel output, got ${summary.produced.fuel}`
+  );
   assert.equal(summary.driftCents, 0);
 });
 
@@ -1906,6 +1912,7 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
   setPrivateStockTotal(city, 'fuel', 0);
     tile.ruins = {
       steel: 100,
+      iron: 0,
       fuel: ruinFuel,
       rare: 0,
       water: 0,
@@ -2892,6 +2899,7 @@ test('depleting ruins reduces subsistenceCapacity and dynamic wage floor smoothl
   const cityTile = state.tiles[city.y * state.width + city.x];
   cityTile.ruins = {
     steel: 1500,
+    iron: 0,
     fuel: 0,
     rare: 0,
     water: 0,
@@ -2993,6 +3001,7 @@ test('subsistenceCovered unemployed are excluded from market consumption, state_
     if (ruinsSteel > 0) {
       cityTile.ruins = {
         steel: ruinsSteel,
+        iron: 0,
         fuel: 0,
         rare: 0,
         water: 0,
@@ -3314,6 +3323,7 @@ test('ruins_credits route to class wallets via dividend distribution and low wal
   const cityTile = state.tiles[city.y * state.width + city.x];
   cityTile.ruins = {
     steel: 500,
+    iron: 0,
     fuel: 100,
     rare: 0,
     water: 100,
@@ -4853,7 +4863,7 @@ test('service:* never draws from investPool (including recycler and warehouse) a
   const city = state.cities.find((c) => c.owner === faction)!;
   const cityKey = `${city.x},${city.y}`;
   const cityTile = state.tiles.find((t) => t.x === city.x && t.y === city.y)!;
-  cityTile.ruins = { steel: 500, fuel: 500, rare: 100, water: 100, food: 100, hitech: 50, credits: 0, creditsCents: 0, maxTotal: 1350 };
+  cityTile.ruins = { steel: 500, iron: 0, fuel: 500, rare: 100, water: 100, food: 100, hitech: 50, credits: 0, creditsCents: 0, maxTotal: 1350 };
   state.villages = [];
   city.pop = 20_000;
   city.civTier = 2;
@@ -5212,6 +5222,7 @@ test('cottage goods production uses free unemployed labor, one market input, and
   const cityTile = state.tiles.find((t) => t.x === city.x && t.y === city.y)!;
   cityTile.ruins = {
     steel: 3000,
+    iron: 0,
     fuel: 0,
     rare: 0,
     water: 0,
@@ -5308,6 +5319,7 @@ test('cottage production starts with either allowed raw input alone (iron or rar
     const cityTile = state.tiles.find((t) => t.x === city.x && t.y === city.y)!;
     cityTile.ruins = {
       steel: 3000,
+      iron: 0,
       fuel: 0,
       rare: 0,
       water: 0,
@@ -5365,6 +5377,7 @@ test('private AI returns surplus asset buffers and does not invest into farm, wa
     if (t.x === city.x && t.y === city.y) {
       t.ruins = {
         steel: 0,
+        iron: 0,
         fuel: 0,
         rare: 0,
         water: 500,
@@ -5669,7 +5682,7 @@ test('critical steel reserve for consumer_goods_factory and steel_mill blocks po
   );
 });
 
-test('recycler produces small iron output per unit without changing ruin depletion', () => {
+test('recycler outputs explicit per-unit iron and depletes ruin iron proportionally', () => {
   const state = makeStartedTestState(945);
   const faction = state.currentFaction;
   const city = state.cities.find((c) => c.owner === faction)!;
@@ -5678,6 +5691,7 @@ test('recycler produces small iron output per unit without changing ruin depleti
   city.pop = 10000;
   tile.ruins = {
     steel: 20,
+    iron: 30,
     fuel: 30,
     rare: 0,
     water: 30,
@@ -5685,7 +5699,7 @@ test('recycler produces small iron output per unit without changing ruin depleti
     hitech: 0,
     credits: 0,
     creditsCents: 0,
-    maxTotal: 80,
+    maxTotal: 110,
   };
   state.assets = [
     {
@@ -5706,15 +5720,36 @@ test('recycler produces small iron output per unit without changing ruin depleti
   syncDisplayCreditsFromCents(state);
   const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false });
   assert.equal(summary.driftCents, 0);
-  const expected = 10 * RECYCLER_IRON_OUTPUT_PER_UNIT;
+  assert.equal(RECYCLER_OUTPUTS_PER_UNIT.iron, 0.5);
+  const expected = 10 * RECYCLER_OUTPUTS_PER_UNIT.iron;
   assert.ok(
-    Math.abs((summary.produced.iron ?? 0) - expected) < 0.5,
+    Math.abs((summary.produced.iron ?? 0) - expected) < 0.05,
     `expected ~${expected} recycler iron output, got ${summary.produced.iron}`
+  );
+  assert.ok(
+    tile.ruins.iron < 30 && Math.abs(tile.ruins.iron - 30 * (80 / 110)) < 0.05,
+    `expected ruin iron depleted proportionally to ~21.8, got ${tile.ruins.iron}`
   );
   assert.ok(
     getWarehouseTotal(city, 'iron', 'total') > 0,
     'recycler iron must be deposited into city warehouses'
   );
+  // Iron gating: with no ruin iron left, iron is not produced even if other ruins remain.
+  tile.ruins = {
+    steel: 100,
+    iron: 0,
+    fuel: 0,
+    rare: 0,
+    water: 0,
+    food: 0,
+    hitech: 0,
+    credits: 0,
+    creditsCents: 0,
+    maxTotal: 100,
+  };
+  const gated = computeRecyclerTurnOutput({ ruins: tile.ruins, effectiveUnits: 10 });
+  assert.equal(gated.goods.iron, undefined, 'iron must not be produced without ruin iron');
+  assert.ok((gated.goods.steel ?? 0) > 0, 'other ruin goods still process');
 });
 
 test('private co-investment opens a new asset from pooled investPools with contribution-based shares', () => {

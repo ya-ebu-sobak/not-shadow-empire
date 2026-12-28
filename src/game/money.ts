@@ -787,6 +787,9 @@ export function ensureStateMoneyCents(state: GameState): void {
         tile.ruins.creditsCents = Math.max(0, Math.round((tile.ruins.credits ?? 0) * CENTS_PER_CREDIT));
       }
       tile.ruins.credits = fromCents(tile.ruins.creditsCents ?? 0);
+      if (!Number.isFinite(tile.ruins.iron)) {
+        tile.ruins.iron = 0;
+      }
     }
   }
   for (const city of state.cities) {

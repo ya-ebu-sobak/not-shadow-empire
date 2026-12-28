@@ -849,7 +849,7 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     short: 'Утл',
     category: 'scavenger',
     description:
-      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, железо, топливо, редкозёмы, Hi-Tech, еду и воду (×45). Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
+      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, железо, топливо, редкозёмы, Hi-Tech, еду и воду по покомпонентной таблице выходов. Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
     requiresRuins: true,
     buildTurns: 1,
     cost: { derived: { steel: 25, credits: 80 } },
@@ -1945,6 +1945,33 @@ export const DEPLETION_ENERGY_MULT_AT_ZERO = 1.0; // +100% energy use at 0% rese
 export const PRICE_STEP_MAX_PCT = 0.05;
 export const PRICE_STEP_MAX_CENTS = 5;
 
+export type RecyclerOutputResource =
+  | 'steel'
+  | 'iron'
+  | 'fuel'
+  | 'rare'
+  | 'water'
+  | 'food'
+  | 'hitech';
+
+/**
+ * Manual balance table for ruin recyclers.
+ *
+ * Every value is the concrete output of ONE recycler unit per turn at 100%
+ * staffing, energy and logistics efficiency. Tune individual goods here
+ * instead of editing multipliers scattered across economy code.
+ */
+export const RECYCLER_OUTPUTS_PER_UNIT: Readonly<Record<RecyclerOutputResource, number>> =
+  Object.freeze({
+    steel: 0.25,
+    iron: 0.5,
+    fuel: 0.5,
+    rare: 0.15,
+    water: 1.5,
+    food: 0.1,
+    hitech: 0.05,
+  });
+
 export interface SectorDef {
   sector: AssetSector;
   name: string;
@@ -1972,6 +1999,8 @@ export interface SectorDef {
   lisGenPerUnit: number;
   outputResource: PhysicalResourceKey | null;
   outputPerUnit: number;
+  /** Explicit per-good output per unit per turn at 100% efficiency (recycler manual balance table). */
+  outputsPerUnit?: Readonly<Partial<Record<PhysicalResourceKey, number>>>;
   /** Heat units supplied per unit per turn (urban heating service, no physical stockpile). */
   heatOutputPerUnit?: number;
   /** Direct forest hex timber consumed per unit per turn (wood_power / charcoal_kiln). */
@@ -2138,12 +2167,6 @@ export const OWNER_LABELS: Record<'state' | 'workers' | 'specialists' | 'elites'
 };
 
 
-/** Multiplier applied to recycler water output without accelerating ruin depletion. */
-export const RECYCLER_WATER_OUTPUT_MULT = 22.5;
-/** Multiplier applied to recycler steel output without slowing ruin depletion. */
-export const RECYCLER_STEEL_OUTPUT_MULT = 0.25;
-/** Small direct iron output per recycler level/unit while ruins remain. */
-export const RECYCLER_IRON_OUTPUT_PER_UNIT = 0.5;
 /** Multiplier applied to base unit expansion cost in credits. */
 export const ASSET_EXPAND_BASE_COST_MULT = 3;
 /** Multiplier applied to initial hex/asset opening credit costs (setup, starter pack, logistics fee). */
@@ -2809,7 +2832,9 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
     lisDemandPerUnit: 0.6,
     lisGenPerUnit: 0,
     outputResource: null,
+    /** Ruin units processed per recycler unit per turn (depletes ruins; goods use outputsPerUnit). */
     outputPerUnit: 3.0,
+    outputsPerUnit: RECYCLER_OUTPUTS_PER_UNIT,
     heatOutputPerUnit: 0.45,
     inputsPerUnit: {},
     upkeepCentsPerUnit: 14,

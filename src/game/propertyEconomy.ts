@@ -30,10 +30,7 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
   PRICE_MAX_MULT,
-  RECYCLER_IRON_OUTPUT_PER_UNIT,
   RECYCLER_MAX_UNITS,
-  RECYCLER_STEEL_OUTPUT_MULT,
-  RECYCLER_WATER_OUTPUT_MULT,
   RICHNESS_MULT,
   STEEL_BUILD_DEMAND_HISTORY_TURNS,
   STEEL_CHAIN_FORECAST_MIN_DEMAND,
@@ -88,6 +85,12 @@ import {
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
+import {
+  RECYCLER_OUTPUTS_PER_UNIT,
+  applyRecyclerRuinDepletion,
+  computeRecyclerTurnOutput,
+  getRuinsUnits,
+} from './recycler';
 import {
   computeAssetClassWageSplit,
   computeBuildingWageDueCents,
@@ -2008,17 +2011,15 @@ export function formatAssetSectorFlowTokens(sector: AssetSector): AssetSectorFlo
       direction: 'in',
       label: `${getPhysicalResourceShort(def.outputResource)} +${amount(def.outputPerUnit)}/ход`,
     });
-  } else if (sector === 'recycler' && def.outputPerUnit > 0) {
-    income.push({
-      key: 'prod:ruins',
-      direction: 'in',
-      label: `Из руин +${amount(def.outputPerUnit)}/ход (H₂O ×${RECYCLER_WATER_OUTPUT_MULT}, Ст ×${RECYCLER_STEEL_OUTPUT_MULT})`,
-    });
-    if (RECYCLER_IRON_OUTPUT_PER_UNIT > 0) {
+  } else if (sector === 'recycler') {
+    for (const [rk, perUnit] of Object.entries(RECYCLER_OUTPUTS_PER_UNIT) as Array<
+      [PhysicalResourceKey, number]
+    >) {
+      if (!perUnit || perUnit <= 0) continue;
       income.push({
-        key: 'prod:iron',
+        key: `prod:${rk}`,
         direction: 'in',
-        label: `Железо +${amount(RECYCLER_IRON_OUTPUT_PER_UNIT)}/ход`,
+        label: `${getPhysicalResourceShort(rk)} +${amount(perUnit)}/ход`,
       });
     }
   } else if (def.outputPerUnit > 0) {
@@ -2093,18 +2094,7 @@ export function getCityStorageCapBonus(state: GameState, cityId: string): number
 }
 
 export function getRuinsRemaining(tile: HexTile | undefined): number {
-  if (!tile?.ruins) return 0;
-  const r = tile.ruins;
-  return Math.max(
-    0,
-    (r.credits ?? 0) +
-      (r.steel ?? 0) +
-      (r.fuel ?? 0) +
-      (r.rare ?? 0) +
-      (r.water ?? 0) +
-      (r.food ?? 0) +
-      (r.hitech ?? 0)
-  );
+  return getRuinsUnits(tile?.ruins);
 }
 
 /** Harvesting radius for forest-consuming assets (wood_power / charcoal_kiln): 0 at lv 1-9, 1 at lv 10-19, etc. */
@@ -4567,40 +4557,17 @@ export function runCityPropertyTurn(
       if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
     } else if (a.sector === 'recycler' && tile?.ruins) {
       // Recycler produces heat like a heating plant on all civ tiers only while ruins retain fuel.
-      // Fuel extraction and depletion rates remain unchanged.
       if ((tile.ruins.fuel ?? 0) > 0) {
         const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
         if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
       }
-      const rem = getRuinsRemaining(tile);
-      const rawOut = def.outputPerUnit * a.units * laborRatio * enRatio * lisEff;
-      output = Math.min(rem, rawOut);
-      if (output > 0 && rem > 0) {
-        const frac = output / rem;
-        const steelDepleted = (tile.ruins.steel ?? 0) * frac;
-        const steelOut = steelDepleted * RECYCLER_STEEL_OUTPUT_MULT;
-        const fuelOut = (tile.ruins.fuel ?? 0) * frac;
-        const rareOut = (tile.ruins.rare ?? 0) * frac;
-        const waterDepleted = (tile.ruins.water ?? 0) * frac;
-        const waterOut = waterDepleted * RECYCLER_WATER_OUTPUT_MULT;
-        const foodOut = (tile.ruins.food ?? 0) * frac;
-        const htOut = (tile.ruins.hitech ?? 0) * frac;
-        const prevCreditsCents = Math.max(
-          0,
-          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
-        );
-        const credOutCents = Math.max(
-          0,
-          Math.min(prevCreditsCents, Math.round(prevCreditsCents * frac))
-        );
-        tile.ruins.steel = Math.max(0, (tile.ruins.steel ?? 0) - steelDepleted);
-        tile.ruins.fuel = Math.max(0, (tile.ruins.fuel ?? 0) - fuelOut);
-        tile.ruins.rare = Math.max(0, (tile.ruins.rare ?? 0) - rareOut);
-        tile.ruins.water = Math.max(0, (tile.ruins.water ?? 0) - waterDepleted);
-        tile.ruins.food = Math.max(0, (tile.ruins.food ?? 0) - foodOut);
-        tile.ruins.hitech = Math.max(0, (tile.ruins.hitech ?? 0) - htOut);
-        tile.ruins.creditsCents = prevCreditsCents - credOutCents;
-        tile.ruins.credits = fromCents(tile.ruins.creditsCents);
+      const recOut = computeRecyclerTurnOutput({
+        ruins: tile.ruins,
+        effectiveUnits: a.units * laborRatio * enRatio * lisEff,
+      });
+      output = recOut.ruinsConsumed;
+      if (output > 0 && recOut.ruinsRemaining > 0) {
+        applyRecyclerRuinDepletion(tile.ruins, recOut.ruinFraction, recOut.creditsCents);
         const prodPct = Math.round(laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * lisEff * 100);
         const recDetail = `${city.name} · ${a.units} ед.${prodPct < 100 ? ` · КПД ${prodPct}%` : ''}`;
         const addR = (rk: PhysicalResourceKey, val: number) => {
@@ -4616,16 +4583,10 @@ export function runCityPropertyTurn(
             recordFlow(flowBreakdowns.privateSources, rk, def.name, recDetail, split.privateAmount, 'pos');
           }
         };
-        addR('steel', steelOut);
-        addR('fuel', fuelOut);
-        addR('rare', rareOut);
-        addR('water', waterOut);
-        addR('food', foodOut);
-        addR('hitech', htOut);
-        addR(
-          'iron',
-          RECYCLER_IRON_OUTPUT_PER_UNIT * a.units * laborRatio * enRatio * lisEff
-        );
+        for (const [rk, val] of Object.entries(recOut.goods) as Array<[PhysicalResourceKey, number]>) {
+          addR(rk, val);
+        }
+        const credOutCents = recOut.creditsCents;
         if (credOutCents > 0) {
           const sourceHexId = a.hexId ?? hexKey(tile.x, tile.y);
           const liveOwnersForCredits = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
@@ -7577,12 +7538,11 @@ function getAssetStrongSurplusResources(
     const ruins = tile?.ruins;
     if (!ruins || getRuinsRemaining(tile) <= 1e-6) return [];
     const list: PhysicalResourceKey[] = [];
-    if ((ruins.steel ?? 0) > 0) list.push('steel');
-    if ((ruins.fuel ?? 0) > 0) list.push('fuel');
-    if ((ruins.rare ?? 0) > 0) list.push('rare');
-    if ((ruins.water ?? 0) > 0) list.push('water');
-    if ((ruins.food ?? 0) > 0) list.push('food');
-    if ((ruins.hitech ?? 0) > 0) list.push('hitech');
+    for (const rk of Object.keys(RECYCLER_OUTPUTS_PER_UNIT) as Array<
+      keyof typeof RECYCLER_OUTPUTS_PER_UNIT
+    >) {
+      if ((RECYCLER_OUTPUTS_PER_UNIT[rk] ?? 0) > 0 && (ruins[rk] ?? 0) > 0) list.push(rk);
+    }
     return list;
   }
   return [];
@@ -10759,9 +10719,13 @@ export function expandAssetForOwner(
   if (owner === 'state' && city.owner < 0) {
     return { ok: false, reason: 'Нейтральный город не имеет доли государства' };
   }
-  const expandCd = getAssetExpandCooldownRemaining(asset, state.turn ?? 1);
-  if (expandCd > 0) {
-    return { ok: false, reason: `Расширение на перезарядке (ещё ${expandCd} ход.)` };
+  // Player-directed expansion has no cooldown; private AI expansion cooldown is handled
+  // in the city investment planner.
+  if (owner !== 'state') {
+    const expandCd = getAssetExpandCooldownRemaining(asset, state.turn ?? 1);
+    if (expandCd > 0) {
+      return { ok: false, reason: `Расширение на перезарядке (ещё ${expandCd} ход.)` };
+    }
   }
   const cap = getAssetHardCap(asset);
   const actualAdd = Math.max(0, Math.min(Math.trunc(addUnits), cap - asset.units));
@@ -10822,7 +10786,7 @@ export function expandAssetForOwner(
   }
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
-  asset.lastExpandedTurn = state.turn ?? 1;
+  if (owner !== 'state') asset.lastExpandedTurn = state.turn ?? 1;
   asset.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
   return { ok: true, costCents: paid, addedUnits: actualAdd, materials: materialResult.cost };
 }
@@ -11353,12 +11317,11 @@ export function computeCityFullDemandBalance(
       if ((tile.ruins.fuel ?? 0) > 0) {
         supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
       }
-      const rem = getRuinsRemaining(tile);
-      const rawOut = Math.min(rem, def.outputPerUnit * a.units);
-      if (rem > 0 && rawOut > 0 && (tile.ruins.water ?? 0) > 0) {
-        const frac = rawOut / rem;
-        const waterEst = (tile.ruins.water ?? 0) * frac * RECYCLER_WATER_OUTPUT_MULT;
-        supply.water = (supply.water ?? 0) + waterEst;
+      const recOut = computeRecyclerTurnOutput({ ruins: tile.ruins, effectiveUnits: a.units });
+      for (const [rk, val] of Object.entries(recOut.goods) as Array<
+        [PhysicalResourceKey, number]
+      >) {
+        supply[rk] = (supply[rk] ?? 0) + val;
       }
     } else {
       const outRes = (a.sector === 'deep_extractor' && a.resource ? a.resource : def.outputResource) as PhysicalResourceKey | null;
@@ -12334,36 +12297,20 @@ export function computeAssetTurnFlows(
       if ((tile.ruins.fuel ?? 0) > 0) {
         heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
       }
-      const rem = getRuinsRemaining(tile);
-      const rawOut = def.outputPerUnit * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * lisEff;
-      const totalOut = Math.min(rem, rawOut);
-      if (totalOut > 0 && rem > 0) {
-        const frac = totalOut / rem;
-        const ruinsItems: Array<[PhysicalResourceKey, number]> = [
-          ['steel', (tile.ruins.steel ?? 0) * frac * RECYCLER_STEEL_OUTPUT_MULT],
-          ['fuel', (tile.ruins.fuel ?? 0) * frac],
-          ['rare', (tile.ruins.rare ?? 0) * frac],
-          ['water', (tile.ruins.water ?? 0) * frac * RECYCLER_WATER_OUTPUT_MULT],
-          ['food', (tile.ruins.food ?? 0) * frac],
-          ['hitech', (tile.ruins.hitech ?? 0) * frac],
-          [
-            'iron',
-            RECYCLER_IRON_OUTPUT_PER_UNIT *
-              units *
-              laborRatio *
-              (def.energyNeedPerUnit > 0 ? energyRatio : 1) *
-              lisEff,
-          ],
-        ];
-        for (const [rk, val] of ruinsItems) {
-          if (val > 0.005) produced[rk] = (produced[rk] ?? 0) + val;
-        }
-        const prevCreditsCents = Math.max(
-          0,
-          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
-        );
-        creditsFromRuins = (prevCreditsCents * frac) / 100;
+      const recOut = computeRecyclerTurnOutput({
+        ruins: tile.ruins,
+        effectiveUnits:
+          units *
+          laborRatio *
+          (def.energyNeedPerUnit > 0 ? energyRatio : 1) *
+          lisEff,
+      });
+      for (const [rk, val] of Object.entries(recOut.goods) as Array<
+        [PhysicalResourceKey, number]
+      >) {
+        if (val > 0.005) produced[rk] = (produced[rk] ?? 0) + val;
       }
+      creditsFromRuins = recOut.creditsCents / 100;
     } else {
       const outRes: PhysicalResourceKey | null =
         asset.sector === 'deep_extractor' && asset.resource ? asset.resource : def.outputResource;
