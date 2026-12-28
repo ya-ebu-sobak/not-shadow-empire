@@ -12,6 +12,7 @@ import { getWarehouseTotal } from '../src/game/warehouse.ts';
 import { sumAllMoneyCents } from '../src/game/money.ts';
 import type {
   GameState,
+  MoneyTransferRecord,
   PhysicalResourceKey,
   PlanetConfig,
   ServiceKey,
@@ -118,22 +119,22 @@ function sumCityBuildings(city: GameState['cities'][number]): number {
 }
 
 function computeLossCallFromLedger(
-  state: GameState
+  entries: MoneyTransferRecord[],
+  assetMeta: Map<string, { cityId: string; sector: string }>
 ): { totalCents: number; byCity: Record<string, number>; bySector: Record<string, number> } {
-  const assetById = new Map(state.assets.map((a) => [a.id, a]));
   let totalCents = 0;
   const byCity: Record<string, number> = {};
   const bySector: Record<string, number> = {};
-  for (const entry of state.lastTransferLedger ?? []) {
+  for (const entry of entries) {
     if (!entry.reason.startsWith('loss_call:')) continue;
     const parts = entry.reason.split(':');
     const assetId = parts[1];
     const amt = Math.trunc(entry.amountCents ?? 0);
     if (amt <= 0) continue;
     totalCents += amt;
-    const asset = assetById.get(assetId);
-    const cityId = asset?.cityId ?? 'unknown';
-    const sector = asset?.sector ?? 'unknown';
+    const meta = assetMeta.get(assetId);
+    const cityId = meta?.cityId ?? 'unknown';
+    const sector = meta?.sector ?? 'unknown';
     byCity[cityId] = (byCity[cityId] ?? 0) + amt;
     bySector[sector] = (bySector[sector] ?? 0) + amt;
   }
@@ -276,6 +277,24 @@ function runSimulation(args: Record<string, string>): SimReport {
   const deficitSumByCity: Record<string, Record<string, number>> = {};
   const checkpoints: TurnCheckpoint[] = [];
 
+  const assetMeta = new Map<string, { cityId: string; sector: string }>();
+  const registerAssets = (s: GameState) => {
+    for (const a of s.assets) {
+      if (!assetMeta.has(a.id)) assetMeta.set(a.id, { cityId: a.cityId, sector: a.sector });
+    }
+  };
+  registerAssets(state);
+
+  const addLossTurn = (lt: { totalCents: number; byCity: Record<string, number>; bySector: Record<string, number> }) => {
+    cumLossCallCents += lt.totalCents;
+    for (const [cid, amt] of Object.entries(lt.byCity)) {
+      cumLossCallByCity[cid] = (cumLossCallByCity[cid] ?? 0) + amt;
+    }
+    for (const [sec, amt] of Object.entries(lt.bySector)) {
+      cumLossCallBySector[sec] = (cumLossCallBySector[sec] ?? 0) + amt;
+    }
+  };
+
   // Record Turn 1 initial snapshot
   checkpoints.push(
     captureCheckpoint(
@@ -291,25 +310,32 @@ function runSimulation(args: Record<string, string>): SimReport {
   for (let i = 0; i < turns; i++) {
     if (state.winner !== null) break;
     const prevTurn = state.turn;
-    state = gameReducer(state, { type: 'END_TURN' }, false);
+    const flushedEntries: MoneyTransferRecord[] = [];
+    let flushedDriftCents = 0;
+    let sawReset = false;
+    const onBeforeReset = (ledger: MoneyTransferRecord[], driftCents: number) => {
+      flushedEntries.push(...ledger);
+      flushedDriftCents += driftCents;
+      sawReset = true;
+    };
+
+    state = gameReducer(state, { type: 'END_TURN' }, false, onBeforeReset);
     // Safety if a single END_TURN didn't advance the world turn (e.g. non-AI second faction)
     let guard = 0;
     while (state.turn === prevTurn && state.winner === null && guard++ < 8) {
-      state = gameReducer(state, { type: 'END_TURN' }, false);
+      state = gameReducer(state, { type: 'END_TURN' }, false, onBeforeReset);
     }
+    registerAssets(state);
 
-    const turnDrift = state.lastMoneyDriftCents ?? 0;
+    const turnDrift = sawReset ? flushedDriftCents : (state.lastMoneyDriftCents ?? 0);
     cumDriftCents += turnDrift;
     maxAbsTurnDriftCents = Math.max(maxAbsTurnDriftCents, Math.abs(turnDrift));
 
-    const lossTurn = computeLossCallFromLedger(state);
-    cumLossCallCents += lossTurn.totalCents;
-    for (const [cid, amt] of Object.entries(lossTurn.byCity)) {
-      cumLossCallByCity[cid] = (cumLossCallByCity[cid] ?? 0) + amt;
-    }
-    for (const [sec, amt] of Object.entries(lossTurn.bySector)) {
-      cumLossCallBySector[sec] = (cumLossCallBySector[sec] ?? 0) + amt;
-    }
+    const lossTurn = computeLossCallFromLedger(
+      sawReset ? flushedEntries : (state.lastTransferLedger ?? []),
+      assetMeta
+    );
+    addLossTurn(lossTurn);
 
     for (const city of state.cities) {
       if (!deficitTurnsByCity[city.id]) deficitTurnsByCity[city.id] = {};
@@ -342,6 +368,26 @@ function runSimulation(args: Record<string, string>): SimReport {
           cumLossCallCents
         )
       );
+    }
+  }
+
+  // Include the final in-progress turn's unflushed ledger (neutrals + active faction 0) once.
+  const tailEntries = state.lastTransferLedger ?? [];
+  const tailDrift = state.lastMoneyDriftCents ?? 0;
+  if (tailDrift !== 0) {
+    cumDriftCents += tailDrift;
+    maxAbsTurnDriftCents = Math.max(maxAbsTurnDriftCents, Math.abs(tailDrift));
+  }
+  if (tailEntries.length > 0) {
+    const tailLoss = computeLossCallFromLedger(tailEntries, assetMeta);
+    addLossTurn(tailLoss);
+    const lastCp = checkpoints[checkpoints.length - 1];
+    if (lastCp) {
+      lastCp.cumDriftCents = cumDriftCents;
+      lastCp.lossCallCentsCum = cumLossCallCents;
+      for (const [cid, c] of Object.entries(lastCp.cities)) {
+        c.lossCallCentsCum = cumLossCallByCity[cid] ?? 0;
+      }
     }
   }
 

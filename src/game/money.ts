@@ -599,7 +599,7 @@ export function ensureCityClasses(city: City): CityClasses {
       const cls = city.classes[k];
       if (!cls) continue;
       cls.pop = Math.max(0, Math.round(cls.pop ?? 0));
-      cls.walletCents = Math.max(0, Math.trunc(cls.walletCents ?? 0));
+      cls.walletCents = Number.isFinite(cls.walletCents) ? Math.trunc(cls.walletCents) : 0;
       cls.investPoolCents = Math.max(0, Math.trunc(cls.investPoolCents ?? 0));
       cls.savingsRate = Number.isFinite(cls.savingsRate) ? cls.savingsRate : DEFAULT_CLASS_PARAMS[k].savingsRate;
       cls.taxRate = Number.isFinite(cls.taxRate) ? cls.taxRate : DEFAULT_CLASS_PARAMS[k].taxRate;

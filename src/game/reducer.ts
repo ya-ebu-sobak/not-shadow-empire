@@ -172,6 +172,7 @@ import type {
   GameState,
   HexTile,
   LogisticsSnapshot,
+  MoneyTransferRecord,
   OwnerKey,
   PhysicalResourceKey,
   PlanetConfig,
@@ -2375,7 +2376,8 @@ function describeEconomicAction(action: GameAction): string {
 export function gameReducer(
   state: GameState,
   action: GameAction,
-  godMode = false
+  godMode = false,
+  onBeforeTurnLedgerReset?: (ledger: MoneyTransferRecord[], driftCents: number) => void
 ): GameState {
   if (action.type === 'CLEAR_DEBUG_LOG') {
     if (!state.debugLog) return state;
@@ -2389,13 +2391,13 @@ export function gameReducer(
     isDebugLogEnabled(state) &&
     ECONOMIC_ACTION_TYPES.has(action.type);
   if (!track) {
-    return gameReducerCore(state, action, godMode);
+    return gameReducerCore(state, action, godMode, onBeforeTurnLedgerReset);
   }
   const faction = state.currentFaction;
   const walletsBefore = captureFactionWallets(state, faction);
   const stocksBefore = captureFactionPhysicalStocks(state, faction);
   const ownershipBefore = captureWorldCityOwnership(state);
-  const next = gameReducerCore(state, action, godMode);
+  const next = gameReducerCore(state, action, godMode, onBeforeTurnLedgerReset);
   if (next === state) return state;
   recordActionEventIfChanged(
     next,
@@ -2412,7 +2414,8 @@ export function gameReducer(
 function gameReducerCore(
   state: GameState,
   action: GameAction,
-  godMode = false
+  godMode = false,
+  onBeforeTurnLedgerReset?: (ledger: MoneyTransferRecord[], driftCents: number) => void
 ): GameState {
   switch (action.type) {
     case 'UPDATE_CONFIG': {
@@ -3827,6 +3830,7 @@ function gameReducerCore(
         do {
           next.currentFaction = (next.currentFaction + 1) % next.players.length;
           if (next.currentFaction === 0) {
+            onBeforeTurnLedgerReset?.(next.lastTransferLedger ?? [], next.lastMoneyDriftCents ?? 0);
             next.turn++;
             // PropertyAsset audit is scoped to one complete world turn, across all factions + neutrals.
             next.lastTransferLedger = [];

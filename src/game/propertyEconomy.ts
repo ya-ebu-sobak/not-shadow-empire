@@ -2113,9 +2113,36 @@ export function getRuinsRemaining(tile: HexTile | undefined): number {
   );
 }
 
+export function computeRecyclerOutputFactors(
+  city: City | undefined,
+  openingPricesCents?: Partial<Record<PhysicalResourceKey, number>>
+): Partial<Record<PhysicalResourceKey, number>> {
+  const out: Partial<Record<PhysicalResourceKey, number>> = {};
+  if (!city) return out;
+  for (const rk of RECYCLER_PHYSICAL_KEYS) {
+    const logiDef = city.logisticsStats?.deficits?.[rk] ?? 0;
+    const ms = city.marketStats?.[rk];
+    const flowDef =
+      ms && ms.pressure === 'deficit'
+        ? Math.max(0, (ms.localCons ?? 0) - (ms.localProd ?? 0))
+        : 0;
+    const prevDeficit = Math.max(logiDef, flowDef);
+    if (prevDeficit > 0.05) {
+      out[rk] = 1;
+      continue;
+    }
+    const baseCents = Math.max(1, getBaseMarketPriceCents(rk));
+    const priceCents = openingPricesCents?.[rk] ?? getCityMarketPriceCents(city, rk);
+    const ratio = priceCents / baseCents;
+    out[rk] = Math.max(0.1, Math.min(1, (ratio - 0.5) / 0.5));
+  }
+  return out;
+}
+
 export function computeRecyclerExtraction(
   ruins: NonNullable<HexTile['ruins']>,
-  effUnits: number
+  effUnits: number,
+  factors?: Partial<Record<PhysicalResourceKey, number>>
 ): {
   produced: Partial<Record<PhysicalResourceKey, number>>;
   depleted: Partial<Record<PhysicalResourceKey, number>>;
@@ -2131,7 +2158,8 @@ export function computeRecyclerExtraction(
   }
   for (const rk of RECYCLER_PHYSICAL_KEYS) {
     const avail = Math.max(0, ruins[rk] ?? 0);
-    const wantOut = Math.max(0, RECYCLER_OUTPUT_PER_UNIT[rk] * effUnits);
+    const factor = factors ? Math.max(0.1, Math.min(1, factors[rk] ?? 1)) : 1;
+    const wantOut = Math.max(0, RECYCLER_OUTPUT_PER_UNIT[rk] * effUnits * factor);
     const depPerOut = Math.max(0, RECYCLER_RUIN_DEPLETION_PER_OUTPUT[rk]);
     if (avail <= 0 || wantOut <= 0) continue;
     if (depPerOut > 0) {
@@ -2644,6 +2672,102 @@ export function computeCityPropertyPreview(
   };
 }
 
+export function computeConsumerGoodsOvertimeFactor(
+  goodsPriceCents: number,
+  goodsBasePriceCents: number
+): number {
+  const ratio = goodsPriceCents / Math.max(1, goodsBasePriceCents);
+  return 1 + 0.5 * Math.max(0, Math.min(1, (ratio - 1.15) / 0.5));
+}
+
+export interface PrivateInvestmentPaybackResult {
+  allowed: boolean;
+  paybackTurns: number | null;
+  expectedNetPerUnitCents: number;
+  bypassedBySteelChainShortage: boolean;
+  reason?: string;
+}
+
+/**
+ * Single authoritative payback filter for opening and expanding private assets.
+ * Evaluates payback strictly at current city market/service prices (never stale dividend history).
+ * A missing link in the steel chain bypasses the payback gate ONLY when its target resource
+ * (iron, coal, or steel) is actually in shortage.
+ * Never affects player or state construction.
+ */
+export function evaluatePrivateInvestmentPayback(params: {
+  state: GameState;
+  city: City;
+  sector: AssetSector;
+  tile: HexTile | null;
+  existingAsset?: PropertyAsset | null;
+  isMissingSteelChainLink?: boolean;
+  hasRealResourceShortage?: boolean;
+  energyPowerOverride?: boolean;
+  preview?: ReturnType<typeof computeCityPropertyPreview>;
+}): PrivateInvestmentPaybackResult {
+  const {
+    state,
+    city,
+    sector,
+    tile,
+    existingAsset = null,
+    isMissingSteelChainLink = false,
+    hasRealResourceShortage = false,
+    energyPowerOverride = false,
+  } = params;
+  const preview =
+    params.preview ?? computeCityPropertyPreview(state, city, sector, tile, existingAsset);
+  const unitCost = existingAsset ? preview.expandUnitCostCents : preview.effectiveOpenPerUnitCents;
+  const currentNetCents = preview.expectedNetPerUnitCents;
+  const currentPayback = computeAssetPaybackTurns(unitCost, currentNetCents);
+  const bypassedBySteelChainShortage = Boolean(isMissingSteelChainLink && hasRealResourceShortage);
+
+  if (bypassedBySteelChainShortage) {
+    return {
+      allowed: true,
+      paybackTurns: currentPayback !== null && currentPayback > 0 ? currentPayback : PAYBACK_MAX_TURNS,
+      expectedNetPerUnitCents: currentNetCents,
+      bypassedBySteelChainShortage: true,
+    };
+  }
+  if (energyPowerOverride) {
+    return {
+      allowed: true,
+      paybackTurns: currentPayback !== null && currentPayback > 0 ? currentPayback : PAYBACK_MAX_TURNS,
+      expectedNetPerUnitCents: currentNetCents,
+      bypassedBySteelChainShortage: false,
+    };
+  }
+  if (currentNetCents <= 0) {
+    return {
+      allowed: false,
+      paybackTurns: null,
+      expectedNetPerUnitCents: currentNetCents,
+      bypassedBySteelChainShortage: false,
+      reason: `unprofitable: ожидаемая маржа ${fromCents(currentNetCents).toFixed(2)} Cr/ед.`,
+    };
+  }
+  if (currentPayback === null || currentPayback <= 0 || currentPayback > PAYBACK_MAX_TURNS) {
+    return {
+      allowed: false,
+      paybackTurns: currentPayback,
+      expectedNetPerUnitCents: currentNetCents,
+      bypassedBySteelChainShortage: false,
+      reason:
+        currentPayback === null
+          ? 'payback_too_long: не окупается по текущим ценам'
+          : `payback_too_long: окупаемость ${currentPayback.toFixed(1)} ходов (> ${PAYBACK_MAX_TURNS})`,
+    };
+  }
+  return {
+    allowed: true,
+    paybackTurns: currentPayback,
+    expectedNetPerUnitCents: currentNetCents,
+    bypassedBySteelChainShortage: false,
+  };
+}
+
 export interface CityTurnSummary {
   cityId: string;
   energyProduced: number;
@@ -2988,6 +3112,12 @@ export function runCityPropertyTurn(
   ensureStateMoneyCents(state);
   ensureCityMarketPricesCents(city);
   normalizeLegacyPoliceAssets(state);
+
+  const openingRecyclerPricesCents: Partial<Record<PhysicalResourceKey, number>> = {};
+  for (const rk of RECYCLER_PHYSICAL_KEYS) {
+    openingRecyclerPricesCents[rk] = getCityMarketPriceCents(city, rk);
+  }
+  const openingRecyclerFactors = computeRecyclerOutputFactors(city, openingRecyclerPricesCents);
 
   const isNeutral = city.owner < 0;
   const ledger = options?.ledger;
@@ -3638,10 +3768,7 @@ export function runCityPropertyTurn(
         );
         const allowPoolLossCall =
           PROTECTED_CORE_SECTORS.has(a.sector) || (a.lossStreak ?? 0) <= LOSS_CALL_MAX_STREAK;
-        let fundingRatio =
-          OWNER_STOCK_ORDER.some((owner) => Math.max(0, Math.trunc(fundingShares[owner] ?? 0)) > 0)
-            ? 1
-            : 0;
+        let affordableFunding = 0;
         for (const owner of OWNER_STOCK_ORDER) {
           const share = Math.max(0, Math.trunc(fundingShares[owner] ?? 0));
           if (share <= 0) continue;
@@ -3651,9 +3778,8 @@ export function runCityPropertyTurn(
               : allowPoolLossCall
                 ? plannedInputFundingRemainingCents[owner]
                 : 0;
-          fundingRatio = Math.min(fundingRatio, availableFunding / share);
+          affordableFunding += Math.min(share, Math.max(0, availableFunding));
         }
-        const affordableFunding = Math.floor(fundingDeficitCents * Math.max(0, Math.min(1, fundingRatio)));
         const availableInputBudgetCents = cash + affordableFunding;
         if (availableInputBudgetCents <= 0) {
           // A physically available seller is not enough: without cash or an
@@ -4269,6 +4395,148 @@ export function runCityPropertyTurn(
   }
   summary.energyProduced = Number(energyPool.toFixed(1));
 
+  // 2c-bis. Overtime decision ONLY for consumer_goods_factory (before energy/input procurement).
+  // k = 1 + 0.5 * clamp((price/base - 1.15)/0.5, 0, 1)
+  // k multiplies output, raw inputs, energy, and logistics; wages scale by 1 + (k - 1) * 1.5 with same worker count.
+  // Falls back to k = 1 if marginal overtime is unprofitable, inputs/energy are short, or asset lacks cash without loss_call.
+  const overtimeFactorByAsset = new Map<string, number>();
+  {
+    const goodsPriceCents = getCityMarketPriceCents(city, 'goods');
+    const goodsBasePriceCents = getBaseMarketPriceCents('goods');
+    const kRaw = computeConsumerGoodsOvertimeFactor(goodsPriceCents, goodsBasePriceCents);
+    if (kRaw > 1 + 1e-6) {
+      const earlyTaxRatePct = isNeutral
+        ? 0
+        : Math.max(0, Math.min(40, Math.round(city.policy?.salesTaxRate ?? DEFAULT_TAX_RATE_PCT)));
+      const enPriceCents = getCityServicePriceCents(city, 'energy');
+      const lisPriceCentsPre = getCityServicePriceCents(city, 'logistics');
+
+      let totalBaselineEnergyNeed = 0;
+      const baselineInputNeedUpToP4: Partial<Record<PhysicalResourceKey, number>> = {};
+      for (const a of cityAssets) {
+        const def = SECTOR_DEFS[a.sector];
+        if (def.energyProdPerUnit > 0) continue;
+        const laborRatio = getAssetLaborRatio(a);
+        const rRatio = assetReserveRatio.get(a.id) ?? 1;
+        if (def.energyNeedPerUnit > 0) {
+          totalBaselineEnergyNeed += a.units * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
+        }
+        if (def.priority <= 4) {
+          for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
+            if (!perUnit || perUnit <= 0) continue;
+            const rk = rkRaw as PhysicalResourceKey;
+            baselineInputNeedUpToP4[rk] =
+              (baselineInputNeedUpToP4[rk] ?? 0) + a.units * laborRatio * perUnit;
+          }
+        }
+      }
+      let energyHeadroom = Math.max(0, energyPool - totalBaselineEnergyNeed);
+      const inputHeadroom: Partial<Record<PhysicalResourceKey, number>> = {};
+      for (const [rkRaw, baseNeed] of Object.entries(baselineInputNeedUpToP4)) {
+        const rk = rkRaw as PhysicalResourceKey;
+        inputHeadroom[rk] = Math.max(0, (availableInputs[rk] ?? 0) - (baseNeed ?? 0));
+      }
+
+      for (const a of cityAssets) {
+        if (a.sector !== 'consumer_goods_factory' || a.paused || a.units <= 0) continue;
+        const def = SECTOR_DEFS[a.sector];
+        const laborRatio = getAssetLaborRatio(a);
+        if (laborRatio <= 0) continue;
+        const rRatio = assetReserveRatio.get(a.id) ?? 1;
+        const siteMult = assetSiteMult.get(a.id) ?? 1;
+        const eNeedBasePerUnit = assetEnergyNeedPerUnit(a.sector, rRatio);
+
+        // Compute base wages using same worker count (no extra workers hired for overtime).
+        const wAlloc = allocatedWorkers.get(a.id) ?? 0;
+        const mix = getSectorStaffingMix(a.sector);
+        const stateShare = getAssetStateShare(a);
+        const isMixedOwnership = stateShare > 0 && stateShare < 1;
+        const pubAlloc = allocatedPubByAsset.get(a.id) ?? 0;
+        const effectiveStateWageShare = wAlloc > 0 ? pubAlloc / wAlloc : stateShare;
+        let baseWageDueCents = 0;
+        for (const ck of activeClassKeys) {
+          const split = computeAssetClassWageSplit(city, wAlloc, ck, mix[ck], effectiveStateWageShare);
+          const pubDue = isMixedOwnership
+            ? Math.min(split.publicActualDueCents, split.publicMarketDueCents)
+            : split.publicActualDueCents;
+          baseWageDueCents += split.privateDueCents + pubDue;
+        }
+
+        const baseScale = a.units * laborRatio;
+        const extraScale = baseScale * (kRaw - 1);
+        const extraOut = def.outputPerUnit * siteMult * extraScale;
+        const extraRevCents = Math.round(extraOut * goodsPriceCents);
+        const extraTaxCents = isNeutral ? 0 : Math.round((extraRevCents * earlyTaxRatePct) / 100);
+        let baseInCostCents = 0;
+        let extraInCostCents = 0;
+        for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
+          if (!perUnit || perUnit <= 0) continue;
+          const rk = rkRaw as PhysicalResourceKey;
+          const pCents = getCityMarketPriceCents(city, rk);
+          baseInCostCents += Math.round(baseScale * perUnit * pCents);
+          extraInCostCents += Math.round(extraScale * perUnit * pCents);
+        }
+        const baseEnCostCents = Math.round(baseScale * eNeedBasePerUnit * enPriceCents);
+        const extraEnCostCents = Math.round(extraScale * eNeedBasePerUnit * enPriceCents);
+        const baseLisCostCents = Math.round(baseScale * def.lisDemandPerUnit * lisPriceCentsPre);
+        const extraLisCostCents = Math.round(extraScale * def.lisDemandPerUnit * lisPriceCentsPre);
+        const extraWageCents = Math.round(baseWageDueCents * (kRaw - 1) * 1.5);
+
+        // 1) Marginal overtime must pay off at current prices.
+        const marginalNetCents =
+          extraRevCents -
+          extraTaxCents -
+          extraInCostCents -
+          extraEnCostCents -
+          extraLisCostCents -
+          extraWageCents;
+        if (marginalNetCents <= 0) continue;
+
+        // 2) Must have enough energy and physical inputs for the full kRaw.
+        const extraEnergy = extraScale * eNeedBasePerUnit;
+        if (extraEnergy > energyHeadroom + 1e-6) continue;
+        let inputsOk = true;
+        for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
+          if (!perUnit || perUnit <= 0) continue;
+          const rk = rkRaw as PhysicalResourceKey;
+          const extraNeed = extraScale * perUnit;
+          const fullNeedUnits = toStockUnits(baseScale * kRaw * perUnit);
+          if (extraNeed > (inputHeadroom[rk] ?? 0) + 1e-6) {
+            inputsOk = false;
+            break;
+          }
+          if (getAssetInputPurchasableUnits(a, rk, fullNeedUnits, 0) < fullNeedUnits) {
+            inputsOk = false;
+            break;
+          }
+        }
+        if (!inputsOk) continue;
+
+        // 3) Must afford full cost at kRaw from asset's own cash without loss_call.
+        const upkeepDue = Math.round(a.units * def.upkeepCentsPerUnit);
+        const totalCostAtK =
+          baseInCostCents +
+          extraInCostCents +
+          baseEnCostCents +
+          extraEnCostCents +
+          baseLisCostCents +
+          extraLisCostCents +
+          baseWageDueCents +
+          extraWageCents +
+          upkeepDue;
+        if (totalCostAtK > Math.max(0, Math.trunc(a.cashCents ?? 0))) continue;
+
+        overtimeFactorByAsset.set(a.id, kRaw);
+        energyHeadroom = Math.max(0, energyHeadroom - extraEnergy);
+        for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
+          if (!perUnit || perUnit <= 0) continue;
+          const rk = rkRaw as PhysicalResourceKey;
+          inputHeadroom[rk] = Math.max(0, (inputHeadroom[rk] ?? 0) - extraScale * perUnit);
+        }
+      }
+    }
+  }
+
   // 2d. Allocate energy with protected reserve for core extraction & processing
   let energyLeft = energyPool;
   const coreEnergyAssets = [...byPriority[3], ...byPriority[4]];
@@ -4279,7 +4547,8 @@ export function runCityPropertyTurn(
       if (def.energyNeedPerUnit <= 0) continue;
       const rRatio = assetReserveRatio.get(a.id) ?? 1;
       const laborRatio = getAssetLaborRatio(a);
-      const eNeed = a.units * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
+      const otK = overtimeFactorByAsset.get(a.id) ?? 1;
+      const eNeed = a.units * otK * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
       neededEnergy.set(a.id, eNeed);
       summary.energyRequired += eNeed;
       groupEnergyNeed += eNeed;
@@ -4299,7 +4568,8 @@ export function runCityPropertyTurn(
     if (def.energyNeedPerUnit <= 0) return sum;
     const laborRatio = getAssetLaborRatio(a);
     const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
-    return sum + a.units * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
+    const otK = overtimeFactorByAsset.get(a.id) ?? 1;
+    return sum + a.units * otK * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
   }, 0);
   const coreEnergyReserve = computeProtectedReserve(energyPool, coreEnergyNeed);
   for (const p of [1, 2] as AssetPriority[]) {
@@ -4397,7 +4667,8 @@ export function runCityPropertyTurn(
       const eNeed = neededEnergy.get(a.id) ?? 0;
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
-      const scale = a.units * laborRatio * enRatio;
+      const otK = overtimeFactorByAsset.get(a.id) ?? 1;
+      const scale = a.units * otK * laborRatio * enRatio;
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
         if (!perUnit || perUnit <= 0) continue;
         const rk = resKey as PhysicalResourceKey;
@@ -4442,14 +4713,15 @@ export function runCityPropertyTurn(
         }
       }
       // Construction reserves protect steel for new buildings, not ongoing production.
+      const otK = overtimeFactorByAsset.get(a.id) ?? 1;
       minRatio = getAssetInputProcurementRatio(
         a,
-        a.units * laborRatio * enRatio,
+        a.units * otK * laborRatio * enRatio,
         0,
         minRatio
       );
       allocatedInputRatio.set(a.id, minRatio);
-      const scale = a.units * laborRatio * enRatio * minRatio;
+      const scale = a.units * otK * laborRatio * enRatio * minRatio;
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
         if (!perUnit || perUnit <= 0) continue;
         const rk = resKey as PhysicalResourceKey;
@@ -4472,8 +4744,9 @@ export function runCityPropertyTurn(
       const eAlloc = allocatedEnergy.get(a.id) ?? 0;
       const enRatio = eNeed > 0 ? eAlloc / eNeed : 1;
       const inRatio = allocatedInputRatio.get(a.id) ?? 1;
+      const otK = overtimeFactorByAsset.get(a.id) ?? 1;
       const lisGen = def.lisGenPerUnit * a.units * laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
-      const lisDem = def.lisDemandPerUnit * a.units * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
+      const lisDem = def.lisDemandPerUnit * a.units * otK * (def.energyNeedPerUnit > 0 ? enRatio : 1) * inRatio;
       if (lisGen > 0) assetLisGen.set(a.id, lisGen);
       // Store zero explicitly too: an asset that lost all input access must
       // clear any earlier same-turn LIS demand instead of leaving it stale.
@@ -4635,7 +4908,7 @@ export function runCityPropertyTurn(
         if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
       }
       const effUnits = a.units * laborRatio * enRatio * lisEff;
-      const ext = computeRecyclerExtraction(tile.ruins, effUnits);
+      const ext = computeRecyclerExtraction(tile.ruins, effUnits, openingRecyclerFactors);
       output = ext.totalDepleted;
       if (output > 0 || Object.keys(ext.produced).length > 0 || ext.creditsOutCents > 0) {
         const prevCreditsCents = Math.max(
@@ -4711,7 +4984,8 @@ export function runCityPropertyTurn(
         }
       }
     } else if (outResource) {
-      output = def.outputPerUnit * siteMult * a.units * laborRatio * enRatio * inRatio * lisEff;
+      const otK = overtimeFactorByAsset.get(a.id) ?? 1;
+      output = def.outputPerUnit * siteMult * a.units * otK * laborRatio * enRatio * inRatio * lisEff;
       if (isNeutral) output = capNeutralOutput(outResource, output);
       if (def.depletable && tile?.deposit && tile.deposit.type === outResource) {
         output = Math.min(tile.deposit.reserves, output);
@@ -6592,6 +6866,8 @@ export function runCityPropertyTurn(
     let wagesMarketTotalDueCents = 0;
     let assetStateSavingsDueCents = 0;
     let assetStateTopupDueCents = 0;
+    const otKForWage = overtimeFactorByAsset.get(a.id) ?? 1;
+    const overtimeWageMult = otKForWage > 1 ? 1 + (otKForWage - 1) * 1.5 : 1;
     for (const ck of activeClassKeys) {
       const split = computeAssetClassWageSplit(
         city,
@@ -6600,20 +6876,22 @@ export function runCityPropertyTurn(
         mix[ck],
         effectiveStateWageShare
       );
-      classWagePrivateDue[ck] = split.privateDueCents;
+      classWagePrivateDue[ck] = Math.round(split.privateDueCents * overtimeWageMult);
       // On mixed assets, above-market state wage top-ups are paid directly by the state treasury
       // so private shareholders' operating cash, loss calls, and dividends remain strictly at market rate.
       if (isMixedOwnership) {
-        classWagePublicAssetDue[ck] = Math.min(split.publicActualDueCents, split.publicMarketDueCents);
-        classWagePublicTopupDue[ck] = split.stateTopupDueCents;
-        assetStateSavingsDueCents += split.stateSavingsDueCents;
-        assetStateTopupDueCents += split.stateTopupDueCents;
+        classWagePublicAssetDue[ck] = Math.round(
+          Math.min(split.publicActualDueCents, split.publicMarketDueCents) * overtimeWageMult
+        );
+        classWagePublicTopupDue[ck] = Math.round(split.stateTopupDueCents * overtimeWageMult);
+        assetStateSavingsDueCents += Math.round(split.stateSavingsDueCents * overtimeWageMult);
+        assetStateTopupDueCents += Math.round(split.stateTopupDueCents * overtimeWageMult);
       } else {
-        classWagePublicAssetDue[ck] = split.publicActualDueCents;
+        classWagePublicAssetDue[ck] = Math.round(split.publicActualDueCents * overtimeWageMult);
         classWagePublicTopupDue[ck] = 0;
       }
       wagesAssetDueCents += classWagePrivateDue[ck] + classWagePublicAssetDue[ck];
-      wagesMarketTotalDueCents += split.marketTotalDueCents;
+      wagesMarketTotalDueCents += Math.round(split.marketTotalDueCents * overtimeWageMult);
     }
     const wagesDueCents = wagesAssetDueCents;
     const baseUpkeepDueCents = Math.round(a.units * def.upkeepCentsPerUnit);
@@ -8861,6 +9139,8 @@ function runCityPaybackInvestment(
     category: string;
     needWeight: number;
     baseScore: number;
+    privateAllowed: boolean;
+    stateAllowed: boolean;
   }> = [];
 
   const hasConsumerGoodsFactory = hasSector('consumer_goods_factory');
@@ -9174,24 +9454,52 @@ function runCityPaybackInvestment(
       continue;
     }
     const isVital = def.priority === 1;
-    if (!isSteelChainMissing) {
-      if (preview.expectedNetPerUnitCents <= 0 && !activeDeficit && !powerOrLogi) {
-        if (sector === 'consumer_goods_factory') {
-          setConsumerGoodsBlock(`unprofitable: ожидаемая маржа ${fromCents(preview.expectedNetPerUnitCents).toFixed(2)} Cr/ед.`);
-        }
-        continue;
-      }
-    }
-    const payback = preview.paybackTurns ?? (isVital || isSteelChainMissing ? PAYBACK_MAX_TURNS : 999);
-    if (!isVital && !isSteelChainMissing && payback > PAYBACK_MAX_TURNS) {
-      if (sector === 'consumer_goods_factory') {
-        setConsumerGoodsBlock(`payback_too_long: окупаемость ${payback.toFixed(1)} ходов (> ${PAYBACK_MAX_TURNS})`);
+    const stateMarginOk =
+      isSteelChainMissing || preview.expectedNetPerUnitCents > 0 || activeDeficit || powerOrLogi;
+    const stateRawPayback =
+      preview.paybackTurns ?? (isVital || isSteelChainMissing ? PAYBACK_MAX_TURNS : 999);
+    const stateAllowed = stateMarginOk && (isVital || isSteelChainMissing || stateRawPayback <= PAYBACK_MAX_TURNS);
+
+    const hasSteelChainRealShortage =
+      isSteelChainMissing &&
+      (sector === 'steel_mill'
+        ? steelFlowDeficit > STEEL_FLOW_DEFICIT_EPSILON ||
+          getResourceNeedInfo('steel').deficit > 0.05 ||
+          (getResourceNeedInfo('steel').demand > 0.01 && getResourceNeedInfo('steel').cover < 3)
+        : (() => {
+            const rawRes: 'iron' | 'coal' = sector === 'iron' ? 'iron' : 'coal';
+            const rawInfo = getResourceNeedInfo(rawRes);
+            return (
+              isSteelRawInDeficit(state, city, rawRes, opts.summary) ||
+              rawInfo.deficit > 0.05 ||
+              (rawInfo.demand > 0.01 && rawInfo.cover < 3)
+            );
+          })());
+    const privateRoi = evaluatePrivateInvestmentPayback({
+      state,
+      city,
+      sector,
+      tile,
+      existingAsset: null,
+      isMissingSteelChainLink: isSteelChainMissing,
+      hasRealResourceShortage: hasSteelChainRealShortage,
+      preview,
+    });
+    const privateAllowed = privateRoi.allowed;
+
+    if (!stateAllowed && !privateAllowed) {
+      if (sector === 'consumer_goods_factory' && privateRoi.reason) {
+        setConsumerGoodsBlock(privateRoi.reason);
       }
       continue;
     }
-    if (sector === 'consumer_goods_factory') {
+    if (!privateAllowed && sector === 'consumer_goods_factory' && privateRoi.reason) {
+      setConsumerGoodsBlock(privateRoi.reason);
+    }
+    if (privateAllowed && sector === 'consumer_goods_factory') {
       consumerGoodsCandidateAdded = true;
     }
+    const payback = privateRoi.paybackTurns ?? stateRawPayback;
     const needWeight = sectorNeed.relativeDeficit * sectorNeed.boost;
     const costCents = estimateInvestmentCostCents(
       sector,
@@ -9211,6 +9519,8 @@ function runCityPaybackInvestment(
       category: sectorNeed.category,
       needWeight,
       baseScore: needWeight / costCents,
+      privateAllowed,
+      stateAllowed,
     });
   }
   const sortOpenCandidates = () => {
@@ -9232,6 +9542,8 @@ function runCityPaybackInvestment(
     category: string;
     needWeight: number;
     baseScore: number;
+    privateAllowed: boolean;
+    stateAllowed: boolean;
   }> = [];
 
   for (const a of cityAssets) {
@@ -9266,12 +9578,27 @@ function runCityPaybackInvestment(
     }
     const rRatio = getReserveRatioForAsset(state, a);
     const nextCost = unitCostCents(a.sector, a.units, rRatio, getBuilderWageMultiplier(city));
-    const computedPayback =
+    const computedStatePayback =
       a.lastPaybackTurns ?? computeAssetPaybackTurns(nextCost, a.lastDividendPerUnitCents ?? 0);
-    const payback = energyPowerOverride
-      ? (computedPayback !== null && computedPayback > 0 ? computedPayback : PAYBACK_MAX_TURNS)
-      : computedPayback;
-    if (payback !== null && payback > 0 && (energyPowerOverride || payback <= PAYBACK_MAX_TURNS)) {
+    const statePayback = energyPowerOverride
+      ? (computedStatePayback !== null && computedStatePayback > 0 ? computedStatePayback : PAYBACK_MAX_TURNS)
+      : computedStatePayback;
+    const stateAllowed =
+      statePayback !== null && statePayback > 0 && (energyPowerOverride || statePayback <= PAYBACK_MAX_TURNS);
+
+    const tile = getTileByHexId(state, a.hexId) ?? null;
+    const privateRoi = evaluatePrivateInvestmentPayback({
+      state,
+      city,
+      sector: a.sector,
+      tile,
+      existingAsset: a,
+      energyPowerOverride,
+    });
+    const privateAllowed = privateRoi.allowed;
+
+    const payback = privateRoi.paybackTurns ?? statePayback;
+    if ((stateAllowed || privateAllowed) && payback !== null && payback > 0) {
       const fullCost = estimateInvestmentCostCents(a.sector, 1, false, a.units, rRatio, nextCost);
       const needWeight = assetNeed.relativeDeficit * assetNeed.boost;
       candidates.push({
@@ -9282,6 +9609,8 @@ function runCityPaybackInvestment(
         category: assetNeed.category,
         needWeight,
         baseScore: needWeight / fullCost,
+        privateAllowed,
+        stateAllowed,
       });
     }
   }
@@ -9295,9 +9624,9 @@ function runCityPaybackInvestment(
     });
   };
   sortExpansionCandidates();
-  const getTopCandidates = () => {
+  const getTopCandidates = (forState = false) => {
     sortExpansionCandidates();
-    return candidates.slice(0, 5);
+    return candidates.filter((c) => (forState ? c.stateAllowed : c.privateAllowed)).slice(0, 5);
   };
 
   let consumerGoodsOpened = false;
@@ -9516,6 +9845,7 @@ function runCityPaybackInvestment(
     };
     for (let i = 0; i < openCandidates.length; i++) {
       const oc = openCandidates[i];
+      if (owner === 'state' ? !oc.stateAllowed : !oc.privateAllowed) continue;
       if (targetSector && oc.sector !== targetSector) continue;
       const isCgf = oc.sector === 'consumer_goods_factory';
       const isChainPiece = STEEL_CHAIN_SECTORS.has(oc.sector);
@@ -9985,6 +10315,7 @@ function runCityPaybackInvestment(
       }
     }
     for (const oc of openCandidates) {
+      if (!oc.privateAllowed) continue;
       if (oc.openSpec.totalCents <= budgetCents) {
         best = Math.min(best, oc.payback);
         break;
@@ -10219,7 +10550,9 @@ function runCityPaybackInvestment(
     // 0a) Energy priority: when energyRatio < 0.95, try opening or expanding a power plant before expanding factories.
     let energyActionDone = false;
     if (needsEnergyPriority && owner !== 'state') {
-      const powerOpenIdx = openCandidates.findIndex((oc) => isPowerPlantSector(oc.sector));
+      const powerOpenIdx = openCandidates.findIndex(
+        (oc) => oc.privateAllowed && isPowerPlantSector(oc.sector)
+      );
       if (powerOpenIdx >= 0) {
         const resPower = tryOpenSectorForOwner(owner, maxBudget, openCandidates[powerOpenIdx].sector);
         if (resPower.opened) {
@@ -10229,7 +10562,9 @@ function runCityPaybackInvestment(
         }
       }
       if (!energyActionDone) {
-        const powerCand = candidates.find((c) => isPowerPlantSector(c.asset.sector));
+        const powerCand = candidates.find(
+          (c) => c.privateAllowed && isPowerPlantSector(c.asset.sector)
+        );
         if (powerCand) {
           const transferred = fundAssetBuffer(
             powerCand.asset,
@@ -10261,8 +10596,10 @@ function runCityPaybackInvestment(
     const urgentGoodsNow =
       urgentGoodsDeficit || isGoodsPriceNearCeiling(city) || cgfSectorNeed.active;
     if (chainHoldNow && !urgentGoodsNow) {
-      const chainCandidates = openCandidates.filter((oc) =>
-        STEEL_CHAIN_SECTORS.has(oc.sector)
+      const chainCandidates = openCandidates.filter(
+        (oc) =>
+          (owner === 'state' ? oc.stateAllowed : oc.privateAllowed) &&
+          STEEL_CHAIN_SECTORS.has(oc.sector)
       );
       for (const oc of chainCandidates) {
         const resChain = tryOpenSectorForOwner(owner, remainingBudget, oc.sector);
@@ -10275,7 +10612,7 @@ function runCityPaybackInvestment(
         }
       }
     }
-    if (!openedCoreThisOwner && openCandidates.length > 0) {
+    if (!openedCoreThisOwner && openCandidates.some((oc) => (owner === 'state' ? oc.stateAllowed : oc.privateAllowed))) {
       const resOpen = tryOpenSectorForOwner(owner, remainingBudget, undefined, {
         skipNonChainNonUrgent: chainHoldNow && !urgentGoodsNow,
       });
@@ -10288,14 +10625,14 @@ function runCityPaybackInvestment(
 
     // 2) Expand eligible existing assets (or open a new hex if cheaper per compareExpandVsOpen)
     const hasActionablePowerCandidate =
-      openCandidates.some((oc) => isPowerPlantSector(oc.sector)) ||
-      candidates.some((c) => isPowerPlantSector(c.asset.sector));
+      openCandidates.some((oc) => (owner === 'state' ? oc.stateAllowed : oc.privateAllowed) && isPowerPlantSector(oc.sector)) ||
+      candidates.some((c) => (owner === 'state' ? c.stateAllowed : c.privateAllowed) && isPowerPlantSector(c.asset.sector));
     const perAssetCap = Math.max(500, Math.floor(maxBudget * (owner === 'state' ? 1.0 : 0.4)));
     const attemptedExpansionIds = new Set<string>();
     const maxExpansionAttempts = owner === 'state' ? 1 : 5;
     let expansionAttempts = 0;
     while (remainingBudget > 0 && expansionAttempts < maxExpansionAttempts) {
-      const cand = getTopCandidates().find((c) => !attemptedExpansionIds.has(c.asset.id));
+      const cand = getTopCandidates(owner === 'state').find((c) => !attemptedExpansionIds.has(c.asset.id));
       if (!cand) break;
       attemptedExpansionIds.add(cand.asset.id);
       expansionAttempts++;
@@ -10517,8 +10854,8 @@ function runCityPaybackInvestment(
     city.steelChainOpenBlockReason = undefined;
     if (opts.summary) opts.summary.steelChainOpenBlockReason = undefined;
   } else {
-    const chainCandidateStillOpen = openCandidates.some((oc) =>
-      STEEL_CHAIN_SECTORS.has(oc.sector)
+    const chainCandidateStillOpen = openCandidates.some(
+      (oc) => oc.privateAllowed && STEEL_CHAIN_SECTORS.has(oc.sector)
     );
     let finalSteelChainReason: string | undefined;
     if (steelChainBlockReasons.length > 0) {
@@ -11403,7 +11740,7 @@ export function computeCityFullDemandBalance(
       if ((tile.ruins.fuel ?? 0) > 0) {
         supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
       }
-      const ext = computeRecyclerExtraction(tile.ruins, a.units);
+      const ext = computeRecyclerExtraction(tile.ruins, a.units, computeRecyclerOutputFactors(city));
       for (const rk of RECYCLER_PHYSICAL_KEYS) {
         const val = ext.produced[rk] ?? 0;
         if (val > 0) supply[rk] = (supply[rk] ?? 0) + val;
@@ -12383,7 +12720,7 @@ export function computeAssetTurnFlows(
         heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
       }
       const effUnits = units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * lisEff;
-      const ext = computeRecyclerExtraction(tile.ruins, effUnits);
+      const ext = computeRecyclerExtraction(tile.ruins, effUnits, computeRecyclerOutputFactors(city));
       for (const rk of RECYCLER_PHYSICAL_KEYS) {
         const val = ext.produced[rk] ?? 0;
         if (val > 0.005) produced[rk] = (produced[rk] ?? 0) + val;
