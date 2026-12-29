@@ -1,4 +1,5 @@
 import { computeDetection } from './combat';
+import { NEUTRAL_MILITIA_OWNER } from './constants';
 import { buildModelStats, getUnitModel } from './design';
 import { getNeighbors, hexDistance, hexKey } from './hexMath';
 import { computeUnitReach, findUnitPath } from './movement';
@@ -24,7 +25,7 @@ function ensureMilitiaModel(state: GameState): UnitModel {
     model = buildModelStats({
       id: MILITIA_MODEL_ID,
       lineageId: 'lin-neutral-city-militia',
-      faction: -1,
+      faction: NEUTRAL_MILITIA_OWNER,
       chassis: 'inf',
       name: 'Городская милиция',
       weaponTier: 1,
@@ -65,7 +66,7 @@ function createMilitiaUnit(state: GameState, city: City, model: UnitModel): Unit
     type: 'inf',
     x: spawn[0],
     y: spawn[1],
-    owner: -1,
+    owner: NEUTRAL_MILITIA_OWNER,
     size,
     mv: 0,
     attacked: false,
@@ -116,7 +117,7 @@ function unitStrength(state: GameState, unit: Unit): number {
 export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyAIHelpers): void {
   if (state.config.noEnemies) return;
   const model = ensureMilitiaModel(state);
-  const detection = computeDetection(state, -1);
+  const detection = computeDetection(state, NEUTRAL_MILITIA_OWNER);
   const occupied = new Set(
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
   );
@@ -126,7 +127,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     const army = city.neutralArmy;
     let unit: Unit | undefined = army.unitId === undefined
       ? undefined
-      : state.units.find((u) => u.id === army.unitId && u.owner === -1);
+      : state.units.find((u) => u.id === army.unitId && u.owner === NEUTRAL_MILITIA_OWNER);
 
     if (unit && army.personnel <= 0) {
       state.units = state.units.filter((u) => u.id !== unit!.id);
@@ -142,6 +143,9 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
     // The economic militia headcount remains authoritative; combat losses are
     // copied back immediately by the shared battle resolver.
     unit.size = Math.max(1, Math.floor(army.personnel));
+    const supplyCap = (MILITIA_SUPPLY_CAP * unit.size) / Math.max(1, model.fullSize);
+    unit.ammo = Math.min(unit.ammo, Number(supplyCap.toFixed(2)));
+    unit.food = Math.min(unit.food, Number(supplyCap.toFixed(2)));
     unit.mv = model.mv;
     unit.attacked = false;
     unit.movedThisTurn = false;
@@ -168,7 +172,8 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
 
     // Both tactical supply buffers are purchased from this city's own private
     // warehouse. No free ammo/food is granted on initial or replacement spawn.
-    const ammoCapacity = MILITIA_SUPPLY_CAP * unit.size / model.fullSize;
+    const ammoCapacity = (MILITIA_SUPPLY_CAP * unit.size) / Math.max(1, model.fullSize);
+    const foodCapacity = (model.supplyCapacity * unit.size) / Math.max(1, model.fullSize);
     const ammoWantedUnits = toStockUnits(Math.max(0, ammoCapacity - unit.ammo));
     if (ammoWantedUnits > 0) {
       const taken = takeStockFromLiveKeys(state, city, 'ammo', ammoWantedUnits, {
@@ -180,7 +185,7 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
         unit.ammo = Number((unit.ammo + fromStockUnits(taken.takenUnits)).toFixed(2));
       }
     }
-    const foodWantedUnits = toStockUnits(Math.max(0, ammoCapacity - unit.food));
+    const foodWantedUnits = toStockUnits(Math.max(0, foodCapacity - unit.food));
     if (foodWantedUnits > 0) {
       const taken = takeStockFromLiveKeys(state, city, 'food', foodWantedUnits, {
         includeState: false,
@@ -192,9 +197,16 @@ export function advanceNeutralCityArmyAI(state: GameState, helpers: NeutralArmyA
       }
     }
 
+    const nearRegionTiles = new Set(regionTiles);
+    for (const key of regionTiles) {
+      const [rx, ry] = key.split(',').map(Number);
+      for (const [nx, ny] of getNeighbors(rx, ry, state.width, state.height)) {
+        nearRegionTiles.add(hexKey(nx, ny));
+      }
+    }
     const enemies = state.units.filter((enemy) => {
-      if (enemy.owner === -1 || enemy.carriedBy !== null) return false;
-      if (!regionTiles.has(hexKey(enemy.x, enemy.y))) return false;
+      if (enemy.owner === NEUTRAL_MILITIA_OWNER || enemy.carriedBy !== null) return false;
+      if (!nearRegionTiles.has(hexKey(enemy.x, enemy.y))) return false;
       return (detection.get(enemy.id)?.level ?? 0) >= 1;
     });
     if (enemies.length === 0) continue;

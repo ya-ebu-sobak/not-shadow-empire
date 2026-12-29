@@ -5,7 +5,8 @@ import {
   RESERVE_MAX_POP_RATIO,
 } from './constants';
 import { getModelById, getPopulationForSize, getUnitModel } from './design';
-import { hexKey } from './hexMath';
+import { hexDistance, hexKey } from './hexMath';
+import { applyCityPopDelta } from './money';
 import type {
   GameState,
   LogisticsSnapshot,
@@ -39,16 +40,22 @@ export function addToReserve(
   hungryPenalty = false
 ): void {
   if (amount <= 0) return;
+  const rounded = Math.round(amount);
+  if (rounded <= 0) return;
   const existing = getReserveEntry(state, faction, modelId);
   if (existing) {
-    existing.amount += Math.round(amount);
-    if (hungryPenalty) existing.hungryPenalty = true;
+    const prevHungry = existing.hungryAmount ?? (existing.hungryPenalty ? existing.amount : 0);
+    existing.amount += rounded;
+    const nextHungry = prevHungry + (hungryPenalty ? rounded : 0);
+    existing.hungryAmount = nextHungry > 0 ? Math.min(existing.amount, nextHungry) : undefined;
+    existing.hungryPenalty = nextHungry > 0 ? true : undefined;
   } else {
     state.reserves.push({
       faction,
       modelId,
-      amount: Math.round(amount),
+      amount: rounded,
       hungryPenalty: hungryPenalty || undefined,
+      hungryAmount: hungryPenalty ? rounded : undefined,
     });
   }
 }
@@ -63,8 +70,15 @@ export function takeFromReserve(
   const entry = getReserveEntry(state, faction, modelId);
   if (!entry || entry.amount <= 0) return { taken: 0, hungryPenalty: false };
   const taken = Math.min(entry.amount, Math.round(amount));
-  const hungryPenalty = Boolean(entry.hungryPenalty);
+  const prevHungry = Math.min(entry.amount, entry.hungryAmount ?? (entry.hungryPenalty ? entry.amount : 0));
+  const healthyAvail = Math.max(0, entry.amount - prevHungry);
+  // Draw healthy soldiers first so hungry entries only penalize the portion that actually is hungry.
+  const hungryTaken = Math.max(0, taken - healthyAvail);
+  const hungryPenalty = hungryTaken > 0;
   entry.amount -= taken;
+  const remainingHungry = Math.max(0, prevHungry - hungryTaken);
+  entry.hungryAmount = remainingHungry > 0 ? remainingHungry : undefined;
+  entry.hungryPenalty = remainingHungry > 0 ? true : undefined;
   if (entry.amount <= 0) {
     state.reserves = state.reserves.filter((r) => !(r.faction === faction && r.modelId === modelId));
   }
@@ -144,8 +158,10 @@ export function applyReserveFoodStarvation(
       const lost = Math.max(1, Math.round(r.amount * 0.03));
       r.amount = Math.max(0, r.amount - lost);
       r.hungryPenalty = true;
+      r.hungryAmount = r.amount;
     } else {
       r.hungryPenalty = false;
+      r.hungryAmount = undefined;
     }
   }
   state.reserves = state.reserves.filter((r) => r.amount > 0);
@@ -194,7 +210,7 @@ export function processTrainingAndReturns(state: GameState, faction: number): vo
           state.cities.find((c) => c.owner === faction && c.isCapital) ??
           state.cities.find((c) => c.owner === faction);
         if (targetCity) {
-          targetCity.pop += ret.crewAmount;
+          applyCityPopDelta(targetCity, ret.crewAmount, 'workers');
         }
       }
       if (ret.amount > 0) {
@@ -230,7 +246,13 @@ export function autoReinforceUnits(
 
     const hqAlive =
       u.hqId !== null &&
-      state.units.some((h) => h.id === u.hqId && h.owner === faction && h.isHq);
+      state.units.some(
+        (h) =>
+          h.id === u.hqId &&
+          h.owner === faction &&
+          h.isHq &&
+          hexDistance(u.x, u.y, h.x, h.y, state.width) <= 6
+      );
 
     let refillSteps = inCity ? 2 : 1;
     if (hqAlive) refillSteps += 1;

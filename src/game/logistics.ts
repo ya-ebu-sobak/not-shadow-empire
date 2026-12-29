@@ -27,6 +27,8 @@ import {
   getRoadBuildSpec,
   getStockpileMaxPhysicalEntry,
   getStockpilePhysicalValue,
+  NEUTRAL_MILITIA_OWNER,
+  isNeutralMilitiaOwner,
   isRaiderOwner,
   makeEmptyStockpile,
   multiplyResourceCost,
@@ -113,7 +115,7 @@ export function getCityPublicCapacity(
     let termUnits = 0;
     let depotUnits = 0;
     for (const a of assets) {
-      if (a.cityId !== city.id || a.units <= 0 || a.paused) continue;
+      if (a.cityId !== city.id || a.units <= 0 || a.paused || a.autoPaused) continue;
       if (a.sector === 'warehouse') whUnits += a.units;
       else if (a.sector === 'city_logistics') termUnits += a.units;
       else if (a.sector === 'depot') depotUnits += a.units;
@@ -643,7 +645,7 @@ export function findLogisticsRoute(
     if ((state.assets?.length ?? 0) > 0) {
       let units = 0;
       for (const a of state.assets!) {
-        if (a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused) {
+        if (a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused && !a.autoPaused) {
           units += a.units;
         }
       }
@@ -1016,7 +1018,7 @@ export function computeFactionLogistics(
 
   if (useAssets) {
     for (const a of allAssets) {
-      if (a.units <= 0 || a.paused) continue;
+      if (a.units <= 0 || a.paused || a.autoPaused) continue;
       const def = SECTOR_DEFS[a.sector];
       if (!def || def.lisGenPerUnit <= 0) continue;
       const ownerCity = cityById.get(a.cityId);
@@ -1171,7 +1173,7 @@ export function computeFactionLogistics(
     const capIdx = capital.y * width + capital.x;
     const capLogiLevel = useAssets
       ? allAssets
-          .filter((a) => a.cityId === capital.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused)
+          .filter((a) => a.cityId === capital.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused && !a.autoPaused)
           .reduce((s, a) => s + a.units, 0) / 10
       : capital.buildings.city_logistics;
     const capPower = 110 + capLogiLevel * 65;
@@ -1207,7 +1209,7 @@ export function computeFactionLogistics(
             let activeLogisticsPower = 0;
             if (useAssets) {
               for (const a of allAssets) {
-                if (a.cityId !== nCity.id || a.hexId !== null || a.units <= 0 || a.paused) continue;
+                if (a.cityId !== nCity.id || a.hexId !== null || a.units <= 0 || a.paused || a.autoPaused) continue;
                 const def = SECTOR_DEFS[a.sector];
                 if (def.lisGenPerUnit > 0) activeLogisticsPower += def.lisGenPerUnit * a.units;
               }
@@ -1225,7 +1227,7 @@ export function computeFactionLogistics(
             if (useAssets) {
               const toKey = hexKey(toTile.x, toTile.y);
               for (const a of allAssets) {
-                if (a.hexId !== toKey || a.units <= 0 || a.paused) continue;
+                if (a.hexId !== toKey || a.units <= 0 || a.paused || a.autoPaused) continue;
                 const def = SECTOR_DEFS[a.sector];
                 if (def.lisGenPerUnit > 0) {
                   maxRelay = Math.max(maxRelay, Math.round(def.lisGenPerUnit * a.units));
@@ -1278,7 +1280,7 @@ export function computeFactionLogistics(
   let privLocalUsed = 0;
   if (useAssets) {
     for (const a of allAssets) {
-      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      if (a.units <= 0 || a.paused || a.autoPaused || !a.hexId) continue;
       const def = SECTOR_DEFS[a.sector];
       if (!def || def.lisDemandPerUnit <= 0) continue;
       const [ax, ay] = a.hexId.split(',').map(Number);
@@ -1413,7 +1415,7 @@ export function computeFactionLogistics(
   for (const c of ownedCities) {
     const cityLogiLevel = useAssets
       ? allAssets
-          .filter((a) => a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused)
+          .filter((a) => a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused && !a.autoPaused)
           .reduce((s, a) => s + a.units, 0) / 10
       : c.buildings.city_logistics;
     const extraRange = cityLogiLevel >= 2 ? 1 : 0;
@@ -1429,7 +1431,7 @@ export function computeFactionLogistics(
   }
   if (useAssets) {
     for (const a of allAssets) {
-      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      if (a.units <= 0 || a.paused || a.autoPaused || !a.hexId) continue;
       if (a.sector !== 'depot' && a.sector !== 'outpost') continue;
       const [ax, ay] = a.hexId.split(',').map(Number);
       const t = tiles[ay * width + ax];
@@ -1526,7 +1528,7 @@ export function computeFactionLogistics(
       if (useAssets) {
         if (avail <= 0) {
           for (const a of allAssets) {
-            if (a.hexId !== k || a.units <= 0 || a.paused) continue;
+            if (a.hexId !== k || a.units <= 0 || a.paused || a.autoPaused) continue;
             if (SECTOR_DEFS[a.sector].lisDemandPerUnit > 0) disconnectedCount++;
           }
         }
@@ -2025,7 +2027,7 @@ export function reclaimTerritory(state: GameState): void {
   }
   const capturingUnits: { unit: Unit; headcount: number }[] = [];
   for (const u of units) {
-    if (u.owner < 0 || u.carriedBy !== null) continue;
+    if (isRaiderOwner(u.owner) || isNeutralMilitiaOwner(u.owner) || u.carriedBy !== null) continue;
     const hc = getUnitHeadcount(state, u);
     if (hc > 300) {
       capturingUnits.push({ unit: u, headcount: hc });
@@ -2098,7 +2100,7 @@ export function reclaimTerritory(state: GameState): void {
 
   const ownersByTile = new Map<string, Map<number, number>>();
   for (const u of units) {
-    if (u.owner < 0 || u.carriedBy !== null) continue;
+    if (isRaiderOwner(u.owner) || isNeutralMilitiaOwner(u.owner) || u.carriedBy !== null) continue;
     const key = hexKey(u.x, u.y);
     let owners = ownersByTile.get(key);
     if (!owners) {
@@ -2133,7 +2135,7 @@ export function reclaimTerritory(state: GameState): void {
   const hasActiveOutpostAt = (t: HexTile) => {
     if (allReclaimAssets.length > 0) {
       const tk = hexKey(t.x, t.y);
-      return allReclaimAssets.some((a) => a.hexId === tk && a.sector === 'outpost' && a.units > 0 && !a.paused);
+      return allReclaimAssets.some((a) => a.hexId === tk && a.sector === 'outpost' && a.units > 0 && !a.paused && !a.autoPaused);
     }
     return t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
   };
@@ -2155,13 +2157,29 @@ export function reclaimTerritory(state: GameState): void {
     const cityTile = tiles[city.y * width + city.x];
     if (!cityTile || cityTile.owner < 0) continue;
     const newOwner = cityTile.owner;
+    const captureInfluence = new Map<number, number>();
+    for (const u of units) {
+      if (u.carriedBy !== null || isRaiderOwner(u.owner)) continue;
+      const hc = getUnitHeadcount(state, u);
+      if (hc <= 300 || hexDistance(u.x, u.y, city.x, city.y, width) > 1) continue;
+      captureInfluence.set(u.owner, (captureInfluence.get(u.owner) ?? 0) + hc);
+    }
+    if (captureInfluence.has(NEUTRAL_MILITIA_OWNER)) {
+      const sortedInf = Array.from(captureInfluence.entries()).sort((a, b) => b[1] - a[1]);
+      const [bestOwner, bestStr] = sortedInf[0] ?? [newOwner, 0];
+      const secondStr = sortedInf[1]?.[1] ?? 0;
+      if (bestOwner !== newOwner || (secondStr > 0 && bestStr < secondStr * 1.5)) {
+        cityTile.owner = -1;
+        continue;
+      }
+    }
     const disbandedMilitia = Math.max(0, city.neutralArmy?.personnel ?? 0);
     const militiaUnitId = city.neutralArmy?.unitId;
     if (militiaUnitId !== undefined) {
       state.units = state.units.filter((u) => u.id !== militiaUnitId);
     }
     city.neutralArmy = undefined;
-    const targetAfterLoss = Math.max(500, Math.round(city.pop * 0.85));
+    const targetAfterLoss = Math.min(city.pop, Math.max(500, Math.round(city.pop * 0.85)));
     applyCityPopDelta(city, targetAfterLoss - city.pop);
     if (disbandedMilitia > 0) {
       applyCityPopDelta(city, disbandedMilitia, 'workers');
@@ -2301,7 +2319,7 @@ export function findAutoRoadPlan(
   }
   if ((state.assets ?? []).length > 0) {
     for (const a of state.assets) {
-      if (!a.hexId || a.units <= 0 || a.paused) continue;
+      if (!a.hexId || a.units <= 0 || a.paused || a.autoPaused) continue;
       if (SECTOR_DEFS[a.sector].lisGenPerUnit <= 0) continue;
       const [ax, ay] = a.hexId.split(',').map(Number);
       const t = tiles[ay * width + ax];

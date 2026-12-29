@@ -501,6 +501,8 @@ export interface TradeStockParams {
   allowBuyerDebtCents?: number;
   /** Optional explicit revenue wallet override (defaults to owner revenue wallet). */
   sellerRevenueWallet?: WalletRef | null;
+  /** Optional prior stock units already settled in a multi-seller waterfall (prevents per-slice rounding drift). */
+  cumulativePriorUnits?: number;
   /** Skip writing to state.stockLedger (for high-frequency internal bookkeeping). */
   silent?: boolean;
 }
@@ -558,6 +560,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     : getOwnerRevenueWallet(city, sellerKey);
   // Pure internal settlement: same buyer/revenue wallet and no fresh asset claims to pay.
   const freshUnitsTotal = getFreshClaimTotal(freshOutput, resource, sellerKey);
+  if (price > 0 && revenueWallet === null && freshUnitsTotal === 0) {
+    return empty;
+  }
   const isPureInternal =
     revenueWallet !== null &&
     walletRefKey(buyerWallet) === walletRefKey(revenueWallet) &&
@@ -580,14 +585,41 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
       : params.maxBuyerSpendCents !== undefined
         ? Math.min(buyerBalance, Math.max(0, Math.trunc(params.maxBuyerSpendCents)))
         : buyerBalance;
+  const priorUnits =
+    params.cumulativePriorUnits !== undefined
+      ? Math.max(0, Math.trunc(Number.isFinite(params.cumulativePriorUnits) ? params.cumulativePriorUnits : 0))
+      : undefined;
+  const calcSliceCost = (qtyUnits: number): number => {
+    if (priorUnits === undefined) return calcCostCents(qtyUnits, price);
+    const q = Math.max(0, Math.trunc(qtyUnits));
+    if (q <= 0 || price <= 0) return 0;
+    const prevC = (BigInt(priorUnits) * BigInt(price)) / BigInt(STOCK_SCALE);
+    const nextC = (BigInt(priorUnits + q) * BigInt(price)) / BigInt(STOCK_SCALE);
+    return Number(nextC - prevC);
+  };
   if (price > 0 && spendCap <= 0 && !isPureInternal) return empty;
-  const affordable = isPureInternal ? Number.MAX_SAFE_INTEGER : maxAffordableStockUnits(spendCap, price);
-  let movedUnits = Math.min(requested, stock, affordable);
+  const affordable = isPureInternal
+    ? Number.MAX_SAFE_INTEGER
+    : priorUnits !== undefined
+      ? price <= 0
+        ? Number.MAX_SAFE_INTEGER
+        : Math.max(
+            0,
+            Number(
+              ((((BigInt(priorUnits) * BigInt(price)) / BigInt(STOCK_SCALE)) + BigInt(spendCap) + 1n) *
+                BigInt(STOCK_SCALE) -
+                1n) /
+                BigInt(price)
+            ) - priorUnits
+          )
+      : maxAffordableStockUnits(spendCap, price);
+  const maxPayableStock = price > 0 && revenueWallet === null ? freshUnitsTotal : stock;
+  let movedUnits = Math.min(requested, stock, maxPayableStock, affordable);
   if (movedUnits <= 0) return empty;
-  let costCents = calcCostCents(movedUnits, price);
+  let costCents = calcSliceCost(movedUnits);
   while (movedUnits > 0 && costCents > spendCap) {
     movedUnits -= 1;
-    costCents = calcCostCents(movedUnits, price);
+    costCents = calcSliceCost(movedUnits);
   }
   if (movedUnits <= 0) return empty;
   // Final pre-mutation invariant checks.
@@ -760,9 +792,15 @@ export function tradeStockAcrossOwners(
     internal: false,
   };
   if (remaining <= 0) return result;
+  let remainingSpendCents =
+    params.maxBuyerSpendCents !== undefined
+      ? Math.max(0, Math.trunc(params.maxBuyerSpendCents))
+      : undefined;
   const order = params.sellerOrder ?? getLiveOwnerKeys(city, { includeState: params.includeState !== false, state });
+  let lastPayoutWallet: WalletRef | null = null;
   for (const sellerKey of order) {
     if (remaining <= 0) break;
+    if (remainingSpendCents !== undefined && remainingSpendCents <= 0 && params.unitPriceCents > 0) break;
     const stock = getWarehouseQty(city, params.resource, sellerKey);
     if (stock <= 0) continue;
     const ask = Math.min(stock, remaining);
@@ -778,12 +816,28 @@ export function tradeStockAcrossOwners(
       reason: params.reason,
       ledger: params.ledger,
       freshOutput: params.freshOutput,
-      maxBuyerSpendCents: params.maxBuyerSpendCents,
+      maxBuyerSpendCents: remainingSpendCents,
       sellerRevenueWallet: params.sellerRevenueWallet,
+      cumulativePriorUnits: result.movedUnits,
       silent: params.silent,
     });
     if (res.movedUnits <= 0) continue;
+    const sliceRevWallet =
+      params.sellerRevenueWallet !== undefined
+        ? params.sellerRevenueWallet
+        : getOwnerRevenueWallet(city, sellerKey);
+    if (sliceRevWallet) {
+      lastPayoutWallet = sliceRevWallet;
+    } else if (res.assetPayments.length > 0) {
+      const lastAssetId = res.assetPayments[res.assetPayments.length - 1].assetId;
+      lastPayoutWallet = lastAssetId.startsWith(COTTAGE_FRESH_ASSET_PREFIX)
+        ? { kind: 'classWallet', cityId: params.cityId, classKey: 'workers' }
+        : { kind: 'asset', assetId: lastAssetId };
+    }
     remaining -= res.movedUnits;
+    if (remainingSpendCents !== undefined) {
+      remainingSpendCents = Math.max(0, remainingSpendCents - res.paidCents);
+    }
     result.movedUnits += res.movedUnits;
     result.paidCents += res.paidCents;
     result.costCents += res.costCents;
@@ -795,6 +849,41 @@ export function tradeStockAcrossOwners(
       costCents: res.costCents,
       internal: res.internal,
     });
+  }
+  // Apply the minimum 1¢ charge at most once for the whole purchase instead of once per seller slice.
+  if (
+    result.movedUnits > 0 &&
+    params.unitPriceCents > 0 &&
+    result.costCents === 0 &&
+    lastPayoutWallet !== null
+  ) {
+    const canSpendMinCent =
+      remainingSpendCents === undefined || remainingSpendCents >= 1;
+    if (walletRefKey(params.buyerWallet) === walletRefKey(lastPayoutWallet)) {
+      result.internal = true;
+      result.costCents = 1;
+      result.paidCents = 1;
+      const lastSlice = result.slices[result.slices.length - 1];
+      if (lastSlice) {
+        lastSlice.costCents += 1;
+        lastSlice.paidCents += 1;
+        lastSlice.internal = true;
+      }
+    } else if (canSpendMinCent && getWalletBalanceCents(state, params.buyerWallet) >= 1) {
+      const paid = transfer(state, params.buyerWallet, lastPayoutWallet, 1, params.reason, {
+        capToAvailable: false,
+        ledger: params.ledger,
+      });
+      if (paid > 0) {
+        result.costCents += paid;
+        result.paidCents += paid;
+        const lastSlice = result.slices[result.slices.length - 1];
+        if (lastSlice) {
+          lastSlice.costCents += paid;
+          lastSlice.paidCents += paid;
+        }
+      }
+    }
   }
   return result;
 }
@@ -1076,16 +1165,20 @@ export function depositProductionToWarehouse(
     recordFreshOutput(options?.freshOutput, resource, asset.id, key, units);
   }
   void ownership;
-  pushStockRecord(state, {
-    turn: state.turn,
-    cityId: city.id,
-    resource,
-    units: totalUnits,
-    fromOwner: 'state',
-    reason: `produce:${asset.id}`,
-    assetIds: [asset.id],
-    paidCents: 0,
-  });
+  for (const key of OWNER_KEYS) {
+    const units = byOwner[key] ?? 0;
+    if (units <= 0) continue;
+    pushStockRecord(state, {
+      turn: state.turn,
+      cityId: city.id,
+      resource,
+      units,
+      fromOwner: key,
+      reason: `produce:${asset.id}`,
+      assetIds: [asset.id],
+      paidCents: 0,
+    });
+  }
   return {
     byOwner,
     publicAmount: fromStockUnits(publicUnits),

@@ -16,6 +16,7 @@ import {
   TERRAIN_MOVE_COST,
   WOUNDED_RANGE,
   getHexBuildingRate,
+  isNeutralMilitiaOwner,
   isRaiderOwner,
 } from './constants';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
@@ -88,7 +89,7 @@ function hasActiveOutpostOnTile(state: Pick<GameState, 'assets'>, tile: HexTile)
   const assets = state.assets ?? [];
   if (assets.length > 0) {
     const key = hexKey(tile.x, tile.y);
-    return assets.some((a) => a.hexId === key && a.sector === 'outpost' && a.units > 0 && !a.paused);
+    return assets.some((a) => a.hexId === key && a.sector === 'outpost' && a.units > 0 && !a.paused && !a.autoPaused);
   }
   return tile.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0);
 }
@@ -128,7 +129,41 @@ export interface DetectionInfo {
   q: number;
 }
 
-export function getHexReconScore(state: GameState, viewerFaction: number, tx: number, ty: number): number {
+function getOwnedActiveOutpostCoords(state: GameState, viewerFaction: number): Array<[number, number]> {
+  if (viewerFaction < 0) return [];
+  const coords: Array<[number, number]> = [];
+  const assets = state.assets ?? [];
+  if (assets.length > 0) {
+    const seen = new Set<string>();
+    for (const a of assets) {
+      if (a.sector !== 'outpost' || a.units <= 0 || a.paused || a.autoPaused || !a.hexId) continue;
+      if (seen.has(a.hexId)) continue;
+      const [xs, ys] = a.hexId.split(',');
+      const x = Number(xs);
+      const y = Number(ys);
+      const t = state.tiles[y * state.width + x];
+      if (t && t.owner === viewerFaction) {
+        seen.add(a.hexId);
+        coords.push([x, y]);
+      }
+    }
+    return coords;
+  }
+  for (const t of state.tiles) {
+    if (t.owner === viewerFaction && t.buildings.some((b) => b.type === 'outpost' && getHexBuildingRate(b) > 0)) {
+      coords.push([t.x, t.y]);
+    }
+  }
+  return coords;
+}
+
+export function getHexReconScore(
+  state: GameState,
+  viewerFaction: number,
+  tx: number,
+  ty: number,
+  precomputedOutposts?: Array<[number, number]>
+): number {
   let score = 0;
   for (const u of state.units) {
     if (u.owner !== viewerFaction || u.carriedBy !== null) continue;
@@ -155,12 +190,9 @@ export function getHexReconScore(state: GameState, viewerFaction: number, tx: nu
       score += c.x === tx && c.y === ty ? 5 : 2;
     }
   }
-  for (const t of state.tiles) {
-    if (
-      t.owner === viewerFaction &&
-      hasActiveOutpostOnTile(state, t) &&
-      hexDistance(t.x, t.y, tx, ty, state.width) <= 3
-    ) {
+  const outposts = precomputedOutposts ?? getOwnedActiveOutpostCoords(state, viewerFaction);
+  for (const [ox, oy] of outposts) {
+    if (hexDistance(ox, oy, tx, ty, state.width) <= 3) {
       score += 2;
     }
   }
@@ -172,6 +204,7 @@ export function computeDetection(
   viewerFaction: number
 ): Map<number, DetectionInfo> {
   const result = new Map<number, DetectionInfo>();
+  const outposts = getOwnedActiveOutpostCoords(state, viewerFaction);
   for (const u of state.units) {
     if (u.owner === viewerFaction) {
       result.set(u.id, { level: 2, reconScore: 99, conceal: 1, q: 1 });
@@ -187,7 +220,7 @@ export function computeDetection(
     const terrainMult = tile ? TERRAIN_CONCEAL_MULT[tile.terrain] ?? 1 : 1;
     const entrenchMult = u.entrenchment > 0 ? 1 + 0.08 * u.entrenchment : 1;
     const conceal = Number((baseConceal * terrainMult * entrenchMult).toFixed(2));
-    const reconScore = getHexReconScore(state, viewerFaction, u.x, u.y);
+    const reconScore = getHexReconScore(state, viewerFaction, u.x, u.y, outposts);
 
     const level: 0 | 1 | 2 =
       reconScore < conceal ? 0 : reconScore < conceal * 2 ? 1 : 2;
@@ -204,7 +237,7 @@ export function getReconAttackMultiplier(reconScore: number, conceal: number): n
 }
 
 export function findRetreatHex(
-  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities'>,
+  state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities' | 'models'>,
   unit: Unit,
   threatX: number,
   threatY: number
@@ -212,6 +245,7 @@ export function findRetreatHex(
   const occ = new Set(
     state.units.filter((u) => u.carriedBy === null).map((u) => hexKey(u.x, u.y))
   );
+  const model = getUnitModel(state, unit);
   const curDist = hexDistance(unit.x, unit.y, threatX, threatY, state.width);
   const candidates: { x: number; y: number; score: number }[] = [];
 
@@ -220,15 +254,16 @@ export function findRetreatHex(
     if (occ.has(k)) continue;
     const tile = state.tiles[ny * state.width + nx];
     if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
-    if ((unit.type === 'tank') && tile.terrain === 4) continue;
+    if (model.kind === 'vehicle' && tile.terrain === 4) continue;
     // Prefer friendly/neutral hexes; avoid stepping into hostile city/tiles if possible
     const tileCity = state.cities.find((c) => c.x === nx && c.y === ny);
+    if (isRaiderOwner(unit.owner) && tileCity) continue;
     if (tileCity && tileCity.owner !== -1 && tileCity.owner !== unit.owner) continue;
     if (tile.owner !== -1 && tile.owner !== unit.owner) continue;
 
     const newDist = hexDistance(nx, ny, threatX, threatY, state.width);
     let score = (newDist - curDist) * 10;
-    if (tile.owner === unit.owner) score += 4;
+    if (tile.owner === unit.owner || (isNeutralMilitiaOwner(unit.owner) && tile.owner === -1)) score += 4;
     if (tile.road > 0) score += 2;
     candidates.push({ x: nx, y: ny, score });
   }
@@ -298,11 +333,11 @@ export function resolveCombat(
   const atkKey = hexKey(atk.x, atk.y);
   const defKey = hexKey(def.x, def.y);
   const atkInSupply =
-    isRaiderOwner(atk.owner)
+    isRaiderOwner(atk.owner) || isNeutralMilitiaOwner(atk.owner)
       ? atk.food > 0.01 && (atkModel.fuelPerMove <= 0 || atk.fuel > 0.01)
       : (opts.atkSupply.hexes[atkKey]?.inSupply ?? false);
   const defInSupply =
-    isRaiderOwner(def.owner)
+    isRaiderOwner(def.owner) || isNeutralMilitiaOwner(def.owner)
       ? def.food > 0.01 && (defModel.fuelPerMove <= 0 || def.fuel > 0.01)
       : (opts.defSupply.hexes[defKey]?.inSupply ?? false);
 
@@ -670,8 +705,10 @@ export function resolveCombat(
   const defEndRaw = roundSize(defSizeF, defModel);
   const passEndRaw = pass ? roundSize(passSizeF, getUnitModel(state, pass)) : 0;
 
-  let atkDisbanded = atkEndRaw < atkModel.step || atk.morale <= 0.01 || atk.readiness <= 0.01;
-  let defDisbanded = defEndRaw < defModel.step || def.morale <= 0.01 || def.readiness <= 0.01;
+  let atkDisbanded =
+    atkSizeF < atkModel.step || atkEndRaw < atkModel.step || atk.morale <= 0.01 || atk.readiness <= 0.01;
+  let defDisbanded =
+    outcome === 'destroyed' || defSizeF < defModel.step || defEndRaw < defModel.step || def.morale <= 0.01 || def.readiness <= 0.01;
 
   // Morale / readiness end-of-battle adjustments
   if (winner === 'defender' && !breachedHex && !isIndirectArtillery && atkModel.range < 2) {
@@ -1058,7 +1095,7 @@ export function computeCombatPreview(
     warnings.push('Форпост (+25% защиты)');
   }
   const defInSupply =
-    isRaiderOwner(def.owner)
+    isRaiderOwner(def.owner) || isNeutralMilitiaOwner(def.owner)
       ? def.food > 0.01 && (simDefModel.fuelPerMove <= 0 || def.fuel > 0.01)
       : (defSupply.hexes[hexKey(def.x, def.y)]?.inSupply ?? false);
   if (detInfo.level === 2 && isUnitExposed(state, def, defInSupply)) {

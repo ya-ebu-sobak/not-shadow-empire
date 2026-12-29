@@ -216,6 +216,11 @@ export const WATER_LABELS = ['Сухая', 'Умеренная', 'Океаны']
 export const CLIMATE_LABELS = ['Засушливый', 'Умеренный', 'Влажный'];
 export const RUGGED_LABELS = ['Мало', 'Средне', 'Много'];
 
+export const NEUTRAL_MILITIA_OWNER = -100;
+export const NEUTRAL_MILITIA_COLOR = '#64748B';
+export const NEUTRAL_MILITIA_FILL_COLOR = '#1E293B';
+export const NEUTRAL_MILITIA_NAME = 'Городская милиция';
+
 export const RAIDER_FACTION = -1;
 export const RAIDER_COLOR = '#F43F5E';
 export const RAIDER_FILL_COLOR = '#3B0A18';
@@ -234,14 +239,19 @@ export const BANDIT_GANG_PRESETS: readonly {
   { name: 'Отряд «Красный Клык»', color: '#FB7185', fillColor: '#4C0519' },
 ];
 
+export function isNeutralMilitiaOwner(owner: number): boolean {
+  return owner === NEUTRAL_MILITIA_OWNER;
+}
+
 export function isRaiderOwner(owner: number): boolean {
-  return owner < 0;
+  return owner < 0 && owner !== NEUTRAL_MILITIA_OWNER;
 }
 
 export const FACTION_COLORS = ['#E05A47', '#3B82F6', '#22C55E', '#EAB308'];
 export const FACTION_NAMES = ['Красный Синдикат', 'Синий Альянс', 'Изумрудный Союз', 'Золотой Протекторат'];
 
 export function getFactionColor(owner: number, gangs?: BanditGang[]): string {
+  if (isNeutralMilitiaOwner(owner)) return NEUTRAL_MILITIA_COLOR;
   if (isRaiderOwner(owner)) {
     const gang = gangs?.find((g) => g.id === owner);
     if (gang) return gang.color;
@@ -252,6 +262,7 @@ export function getFactionColor(owner: number, gangs?: BanditGang[]): string {
 }
 
 export function getRaiderFillColor(owner: number, gangs?: BanditGang[]): string {
+  if (isNeutralMilitiaOwner(owner)) return NEUTRAL_MILITIA_FILL_COLOR;
   const gang = gangs?.find((g) => g.id === owner);
   if (gang) return gang.fillColor;
   const preset = BANDIT_GANG_PRESETS[(Math.abs(owner) - 1) % BANDIT_GANG_PRESETS.length];
@@ -259,6 +270,7 @@ export function getRaiderFillColor(owner: number, gangs?: BanditGang[]): string 
 }
 
 export function getFactionName(owner: number, gangs?: BanditGang[]): string {
+  if (isNeutralMilitiaOwner(owner)) return NEUTRAL_MILITIA_NAME;
   if (isRaiderOwner(owner)) {
     const gang = gangs?.find((g) => g.id === owner);
     if (gang) return gang.name;

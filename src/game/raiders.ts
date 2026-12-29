@@ -3,6 +3,7 @@ import {
   MORALE_CFG,
   RAIDER_FACTION,
   TERRAIN_MOVE_COST,
+  isNeutralMilitiaOwner,
   isRaiderOwner,
 } from './constants';
 import {
@@ -13,11 +14,12 @@ import {
 } from './combat';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
 import { createRng, getNeighbors, hexDistance, hexKey } from './hexMath';
-import { reclaimTerritory } from './logistics';
+import { computeFactionLogistics, reclaimTerritory } from './logistics';
 import type {
   BanditGang,
   GameState,
   HexTile,
+  LogisticsSnapshot,
   LootRegion,
   Unit,
   UnitModel,
@@ -167,7 +169,7 @@ export function ensureLootRegionsAndGangs(state: GameState): void {
     state.banditGangs = gangs;
   }
 
-  // Ensure any pre-existing units with owner < 0 map cleanly to a gang
+  // Ensure any pre-existing raider units map cleanly to a gang (never neutral militia).
   const gangIds = new Set(state.banditGangs.map((g) => g.id));
   const gangList = state.banditGangs;
   if (gangList.length > 0) {
@@ -842,9 +844,26 @@ export function runRaidersTurn(state: GameState, helpers: RaiderTurnHelpers): vo
     const isAdjacentOrInRange = (target: Unit) =>
       hexDistance(unit.x, unit.y, target.x, target.y, state.width) <= model.range;
 
+    const supplyCache = new Map<number, LogisticsSnapshot>();
+    const getDefSupply = (owner: number): LogisticsSnapshot | undefined => {
+      if (isRaiderOwner(owner) || isNeutralMilitiaOwner(owner)) return undefined;
+      let snap = supplyCache.get(owner);
+      if (!snap) {
+        snap = computeFactionLogistics(state, owner);
+        supplyCache.set(owner, snap);
+      }
+      return snap;
+    };
     const tryAttackTarget = (target: Unit): boolean => {
       if (unit.ammo <= 0.01 || unit.readiness < 15 || unit.mv <= 0.01) return false;
-      const preview = computeCombatPreview(state, unit.id, target.id, unit.owner);
+      const preview = computeCombatPreview(
+        state,
+        unit.id,
+        target.id,
+        unit.owner,
+        undefined,
+        getDefSupply(target.owner)
+      );
       if (preview.canAttack && preview.probableOutcome !== 'atk_retreat') {
         helpers.resolveAttack(state, unit.id, target.id);
         detCache.clear();

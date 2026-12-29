@@ -16,8 +16,10 @@ import {
   MAX_WORKER_WAGE_CENTS_PER_1K,
   MIN_SPECIALIST_WAGE_CENTS_PER_1K,
   MIN_WORKER_WAGE_CENTS_PER_1K,
+  NEUTRAL_MILITIA_OWNER,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_MAX_MULT,
+  RAIDER_FACTION,
   RECYCLER_OUTPUT_PER_UNIT,
   RECYCLER_RUIN_DEPLETION_PER_OUTPUT,
   SECTOR_DEFS,
@@ -141,7 +143,8 @@ import {
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { classifyPoliceMaterialShortage, isCityFoodOrWaterDeficit } from './security';
-import { advanceCargoShipments, syncFactionStockpilesFromCities } from './logistics';
+import { advanceCargoShipments, reclaimTerritory, syncFactionStockpilesFromCities } from './logistics';
+import { runRaidersTurn } from './raiders';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, setRoadEdgeTier } from './hexMath';
 import {
   addWarehouseQty,
@@ -157,9 +160,10 @@ import {
   setWarehouseQty,
   splitStockUnits,
   toStockUnits,
+  tradeStockAcrossOwners,
   tradeStockAtomic,
 } from './warehouse';
-import type { AssetSector, City, GameState, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset } from './types';
+import type { AssetSector, City, GameState, MoneyTransferRecord, OwnerKey, PhysicalResourceKey, PropertyAsset, Unit } from './types';
 
 function makeStartedTestState(seed = 42) {
   const setup = createSetupState();
@@ -9842,4 +9846,339 @@ test('b2g_supply_procure routes payment through seller asset wallet (or classWal
 
   runScenario(2701, true);
   runScenario(2702, false);
+});
+
+test('neutral militia (-100) is ignored by runRaidersTurn, can enter its own city while raiders cannot, and is handled properly on capture', () => {
+  const setup = createSetupState();
+  setup.config.seed = 2801;
+  setup.config.debugLogEnabled = true;
+  setup.config.noEnemies = false;
+  let state = startGameState(setup);
+  const faction = state.currentFaction;
+  const factionCity = state.cities.find((c) => c.owner === faction)!;
+  const neutralCity = state.cities.find((c) => c.owner === -1);
+  assert.ok(neutralCity, 'expected a neutral city in generated world');
+
+  // Ensure passable neighbor tile adjacent to the neutral city.
+  const neighbors = getNeighbors(neutralCity.x, neutralCity.y, state.width, state.height);
+  const adj = neighbors.find(([nx, ny]) => {
+    const t = state.tiles[ny * state.width + nx];
+    return t && TERRAIN_MOVE_COST[t.terrain] < 9 && !state.cities.some((c) => c.x === nx && c.y === ny);
+  })!;
+  assert.ok(adj, 'expected a passable neighbor next to neutral city');
+  const [adjX, adjY] = adj;
+  const adjTile = state.tiles[adjY * state.width + adjX];
+  const adj2 = neighbors.find(([nx, ny]) => {
+    if (nx === adjX && ny === adjY) return false;
+    const t = state.tiles[ny * state.width + nx];
+    return t && TERRAIN_MOVE_COST[t.terrain] < 9 && !state.cities.some((c) => c.x === nx && c.y === ny);
+  })!;
+  assert.ok(adj2, 'expected a second passable neighbor next to neutral city');
+  const [adj2X, adj2Y] = adj2;
+
+  const infModel = state.models.find((m) => m.faction === faction && m.chassis === 'inf')!;
+  const militiaUnitId = state.nextUnitId++;
+  const militiaUnit: Unit = {
+    id: militiaUnitId,
+    modelId: infModel.id,
+    type: 'inf',
+    x: adjX,
+    y: adjY,
+    owner: NEUTRAL_MILITIA_OWNER,
+    size: 1000,
+    mv: 4,
+    attacked: false,
+    morale: 80,
+    readiness: 80,
+    experience: 0,
+    entrenchment: 0,
+    fuel: 10,
+    ammo: 5,
+    food: 5,
+    breakthrough: 0,
+    suppression: 0,
+    recentLossFrac: 0,
+    carriedBy: null,
+    cargoUnitId: null,
+    isHq: false,
+    hqId: null,
+    attachedIds: [],
+    movedThisTurn: false,
+    disembarkedThisTurn: false,
+  };
+  const raiderUnit: Unit = {
+    ...militiaUnit,
+    id: state.nextUnitId++,
+    x: adjX,
+    y: adjY,
+    owner: RAIDER_FACTION,
+  };
+  neutralCity.neutralArmy = {
+    personnel: 1000,
+    targetPersonnel: 1000,
+    unpaidTurns: 0,
+    shortageTurns: 0,
+    unitId: militiaUnit.id,
+    lastWages: 0,
+    lastFoodUse: 0,
+    lastAmmoUse: 0,
+  };
+  state.units = [militiaUnit];
+
+  // 1. Movement: neutral militia can enter its own city; raiders cannot enter any city.
+  const militiaReach = computeUnitReach(state, militiaUnit);
+  assert.equal(
+    militiaReach.has(hexKey(neutralCity.x, neutralCity.y)),
+    true,
+    'neutral militia must be allowed to enter its own city'
+  );
+  state.units = [raiderUnit];
+  const raiderReach = computeUnitReach(state, raiderUnit);
+  assert.equal(
+    raiderReach.has(hexKey(neutralCity.x, neutralCity.y)),
+    false,
+    'raiders must be blocked from entering cities'
+  );
+
+  // 2. reclaimTerritory: neutral militia must NOT neutralize faction tiles.
+  adjTile.owner = faction;
+  state.units = [militiaUnit];
+  reclaimTerritory(state);
+  assert.equal(
+    adjTile.owner,
+    faction,
+    'neutral militia (-100) must not neutralize faction-owned tiles'
+  );
+
+  // 3. runRaidersTurn: neutral militia must never be controlled or modified by bandit AI.
+  const militiaBefore = structuredClone(militiaUnit);
+  let raiderMoved = false;
+  runRaidersTurn(state, {
+    computeReach: (s, u, dm) => computeUnitReach(s, u, dm),
+    moveUnit: () => {
+      raiderMoved = true;
+      return false;
+    },
+    resolveAttack: () => {},
+  });
+  assert.equal(raiderMoved, false, 'runRaidersTurn must not move neutral militia');
+  assert.equal(militiaUnit.x, militiaBefore.x);
+  assert.equal(militiaUnit.y, militiaBefore.y);
+  assert.equal(militiaUnit.mv, militiaBefore.mv);
+  assert.equal(militiaUnit.food, militiaBefore.food);
+  assert.equal(militiaUnit.raiderGoalRegionId, undefined);
+
+  // 4. City capture: neutral militia (-100) contests capture, whereas raider (-1) does not.
+  const playerUnit = {
+    ...militiaUnit,
+    id: state.nextUnitId++,
+    x: adj2X,
+    y: adj2Y,
+    owner: faction,
+    size: 1000,
+    mv: 6,
+  };
+  const cityTile = state.tiles[neutralCity.y * state.width + neutralCity.x];
+  cityTile.owner = -1;
+  neutralCity.owner = -1;
+
+  // With neutral militia standing adjacent, faction unit moving into neutral city must NOT capture it.
+  const contestedState = structuredClone(state);
+  contestedState.units = [structuredClone(militiaUnit), structuredClone(playerUnit)];
+  const contestedAfter = gameReducer(contestedState, {
+    type: 'MOVE_UNIT',
+    unitId: playerUnit.id,
+    x: neutralCity.x,
+    y: neutralCity.y,
+    remainingMv: 4,
+  });
+  assert.equal(
+    contestedAfter.cities.find((c) => c.id === neutralCity.id)?.owner,
+    -1,
+    'neutral militia (-100) must contest and prevent under-strength city capture'
+  );
+
+  // With only a raider (-1) adjacent, faction unit moving into neutral city DOES capture it.
+  const raiderState = structuredClone(state);
+  const raiderAdj = { ...structuredClone(raiderUnit), size: 1000 };
+  raiderState.units = [raiderAdj, structuredClone(playerUnit)];
+  raiderState.cities.find((c) => c.id === neutralCity.id)!.neutralArmy = undefined;
+  const raiderAfter = gameReducer(raiderState, {
+    type: 'MOVE_UNIT',
+    unitId: playerUnit.id,
+    x: neutralCity.x,
+    y: neutralCity.y,
+    remainingMv: 4,
+  });
+  assert.equal(
+    raiderAfter.cities.find((c) => c.id === neutralCity.id)?.owner,
+    faction,
+    'raider gang (-1) must be ignored in city capture balance'
+  );
+
+  // When a neutral city is captured outright (player outnumbers militia), militia disbands into workers.
+  const captureState = structuredClone(state);
+  const strongPlayer = { ...structuredClone(playerUnit), size: 2000 };
+  captureState.units = [structuredClone(militiaUnit), strongPlayer];
+  const popBeforeCapture = captureState.cities.find((c) => c.id === neutralCity.id)!.pop;
+  const expectedCivAfterLoss = Math.min(popBeforeCapture, Math.max(500, Math.round(popBeforeCapture * 0.85)));
+  const captureAfter = gameReducer(captureState, {
+    type: 'MOVE_UNIT',
+    unitId: strongPlayer.id,
+    x: neutralCity.x,
+    y: neutralCity.y,
+    remainingMv: 4,
+  });
+  const capturedCityAfter = captureAfter.cities.find((c) => c.id === neutralCity.id)!;
+  assert.equal(capturedCityAfter.owner, faction);
+  assert.equal(capturedCityAfter.neutralArmy, undefined);
+  assert.equal(
+    captureAfter.units.some((u) => u.id === militiaUnit.id),
+    false,
+    'disbanded neutral militia unit must be removed on capture'
+  );
+  assert.equal(capturedCityAfter.pop, expectedCivAfterLoss + 1000);
+  assert.ok(factionCity, 'sanity check');
+});
+
+test('CANCEL_TRAINING refunds popReserved to original source cities and avoids donating to captured city', () => {
+  let state = makeStartedTestState(2802);
+  const faction = state.currentFaction;
+  const hostCity = state.cities.find((c) => c.owner === faction)!;
+  const secondCity = state.cities.find((c) => c.id !== hostCity.id)!;
+  secondCity.owner = faction;
+  const otherFaction = state.players.findIndex((_, idx) => idx !== faction);
+  assert.ok(otherFaction >= 0, 'expected another faction');
+
+  const infModel = state.models.find((m) => m.faction === faction && m.chassis === 'inf')!;
+  const trainAmount = Math.max(infModel.fullSize, infModel.step);
+  const hostCls = ensureCityClasses(hostCity);
+  const secondCls = ensureCityClasses(secondCity);
+  // Keep free workers per city strictly below trainAmount so training draws from both cities,
+  // while keeping total city pop high enough to stay under the faction reserve population cap.
+  const hostFree = Math.floor(trainAmount * 0.4);
+  const secondFree = Math.floor(trainAmount * 0.7);
+  const hostStartWorkers = 200 + hostFree;
+  const secondStartWorkers = 200 + secondFree;
+  hostCls.workers.pop = hostStartWorkers;
+  hostCls.specialists.pop = 15_000;
+  hostCls.elites.pop = 1_000;
+  hostCity.pop = hostStartWorkers + 15_000 + 1_000;
+  secondCls.workers.pop = secondStartWorkers;
+  secondCls.specialists.pop = 15_000;
+  secondCls.elites.pop = 1_000;
+  secondCity.pop = secondStartWorkers + 15_000 + 1_000;
+
+  state.treasuryCents[faction] = 5_000_000;
+  for (const r of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(hostCity, r, 500);
+    setPublicStock(secondCity, r, 500);
+  }
+  syncFactionStockpilesFromCities(state, faction);
+  syncDisplayCreditsFromCents(state);
+
+  const trained = gameReducer(state, {
+    type: 'TRAIN_RESERVE',
+    modelId: infModel.id,
+    amount: trainAmount,
+  });
+  const order = trained.trainingQueue.find((o) => o.faction === faction);
+  assert.ok(order, 'expected training order to be queued');
+  assert.ok(order.popSources && order.popSources.length === 2, 'expected popSources from both cities');
+
+  const hostAfterTrain = trained.cities.find((c) => c.id === hostCity.id)!;
+  const secondAfterTrain = trained.cities.find((c) => c.id === secondCity.id)!;
+
+  // Case A: both cities still owned -> exact per-city refund.
+  const cancelledBoth = gameReducer(structuredClone(trained), {
+    type: 'CANCEL_TRAINING',
+    orderId: order.id,
+  });
+  assert.equal(
+    ensureCityClasses(cancelledBoth.cities.find((c) => c.id === hostCity.id)!).workers.pop,
+    hostStartWorkers,
+    'host city must get back only its own reserved workers'
+  );
+  assert.equal(
+    ensureCityClasses(cancelledBoth.cities.find((c) => c.id === secondCity.id)!).workers.pop,
+    secondStartWorkers,
+    'second city must get back only its own reserved workers'
+  );
+
+  // Case B: secondCity captured by another faction before CANCEL_TRAINING.
+  const capturedState = structuredClone(trained);
+  capturedState.cities.find((c) => c.id === secondCity.id)!.owner = otherFaction;
+  const enemyWorkersBefore = ensureCityClasses(
+    capturedState.cities.find((c) => c.id === secondCity.id)!
+  ).workers.pop;
+  const cancelledAfterCapture = gameReducer(capturedState, {
+    type: 'CANCEL_TRAINING',
+    orderId: order.id,
+  });
+  assert.equal(
+    ensureCityClasses(cancelledAfterCapture.cities.find((c) => c.id === secondCity.id)!).workers.pop,
+    enemyWorkersBefore,
+    'must not refund workers into a city captured by another owner'
+  );
+  assert.equal(
+    ensureCityClasses(cancelledAfterCapture.cities.find((c) => c.id === hostCity.id)!).workers.pop,
+    ensureCityClasses(hostAfterTrain).workers.pop + order.popReserved,
+    'captured source city share must redirect to the faction fallback city'
+  );
+  assert.ok(secondAfterTrain, 'sanity check');
+});
+
+test('tradeStockAcrossOwners avoids per-slice rounding error and keeps 0¢ drift', () => {
+  const state = makeStartedTestState(2803);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.investPoolCents = 0;
+  state.treasuryCents[faction] = 10_000;
+
+  // Case A: 3 stock units at 33¢/100 split across 3 sellers (1 unit each).
+  // Exact total = calcCostCents(3, 33) = 1¢ (naive per-slice floor/min-1¢ would charge 3¢).
+  setWarehouseQty(city, 'food', 'workers', 1);
+  setWarehouseQty(city, 'food', 'specialists', 1);
+  setWarehouseQty(city, 'food', 'elites', 1);
+  setWarehouseQty(city, 'food', 'state', 0);
+  const moneyBeforeA = sumAllMoneyCents(state);
+  const resA = tradeStockAcrossOwners(state, {
+    cityId: city.id,
+    resource: 'food',
+    qtyUnitsFixed: 3,
+    buyerWallet: { kind: 'state', faction },
+    buyerKey: 'state',
+    unitPriceCents: 33,
+    reason: 'test_rounding_split_3',
+    sellerOrder: ['workers', 'specialists', 'elites'],
+  });
+  assert.equal(resA.movedUnits, 3);
+  assert.equal(resA.paidCents, calcCostCents(3, 33));
+  assert.equal(resA.paidCents, 1, '3 slices of 1 unit @ 33¢/100 must total 1¢, not 3¢');
+  assert.equal(sumAllMoneyCents(state), moneyBeforeA, 'money drift must stay 0¢');
+
+  // Case B: 20 stock units at 15¢/100 split across 2 sellers (10 units each).
+  // Exact total = calcCostCents(20, 15) = 3¢ (naive per-slice floor would charge 1+1 = 2¢).
+  setWarehouseQty(city, 'iron', 'workers', 10);
+  setWarehouseQty(city, 'iron', 'specialists', 10);
+  setWarehouseQty(city, 'iron', 'elites', 0);
+  setWarehouseQty(city, 'iron', 'state', 0);
+  const moneyBeforeB = sumAllMoneyCents(state);
+  const resB = tradeStockAcrossOwners(state, {
+    cityId: city.id,
+    resource: 'iron',
+    qtyUnitsFixed: 20,
+    buyerWallet: { kind: 'state', faction },
+    buyerKey: 'state',
+    unitPriceCents: 15,
+    reason: 'test_rounding_split_20',
+    sellerOrder: ['workers', 'specialists'],
+  });
+  assert.equal(resB.movedUnits, 20);
+  assert.equal(resB.paidCents, calcCostCents(20, 15));
+  assert.equal(resB.paidCents, 3, '2 slices of 10 units @ 15¢/100 must total 3¢, not 2¢');
+  assert.equal(sumAllMoneyCents(state), moneyBeforeB, 'money drift must stay 0¢');
 });

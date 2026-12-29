@@ -10,6 +10,8 @@ import {
   HQ_SURCHARGE,
   MORALE_CFG,
   PHYSICAL_RESOURCE_KEYS,
+  isNeutralMilitiaOwner,
+  isRaiderOwner,
   RAW_RESOURCE_META,
   READINESS_CFG,
   ROAD_META,
@@ -129,6 +131,7 @@ import {
   ensureStateMoneyCents,
   fromCents,
   getWalletBalanceCents,
+  refundBuilderWages,
   toCents,
   transfer,
   transferBuilderWages,
@@ -168,6 +171,7 @@ import {
   clampWorkerWageCents,
   ensureCityWageRates,
   getBuilderWageMultiplier,
+  splitBuilderWageCents,
 } from './wages';
 import { isPoliceAsset } from './security';
 import type {
@@ -527,7 +531,7 @@ export function computeVisibility(state: GameState, viewerFaction: number): Set<
   const activeAssetHexes = new Map<string, boolean>();
   if (useAssets) {
     for (const a of state.assets) {
-      if (a.units <= 0 || a.paused || !a.hexId) continue;
+      if (a.units <= 0 || a.paused || a.autoPaused || !a.hexId) continue;
       const isOutpost = a.sector === 'outpost';
       activeAssetHexes.set(a.hexId, (activeAssetHexes.get(a.hexId) ?? false) || isOutpost);
     }
@@ -578,7 +582,25 @@ export function computeUnitTargets(
 }
 
 const isFactionAlive = (state: GameState, faction: number) =>
-  state.cities.some((c) => c.owner === faction);
+  state.cities.some((c) => c.owner === faction) ||
+  state.units.some((u) => u.owner === faction);
+
+function checkVictoryCondition(state: GameState): void {
+  if (state.phase !== 'play' || state.winner !== null) return;
+  if (state.players.length <= 1) return;
+  const aliveWithCities: number[] = [];
+  const aliveAny: number[] = [];
+  for (let i = 0; i < state.players.length; i++) {
+    if (state.cities.some((c) => c.owner === i)) aliveWithCities.push(i);
+    if (isFactionAlive(state, i)) aliveAny.push(i);
+  }
+  if (aliveAny.length === 1) {
+    state.winner = aliveAny[0];
+    state.log.push(`Победа фракции ${state.players[aliveAny[0]]?.name ?? aliveAny[0]}!`);
+  } else if (aliveAny.length === 0 && aliveWithCities.length === 0) {
+    state.winner = null;
+  }
+}
 
 function findRegionCityForTile(
   state: GameState,
@@ -1006,13 +1028,15 @@ function refundProjectWithWages(
   if (credits > 0 && city) {
     ensureStateMoneyCents(state);
     state.lastTransferLedger ??= [];
-    transfer(
+    const totalRefund = toCents(credits * unspentShare);
+    const { workersCents, specialistsCents } = splitBuilderWageCents(totalRefund);
+    refundBuilderWages(
       state,
-      { kind: 'citizens', cityId: city.id },
+      city,
       { kind: 'state', faction },
-      toCents(credits * unspentShare),
+      { paidCents: totalRefund, workersPaidCents: workersCents, specialistsPaidCents: specialistsCents },
       'project_refund_wages',
-      { capToAvailable: true, ledger: state.lastTransferLedger }
+      { ledger: state.lastTransferLedger }
     );
   }
   syncFactionStockpilesFromCities(state, faction);
@@ -1224,7 +1248,7 @@ function applyResolvedBattle(
   for (const id of [atkId, defId]) {
     const city = next.cities.find((c) => c.neutralArmy?.unitId === id);
     if (city?.neutralArmy) {
-      const survivor = next.units.find((u) => u.id === id && u.owner === -1);
+      const survivor = next.units.find((u) => u.id === id && isNeutralMilitiaOwner(u.owner));
       city.neutralArmy.personnel = survivor ? Math.max(0, Math.floor(survivor.size)) : 0;
       if (!survivor) city.neutralArmy.unitId = undefined;
     }
@@ -1268,8 +1292,13 @@ function moveUnitStepToTile(
   }
 
   // Record the walked path for smooth canvas animation before positions change.
-  const detMapForPath = computeDetection(next, unit.owner);
-  const movePath = findUnitPath(next, unit, targetX, targetY, detMapForPath, true);
+  let movePath: [number, number][] | null = null;
+  if (hexDistance(fromX, fromY, targetX, targetY, next.width) === 1) {
+    movePath = [[fromX, fromY], [targetX, targetY]];
+  } else {
+    const detMapForPath = computeDetection(next, unit.owner);
+    movePath = findUnitPath(next, unit, targetX, targetY, detMapForPath, true);
+  }
 
   // Ambush check: is there an enemy unit on target hex?
   const hiddenEnemy = next.units.find(
@@ -1369,7 +1398,8 @@ function moveUnitStepToTile(
       // changing the city owner. This lets the move use one territory pass.
       const influence = new Map<number, number>();
       for (const nearby of next.units) {
-        if (nearby.owner < 0 || nearby.carriedBy !== null) continue;
+        if (nearby.carriedBy !== null) continue;
+        if (isRaiderOwner(nearby.owner)) continue; // Ignore wild raiders; neutral militia (-100) contests capture.
         const nearbyHeadcount = getUnitHeadcount(next, nearby);
         if (
           nearbyHeadcount <= 300 ||
@@ -1401,7 +1431,7 @@ function moveUnitStepToTile(
   if (capturedCity) {
     const city = capturedCity;
     city.pendingDemolishes = {};
-    // Preserve the captured city's active construction and delivered materials.
+    // Preserve captured city's active construction and rebind supply city to the captured city.
     if (city.construction) {
       city.construction.supplyCityId = city.id;
     }
@@ -1414,7 +1444,7 @@ function moveUnitStepToTile(
       next.units = next.units.filter((u) => u.id !== militiaUnitId);
     }
     city.neutralArmy = undefined;
-    const targetAfterLoss = Math.max(500, Math.round(city.pop * 0.85));
+    const targetAfterLoss = Math.min(city.pop, Math.max(500, Math.round(city.pop * 0.85)));
     applyCityPopDelta(city, targetAfterLoss - city.pop);
     if (disbandedMilitia > 0) {
       applyCityPopDelta(city, disbandedMilitia, 'workers');
@@ -1428,23 +1458,30 @@ function moveUnitStepToTile(
     ensureCityStocks(city);
     if (next.cargoShipments?.length) {
       for (const s of next.cargoShipments) {
-        if (s.faction === previousCityOwner && s.targetCityId === city.id) {
-          const srcCity = next.cities.find((c) => c.id === s.sourceCityId && c.owner === previousCityOwner);
-          if (srcCity) {
-            s.targetCityId = srcCity.id;
-            s.targetX = srcCity.x;
-            s.targetY = srcCity.y;
-            s.purpose = 'city_order';
-            s.targetProjectId = undefined;
+        if (s.faction === previousCityOwner && (s.targetCityId === city.id || s.sourceCityId === city.id)) {
+          if (s.targetCityId === city.id) {
+            const srcCity = next.cities.find((c) => c.id === s.sourceCityId && c.owner === previousCityOwner);
+            if (srcCity) {
+              s.targetCityId = srcCity.id;
+              s.targetX = srcCity.x;
+              s.targetY = srcCity.y;
+              s.purpose = 'city_order';
+              s.targetProjectId = undefined;
+            } else {
+              s.stalled = true;
+              s.stallReason = 'Город захвачен';
+            }
           } else {
+            // Shipment departed the captured city: stop delivering former owner's cargo from a lost city.
             s.stalled = true;
-            s.stallReason = 'Город захвачен';
+            s.stallReason = 'Город отправления захвачен';
           }
         }
       }
     }
     syncFactionStockpilesFromCities(next);
     next.log.push(`${next.players[unit.owner].name} захватил город ${city.name}!`);
+    checkVictoryCondition(next);
   }
   next.log = next.log.slice(-10);
   return true;
@@ -1906,6 +1943,10 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
           next.log.push(`Не удалось запустить автодорогу к активу: гекс (${point.x}, ${point.y}) отсутствует.`);
           continue;
         }
+        if (roadTile.owner !== active) {
+          next.log.push(`Автодорога к активу частично пропущена: гекс (${point.x}, ${point.y}) не принадлежит фракции.`);
+          continue;
+        }
         if (roadTile.roadProject) {
           next.log.push(`Автодорога к активу частично пропущена: на гексе (${point.x}, ${point.y}) уже есть дорожный проект.`);
           continue;
@@ -1976,7 +2017,8 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
   withMoneyTransferStage('economy', () => {
     const ecoBefore = auditSink ? captureFactionWallets(next, active) : null;
     const eco = applyEconomyTurn(next, active, auditSink);
-    refillUnitSupplies(next, active, supLogi ?? computeFactionLogistics(next, active));
+    const freshSupLogi = computeFactionLogistics(next, active);
+    refillUnitSupplies(next, active, freshSupLogi);
 
     if (auditSink && ecoBefore) {
       const end = (next.lastTransferLedger?.length ?? 0) - ledgerStartIdx;
@@ -2214,36 +2256,49 @@ function runBasicAI(state: GameState, faction: number): void {
   const getOwnerCityForTile = (t: HexTile): City | undefined =>
     ownedCities.find((c) => c.id === t.regionCityId) ?? ownedCities[0];
 
-  const depositTile = state.tiles.find((t) => {
-    if (t.owner !== faction || !t.deposit || t.deposit.reserves <= 0) {
-      return false;
-    }
-    return !hasSectorAtTile(t, depositSector(t));
-  });
+  const depositCandidates = state.tiles
+    .filter((t) => t.owner === faction && t.deposit && t.deposit.reserves > 0 && !hasSectorAtTile(t, depositSector(t)))
+    .map((t) => {
+      const city = getOwnerCityForTile(t);
+      const dist = city ? hexDistance(city.x, city.y, t.x, t.y, state.width) : 999;
+      return { tile: t, city, dist };
+    })
+    .filter((c): c is { tile: HexTile; city: City; dist: number } => Boolean(c.city))
+    .sort((a, b) => a.dist - b.dist);
 
-  if (depositTile && depositTile.deposit) {
-    const city = getOwnerCityForTile(depositTile);
-    if (city) {
-      const res = openHexAssetForOwner(state, city, depositTile, depositSector(depositTile), 'state');
+  let openedResource = false;
+  for (const cand of depositCandidates) {
+    const res = openHexAssetForOwner(state, cand.city, cand.tile, depositSector(cand.tile), 'state');
+    if (res.ok && !res.waitingForDelivery) {
+      queueAiRoadPlan(res.roadPlan);
+      reclaimTerritory(state);
+      openedResource = true;
+      break;
+    }
+    if (res.ok) {
+      openedResource = true;
+      break;
+    }
+  }
+  if (!openedResource) {
+    const forestCandidates = state.tiles
+      .filter((t) => t.owner === faction && t.terrain === 2 && (t.forestTimber ?? 0) > 0 && !hasSectorAtTile(t, 'charcoal_kiln') && !hasSectorAtTile(t, 'wood_power'))
+      .map((t) => {
+        const city = getOwnerCityForTile(t);
+        const dist = city ? hexDistance(city.x, city.y, t.x, t.y, state.width) : 999;
+        return { tile: t, city, dist };
+      })
+      .filter((c): c is { tile: HexTile; city: City; dist: number } => Boolean(c.city))
+      .sort((a, b) => a.dist - b.dist);
+    for (const cand of forestCandidates) {
+      if (shouldBlockNewCharcoalKilnOpen(state, cand.city)) continue;
+      const res = openHexAssetForOwner(state, cand.city, cand.tile, 'charcoal_kiln', 'state');
       if (res.ok && !res.waitingForDelivery) {
         queueAiRoadPlan(res.roadPlan);
         reclaimTerritory(state);
+        break;
       }
-    }
-  } else {
-    const forestTile = state.tiles.find((t) => {
-      if (t.owner !== faction || t.terrain !== 2 || (t.forestTimber ?? 0) <= 0) return false;
-      return !hasSectorAtTile(t, 'charcoal_kiln') && !hasSectorAtTile(t, 'wood_power');
-    });
-    if (forestTile) {
-      const city = getOwnerCityForTile(forestTile);
-      if (city && !shouldBlockNewCharcoalKilnOpen(state, city)) {
-        const res = openHexAssetForOwner(state, city, forestTile, 'charcoal_kiln', 'state');
-        if (res.ok && !res.waitingForDelivery) {
-          queueAiRoadPlan(res.roadPlan);
-          reclaimTerritory(state);
-        }
-      }
+      if (res.ok) break;
     }
   }
 
@@ -2262,10 +2317,15 @@ function runBasicAI(state: GameState, faction: number): void {
     const curResPop = getTotalReservePopulation(state, faction);
     if (infReserve < infModel.step * 2 && curResPop + infModel.step <= maxResPop) {
       const stepCost = getModelStepsCost(infModel, 1);
-      if (canAffordCost(state.stockpiles[faction], stepCost) && ownedCities[0].pop - infModel.step >= 800) {
+      const workerPop = ensureCityClasses(ownedCities[0]).workers.pop;
+      if (
+        canAffordCost(state.stockpiles[faction], stepCost) &&
+        ownedCities[0].pop - infModel.step >= 800 &&
+        workerPop - infModel.step >= 200
+      ) {
         if (applyProcurementCost(state, faction, stepCost, ownedCities[0].x, ownedCities[0].y, ownedCities[0].id)) {
           payBuilderWages(state, faction, ownedCities[0].x, ownedCities[0].y, stepCost.derived?.credits ?? 0, ownedCities[0].id, 'train_wages');
-          ownedCities[0].pop -= infModel.step;
+          applyCityPopDelta(ownedCities[0], -infModel.step, 'workers');
           state.trainingQueue.push({
             id: state.nextOrderId++,
             faction,
@@ -2281,21 +2341,22 @@ function runBasicAI(state: GameState, faction: number): void {
     }
   }
 
-  // 3. Ensure at least one HQ & recruit forces
-  const cap = ownedCities[0];
+  // 3. Ensure at least one HQ & recruit forces across available owned cities
+  const maxAiUnits = Math.max(6, ownedCities.length * 4);
   const myUnits = state.units.filter((u) => u.owner === faction);
   const myHqs = myUnits.filter((u) => u.isHq);
-  if (myHqs.length === 0 && infModel && cap.builtUnitTurn !== state.turn) {
-    tryRecruitUnitInternal(state, faction, cap.id, infModel.id, 'inf', true);
-  } else if (myUnits.length < 6 && cap.builtUnitTurn !== state.turn) {
+  const availRecruitCity = ownedCities.find((c) => c.builtUnitTurn !== state.turn);
+  if (myHqs.length === 0 && infModel && availRecruitCity) {
+    tryRecruitUnitInternal(state, faction, availRecruitCity.id, infModel.id, 'inf', true);
+  } else if (myUnits.length < maxAiUnits && availRecruitCity) {
     const want =
-      myUnits.length === 3 && reconModel
+      myUnits.length % 4 === 3 && reconModel
         ? reconModel
-        : myUnits.length === 4 && tankModel
+        : myUnits.length % 4 === 0 && tankModel
           ? tankModel
           : infModel;
     if (want) {
-      tryRecruitUnitInternal(state, faction, cap.id, want.id, want.chassis, false);
+      tryRecruitUnitInternal(state, faction, availRecruitCity.id, want.id, want.chassis, false);
     }
   }
 
@@ -2318,12 +2379,11 @@ function runBasicAI(state: GameState, faction: number): void {
   }
 
   // 5. Tactical movement & AP-aware attacks
-  const detMap = computeDetection(state, faction);
-  const visibleEnemies = state.units.filter(
-    (e) => e.owner !== faction && e.carriedBy === null && (detMap.get(e.id)?.level ?? 0) >= 1
-  );
-  const enemyCities = state.cities.filter((c) => c.owner !== faction);
-
+  let detMap = computeDetection(state, faction);
+  const getVisibleEnemies = () =>
+    state.units.filter(
+      (e) => e.owner !== faction && e.carriedBy === null && (detMap.get(e.id)?.level ?? 0) >= 1
+    );
   const actorIds = state.units
     .filter((u) => u.owner === faction && !u.isHq && u.carriedBy === null && u.mv > 0)
     .map((u) => u.id);
@@ -2332,16 +2392,28 @@ function runBasicAI(state: GameState, faction: number): void {
     const unit = state.units.find((u) => u.id === uid);
     if (!unit || unit.mv <= 0) continue;
     const model = getUnitModel(state, unit);
+    const visibleEnemies = getVisibleEnemies();
+    const enemyCities = state.cities.filter((c) => c.owner !== faction);
 
     // Move toward closest enemy/objective if not in attack range
     const targetsInRange = visibleEnemies.filter(
-      (e) => hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range && state.units.some((u) => u.id === e.id)
+      (e) => hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range
     );
     if (targetsInRange.length === 0 && (visibleEnemies.length > 0 || enemyCities.length > 0)) {
       const reach = computeUnitReach(state, unit, detMap);
       if (reach.size > 0) {
-        const goalX = visibleEnemies[0]?.x ?? enemyCities[0].x;
-        const goalY = visibleEnemies[0]?.y ?? enemyCities[0].y;
+        const nearestEnemy = [...visibleEnemies].sort(
+          (a, b) =>
+            hexDistance(unit.x, unit.y, a.x, a.y, state.width) -
+            hexDistance(unit.x, unit.y, b.x, b.y, state.width)
+        )[0];
+        const nearestCity = [...enemyCities].sort(
+          (a, b) =>
+            hexDistance(unit.x, unit.y, a.x, a.y, state.width) -
+            hexDistance(unit.x, unit.y, b.x, b.y, state.width)
+        )[0];
+        const goalX = nearestEnemy?.x ?? nearestCity.x;
+        const goalY = nearestEnemy?.y ?? nearestCity.y;
         let bestPos: [number, number, number] | null = null;
         let bestDist = hexDistance(unit.x, unit.y, goalX, goalY, state.width);
         for (const [k, rem] of reach.entries()) {
@@ -2354,20 +2426,26 @@ function runBasicAI(state: GameState, faction: number): void {
         }
         if (bestPos) {
           moveUnitStepToTile(state, unit, bestPos[0], bestPos[1], bestPos[2]);
+          detMap = computeDetection(state, faction);
         }
       }
     }
 
-    // Attack if AP and preview are favorable
+    // Attack if AP and preview are favorable (pick weakest/best target in range)
     if (unit.mv > 0 && unit.ammo > 0 && unit.readiness >= 15) {
-      const curTargets = visibleEnemies.filter(
-        (e) =>
-          state.units.some((u) => u.id === e.id) &&
-          hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range
-      );
-      if (curTargets.length > 0) {
-        const target = curTargets[0];
-        const preview = computeCombatPreview(state, unit.id, target.id, faction);
+      const curTargets = getVisibleEnemies()
+        .filter((e) => hexDistance(unit.x, unit.y, e.x, e.y, state.width) <= model.range)
+        .sort((a, b) => {
+          const ra = a.size / Math.max(1, getUnitModel(state, a).fullSize);
+          const rb = b.size / Math.max(1, getUnitModel(state, b).fullSize);
+          return ra - rb;
+        });
+      for (const target of curTargets) {
+        const defSupply =
+          !isRaiderOwner(target.owner) && !isNeutralMilitiaOwner(target.owner)
+            ? computeFactionLogistics(state, target.owner)
+            : undefined;
+        const preview = computeCombatPreview(state, unit.id, target.id, faction, undefined, defSupply);
         const tModel = getUnitModel(state, target);
         const finishingWeak = target.size <= tModel.fullSize * 0.4;
         if (
@@ -2377,17 +2455,23 @@ function runBasicAI(state: GameState, faction: number): void {
         ) {
           const tx = target.x;
           const ty = target.y;
+          const fromTile = state.tiles[unit.y * state.width + unit.x];
+          const toTile = state.tiles[ty * state.width + tx];
+          const stepCost = fromTile && toTile ? getUnitStepCost(fromTile, toTile, state.roadEdges) : 1;
           const res = applyResolvedBattle(state, unit.id, target.id, false);
+          detMap = computeDetection(state, faction);
           // Advance into cleared hex if melee and attacker still has AP
           if (
             res.attackerSurvived &&
             res.defenderCleared &&
             model.range === 1 &&
-            unit.mv >= 1 &&
+            unit.mv >= stepCost &&
             !state.units.some((u) => u.carriedBy === null && u.x === tx && u.y === ty)
           ) {
-            moveUnitStepToTile(state, unit, tx, ty, Math.max(0, Number((unit.mv - 1).toFixed(2))));
+            moveUnitStepToTile(state, unit, tx, ty, Math.max(0, Number((unit.mv - stepCost).toFixed(2))));
+            detMap = computeDetection(state, faction);
           }
+          break;
         }
       }
     }
@@ -2403,7 +2487,6 @@ const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
   'BUILD_CITY',
   'TOGGLE_PAUSE_CITY_BUILDING',
   'SET_CITY_BUILDING_RATE',
-  'DEMOLISH_CITY_BUILDING',
   'CANCEL_DEMOLISH_CITY_BUILDING',
   'CANCEL_CITY_PROJECT',
   'REFIT_UNIT',
@@ -2524,6 +2607,17 @@ function gameReducerCore(
   godMode = false,
   onBeforeTurnLedgerReset?: (ledger: MoneyTransferRecord[], driftCents: number) => void
 ): GameState {
+  if (
+    action.type !== 'UPDATE_CONFIG' &&
+    action.type !== 'RANDOMIZE_SEED' &&
+    action.type !== 'START_GAME' &&
+    action.type !== 'RESET_TO_SETUP' &&
+    action.type !== 'CLEAR_BATTLE_REPORT' &&
+    action.type !== 'CLEAR_DEBUG_LOG' &&
+    (state.phase !== 'play' || state.winner !== null)
+  ) {
+    return state;
+  }
   switch (action.type) {
     case 'UPDATE_CONFIG': {
       const nextConfig = { ...state.config, ...action.patch };
@@ -2757,6 +2851,7 @@ function gameReducerCore(
           }
           hostTile.roadProject.cost = addResourceCosts(hostTile.roadProject.cost, resolved.cost);
           hostTile.roadProject.materialsTotal += computeCostMaterialWeight(resolved.cost);
+          hostTile.roadProject.turnsDone = 0;
           if (!hostTile.roadProject.requiredMaterials) hostTile.roadProject.requiredMaterials = {};
           if (!hostTile.roadProject.reservedMaterials) hostTile.roadProject.reservedMaterials = {};
           for (const [mk, mv] of Object.entries(rRes.requiredMaterials) as [PhysicalResourceKey, number][]) {
@@ -2772,6 +2867,10 @@ function gameReducerCore(
               dst[okey] = Number(((dst[okey] ?? 0) + (qty ?? 0)).toFixed(2));
             }
           }
+          hostTile.roadProject.materialsDelivered = Object.values(hostTile.roadProject.deliveredMaterials ?? {}).reduce(
+            (s, v) => s + (v ?? 0),
+            0
+          );
         } else {
           hostTile.roadProject = {
             id: `r-${hostTile.x}-${hostTile.y}-${next.turn}`,
@@ -2852,10 +2951,6 @@ function gameReducerCore(
         city.buildingRates[action.building] = nextPct;
       }
       return next;
-    }
-    case 'DEMOLISH_CITY_BUILDING': {
-      // Legacy city building demolish disabled; close assets via CLOSE_ASSET.
-      return state;
     }
     case 'CANCEL_DEMOLISH_CITY_BUILDING': {
       const next = structuredClone(state);
@@ -3024,11 +3119,13 @@ function gameReducerCore(
       payBuilderWages(next, faction, hostCity?.x ?? 0, hostCity?.y ?? 0, cost.derived?.credits ?? 0, hostCity?.id, 'train_wages');
 
       let leftPop = addPop;
+      const popSources: Array<{ cityId: string; amount: number }> = [];
       for (const c of ownedCities) {
         if (leftPop <= 0) break;
         const take = Math.min(leftPop, getFreeWorkers(c));
         if (take > 0) {
           applyCityPopDelta(c, -take, 'workers');
+          popSources.push({ cityId: c.id, amount: take });
           leftPop -= take;
         }
       }
@@ -3042,6 +3139,7 @@ function gameReducerCore(
         turnsLeft,
         cost,
         popReserved: addPop,
+        popSources,
         cityId: hostCity?.id,
       });
       next.log.push(
@@ -3081,16 +3179,35 @@ function gameReducerCore(
       if (creditRefundTarget > 0 && wageCity) {
         ensureStateMoneyCents(next);
         next.lastTransferLedger ??= [];
-        transfer(
+        const totalRefund = toCents(creditRefundTarget);
+        const { workersCents, specialistsCents } = splitBuilderWageCents(totalRefund);
+        refundBuilderWages(
           next,
-          { kind: 'citizens', cityId: wageCity.id },
+          wageCity,
           { kind: 'state', faction },
-          toCents(creditRefundTarget),
+          { paidCents: totalRefund, workersPaidCents: workersCents, specialistsPaidCents: specialistsCents },
           'train_cancel_refund',
-          { capToAvailable: true, ledger: next.lastTransferLedger }
+          { ledger: next.lastTransferLedger }
         );
       }
-      if (targetCity) {
+      if (order.popSources && order.popSources.length > 0) {
+        let refundedPop = 0;
+        for (const src of order.popSources) {
+          const amt = Math.max(0, Math.floor(src.amount));
+          if (amt <= 0) continue;
+          const srcCity = next.cities.find((c) => c.id === src.cityId);
+          const recipientCity =
+            srcCity && srcCity.owner === faction ? srcCity : targetCity;
+          if (recipientCity) {
+            applyCityPopDelta(recipientCity, amt, 'workers');
+          }
+          refundedPop += amt;
+        }
+        const remainder = Math.max(0, order.popReserved - refundedPop);
+        if (remainder > 0 && targetCity) {
+          applyCityPopDelta(targetCity, remainder, 'workers');
+        }
+      } else if (targetCity) {
         applyCityPopDelta(targetCity, order.popReserved, 'workers');
       }
       next.trainingQueue.splice(idx, 1);
@@ -3163,6 +3280,8 @@ function gameReducerCore(
         from.carriedBy !== null ||
         to.carriedBy !== null ||
         from.cargoUnitId !== null ||
+        from.attacked ||
+        from.mv <= 0.001 ||
         hexDistance(from.x, from.y, to.x, to.y, next.width) > 1
       ) {
         return state;
@@ -3184,18 +3303,22 @@ function gameReducerCore(
 
       const takeFrac = transfer / Math.max(1, from.size);
       const capTo = model.supplyCapacity * (to.size / Math.max(1, model.fullSize));
-      to.fuel = Math.min(capTo, Number((to.fuel + from.fuel * takeFrac).toFixed(2)));
-      to.ammo = Math.min(capTo, Number((to.ammo + from.ammo * takeFrac).toFixed(2)));
-      to.food = Math.min(capTo, Number((to.food + from.food * takeFrac).toFixed(2)));
+      const movedFuel = Math.min(Math.max(0, capTo - to.fuel), from.fuel * takeFrac);
+      const movedAmmo = Math.min(Math.max(0, capTo - to.ammo), from.ammo * takeFrac);
+      const movedFood = Math.min(Math.max(0, capTo - to.food), from.food * takeFrac);
+      to.fuel = Number((to.fuel + movedFuel).toFixed(2));
+      to.ammo = Number((to.ammo + movedAmmo).toFixed(2));
+      to.food = Number((to.food + movedFood).toFixed(2));
 
       from.size -= transfer;
-      from.fuel = Number((from.fuel * (1 - takeFrac)).toFixed(2));
-      from.ammo = Number((from.ammo * (1 - takeFrac)).toFixed(2));
-      from.food = Number((from.food * (1 - takeFrac)).toFixed(2));
+      from.fuel = Math.max(0, Number((from.fuel - movedFuel).toFixed(2)));
+      from.ammo = Math.max(0, Number((from.ammo - movedAmmo).toFixed(2)));
+      from.food = Math.max(0, Number((from.food - movedFood).toFixed(2)));
+      from.mv = Math.max(0, Number((from.mv - 1).toFixed(2)));
 
       if (from.size < model.step) {
         if (from.size > 0) {
-          addToReserve(next, faction, model.id, Math.round(from.size * 0.5));
+          addToReserve(next, faction, model.id, from.size);
         }
         handleRemovedUnits(next, new Set([from.id]));
       }
@@ -3209,6 +3332,11 @@ function gameReducerCore(
       const unit = next.units.find((u) => u.id === action.unitId && u.owner === faction);
       const hq = next.units.find((h) => h.id === action.hqId && h.owner === faction && h.isHq);
       if (!unit || !hq || unit.isHq || unit.carriedBy !== null) return state;
+      if (hexDistance(unit.x, unit.y, hq.x, hq.y, next.width) > 6) {
+        next.log.push('Отряд слишком далеко от штаба (макс. 6 гексов)');
+        next.log = next.log.slice(-10);
+        return next;
+      }
 
       syncHqInvariants(next);
       if (unit.hqId === hq.id) return state;
@@ -3292,6 +3420,7 @@ function gameReducerCore(
         !atk ||
         !def ||
         atk.owner !== next.currentFaction ||
+        atk.owner === def.owner ||
         atk.carriedBy !== null ||
         def.carriedBy !== null ||
         atk.mv <= 0.001 ||
@@ -3379,6 +3508,7 @@ function gameReducerCore(
         }
         const atkModel = getUnitModel(next, atk);
         if (hexDistance(atk.x, atk.y, liveDef.x, liveDef.y, next.width) > atkModel.range) continue;
+        atk.moveQueue = null;
         applyResolvedBattle(next, atk.id, liveDef.id, false);
         attackedAny = true;
       }
@@ -4025,7 +4155,7 @@ function gameReducerCore(
             next.lastMoneyDriftCents = 0;
           }
           guard++;
-        } while (!isFactionAlive(next, next.currentFaction) && guard < 10);
+        } while (!isFactionAlive(next, next.currentFaction) && guard < next.players.length + 2);
 
         if (next.turn > turnBefore && next.winner === null) {
           regenForestTimber(next);
@@ -4046,16 +4176,19 @@ function gameReducerCore(
             },
           });
           maybeSpawnWildRaider(next);
+          checkVictoryCondition(next);
         }
       };
 
+      checkVictoryCondition(next);
       advanceFactionAndRaiders();
       const active = next.currentFaction;
       beginActiveFactionTurn(next, active);
 
+      const maxAiTurns = Math.max(6, next.players.length * 2);
       if (!godMode && next.players[active]?.isAI && next.winner === null) {
         let safety = 0;
-        while (next.players[next.currentFaction]?.isAI && next.winner === null && safety++ < 6) {
+        while (next.players[next.currentFaction]?.isAI && next.winner === null && safety++ < maxAiTurns) {
           const aiFaction = next.currentFaction;
           if (isDebugLogEnabled(next)) {
             const aiWalletsBefore = captureFactionWallets(next, aiFaction);

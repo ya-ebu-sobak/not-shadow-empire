@@ -267,14 +267,21 @@ export function advanceNeutralCityArmies(
         'militia_artisanal_ammo_input'
       );
       if (steelTaken > 0.01) {
-        addPrivateWarehouseProportional(
-          city,
-          state,
-          'ammo',
-          ARTISANAL_AMMO_OUTPUT,
-          'militia_artisanal_ammo_output'
-        );
-        doTransfer(ARTISANAL_AMMO_COST_CENTS, 'militia_artisanal_ammo');
+        const ratio = Math.min(1, steelTaken / ARTISANAL_AMMO_STEEL_COST);
+        const ammoOut = Number((ARTISANAL_AMMO_OUTPUT * ratio).toFixed(2));
+        const costCents = Math.round(ARTISANAL_AMMO_COST_CENTS * ratio);
+        if (ammoOut > 0) {
+          addPrivateWarehouseProportional(
+            city,
+            state,
+            'ammo',
+            ammoOut,
+            'militia_artisanal_ammo_output'
+          );
+        }
+        if (costCents > 0) {
+          doTransfer(costCents, 'militia_artisanal_ammo');
+        }
       }
     }
 

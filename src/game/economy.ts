@@ -138,10 +138,12 @@ import {
   getPublicClassWageRateCents,
   hasCitySectorWageGap,
   isPublicWageMarket,
+  splitBuilderWageCents,
 } from './wages';
 import { applyReserveFoodStarvation, getReservesFoodUpkeep } from './reserves';
 import { advanceNeutralCityArmies } from './neutralArmies';
 import {
+  applyCityPopDelta,
   ensureCityClasses,
   ensureStateMoneyCents,
   fromCents,
@@ -7185,7 +7187,7 @@ function runMigration(state: GameState): void {
         village.pop -= migrants;
         village.lastMigrationOut += migrants;
         village.lastTargetCityName = bestCity.name;
-        bestCity.pop += migrants;
+        applyCityPopDelta(bestCity, migrants, 'workers');
         bestCity.demographics.migrationIn += migrants;
         bestCity.demographics.netChange += migrants;
       }
@@ -7221,9 +7223,9 @@ function runMigration(state: GameState): void {
       Math.round(origin.pop * Math.min(0.006, 0.0012 * bestScore))
     );
     if (migrants <= 0) continue;
-    origin.pop -= migrants;
+    applyCityPopDelta(origin, -migrants, 'workers');
     origin.demographics.netChange -= migrants;
-    bestCity.pop += migrants;
+    applyCityPopDelta(bestCity, migrants, 'workers');
     bestCity.demographics.migrationIn += migrants;
     bestCity.demographics.netChange += migrants;
   }
@@ -7447,19 +7449,38 @@ export function advanceConstructionTurn(
         ensureStateMoneyCents(state);
         state.lastTransferLedger ??= [];
         const rClasses = ensureCityClasses(regionCity);
-        const rClassKey: SocialClassKey = rClasses.workers
+        const wClass: SocialClassKey = rClasses.workers
           ? 'workers'
           : rClasses.specialists
             ? 'specialists'
             : 'elites';
-        const refundedCents = transfer(
-          state,
-          { kind: 'classWallet', cityId: regionCity.id, classKey: rClassKey },
-          { kind: 'state', faction },
-          toCents(refund.derived.credits),
-          'demolish_refund_wages',
-          { capToAvailable: true, ledger: state.lastTransferLedger }
-        );
+        const sClass: SocialClassKey = rClasses.specialists
+          ? 'specialists'
+          : rClasses.workers
+            ? 'workers'
+            : 'elites';
+        const { workersCents, specialistsCents } = splitBuilderWageCents(toCents(refund.derived.credits));
+        let refundedCents = 0;
+        if (workersCents > 0) {
+          refundedCents += transfer(
+            state,
+            { kind: 'classWallet', cityId: regionCity.id, classKey: wClass },
+            { kind: 'state', faction },
+            workersCents,
+            'demolish_refund_wages:workers',
+            { capToAvailable: true, ledger: state.lastTransferLedger }
+          );
+        }
+        if (specialistsCents > 0) {
+          refundedCents += transfer(
+            state,
+            { kind: 'classWallet', cityId: regionCity.id, classKey: sClass },
+            { kind: 'state', faction },
+            specialistsCents,
+            'demolish_refund_wages:specialists',
+            { capToAvailable: true, ledger: state.lastTransferLedger }
+          );
+        }
         if (auditSink && refundedCents > 0) {
           auditSink.recordLine({
             label: `Возврат 50% за снос: ${HEX_BUILDING_DEFS[b.type].name}`,
@@ -7502,19 +7523,38 @@ export function advanceConstructionTurn(
             ensureStateMoneyCents(state);
             state.lastTransferLedger ??= [];
             const cClasses = ensureCityClasses(c);
-            const cClassKey: SocialClassKey = cClasses.workers
+            const wClass: SocialClassKey = cClasses.workers
               ? 'workers'
               : cClasses.specialists
                 ? 'specialists'
                 : 'elites';
-            const refundedCents = transfer(
-              state,
-              { kind: 'classWallet', cityId: c.id, classKey: cClassKey },
-              { kind: 'state', faction },
-              toCents(half.derived.credits),
-              'demolish_refund_wages',
-              { capToAvailable: true, ledger: state.lastTransferLedger }
-            );
+            const sClass: SocialClassKey = cClasses.specialists
+              ? 'specialists'
+              : cClasses.workers
+                ? 'workers'
+                : 'elites';
+            const { workersCents, specialistsCents } = splitBuilderWageCents(toCents(half.derived.credits));
+            let refundedCents = 0;
+            if (workersCents > 0) {
+              refundedCents += transfer(
+                state,
+                { kind: 'classWallet', cityId: c.id, classKey: wClass },
+                { kind: 'state', faction },
+                workersCents,
+                'demolish_refund_wages:workers',
+                { capToAvailable: true, ledger: state.lastTransferLedger }
+              );
+            }
+            if (specialistsCents > 0) {
+              refundedCents += transfer(
+                state,
+                { kind: 'classWallet', cityId: c.id, classKey: sClass },
+                { kind: 'state', faction },
+                specialistsCents,
+                'demolish_refund_wages:specialists',
+                { capToAvailable: true, ledger: state.lastTransferLedger }
+              );
+            }
             if (auditSink && refundedCents > 0) {
               auditSink.recordLine({
                 label: `Возврат 50% за снос: ${CITY_BUILDING_DEFS[cbKey].name}`,

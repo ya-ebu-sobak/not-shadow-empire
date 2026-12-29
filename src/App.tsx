@@ -1554,9 +1554,6 @@ export default function App() {
           logistics={logistics}
           onClose={() => setContextMenu(null)}
           onDispatch={dispatch}
-          onBuildCity={(cityId, building, material) =>
-            dispatch({ type: 'BUILD_CITY', cityId, building, material })
-          }
           onCancelCityProject={(cityId) =>
             dispatch({ type: 'CANCEL_CITY_PROJECT', cityId })
           }

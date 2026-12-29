@@ -978,6 +978,7 @@ export interface ReservePool {
   modelId: string;
   amount: number;
   hungryPenalty?: boolean;
+  hungryAmount?: number;
 }
 
 export interface TrainingOrder {
@@ -988,6 +989,7 @@ export interface TrainingOrder {
   turnsLeft: number;
   cost: ResourceCost;
   popReserved: number;
+  popSources?: Array<{ cityId: string; amount: number }>;
   cityId?: string; // City whose citizens received the training wages
   hungryPenalty?: boolean;
 }
@@ -1823,7 +1825,6 @@ export type GameAction =
   | { type: 'BUILD_CITY'; cityId: string; building: CityBuildingType; material?: BuildMaterial }
   | { type: 'TOGGLE_PAUSE_CITY_BUILDING'; cityId: string; building: CityBuildingType; delta: -1 | 1 }
   | { type: 'SET_CITY_BUILDING_RATE'; cityId: string; building: CityBuildingType; delta: -10 | 10 }
-  | { type: 'DEMOLISH_CITY_BUILDING'; cityId: string; building: CityBuildingType }
   | { type: 'CANCEL_DEMOLISH_CITY_BUILDING'; cityId: string; building: CityBuildingType }
   | { type: 'CANCEL_CITY_PROJECT'; cityId: string }
   | { type: 'DESIGN_MODEL'; chassis: UnitType; name?: string; weaponTier: number; armorTier: number; mobilityTier: number }

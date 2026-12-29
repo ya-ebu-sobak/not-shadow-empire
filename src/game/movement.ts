@@ -96,7 +96,11 @@ export function computeUnitReach(
 ): Map<string, number> {
   if (unit.carriedBy !== null) return new Map();
   const model = getUnitModel(state, unit);
-  if (model.fuelPerMove > 0 && unit.fuel <= 0.01) return new Map();
+  const fuelPerMv =
+    model.fuelPerMove > 0
+      ? model.fuelPerMove * (unit.size / Math.max(1, model.fullSize))
+      : 0;
+  if (fuelPerMv > 0 && unit.fuel <= 0.01) return new Map();
   if (unit.mv <= 0) return new Map();
 
   const detMap = detectionMap ?? computeDetection(state, unit.owner);
@@ -104,13 +108,17 @@ export function computeUnitReach(
 
   const startKey = hexKey(unit.x, unit.y);
   const best = new Map<string, number>([[startKey, unit.mv]]);
-  const queue: [number, number, number][] = [[unit.x, unit.y, unit.mv]];
+  const maxMvByFuel = fuelPerMv > 0 ? unit.fuel / fuelPerMv : Infinity;
+  const effectiveStartMv = Math.min(unit.mv, maxMvByFuel);
+  const queue: [number, number, number][] = [[unit.x, unit.y, effectiveStartMv]];
+  const mvFuelGap = unit.mv - effectiveStartMv;
 
   while (queue.length > 0) {
     queue.sort((a, b) => b[2] - a[2]);
-    const [cx, cy, mv] = queue.shift()!;
+    const [cx, cy, mvAvail] = queue.shift()!;
     const cKey = hexKey(cx, cy);
-    if ((best.get(cKey) ?? -1) > mv + 1e-9) continue;
+    const actualBest = best.get(cKey);
+    if (actualBest !== undefined && actualBest - mvFuelGap > mvAvail + 1e-9) continue;
 
     const fromTile = state.tiles[cy * state.width + cx];
     const fromIsStart = cKey === startKey;
@@ -118,7 +126,7 @@ export function computeUnitReach(
     // an adjacent high-cost hex so it never gets permanently stuck in rough terrain.
     // Once it moves/attacks or has < 1 AP left, strictly enforce terrain movement costs.
     const allowForcedStep =
-      fromIsStart && !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
+      fromIsStart && !unit.movedThisTurn && !unit.attacked && unit.mv >= 1 && (fuelPerMv <= 0 || unit.fuel > 0.01);
 
     for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
       const nKey = hexKey(nx, ny);
@@ -129,16 +137,17 @@ export function computeUnitReach(
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
       const stepCost = getUnitStepCost(fromTile, toTile, state.roadEdges);
-      const rem = mv - stepCost;
-      if (rem < -0.001 && !allowForcedStep) continue;
-      const clampedRem = Math.max(0, Number(rem.toFixed(2)));
-      if ((best.get(nKey) ?? -1) < clampedRem) {
-        best.set(nKey, clampedRem);
+      const remAvail = mvAvail - stepCost;
+      if (remAvail < -0.001 && !allowForcedStep) continue;
+      const clampedRemAvail = Math.max(0, Number(remAvail.toFixed(2)));
+      const clampedActualRem = Math.max(0, Number((clampedRemAvail + mvFuelGap).toFixed(2)));
+      if ((best.get(nKey) ?? -1) < clampedActualRem) {
+        best.set(nKey, clampedActualRem);
         // Occupied hexes may only be entered as a final destination:
         // friendly ones for stacking, hidden enemy ones for an ambush.
         // They are never pushed into the queue, so units cannot pass through them.
         if (!friendly.has(nKey) && !enemy.has(nKey)) {
-          queue.push([nx, ny, clampedRem]);
+          queue.push([nx, ny, clampedRemAvail]);
         }
       }
     }

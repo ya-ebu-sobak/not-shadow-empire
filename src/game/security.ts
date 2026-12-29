@@ -86,7 +86,7 @@ export function getSecurityTargetForClass(civTier: CivTier, classKey: SocialClas
  * never provide free security bypassing the payment rule.
  */
 export function getPoliceEffectiveLoad(asset: PropertyAsset): number {
-  if (asset.sector !== 'security_hq' || asset.paused || asset.units <= 0) return 0;
+  if (asset.sector !== 'security_hq' || asset.paused || asset.autoPaused || asset.units <= 0) return 0;
   if (typeof asset.policeLoad !== 'number' || !Number.isFinite(asset.policeLoad)) return 0;
   return Math.max(0, Math.min(1, asset.policeLoad));
 }
@@ -114,14 +114,14 @@ export function getPoliceUpkeepAvailableCents(
 export function getCityArmyUnitsInRegion(state: GameState, city: City): number {
   if (city.owner < 0) return 0;
   return (state.units ?? []).filter(
-    (u) => u.owner === city.owner && hexDistance(u.x, u.y, city.x, city.y, state.width) <= 3
+    (u) => u.owner === city.owner && u.carriedBy === null && hexDistance(u.x, u.y, city.x, city.y, state.width) <= 3
   ).length;
 }
 
 export function getCityOutpostCapacity(state: GameState, city: City): number {
   let outpostUnits = 0;
   for (const a of state.assets ?? []) {
-    if (a.cityId !== city.id || a.sector !== 'outpost' || a.paused || a.units <= 0) continue;
+    if (a.cityId !== city.id || a.sector !== 'outpost' || a.paused || a.autoPaused || a.units <= 0) continue;
     outpostUnits += a.units;
   }
   return outpostUnits * OUTPOST_SECURITY_CAPACITY_PER_UNIT;
@@ -150,7 +150,7 @@ export function computeCitySecurityBreakdown(
 
   let policeUnitsEffective = Math.max(0, opts?.extraPoliceUnits ?? 0);
   for (const a of state.assets ?? []) {
-    if (a.cityId !== city.id || a.sector !== 'security_hq' || a.paused || a.units <= 0) continue;
+    if (a.cityId !== city.id || a.sector !== 'security_hq' || a.paused || a.autoPaused || a.units <= 0) continue;
     const load = opts?.policeLoadOverride?.has(a.id)
       ? Math.max(0, Math.min(1, opts.policeLoadOverride.get(a.id) ?? 0))
       : getPoliceEffectiveLoad(a);
@@ -204,7 +204,7 @@ export function computeCitySecurityBreakdown(
  */
 export function hasCityPoliceShortfall(state: GameState, cityId: string): boolean {
   for (const a of state.assets ?? []) {
-    if (a.cityId !== cityId || a.sector !== 'security_hq' || a.paused || a.units <= 0) continue;
+    if (a.cityId !== cityId || a.sector !== 'security_hq' || a.paused || a.autoPaused || a.units <= 0) continue;
     if (!isPrivatePoliceAsset(a)) continue;
     if (Math.max(0, Math.trunc(a.policeShortfallCents ?? 0)) > 0) return true;
   }
@@ -482,17 +482,14 @@ export function takeoverUnpaidPoliceShare(
     newPayer === 'state'
       ? { kind: 'state', faction: city.owner }
       : { kind: 'classWallet', cityId: city.id, classKey: newPayer };
-  const sellerRef: WalletRef =
-    fromOwner === 'state'
-      ? { kind: 'state', faction: city.owner }
-      : { kind: 'classWallet', cityId: city.id, classKey: fromOwner };
+  const assetRef: WalletRef = { kind: 'asset', assetId: asset.id };
 
-  // Transfer settlement directly from newPayer to fromOwner (money conserved, zero creation/destruction),
-  // and shift corresponding equityCents from fromOwner to newPayer.
+  // Settle the unpaid upkeep directly into the police asset (never rewarding the debtor)
+  // and shift equity proportionally to the covered share of full upkeep cost.
   const paid = transfer(
     state,
     payerRef,
-    sellerRef,
+    assetRef,
     want,
     `police_takeover:${asset.id}:${newPayer}:${fromOwner}`,
     { capToAvailable: true, ledger }
@@ -501,10 +498,17 @@ export function takeoverUnpaidPoliceShare(
     return { ok: false, reason: 'Перевод не выполнен' };
   }
 
-  const equityShift = Math.min(fromEquity, paid);
+  const dueForFrom = Math.max(0, Math.trunc(asset.policeDueByOwnerCents?.[fromOwner] ?? shortfall));
+  const equityShiftRatio = dueForFrom > 0 ? Math.min(1, paid / dueForFrom) : 1;
+  const equityShift = Math.min(fromEquity, Math.max(1, Math.round(fromEquity * equityShiftRatio)));
   asset.equityCents[fromOwner] = fromEquity - equityShift;
   asset.equityCents[newPayer] = Math.max(0, Math.trunc(asset.equityCents[newPayer] ?? 0)) + equityShift;
 
+  if (asset.policePaidByOwnerCents) {
+    asset.policePaidByOwnerCents[newPayer] =
+      Math.max(0, Math.trunc(asset.policePaidByOwnerCents[newPayer] ?? 0)) + paid;
+  }
+  asset.policeCollectedCents = Math.max(0, Math.trunc(asset.policeCollectedCents ?? 0)) + paid;
   if (asset.policeShortfallByOwnerCents) {
     const nextShortfall = Math.max(0, shortfall - paid);
     asset.policeShortfallByOwnerCents[fromOwner] = nextShortfall;
@@ -513,6 +517,12 @@ export function takeoverUnpaidPoliceShare(
       0
     );
     asset.policeShortfallCents = totalShortfall;
+  } else {
+    asset.policeShortfallCents = Math.max(0, Math.trunc(asset.policeShortfallCents ?? 0) - paid);
+  }
+  const fullCost = Math.max(0, Math.trunc(asset.policeFullCostCents ?? 0));
+  if (fullCost > 0) {
+    asset.policeLoad = Math.max(0, Math.min(1, asset.policeCollectedCents / fullCost));
   }
 
   return { ok: true, paidCents: paid, equityShiftedCents: equityShift };
