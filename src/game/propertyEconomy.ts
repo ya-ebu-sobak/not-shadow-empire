@@ -2308,6 +2308,7 @@ export function advanceAssetConstruction(
     allowRemoteSteel?: boolean;
     wageReasonPrefix?: string;
     materialReasonPrefix?: string;
+    summary?: CityTurnSummary;
     dryRun?: boolean;
   }
 ): AdvanceConstructionResult {
@@ -2592,6 +2593,19 @@ export function advanceAssetConstruction(
     if (consumedLocalSteel + bufferedUse > 0) {
       recordCitySteelBuildConsumption(city, fromStockUnits(consumedLocalSteel + bufferedUse), c.sector);
     }
+    if (opts?.summary) {
+      const consBucket = c.owner === 'state' ? opts.summary.publicConsumed : opts.summary.privateConsumed;
+      const consSteelDisp = fromStockUnits(consumedLocalSteel);
+      if (consSteelDisp > 0) {
+        opts.summary.consumed.steel = (opts.summary.consumed.steel ?? 0) + consSteelDisp;
+        consBucket.steel = (consBucket.steel ?? 0) + consSteelDisp;
+      }
+      const consHitechDisp = fromStockUnits(consumedLocalHitech);
+      if (consHitechDisp > 0) {
+        opts.summary.consumed.hitech = (opts.summary.consumed.hitech ?? 0) + consHitechDisp;
+        consBucket.hitech = (consBucket.hitech ?? 0) + consHitechDisp;
+      }
+    }
 
     c.paidCreditsCents += paidCreditsTotal;
     c.paidMaterialCents += paidMaterialsTotal;
@@ -2601,6 +2615,23 @@ export function advanceAssetConstruction(
     c.lastProgressTurn = curTurn;
     c.stalledTurns = 0;
     c.downPaymentDone = true;
+  }
+
+  // Record unmet local construction steel demand so Step 7 pricing reacts to partial staged starts.
+  if (
+    opts?.summary &&
+    c.progressBps < ASSET_CONSTRUCTION_PROGRESS_BPS &&
+    (c.downPaymentDone || isPlayerOrder)
+  ) {
+    const steelRemainingUnordered = Math.max(
+      0,
+      c.requiredSteelUnits - c.consumedSteelUnits - (c.bufferedSteelUnits ?? 0) - (c.inTransitSteelUnits ?? 0)
+    );
+    const localSteelLeftForDemand = getLocalAvailUnits('steel');
+    const unmetLocalSteelUnits = Math.max(0, steelRemainingUnordered - localSteelLeftForDemand);
+    if (unmetLocalSteelUnits > 0) {
+      opts.summary.deficits.steel = (opts.summary.deficits.steel ?? 0) + fromStockUnits(unmetLocalSteelUnits);
+    }
   }
 
   // If not yet complete and missing local steel, reuse findAssetSteelDonors + dispatchCargoShipment
@@ -4319,7 +4350,7 @@ export function runCityPropertyTurn(
   // Compute the steel protection before asset input purchases and village trade.
   // The reserve is based on viable future supply, not on whether a deposit is already discovered.
   const earlyOpeningSteelUnits = (sector: AssetSector): number => {
-    const starterUnits = SECTOR_DEFS[sector].starterUnits ?? 1;
+    const starterUnits = hexOpenTotalCostCents(sector, 0).starterUnits;
     return toStockUnits(computeAssetMaterialCost(sector, starterUnits, true, 0, 1).steel);
   };
   const earlyHasIronAsset = cityAssets.some((a) => a.sector === 'iron' && a.units > 0 && !a.paused);
@@ -10031,7 +10062,7 @@ function runCityPaybackInvestment(
   // Reserve state steel needed to open critical deficit sectors before any non-critical
   // expansion or police construction can consume it.
   const openingSteelUnits = (sector: AssetSector): number => {
-    const starterUnits = SECTOR_DEFS[sector].starterUnits ?? 1;
+    const starterUnits = hexOpenTotalCostCents(sector, 0).starterUnits;
     const mat = computeAssetMaterialCost(sector, starterUnits, true, 0, 1);
     return toStockUnits(mat.steel);
   };
@@ -10163,11 +10194,15 @@ function runCityPaybackInvestment(
       cgfReserve + earlyChainReserve
     );
   };
-  const getTotalCriticalSteelReserveUnits = (): number =>
-    Math.max(
-      getCgfReserveUnits() + (hasStartedSteelChain() ? getChainReserveUnits() : 0),
-      criticalSteelReserveRemaining
-    );
+  const getTotalCriticalSteelReserveUnits = (): number => {
+    const earlyCgfReserve = Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0));
+    const earlyChainReserve = Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0));
+    const cgfReserve = Math.max(getCgfReserveUnits(), earlyCgfReserve);
+    const chainReserve = hasStartedSteelChain()
+      ? Math.max(getChainReserveUnits(), earlyChainReserve)
+      : 0;
+    return cgfReserve + chainReserve;
+  };
 
   let consumerGoodsBlockReason: string | undefined;
   let consumerGoodsCandidateAdded = false;
@@ -10182,11 +10217,16 @@ function runCityPaybackInvestment(
     if (!text) return;
     if (!steelChainBlockReasons.includes(text)) steelChainBlockReasons.push(text);
   };
-  const describeSteelAccess = (requiredSteel: number, owner: OwnerKey = 'elites'): string => {
+  const describeSteelAccess = (
+    requiredSteel: number,
+    owner: OwnerKey = 'elites',
+    sector: AssetSector = 'consumer_goods_factory',
+    isOpening = true
+  ): string => {
     const privSteel = getWarehouseTotal(city, 'steel', 'privateTotal');
     const stateSteel = getWarehouseTotal(city, 'steel', 'state');
     const saleEnabled = city.owner >= 0 && isStateWarehouseSaleEnabled(state, city, 'steel');
-    const criticalReserve = getCriticalReserveUnitsForSector('consumer_goods_factory', true);
+    const criticalReserve = getCriticalReserveUnitsForSector(sector, isOpening);
     const access: MaterialAccessOptions = {
       enforceStateSaleFlag: true,
       allowStateSurplusAboveReserve: true,
@@ -10511,6 +10551,7 @@ function runCityPaybackInvestment(
   };
 
   let consumerGoodsOpened = false;
+  let consumerGoodsStagedStarted = false;
   let steelChainOpenedThisTurn = false;
   const consumerGoodsAttemptReasons: string[] = [];
   const steelChainAttemptReasons: string[] = [];
@@ -10762,7 +10803,64 @@ function runCityPaybackInvestment(
         1,
         openMaterialAccess
       );
+      const tryStartPrivateStagedOpen = (): { spentCents: number; opened: boolean } | null => {
+        if (owner === 'state') return null;
+        if (countActivePrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) {
+          return null;
+        }
+        const stgRes = createAssetConstruction(state, {
+          cityId: city.id,
+          faction: city.owner,
+          origin: 'private_ai',
+          kind: 'open',
+          sector: oc.sector,
+          hexId: ocHexId,
+          x: oc.tile ? oc.tile.x : city.x,
+          y: oc.tile ? oc.tile.y : city.y,
+          hardCap: oc.hardCap,
+          targetUnits: oc.openSpec.starterUnits,
+          baseUnits: 0,
+          reserveRatio: 1,
+          owner,
+          totalCreditsCents: oc.openSpec.totalCents,
+          requiredSteelUnits: toStockUnits(matCheck.cost.steel),
+          requiredHitechUnits: toStockUnits(matCheck.cost.hitech),
+        });
+        const beforeSteelUnits = stgRes.consumedSteelUnits;
+        const adv = advanceAssetConstruction(state, stgRes, {
+          ledger: opts.ledger,
+          freshOutput: opts.freshOutput,
+          summary: opts.summary,
+          maxBudgetCents: Math.max(0, budgetCents),
+          reserveFloorCents: OWNER_RESERVE_FLOORS[owner] ?? 1000,
+          criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(oc.sector, true),
+          requireMinFirstInstallment: true,
+          allowRemoteSteel: true,
+        });
+        if (!adv.progressed) {
+          state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== stgRes.id);
+          return null;
+        }
+        const spentSteelUnits = Math.max(0, stgRes.consumedSteelUnits - beforeSteelUnits);
+        if (spentSteelUnits > 0) {
+          releaseCriticalSteelReserveForConstruction(oc.sector, [
+            { resource: 'steel', ownerKey: owner, units: spentSteelUnits, costCents: 0, internal: false },
+          ]);
+        }
+        if (adv.completed) {
+          if (isCgf) consumerGoodsOpened = true;
+          if (isChainPiece) steelChainOpenedThisTurn = true;
+          recordNeedInvestment(oc.category);
+          openCandidates.splice(i, 1);
+          sortOpenCandidates();
+        } else if (isCgf) {
+          consumerGoodsStagedStarted = true;
+        }
+        return { spentCents: adv.paidCreditsCents + adv.paidMaterialCents, opened: adv.completed };
+      };
       if (!matCheck.ok) {
+        const stagedStart = tryStartPrivateStagedOpen();
+        if (stagedStart) return stagedStart;
         if (isCgf) {
           const missingSteel = (matCheck.avail?.steel ?? 0) + 1e-6 < matCheck.cost.steel;
           const missingHitech = (matCheck.avail?.hitech ?? 0) + 1e-6 < matCheck.cost.hitech;
@@ -10772,12 +10870,12 @@ function runCityPaybackInvestment(
               ? 'insufficient_hitech'
               : 'material_check_failed';
           consumerGoodsAttemptReasons.push(
-            `${owner}: ${materialIssue} (${matCheck.reason ?? 'материалы недоступны'}; ${describeSteelAccess(matCheck.cost.steel, owner)})`
+            `${owner}: ${materialIssue} (${matCheck.reason ?? 'материалы недоступны'}; ${describeSteelAccess(matCheck.cost.steel, owner, oc.sector, true)})`
           );
         }
         if (isChainPiece) {
           pushSteelChainAttempt(
-            `${owner}: не хватает материалов для ${oc.sector} (${matCheck.reason ?? describeSteelAccess(matCheck.cost.steel, owner)})`
+            `${owner}: не хватает материалов для ${oc.sector} (${matCheck.reason ?? describeSteelAccess(matCheck.cost.steel, owner, oc.sector, true)})`
           );
         }
         continue;
@@ -10792,14 +10890,16 @@ function runCityPaybackInvestment(
         openMaterialAccess
       );
       if (materialCharge === Number.MAX_SAFE_INTEGER) {
+        const stagedStart = tryStartPrivateStagedOpen();
+        if (stagedStart) return stagedStart;
         if (isCgf) {
           consumerGoodsAttemptReasons.push(
-            `${owner}: insufficient_steel (материал недоступен: ${describeSteelAccess(matCheck.cost.steel, owner)})`
+            `${owner}: insufficient_steel (материал недоступен: ${describeSteelAccess(matCheck.cost.steel, owner, oc.sector, true)})`
           );
         }
         if (isChainPiece) {
           pushSteelChainAttempt(
-            `${owner}: материалы для ${oc.sector} недоступны (${describeSteelAccess(matCheck.cost.steel, owner)})`
+            `${owner}: материалы для ${oc.sector} недоступны (${describeSteelAccess(matCheck.cost.steel, owner, oc.sector, true)})`
           );
         }
         continue;
@@ -10830,46 +10930,10 @@ function runCityPaybackInvestment(
         }
       } else if (!fundingPlan) {
         // Full opening not affordable immediately: start a staged private AI construction if >= 10% first installment is achievable.
-        const stgRes = createAssetConstruction(state, {
-          cityId: city.id,
-          faction: city.owner,
-          origin: 'private_ai',
-          kind: 'open',
-          sector: oc.sector,
-          hexId: ocHexId,
-          x: oc.tile ? oc.tile.x : city.x,
-          y: oc.tile ? oc.tile.y : city.y,
-          hardCap: oc.hardCap,
-          targetUnits: oc.openSpec.starterUnits,
-          baseUnits: 0,
-          reserveRatio: 1,
-          owner,
-          totalCreditsCents: creditCost,
-          requiredSteelUnits: toStockUnits(matCheck.cost.steel),
-          requiredHitechUnits: toStockUnits(matCheck.cost.hitech),
-        });
-        const adv = advanceAssetConstruction(state, stgRes, {
-          ledger: opts.ledger,
-          freshOutput: opts.freshOutput,
-          maxBudgetCents: Math.max(0, budgetCents),
-          reserveFloorCents: OWNER_RESERVE_FLOORS[owner] ?? 1000,
-          criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(oc.sector, true),
-          requireMinFirstInstallment: true,
-          allowRemoteSteel: true,
-        });
-        if (!adv.progressed) {
-          state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== stgRes.id);
-          pushOpenInsufficient(owner, budgetCents, budgetShort, walletBal, requiredCents, creditCost, materialCharge > 0, oc.sector);
-          continue;
-        }
-        if (adv.completed) {
-          if (isCgf) consumerGoodsOpened = true;
-          if (isChainPiece) steelChainOpenedThisTurn = true;
-          recordNeedInvestment(oc.category);
-          openCandidates.splice(i, 1);
-          sortOpenCandidates();
-        }
-        return { spentCents: adv.paidCreditsCents + adv.paidMaterialCents, opened: adv.completed };
+        const stagedStart = tryStartPrivateStagedOpen();
+        if (stagedStart) return stagedStart;
+        pushOpenInsufficient(owner, budgetCents, budgetShort, walletBal, requiredCents, creditCost, materialCharge > 0, oc.sector);
+        continue;
       }
 
       let appliedCoInvest: Partial<Record<SocialClassKey, number>> = {};
@@ -11240,6 +11304,7 @@ function runCityPaybackInvestment(
         const adv = advanceAssetConstruction(state, stg, {
           ledger: opts.ledger,
           freshOutput: opts.freshOutput,
+          summary: opts.summary,
           maxBudgetCents: Math.max(0, Math.trunc(budgetCents) - transferred),
           reserveFloorCents: OWNER_RESERVE_FLOORS[owner] ?? 1000,
           criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(a.sector, false),
@@ -11583,6 +11648,7 @@ function runCityPaybackInvestment(
         const adv = advanceAssetConstruction(state, c, {
           ledger: opts.ledger,
           freshOutput: opts.freshOutput,
+          summary: opts.summary,
           maxBudgetCents: maxBudget,
           reserveFloorCents: reserveFloor,
           criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(c.sector, c.kind === 'open'),
@@ -11631,6 +11697,7 @@ function runCityPaybackInvestment(
           const adv = advanceAssetConstruction(state, c, {
             ledger: opts.ledger,
             freshOutput: opts.freshOutput,
+            summary: opts.summary,
             maxBudgetCents: maxBudget,
             reserveFloorCents: reserveFloor,
             criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(c.sector, c.kind === 'open'),
@@ -11943,12 +12010,14 @@ function runCityPaybackInvestment(
     if (opts.summary) opts.summary.consumerGoodsOpenBlockReason = undefined;
   } else {
     const finalCgfReason =
-      consumerGoodsBlockReason ??
-      (consumerGoodsAttemptReasons.length > 0
-        ? consumerGoodsAttemptReasons.join('; ')
-        : consumerGoodsCandidateAdded
-          ? 'no_investor_budget_or_other_sector_priority'
-          : undefined);
+      consumerGoodsStagedStarted
+        ? 'staged_construction_in_progress'
+        : consumerGoodsBlockReason ??
+          (consumerGoodsAttemptReasons.length > 0
+            ? consumerGoodsAttemptReasons.join('; ')
+            : consumerGoodsCandidateAdded
+              ? 'no_investor_budget_or_other_sector_priority'
+              : undefined);
     city.consumerGoodsOpenBlockReason = finalCgfReason;
     if (opts.summary) opts.summary.consumerGoodsOpenBlockReason = finalCgfReason;
   }
