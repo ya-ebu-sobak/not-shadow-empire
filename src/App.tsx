@@ -476,6 +476,23 @@ function normalizeGameState(parsed: GameState): GameState {
     privateStockpiles,
     cargoShipments: Array.isArray(parsed.cargoShipments) ? migrateShipments(parsed.cargoShipments) : [],
     pendingAssetOrders: Array.isArray(parsed.pendingAssetOrders) ? migrateOrders(parsed.pendingAssetOrders) : parsed.pendingAssetOrders,
+    assetConstructions: Array.isArray(parsed.assetConstructions)
+      ? parsed.assetConstructions.map((c) => ({
+          ...c,
+          inTransitSteelUnits: c.inTransitSteelUnits ?? 0,
+          bufferedSteelUnits: c.bufferedSteelUnits ?? 0,
+          consumedSteelUnits: c.consumedSteelUnits ?? 0,
+          consumedHitechUnits: c.consumedHitechUnits ?? 0,
+          paidCreditsCents: c.paidCreditsCents ?? 0,
+          paidMaterialCents: c.paidMaterialCents ?? 0,
+          progressBps: c.progressBps ?? 0,
+          stalledTurns: c.stalledTurns ?? 0,
+          downPaymentDone: Boolean(c.downPaymentDone),
+          waitReason: c.waitReason ?? null,
+          status: c.status ?? 'active',
+        }))
+      : [],
+    nextAssetConstructionId: parsed.nextAssetConstructionId ?? 1,
     nextShipmentId: parsed.nextShipmentId ?? 1,
     autoProcurePrivate,
     autoProcureEnergy,

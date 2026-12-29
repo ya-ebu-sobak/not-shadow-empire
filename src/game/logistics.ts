@@ -1737,6 +1737,17 @@ export function advanceCargoShipments(state: GameState, faction: number): void {
         );
         deliveredToProject = true;
       }
+      if (!deliveredToProject && s.resource === 'steel') {
+        const staged = (state.assetConstructions ?? []).find(
+          (c) => c.id === s.targetProjectId && c.faction === faction
+        );
+        if (staged) {
+          const deliveredUnits = toStockUnits(s.amount);
+          staged.inTransitSteelUnits = Math.max(0, (staged.inTransitSteelUnits ?? 0) - deliveredUnits);
+          staged.bufferedSteelUnits = Math.max(0, (staged.bufferedSteelUnits ?? 0) + deliveredUnits);
+          deliveredToProject = true;
+        }
+      }
       const tTile = state.tiles[s.targetY * state.width + s.targetX];
       if (!deliveredToProject && tTile) {
         const hp =
@@ -2159,6 +2170,14 @@ export function reclaimTerritory(state: GameState): void {
     city.pendingDemolishes = {};
     if (city.construction) {
       city.construction.supplyCityId = city.id;
+    }
+    if (state.assetConstructions?.length) {
+      for (const c of state.assetConstructions) {
+        if (c.cityId === city.id && c.origin === 'player' && c.faction !== newOwner) {
+          c.status = 'paused';
+          c.waitReason = 'captured';
+        }
+      }
     }
     city.policy = {
       ...city.policy,

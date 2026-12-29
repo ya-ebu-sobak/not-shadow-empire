@@ -1,4 +1,5 @@
 import {
+  ASSET_CONSTRUCTION_PROGRESS_BPS,
   ASSET_EXPAND_COOLDOWN_TURNS,
   ASSET_LOSS_GRACE_TURNS,
   ASSET_SECTOR_LIST,
@@ -24,10 +25,13 @@ import {
   LOSS_CALL_MAX_POOL_SHARE_PER_TURN,
   LOSS_CALL_MAX_STREAK,
   LOSS_DOWNSIZE_STEP,
+  MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY,
   MAX_ASSET_UNITS,
   OVERPRODUCTION_STOCK_TARGET_MULT,
   PAYBACK_MAX_TURNS,
   PHYSICAL_RESOURCE_KEYS,
+  PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS,
+  PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS,
   PRICE_HISTORY_LIMIT,
   PRICE_MAX_MULT,
   RECYCLER_MAX_UNITS,
@@ -208,11 +212,15 @@ import {
   normalizeLegacyPoliceAssets,
 } from './security';
 import type {
+  AssetConstruction,
+  AssetConstructionKind,
+  AssetConstructionWaitReason,
   AssetPriority,
   AssetSector,
   AutoTradeRule,
   City,
   CityEnergyFlowBreakdowns,
+  CityPendingConstructionsSummary,
   CityResourceFlowBreakdowns,
   CivTier,
   ClassMobilityEvent,
@@ -1247,14 +1255,15 @@ interface AssetSteelDonor {
   unitPriceCents: number;
 }
 
-function findAssetSteelDonors(
+export function findAssetSteelDonors(
   state: GameState,
   city: City,
   owner: OwnerKey,
   targetX: number,
   targetY: number,
   needed: number,
-  enforceStateSaleFlag = false
+  enforceStateSaleFlag = false,
+  opts?: { respectDonorStateReserve?: boolean; donorCriticalStateSteelReserveUnits?: number }
 ): AssetSteelDonor[] {
   if (needed <= 0.01 || city.owner < 0) return [];
   const faction = city.owner;
@@ -1275,7 +1284,17 @@ function findAssetSteelDonors(
     let remainingFree = freeUnits;
     for (const key of orderedKeys) {
       if (remainingFree <= 0) break;
-      const avail = getMaterialKeyAvailUnits(donor, owner, key, 'steel', state, { enforceStateSaleFlag });
+      let avail = getMaterialKeyAvailUnits(donor, owner, key, 'steel', state, {
+        enforceStateSaleFlag,
+        criticalStateSteelReserveUnits: opts?.donorCriticalStateSteelReserveUnits ?? 0,
+      });
+      if (opts?.respectDonorStateReserve && key === 'state' && owner === 'state') {
+        const donorReserve = Math.max(
+          getStateMaterialReserveUnits(state, donor, 'steel'),
+          Math.max(0, Math.trunc(opts.donorCriticalStateSteelReserveUnits ?? 0))
+        );
+        avail = Math.max(0, avail - donorReserve);
+      }
       const take = Math.min(avail, remainingFree);
       if (take <= 0) continue;
       candidates.push({
@@ -1963,6 +1982,858 @@ export function completePendingAssetSteelOrders(state: GameState, faction: numbe
     state.pendingAssetOrders = (state.pendingAssetOrders ?? []).filter((candidate) => candidate.id !== order.id);
   }
   return completed;
+}
+
+// --- Staged Asset Constructions (private AI + player orders; zero escrow, cumulative cents) ---
+
+export function cumConstructionCreditsForBps(totalCents: number, bps: number): number {
+  const total = Math.max(0, Math.trunc(totalCents));
+  const clamped = Math.max(0, Math.min(ASSET_CONSTRUCTION_PROGRESS_BPS, Math.trunc(bps)));
+  if (clamped >= ASSET_CONSTRUCTION_PROGRESS_BPS) return total;
+  return Math.floor((total * clamped) / ASSET_CONSTRUCTION_PROGRESS_BPS);
+}
+
+/** Ceil ensures no labor progress is ever paid ahead of its required physical materials. */
+export function cumConstructionMaterialForBps(requiredUnits: number, bps: number): number {
+  const total = Math.max(0, Math.trunc(requiredUnits));
+  const clamped = Math.max(0, Math.min(ASSET_CONSTRUCTION_PROGRESS_BPS, Math.trunc(bps)));
+  if (total <= 0) return 0;
+  if (clamped >= ASSET_CONSTRUCTION_PROGRESS_BPS) return total;
+  return Math.ceil((total * clamped) / ASSET_CONSTRUCTION_PROGRESS_BPS);
+}
+
+/** Find any unfinished construction (active, frozen, or paused) or pending legacy steel order for the target. */
+export function findUnfinishedConstructionForTarget(
+  state: Pick<GameState, 'assetConstructions' | 'pendingAssetOrders'>,
+  cityId: string,
+  kind: AssetConstructionKind,
+  opts: { assetId?: string; hexId?: string | null; sector?: AssetSector }
+): AssetConstruction | PendingPropertyAssetOrder | undefined {
+  const staged = (state.assetConstructions ?? []).find((c) => {
+    if (kind === 'expand' && opts.assetId) {
+      return c.kind === 'expand' && c.assetId === opts.assetId;
+    }
+    return c.cityId === cityId && c.kind === 'open' && c.hexId === (opts.hexId ?? null) && c.sector === opts.sector;
+  });
+  if (staged) return staged;
+  return (state.pendingAssetOrders ?? []).find((o) => {
+    if (kind === 'expand' && opts.assetId) {
+      return o.kind === 'expand' && o.assetId === opts.assetId;
+    }
+    return o.cityId === cityId && o.kind === 'open' && o.hexId === (opts.hexId ?? null) && o.sector === opts.sector;
+  });
+}
+
+/** Active private AI constructions count toward the per-city cap (includes non-state pendingAssetOrders; excludes player orders & frozen). */
+export function countActivePrivateConstructions(
+  state: Pick<GameState, 'assetConstructions' | 'pendingAssetOrders'>,
+  cityId: string
+): number {
+  let count = 0;
+  for (const c of state.assetConstructions ?? []) {
+    if (c.cityId === cityId && c.origin === 'private_ai' && c.status === 'active') count++;
+  }
+  for (const o of state.pendingAssetOrders ?? []) {
+    if (o.cityId === cityId && (o.ownerKey ?? o.owner) !== 'state') count++;
+  }
+  return count;
+}
+
+export function summarizeCityPendingConstructions(
+  state: Pick<GameState, 'assetConstructions' | 'pendingAssetOrders'>,
+  cityId: string
+): CityPendingConstructionsSummary {
+  const out: CityPendingConstructionsSummary = {
+    active: 0,
+    frozen: 0,
+    paused: 0,
+    waitReasons: {},
+  };
+  for (const c of state.assetConstructions ?? []) {
+    if (c.cityId !== cityId) continue;
+    if (c.status === 'active') out.active++;
+    else if (c.status === 'frozen') out.frozen++;
+    else if (c.status === 'paused') out.paused++;
+    if (c.waitReason) {
+      out.waitReasons[c.waitReason] = (out.waitReasons[c.waitReason] ?? 0) + 1;
+    }
+  }
+  for (const o of state.pendingAssetOrders ?? []) {
+    if (o.cityId !== cityId) continue;
+    out.active++;
+    out.waitReasons.in_transit = (out.waitReasons.in_transit ?? 0) + 1;
+  }
+  return out;
+}
+
+export function createAssetConstruction(
+  state: GameState,
+  params: {
+    cityId: string;
+    faction: number;
+    origin: 'private_ai' | 'player';
+    kind: AssetConstructionKind;
+    sector: AssetSector;
+    hexId: string | null;
+    x: number;
+    y: number;
+    resource?: RawResourceType;
+    hardCap: number | null;
+    assetId?: string;
+    targetUnits: number;
+    baseUnits: number;
+    reserveRatio: number;
+    owner: OwnerKey;
+    totalCreditsCents: number;
+    requiredSteelUnits: number;
+    requiredHitechUnits: number;
+    hasCoInvestors?: boolean;
+    roadPlan?: AssetConstruction['roadPlan'];
+  }
+): AssetConstruction {
+  if (!state.assetConstructions) state.assetConstructions = [];
+  let seq = Math.max(1, state.nextAssetConstructionId ?? 1);
+  const existingIds = new Set(state.assetConstructions.map((c) => c.id));
+  let id = `ac-${state.turn ?? 1}-${seq}`;
+  while (existingIds.has(id)) {
+    seq++;
+    id = `ac-${state.turn ?? 1}-${seq}`;
+  }
+  state.nextAssetConstructionId = seq + 1;
+  const construction: AssetConstruction = {
+    id,
+    cityId: params.cityId,
+    faction: params.faction,
+    origin: params.origin,
+    kind: params.kind,
+    sector: params.sector,
+    hexId: params.hexId,
+    x: params.x,
+    y: params.y,
+    resource: params.resource,
+    hardCap: params.hardCap,
+    assetId: params.assetId,
+    targetUnits: Math.max(1, Math.trunc(params.targetUnits)),
+    baseUnits: Math.max(0, Math.trunc(params.baseUnits)),
+    reserveRatio: params.reserveRatio,
+    owner: params.owner,
+    progressBps: 0,
+    totalCreditsCents: Math.max(0, Math.trunc(params.totalCreditsCents)),
+    paidCreditsCents: 0,
+    requiredSteelUnits: Math.max(0, Math.trunc(params.requiredSteelUnits)),
+    consumedSteelUnits: 0,
+    inTransitSteelUnits: 0,
+    bufferedSteelUnits: 0,
+    requiredHitechUnits: Math.max(0, Math.trunc(params.requiredHitechUnits)),
+    consumedHitechUnits: 0,
+    contributionsCents: makeEmptyEquity(),
+    paidMaterialCents: 0,
+    status: 'active',
+    waitReason: null,
+    createdTurn: state.turn ?? 1,
+    lastProgressTurn: state.turn ?? 1,
+    stalledTurns: 0,
+    downPaymentDone: false,
+    seq,
+    hasCoInvestors: params.hasCoInvestors,
+    roadPlan: params.roadPlan,
+  };
+  state.assetConstructions.push(construction);
+  return construction;
+}
+
+/** Cancel any unfinished constructions targeting `assetId` WITHOUT refund (no escrow exists). */
+export function cancelAssetConstructionsForAsset(
+  state: GameState,
+  assetId: string,
+  reason = 'Стройка отменена',
+  originFilter?: 'private_ai' | 'player'
+): number {
+  if (!state.assetConstructions?.length) return 0;
+  const shouldCancel = (c: AssetConstruction) =>
+    c.kind === 'expand' &&
+    c.assetId === assetId &&
+    (!originFilter || c.origin === originFilter);
+  const removed = state.assetConstructions.filter(shouldCancel);
+  if (removed.length === 0) return 0;
+  state.assetConstructions = state.assetConstructions.filter((c) => !shouldCancel(c));
+  for (const c of removed) {
+    state.log.push(`${reason}: ${c.sector} (${c.assetId}), прогресс ${Math.round(c.progressBps / 100)}% без возврата.`);
+  }
+  return removed.length;
+}
+
+/** On city capture, pause previous owner's player orders so the conqueror never inherits foreign funds/shares. */
+export function handleCityCaptureAssetConstructions(
+  state: GameState,
+  cityId: string,
+  previousOwner: number,
+  newOwner: number
+): number {
+  if (!state.assetConstructions?.length || previousOwner === newOwner) return 0;
+  let paused = 0;
+  for (const c of state.assetConstructions) {
+    if (c.cityId !== cityId) continue;
+    if (c.origin === 'player' && c.faction === previousOwner) {
+      c.status = 'paused';
+      c.waitReason = 'captured';
+      paused++;
+    }
+  }
+  return paused;
+}
+
+/** Toggle pause/resume on a player asset construction owned by `faction`. */
+export function togglePauseAssetConstruction(
+  state: GameState,
+  constructionId: string,
+  faction: number
+): { ok: boolean; reason?: string; status?: AssetConstruction['status'] } {
+  const c = (state.assetConstructions ?? []).find((item) => item.id === constructionId);
+  if (!c) return { ok: false, reason: 'Стройка не найдена' };
+  if (c.origin !== 'player' || c.faction !== faction) {
+    return { ok: false, reason: 'Нет прав на управление этой стройкой' };
+  }
+  const city = state.cities.find((item) => item.id === c.cityId);
+  if (!city || city.owner !== faction) {
+    return { ok: false, reason: 'Город не принадлежит вашей фракции' };
+  }
+  if (c.status === 'paused') {
+    c.status = 'active';
+    c.waitReason = null;
+  } else {
+    c.status = 'paused';
+    c.waitReason = 'paused';
+  }
+  return { ok: true, status: c.status };
+}
+
+/** Cancel a player asset construction WITHOUT refund (no escrow exists). */
+export function cancelAssetConstruction(
+  state: GameState,
+  constructionId: string,
+  faction: number
+): { ok: boolean; reason?: string } {
+  const c = (state.assetConstructions ?? []).find((item) => item.id === constructionId);
+  if (!c) return { ok: false, reason: 'Стройка не найдена' };
+  if (c.origin !== 'player' || c.faction !== faction) {
+    return { ok: false, reason: 'Нет прав на отмену этой стройки' };
+  }
+  const city = state.cities.find((item) => item.id === c.cityId);
+  if (!city || city.owner !== faction) {
+    return { ok: false, reason: 'Город не принадлежит вашей фракции' };
+  }
+  state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== constructionId);
+  state.log.push(`Заказ на стройку отменён без возврата: ${c.sector} (${c.assetId ?? c.cityId}), прогресс ${Math.round(c.progressBps / 100)}%.`);
+  return { ok: true };
+}
+
+interface AdvanceConstructionResult {
+  progressed: boolean;
+  completed: boolean;
+  deltaBps: number;
+  paidCreditsCents: number;
+  paidMaterialCents: number;
+  dispatchedRemoteSteelUnits: number;
+  waitReason: AssetConstructionWaitReason;
+  asset?: PropertyAsset;
+}
+
+/** Deduct `spentCents` from an asset's investmentBuffer and return non-legacy owner credits to add to equity at completion. */
+function debitAssetBufferContributions(
+  asset: PropertyAsset,
+  city: City,
+  liveOwners: readonly OwnerKey[],
+  spentCents: number
+): EquityMap {
+  const out = makeEmptyEquity();
+  const amt = Math.max(0, Math.trunc(spentCents));
+  if (amt <= 0) return out;
+  const preByOwner = ensureAssetBufferByOwner(asset, city, liveOwners);
+  const split = splitEquityCentsForCity(city, amt, preByOwner, liveOwners, {
+    excludeState: city.owner < 0,
+  });
+  const nextByOwner: EquityMap = { ...preByOwner };
+  for (const k of OWNER_STOCK_ORDER) {
+    const take = Math.min(Math.max(0, nextByOwner[k] ?? 0), Math.max(0, split[k] ?? 0));
+    nextByOwner[k] = Math.max(0, (nextByOwner[k] ?? 0) - take);
+    out[k] = take;
+  }
+  let rem = amt - totalEquityCents(out);
+  if (rem > 0) {
+    for (const k of OWNER_STOCK_ORDER) {
+      if (rem <= 0) break;
+      const room = Math.max(0, nextByOwner[k] ?? 0);
+      const take = Math.min(room, rem);
+      if (take <= 0) continue;
+      nextByOwner[k] -= take;
+      out[k] += take;
+      rem -= take;
+    }
+  }
+  asset.investmentBufferByOwnerCents = nextByOwner;
+  if (asset.legacyBufferAlreadyInEquityCents) {
+    const leg = normalizeEquityMap(asset.legacyBufferAlreadyInEquityCents);
+    let any = false;
+    for (const k of OWNER_STOCK_ORDER) {
+      const absorbed = Math.min(leg[k], out[k]);
+      leg[k] -= absorbed;
+      out[k] -= absorbed;
+      if (leg[k] > 0) any = true;
+    }
+    asset.legacyBufferAlreadyInEquityCents = any ? leg : undefined;
+  }
+  ensureAssetBufferByOwner(asset, city, liveOwners);
+  return out;
+}
+
+/**
+ * Advance a staged construction by the largest affordable cumulative basis-point step.
+ * - Zero escrow: wages go directly to builder wallets, materials are consumed/dispatched and paid immediately.
+ * - Expand spends accumulated `asset.investmentBufferCents` FIRST.
+ * - Never advances labor progress ahead of on-site materials (`cumConstructionMaterialForBps` uses ceil).
+ * - If local steel is insufficient, dispatches available remote surplus via `findAssetSteelDonors` + `dispatchCargoShipment`.
+ * - Exact integer-cent accounting (`lastMoneyDriftCents === 0`).
+ */
+export function advanceAssetConstruction(
+  state: GameState,
+  c: AssetConstruction,
+  opts?: {
+    ledger?: MoneyTransferRecord[];
+    freshOutput?: FreshOutputRegistry;
+    maxBudgetCents?: number;
+    reserveFloorCents?: number;
+    criticalStateSteelReserveUnits?: number;
+    requireMinFirstInstallment?: boolean;
+    allowRemoteSteel?: boolean;
+    wageReasonPrefix?: string;
+    materialReasonPrefix?: string;
+    dryRun?: boolean;
+  }
+): AdvanceConstructionResult {
+  const zero: AdvanceConstructionResult = {
+    progressed: false,
+    completed: false,
+    deltaBps: 0,
+    paidCreditsCents: 0,
+    paidMaterialCents: 0,
+    dispatchedRemoteSteelUnits: 0,
+    waitReason: c.waitReason,
+  };
+  if (c.status !== 'active') return zero;
+  const city = state.cities.find((item) => item.id === c.cityId);
+  if (!city) return zero;
+  if (c.origin === 'player' && city.owner !== c.faction) {
+    c.status = 'paused';
+    c.waitReason = 'captured';
+    return { ...zero, waitReason: 'captured' };
+  }
+  let asset: PropertyAsset | undefined;
+  if (c.kind === 'expand') {
+    asset = state.assets.find((item) => item.id === c.assetId && item.units > 0 && item.cityId === city.id);
+    if (!asset) {
+      cancelAssetConstructionsForAsset(state, c.assetId ?? '', 'Стройка отменена: объект закрыт');
+      return zero;
+    }
+  }
+  const payer = getOwnerWallet(city, c.owner);
+  if (!payer) return zero;
+
+  const isPlayerOrder = c.origin === 'player';
+  const ledger = opts?.ledger ?? state.lastTransferLedger;
+  const curTurn = state.turn ?? 1;
+  const access: MaterialAccessOptions = {
+    enforceStateSaleFlag: c.owner !== 'state',
+    allowStateSurplusAboveReserve: true,
+    privateKeysFirst: c.owner !== 'state',
+    criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
+    preservePrivateSteel: c.owner !== 'state' && STEEL_CHAIN_SECTORS.has(c.sector),
+  };
+
+  const reserveFloor = Math.max(0, Math.trunc(opts?.reserveFloorCents ?? 0));
+  const payerAvailRaw = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
+  const payerBudgetCap =
+    opts?.maxBudgetCents !== undefined
+      ? Math.min(payerAvailRaw, Math.max(0, Math.trunc(opts.maxBudgetCents)))
+      : payerAvailRaw;
+
+  const bufRef: WalletRef | null = asset ? { kind: 'assetBuffer', assetId: asset.id } : null;
+  const bufferAvail = bufRef ? Math.max(0, getWalletBalanceCents(state, bufRef)) : 0;
+
+  const getLocalAvailUnits = (resource: PhysicalResourceKey): number => {
+    let total = 0;
+    for (const key of getMaterialWarehouseKeysForResource(city, c.owner, resource, state, access)) {
+      total += getMaterialKeyAvailUnits(city, c.owner, key, resource, state, access);
+    }
+    return total;
+  };
+  const localSteelAvail = getLocalAvailUnits('steel');
+  const localHitechAvail = getLocalAvailUnits('hitech');
+  const onSiteSteelAvail = Math.max(0, c.bufferedSteelUnits ?? 0) + localSteelAvail;
+
+  const planLocalForAmount = (
+    resource: PhysicalResourceKey,
+    needUnits: number,
+    effectivePayer: WalletRef | null
+  ): {
+    slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }>;
+    costCents: number;
+    missing: number;
+  } => {
+    if (needUnits <= 0) return { slices: [], costCents: 0, missing: 0 };
+    const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }> = [];
+    let rem = needUnits;
+    const priceCents = getCityMarketPriceCents(city, resource);
+    for (const key of getMaterialWarehouseKeysForResource(city, c.owner, resource, state, access)) {
+      if (rem <= 0) break;
+      const avail = getMaterialKeyAvailUnits(city, c.owner, key, resource, state, access);
+      const take = Math.min(avail, rem);
+      if (take <= 0) continue;
+      const revenue = getOwnerRevenueWallet(city, key);
+      const internal =
+        effectivePayer != null &&
+        revenue != null &&
+        walletRefKey(effectivePayer) === walletRefKey(revenue) &&
+        getFreshClaimTotal(opts?.freshOutput, resource, key) === 0;
+      const costCents = calcCostCents(take, priceCents);
+      slices.push({ resource, ownerKey: key, units: take, priceCents, costCents, internal });
+      rem -= take;
+    }
+    const costCents = slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.costCents), 0);
+    return { slices, costCents, missing: rem };
+  };
+
+  // Evaluate whether target progress `bps` is achievable with on-site materials & available budget.
+  // Mirrors exact slice-level wallet selection used in consumeResourceSlices below.
+  const canReachBps = (bps: number): boolean => {
+    const needCredits = Math.max(0, cumConstructionCreditsForBps(c.totalCreditsCents, bps) - c.paidCreditsCents);
+    const needSteel = Math.max(0, cumConstructionMaterialForBps(c.requiredSteelUnits, bps) - c.consumedSteelUnits);
+    const needHitech = Math.max(0, cumConstructionMaterialForBps(c.requiredHitechUnits, bps) - c.consumedHitechUnits);
+    if (needSteel > onSiteSteelAvail) return false;
+    if (needHitech > localHitechAvail) return false;
+    const bufferedUse = Math.min(c.bufferedSteelUnits ?? 0, needSteel);
+    const localSteelNeed = needSteel - bufferedUse;
+    const bufForCredits = Math.min(bufferAvail, needCredits);
+    let remBuf = bufferAvail - bufForCredits;
+    const walletForCredits = needCredits - bufForCredits;
+    if (walletForCredits > payerBudgetCap) return false;
+    let remPayer = payerBudgetCap - walletForCredits;
+    const steelPlanPayer = planLocalForAmount('steel', localSteelNeed, payer);
+    const hitechPlanPayer = planLocalForAmount('hitech', needHitech, payer);
+    if (steelPlanPayer.missing > 0 || hitechPlanPayer.missing > 0) return false;
+    const allSlices = [...steelPlanPayer.slices, ...hitechPlanPayer.slices];
+    for (const sl of allSlices) {
+      if (sl.internal || sl.costCents <= 0) continue;
+      if (bufRef && asset && remBuf >= sl.costCents && (remPayer < sl.costCents || bufForCredits > 0)) {
+        remBuf -= sl.costCents;
+      } else if (remPayer >= sl.costCents) {
+        remPayer -= sl.costCents;
+      } else if (bufRef && asset && remBuf >= sl.costCents) {
+        remBuf -= sl.costCents;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  let bestBps = c.progressBps;
+  if (c.progressBps < ASSET_CONSTRUCTION_PROGRESS_BPS) {
+    let lo = c.progressBps + 1;
+    let hi = ASSET_CONSTRUCTION_PROGRESS_BPS;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (canReachBps(mid)) {
+        bestBps = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+  }
+
+  const deltaBps = bestBps - c.progressBps;
+  const minDelta = !c.downPaymentDone && opts?.requireMinFirstInstallment
+    ? PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS
+    : 1;
+  const canCommitOnSite = deltaBps >= minDelta;
+
+  if (opts?.dryRun) {
+    return {
+      progressed: canCommitOnSite,
+      completed: canCommitOnSite && bestBps >= ASSET_CONSTRUCTION_PROGRESS_BPS,
+      deltaBps: canCommitOnSite ? deltaBps : 0,
+      paidCreditsCents: 0,
+      paidMaterialCents: 0,
+      dispatchedRemoteSteelUnits: 0,
+      waitReason: canCommitOnSite ? null : 'budget',
+    };
+  }
+
+  let paidCreditsTotal = 0;
+  let paidMaterialsTotal = 0;
+  let payerCreditsSpent = 0;
+  let payerMaterialsSpent = 0;
+  let dispatchedRemoteSteelUnits = 0;
+
+  if (canCommitOnSite && bestBps > c.progressBps) {
+    const needCredits = Math.max(0, cumConstructionCreditsForBps(c.totalCreditsCents, bestBps) - c.paidCreditsCents);
+    const needSteel = Math.max(0, cumConstructionMaterialForBps(c.requiredSteelUnits, bestBps) - c.consumedSteelUnits);
+    const needHitech = Math.max(0, cumConstructionMaterialForBps(c.requiredHitechUnits, bestBps) - c.consumedHitechUnits);
+    const bufferedUse = Math.min(c.bufferedSteelUnits ?? 0, needSteel);
+    const localSteelNeed = needSteel - bufferedUse;
+    const liveOwners = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
+
+    const wageTag =
+      opts?.wageReasonPrefix ??
+      (c.kind === 'open' ? `staged_open:${c.sector}:${c.owner}` : `staged_expand:${c.assetId}:${c.owner}`);
+    const matTag =
+      opts?.materialReasonPrefix ??
+      (c.kind === 'open' ? `construction_material:${c.sector}` : `construction_material:${c.assetId}`);
+
+    let bufCreditsSpent = 0;
+    if (needCredits > 0) {
+      if (bufRef && asset && bufferAvail > 0) {
+        const takeBuf = Math.min(bufferAvail, needCredits);
+        const bufBefore = getWalletBalanceCents(state, bufRef);
+        const bufRes = transferBuilderWages(state, city, bufRef, takeBuf, wageTag, {
+          capToAvailable: true,
+          ledger,
+        });
+        bufCreditsSpent = Math.max(0, bufBefore - getWalletBalanceCents(state, bufRef));
+        if (bufCreditsSpent > 0) {
+          const bufContrib = debitAssetBufferContributions(asset, city, liveOwners, bufCreditsSpent);
+          for (const k of OWNER_STOCK_ORDER) {
+            c.contributionsCents[k] = (c.contributionsCents[k] ?? 0) + bufContrib[k];
+          }
+        }
+        paidCreditsTotal += bufRes.paidCents;
+      }
+      const remCredits = Math.max(0, needCredits - paidCreditsTotal);
+      if (remCredits > 0) {
+        const wRes = transferBuilderWages(state, city, payer, remCredits, wageTag, {
+          capToAvailable: true,
+          ledger,
+        });
+        payerCreditsSpent = wRes.paidCents;
+        c.contributionsCents[c.owner] = (c.contributionsCents[c.owner] ?? 0) + payerCreditsSpent;
+        paidCreditsTotal += payerCreditsSpent;
+      }
+    }
+
+    // Consume buffered remote steel (already paid when dispatched).
+    if (bufferedUse > 0) {
+      c.bufferedSteelUnits = Math.max(0, (c.bufferedSteelUnits ?? 0) - bufferedUse);
+    }
+
+    // Consume local materials using buffer first if needed, otherwise payer wallet.
+    let consumedLocalSteel = 0;
+    let consumedLocalHitech = 0;
+    let matBudgetPayerLeft = Math.max(0, payerBudgetCap - payerCreditsSpent);
+    const consumeResourceSlices = (resource: PhysicalResourceKey, needUnits: number): number => {
+      if (needUnits <= 0) return 0;
+      let rem = needUnits;
+      const priceCents = getCityMarketPriceCents(city, resource);
+      for (const key of getMaterialWarehouseKeysForResource(city, c.owner, resource, state, access)) {
+        if (rem <= 0) break;
+        const avail = getMaterialKeyAvailUnits(city, c.owner, key, resource, state, access);
+        const take = Math.min(avail, rem);
+        if (take <= 0) continue;
+        const sliceCost = calcCostCents(take, priceCents);
+        const revenue = getOwnerRevenueWallet(city, key);
+        const payerIsInternal =
+          revenue != null &&
+          walletRefKey(payer) === walletRefKey(revenue) &&
+          getFreshClaimTotal(opts?.freshOutput, resource, key) === 0;
+        const curBuf = bufRef ? Math.max(0, getWalletBalanceCents(state, bufRef)) : 0;
+        const useBuf =
+          !payerIsInternal &&
+          bufRef &&
+          asset &&
+          curBuf >= sliceCost &&
+          (matBudgetPayerLeft < sliceCost || bufCreditsSpent > 0);
+        const buyerRef = useBuf ? bufRef! : payer;
+        const bufBefore = useBuf ? curBuf : 0;
+        const trade = tradeStockAtomic(state, {
+          cityId: city.id,
+          resource,
+          qtyUnitsFixed: take,
+          sellerKey: key,
+          buyerWallet: buyerRef,
+          consume: true,
+          unitPriceCents: priceCents,
+          reason: `${matTag}:${resource}`,
+          ledger,
+          freshOutput: opts?.freshOutput,
+        });
+        if (trade.movedUnits > 0) {
+          rem -= trade.movedUnits;
+          if (!trade.internal && trade.costCents > 0) {
+            paidMaterialsTotal += trade.costCents;
+            if (useBuf && asset) {
+              const spent = Math.max(0, bufBefore - getWalletBalanceCents(state, bufRef!));
+              const contrib = debitAssetBufferContributions(asset, city, liveOwners, spent);
+              for (const k of OWNER_STOCK_ORDER) {
+                c.contributionsCents[k] = (c.contributionsCents[k] ?? 0) + contrib[k];
+              }
+            } else {
+              payerMaterialsSpent += trade.costCents;
+              matBudgetPayerLeft = Math.max(0, matBudgetPayerLeft - trade.costCents);
+              c.contributionsCents[c.owner] = (c.contributionsCents[c.owner] ?? 0) + trade.costCents;
+            }
+          }
+        }
+      }
+      return needUnits - rem;
+    };
+
+    consumedLocalSteel = consumeResourceSlices('steel', localSteelNeed);
+    consumedLocalHitech = consumeResourceSlices('hitech', needHitech);
+    if (consumedLocalSteel + bufferedUse > 0) {
+      recordCitySteelBuildConsumption(city, fromStockUnits(consumedLocalSteel + bufferedUse), c.sector);
+    }
+
+    c.paidCreditsCents += paidCreditsTotal;
+    c.paidMaterialCents += paidMaterialsTotal;
+    c.consumedSteelUnits += bufferedUse + consumedLocalSteel;
+    c.consumedHitechUnits += consumedLocalHitech;
+    c.progressBps = bestBps;
+    c.lastProgressTurn = curTurn;
+    c.stalledTurns = 0;
+    c.downPaymentDone = true;
+  }
+
+  // If not yet complete and missing local steel, reuse findAssetSteelDonors + dispatchCargoShipment
+  // to buy available remote surplus without touching donor city reserves (immediate payment, no escrow).
+  const allowRemote = opts?.allowRemoteSteel !== false;
+  if (
+    allowRemote &&
+    c.progressBps < ASSET_CONSTRUCTION_PROGRESS_BPS &&
+    city.owner >= 0 &&
+    (c.downPaymentDone || isPlayerOrder)
+  ) {
+    const steelStillUnordered = Math.max(
+      0,
+      c.requiredSteelUnits - c.consumedSteelUnits - (c.bufferedSteelUnits ?? 0) - (c.inTransitSteelUnits ?? 0)
+    );
+    const localSteelLeft = getLocalAvailUnits('steel');
+    const remoteNeedUnits = Math.max(0, steelStillUnordered - localSteelLeft);
+    const remainingBudgetForRemote = Math.max(
+      0,
+      payerBudgetCap - payerCreditsSpent - payerMaterialsSpent
+    );
+    if (remoteNeedUnits > 0 && remainingBudgetForRemote > 0) {
+      const donors = findAssetSteelDonors(
+        state,
+        city,
+        c.owner,
+        c.x,
+        c.y,
+        fromStockUnits(remoteNeedUnits),
+        c.owner !== 'state',
+        { respectDonorStateReserve: true }
+      );
+      let remToOrder = remoteNeedUnits;
+      let remBudget = remainingBudgetForRemote;
+      for (const donor of donors) {
+        if (remToOrder <= 0 || remBudget <= 0) break;
+        const unitPrice = Math.max(0, donor.unitPriceCents);
+        const maxAffordUnits =
+          unitPrice > 0
+            ? Math.min(donor.unitsFixed, maxAffordableStockUnits(remBudget, unitPrice))
+            : donor.unitsFixed;
+        const sendUnits = Math.min(remToOrder, donor.unitsFixed, maxAffordUnits);
+        if (sendUnits <= 0) continue;
+        const shipment = dispatchCargoShipment(state, {
+          faction: c.faction,
+          sector: c.owner === 'state' ? 'public' : 'private',
+          sourceSector: donor.ownerKey === 'state' ? 'public' : 'private',
+          purpose: 'construction',
+          sourceCity: donor.city,
+          targetCityId: city.id,
+          targetX: c.x,
+          targetY: c.y,
+          targetProjectId: c.id,
+          resource: 'steel',
+          amount: fromStockUnits(sendUnits),
+          routeInfo: donor.route,
+          unitPriceCredits: fromCents(unitPrice),
+          prepaidCredits: 0,
+          sourceOwnerKey: donor.ownerKey,
+          targetOwnerKey: c.owner,
+          payerOwnerKey: c.owner,
+        });
+        if (!shipment) continue;
+        const actualUnits = toStockUnits(shipment.amount);
+        const priceCents = calcCostCents(actualUnits, unitPrice);
+        const sellerWallet = getOwnerRevenueWallet(donor.city, donor.ownerKey);
+        if (sellerWallet && priceCents > 0) {
+          const paid = paySettlement(
+            state,
+            payer,
+            sellerWallet,
+            priceCents,
+            `construction_material_remote:${c.id}:${donor.ownerKey}`,
+            ledger
+          );
+          if (paid < priceCents) {
+            // Rollback shipment if wallet ran short unexpectedly.
+            refundAndCancelCargoShipment(state, shipment, donor.city);
+            state.cargoShipments = (state.cargoShipments ?? []).filter((s) => s.id !== shipment.id);
+            if (paid > 0) {
+              paySettlement(state, sellerWallet, payer, paid, 'construction_material_remote_rollback', ledger);
+            }
+            break;
+          }
+          paidMaterialsTotal += paid;
+          c.paidMaterialCents += paid;
+          c.contributionsCents[c.owner] = (c.contributionsCents[c.owner] ?? 0) + paid;
+          remBudget = Math.max(0, remBudget - paid);
+        }
+        c.inTransitSteelUnits = Math.max(0, (c.inTransitSteelUnits ?? 0) + actualUnits);
+        dispatchedRemoteSteelUnits += actualUnits;
+        remToOrder -= actualUnits;
+      }
+    }
+  }
+
+  // Completion check at 100% (10,000 bps).
+  if (c.progressBps >= ASSET_CONSTRUCTION_PROGRESS_BPS) {
+    let resultAsset: PropertyAsset | undefined;
+    if (c.kind === 'open') {
+      const equity = normalizeEquityMap(c.contributionsCents);
+      if (totalEquityCents(equity) <= 0 && c.paidCreditsCents > 0) {
+        equity[c.owner] = c.paidCreditsCents;
+      }
+      resultAsset = createPropertyAsset(state, {
+        cityId: city.id,
+        hexId: c.hexId,
+        sector: c.sector,
+        units: c.targetUnits,
+        hardCap: c.hardCap,
+        equityCents: equity,
+        cashCents: 0,
+        resource: c.resource,
+        lastFundingSource: c.hasCoInvestors
+          ? 'investPool:co-invest'
+          : c.owner === 'state'
+            ? 'treasury'
+            : `investPool:${c.owner}`,
+      });
+      if (c.sector === 'security_hq') {
+        resultAsset.policeLoad = 0;
+        resultAsset.policeLegacyMigrated = true;
+      }
+      state.log.push(`Стройка завершена: открыт актив ${c.sector} (${c.targetUnits} ед.) в ${city.name}.`);
+    } else if (asset) {
+      const cap = getAssetHardCap(asset);
+      const added = Math.min(c.targetUnits, Math.max(0, cap - asset.units));
+      for (const k of OWNER_STOCK_ORDER) {
+        asset.equityCents[k] = (asset.equityCents[k] ?? 0) + Math.max(0, Math.trunc(c.contributionsCents[k] ?? 0));
+      }
+      asset.units += added;
+      if (c.owner !== 'state' && added > 0) {
+        asset.lastExpandedTurn = curTurn;
+      }
+      asset.lastFundingSource = c.hasCoInvestors
+        ? 'investPool:co-invest'
+        : c.owner === 'state'
+          ? 'treasury'
+          : `investPool:${c.owner}`;
+      resultAsset = asset;
+    }
+    c.waitReason = null;
+    state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== c.id);
+    return {
+      progressed: canCommitOnSite,
+      completed: true,
+      deltaBps: canCommitOnSite ? deltaBps : 0,
+      paidCreditsCents: paidCreditsTotal,
+      paidMaterialCents: paidMaterialsTotal,
+      dispatchedRemoteSteelUnits,
+      waitReason: null,
+      asset: resultAsset,
+    };
+  }
+
+  // Classify wait reason when unfinished.
+  let waitReason: AssetConstructionWaitReason = 'budget';
+  const nextNeedSteel = Math.max(
+    0,
+    cumConstructionMaterialForBps(c.requiredSteelUnits, Math.min(ASSET_CONSTRUCTION_PROGRESS_BPS, c.progressBps + 1)) -
+      c.consumedSteelUnits
+  );
+  const nextNeedHitech = Math.max(
+    0,
+    cumConstructionMaterialForBps(c.requiredHitechUnits, Math.min(ASSET_CONSTRUCTION_PROGRESS_BPS, c.progressBps + 1)) -
+      c.consumedHitechUnits
+  );
+  const coveredSteel = (c.bufferedSteelUnits ?? 0) + getLocalAvailUnits('steel');
+  if (nextNeedHitech > getLocalAvailUnits('hitech')) {
+    waitReason = 'hitech';
+  } else if (nextNeedSteel > coveredSteel) {
+    waitReason = (c.inTransitSteelUnits ?? 0) > 0 ? 'in_transit' : 'steel';
+  } else if ((c.inTransitSteelUnits ?? 0) > 0 && dispatchedRemoteSteelUnits > 0) {
+    waitReason = 'in_transit';
+  }
+  c.waitReason = waitReason;
+
+  if (!canCommitOnSite && dispatchedRemoteSteelUnits === 0) {
+    c.stalledTurns = (c.stalledTurns ?? 0) + 1;
+  }
+
+  return {
+    progressed: canCommitOnSite,
+    completed: false,
+    deltaBps: canCommitOnSite ? deltaBps : 0,
+    paidCreditsCents: paidCreditsTotal,
+    paidMaterialCents: paidMaterialsTotal,
+    dispatchedRemoteSteelUnits,
+    waitReason,
+  };
+}
+
+/**
+ * Process all player staged asset construction orders for `faction` in strict creation (FIFO) order.
+ * Called strictly AFTER city maintenance, wages, and economy turn so only leftover treasury is spent,
+ * while respecting critical state steel reserves.
+ */
+export function advancePlayerAssetConstructions(
+  state: GameState,
+  faction: number,
+  opts?: { cityId?: string; ledger?: MoneyTransferRecord[] }
+): { progressedCount: number; completedCount: number } {
+  const list = [...(state.assetConstructions ?? [])]
+    .filter(
+      (c) =>
+        c.origin === 'player' &&
+        c.faction === faction &&
+        (!opts?.cityId || c.cityId === opts.cityId)
+    )
+    .sort((a, b) => a.seq - b.seq);
+  let progressedCount = 0;
+  let completedCount = 0;
+  for (const c of list) {
+    const city = state.cities.find((item) => item.id === c.cityId);
+    if (!city || city.owner !== faction) {
+      if (c.status !== 'paused') {
+        c.status = 'paused';
+        c.waitReason = 'captured';
+      }
+      continue;
+    }
+    if (c.status !== 'active') continue;
+    const criticalUnits = getStateMaterialReserveUnits(state, city, 'steel');
+    const res = advanceAssetConstruction(state, c, {
+      ledger: opts?.ledger ?? state.lastTransferLedger,
+      criticalStateSteelReserveUnits: criticalUnits,
+      allowRemoteSteel: true,
+      requireMinFirstInstallment: false,
+    });
+    if (res.progressed) progressedCount++;
+    if (res.completed) completedCount++;
+  }
+  return { progressedCount, completedCount };
 }
 
 export interface SiteEvaluation {
@@ -3107,6 +3978,8 @@ export function runCityPropertyTurn(
     allowStateInvestment?: boolean;
     /** Shared set so each village trades with at most one city per global pass. */
     tradedVillageIds?: Set<string>;
+    /** If true, caller advances player staged constructions in a global FIFO pass across all cities. */
+    deferPlayerConstructions?: boolean;
   }
 ): CityTurnSummary {
   ensureStateMoneyCents(state);
@@ -7144,11 +8017,14 @@ export function runCityPropertyTurn(
         didDownsize = true;
         anyLossDownsized = true;
         summary.anyLossDownsized = true;
+        // Private AI staged expansions are cancelled without refund when the asset is downsized.
+        cancelAssetConstructionsForAsset(state, a.id, 'Стройка отменена: объект сокращён', 'private_ai');
         // Hysteresis cooldown: pause private AI from reopening/expanding this sector for 6 turns.
         if (!city.privateSectorCooldownUntil) city.privateSectorCooldownUntil = {};
         city.privateSectorCooldownUntil[a.sector] = (state.turn ?? 1) + 6;
       }
       if (a.units === 0) {
+        cancelAssetConstructionsForAsset(state, a.id, 'Стройка отменена: объект закрыт');
         const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
         const remCash = Math.max(0, a.cashCents);
         if (remCash > 0) {
@@ -7573,6 +8449,11 @@ export function runCityPropertyTurn(
     summary.totalInvestmentsCents = investResult.investedCents;
     summary.assetsExpanded = investResult.expandedCount;
     summary.assetsOpened = investResult.openedCount;
+  }
+
+  // Advance player staged orders for this city after wages, maintenance, and AI economy (unless deferred to faction FIFO pass).
+  if (!options?.deferPlayerConstructions && !isNeutral) {
+    advancePlayerAssetConstructions(state, city.owner, { cityId: city.id, ledger });
   }
 
   // --- STEP 7: Soft-Step Dynamic Market Price Update & authoritative marketStats ---
@@ -9847,6 +10728,13 @@ function runCityPaybackInvestment(
       const oc = openCandidates[i];
       if (owner === 'state' ? !oc.stateAllowed : !oc.privateAllowed) continue;
       if (targetSector && oc.sector !== targetSector) continue;
+      const ocHexId = oc.tile ? hexKey(oc.tile.x, oc.tile.y) : null;
+      if (findUnfinishedConstructionForTarget(state, city.id, 'open', { hexId: ocHexId, sector: oc.sector })) {
+        continue;
+      }
+      if (owner !== 'state' && countActivePrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) {
+        break;
+      }
       const isCgf = oc.sector === 'consumer_goods_factory';
       const isChainPiece = STEEL_CHAIN_SECTORS.has(oc.sector);
       const urgentCgf =
@@ -9941,8 +10829,47 @@ function runCityPaybackInvestment(
           continue;
         }
       } else if (!fundingPlan) {
-        pushOpenInsufficient(owner, budgetCents, budgetShort, walletBal, requiredCents, creditCost, materialCharge > 0, oc.sector);
-        continue;
+        // Full opening not affordable immediately: start a staged private AI construction if >= 10% first installment is achievable.
+        const stgRes = createAssetConstruction(state, {
+          cityId: city.id,
+          faction: city.owner,
+          origin: 'private_ai',
+          kind: 'open',
+          sector: oc.sector,
+          hexId: ocHexId,
+          x: oc.tile ? oc.tile.x : city.x,
+          y: oc.tile ? oc.tile.y : city.y,
+          hardCap: oc.hardCap,
+          targetUnits: oc.openSpec.starterUnits,
+          baseUnits: 0,
+          reserveRatio: 1,
+          owner,
+          totalCreditsCents: creditCost,
+          requiredSteelUnits: toStockUnits(matCheck.cost.steel),
+          requiredHitechUnits: toStockUnits(matCheck.cost.hitech),
+        });
+        const adv = advanceAssetConstruction(state, stgRes, {
+          ledger: opts.ledger,
+          freshOutput: opts.freshOutput,
+          maxBudgetCents: Math.max(0, budgetCents),
+          reserveFloorCents: OWNER_RESERVE_FLOORS[owner] ?? 1000,
+          criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(oc.sector, true),
+          requireMinFirstInstallment: true,
+          allowRemoteSteel: true,
+        });
+        if (!adv.progressed) {
+          state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== stgRes.id);
+          pushOpenInsufficient(owner, budgetCents, budgetShort, walletBal, requiredCents, creditCost, materialCharge > 0, oc.sector);
+          continue;
+        }
+        if (adv.completed) {
+          if (isCgf) consumerGoodsOpened = true;
+          if (isChainPiece) steelChainOpenedThisTurn = true;
+          recordNeedInvestment(oc.category);
+          openCandidates.splice(i, 1);
+          sortOpenCandidates();
+        }
+        return { spentCents: adv.paidCreditsCents + adv.paidMaterialCents, opened: adv.completed };
       }
 
       let appliedCoInvest: Partial<Record<SocialClassKey, number>> = {};
@@ -10149,6 +11076,10 @@ function runCityPaybackInvestment(
     if (!steelMillFlowDeficit && isAssetInStrongSurplus(state, city, a)) return 0;
     if ((a.lossStreak ?? 0) >= 3) return 0;
     if (getAssetExpandCooldownRemaining(a, curTurn) > 0) return 0;
+    if (owner !== 'state') {
+      if (findUnfinishedConstructionForTarget(state, city.id, 'expand', { assetId: a.id })) return 0;
+      if (countActivePrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) return 0;
+    }
     const cap = getAssetHardCap(a);
     if (a.units >= cap) return 0;
     convertBufferToUnits(a, reserveRatio, owner);
@@ -10274,7 +11205,53 @@ function runCityPaybackInvestment(
       // Unspent deposits stay strictly in investmentBufferByOwnerCents; equityCents changes only when units are built.
       depositAssetBufferByOwner(a, owner, transferred, city);
       a.lastFundingSource = fundingTag(owner);
+      const beforeUnits = a.units;
       convertBufferToUnits(a, reserveRatio, owner);
+      // If a full unit couldn't be converted immediately for private AI, try starting a staged expand construction (>= 10%).
+      if (
+        owner !== 'state' &&
+        a.units === beforeUnits &&
+        a.units < cap &&
+        !findUnfinishedConstructionForTarget(state, city.id, 'expand', { assetId: a.id }) &&
+        countActivePrivateConstructions(state, city.id) < MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY
+      ) {
+        const stepCost = unitCostCents(a.sector, a.units, reserveRatio, getBuilderWageMultiplier(city));
+        const matStepCost = computeAssetMaterialCost(a.sector, 1, false, a.units, reserveRatio);
+        const stg = createAssetConstruction(state, {
+          cityId: city.id,
+          faction: city.owner,
+          origin: 'private_ai',
+          kind: 'expand',
+          sector: a.sector,
+          hexId: a.hexId,
+          x: city.x,
+          y: city.y,
+          resource: a.resource,
+          hardCap: a.hardCap,
+          assetId: a.id,
+          targetUnits: 1,
+          baseUnits: a.units,
+          reserveRatio,
+          owner,
+          totalCreditsCents: stepCost,
+          requiredSteelUnits: toStockUnits(matStepCost.steel),
+          requiredHitechUnits: toStockUnits(matStepCost.hitech),
+        });
+        const adv = advanceAssetConstruction(state, stg, {
+          ledger: opts.ledger,
+          freshOutput: opts.freshOutput,
+          maxBudgetCents: Math.max(0, Math.trunc(budgetCents) - transferred),
+          reserveFloorCents: OWNER_RESERVE_FLOORS[owner] ?? 1000,
+          criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(a.sector, false),
+          requireMinFirstInstallment: true,
+          allowRemoteSteel: true,
+        });
+        if (!adv.progressed) {
+          state.assetConstructions = (state.assetConstructions ?? []).filter((item) => item.id !== stg.id);
+        } else if (adv.completed) {
+          expandedCount++;
+        }
+      }
     }
     return transferred;
   };
@@ -10545,7 +11522,133 @@ function runCityPaybackInvestment(
     const reserveFloor = OWNER_RESERVE_FLOORS[owner] ?? 1000;
     const spendShare = owner === 'state' ? 0.25 : confidenceShare;
     const avail = Math.max(0, getWalletBalanceCents(state, payer) - reserveFloor);
-    const maxBudget = Math.floor(avail * spendShare);
+    let maxBudget = Math.floor(avail * spendShare);
+
+    // Private AI staged constructions: freeze stalled/unprofitable, advance active, resume profitable frozen.
+    if (owner !== 'state' && (state.assetConstructions?.length ?? 0) > 0) {
+      const ownedPrivateConstructions = [...(state.assetConstructions ?? [])]
+        .filter((c) => c.cityId === city.id && c.origin === 'private_ai' && c.owner === owner)
+        .sort((a, b) => a.seq - b.seq);
+      const isForecastPositive = (c: AssetConstruction): boolean => {
+        if (c.kind === 'open' && (STEEL_CHAIN_SECTORS.has(c.sector) || isPowerPlantSector(c.sector))) return true;
+        const tile = getTileByHexId(state, c.hexId) ?? null;
+        const targetAsset = c.kind === 'expand' ? state.assets.find((a) => a.id === c.assetId && a.units > 0) ?? null : null;
+        const preview = computeCityPropertyPreview(state, city, c.sector, tile, targetAsset);
+        return preview.expectedNetPerUnitCents > 0;
+      };
+      const isExpandAssetUnprofitable = (c: AssetConstruction): boolean => {
+        if (c.kind !== 'expand') return false;
+        const target = state.assets.find((a) => a.id === c.assetId && a.units > 0);
+        if (!target) return false;
+        return (
+          (target.lossStreak ?? 0) > 0 ||
+          ((target.lastOperatingCostCents ?? 0) > 0 &&
+            isAssetOperatingLoss(target.lastRevenueCents ?? 0, target.lastOperatingCostCents ?? 0))
+        );
+      };
+      // 1) Freeze check + advance active
+      const justFrozenIds = new Set<string>();
+      for (const c of ownedPrivateConstructions) {
+        if (c.status !== 'active') continue;
+        if (c.kind === 'expand') {
+          const target = state.assets.find((a) => a.id === c.assetId && a.units > 0 && a.cityId === city.id);
+          if (!target) {
+            cancelAssetConstructionsForAsset(state, c.assetId ?? '', 'Стройка отменена: объект закрыт');
+            continue;
+          }
+          if (isExpandAssetUnprofitable(c)) {
+            c.status = 'frozen';
+            c.waitReason = 'frozen_unprofitable';
+            justFrozenIds.add(c.id);
+            continue;
+          }
+        }
+        if ((c.stalledTurns ?? 0) >= PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS) {
+          c.status = 'frozen';
+          c.waitReason = 'frozen_stalled';
+          justFrozenIds.add(c.id);
+          continue;
+        }
+        if (!isForecastPositive(c)) {
+          c.status = 'frozen';
+          c.waitReason = 'frozen_unprofitable';
+          justFrozenIds.add(c.id);
+          continue;
+        }
+        if (maxBudget <= 0) {
+          c.stalledTurns = (c.stalledTurns ?? 0) + 1;
+          c.waitReason = 'budget';
+          continue;
+        }
+        const adv = advanceAssetConstruction(state, c, {
+          ledger: opts.ledger,
+          freshOutput: opts.freshOutput,
+          maxBudgetCents: maxBudget,
+          reserveFloorCents: reserveFloor,
+          criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(c.sector, c.kind === 'open'),
+          requireMinFirstInstallment: true,
+          allowRemoteSteel: true,
+        });
+        const spent = adv.paidCreditsCents + adv.paidMaterialCents;
+        if (spent > 0) {
+          investedCents += spent;
+          maxBudget = Math.max(0, maxBudget - spent);
+        }
+        if (adv.completed) {
+          if (c.kind === 'open') openedCount++;
+          else expandedCount++;
+        }
+      }
+      // 2) Resume frozen constructions if slot is free and forecast/profitability recovered
+      for (const c of ownedPrivateConstructions) {
+        if (c.status !== 'frozen' || justFrozenIds.has(c.id)) continue;
+        if (countActivePrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) break;
+        if (c.kind === 'expand') {
+          const target = state.assets.find((a) => a.id === c.assetId && a.units > 0 && a.cityId === city.id);
+          if (!target) {
+            cancelAssetConstructionsForAsset(state, c.assetId ?? '', 'Стройка отменена: объект закрыт');
+            continue;
+          }
+          if (isExpandAssetUnprofitable(c)) continue;
+        }
+        if (!isForecastPositive(c)) continue;
+        if (c.waitReason === 'frozen_stalled') {
+          if (maxBudget <= 0) continue;
+          const probe = advanceAssetConstruction(state, { ...c, status: 'active' }, {
+            dryRun: true,
+            freshOutput: opts.freshOutput,
+            maxBudgetCents: maxBudget,
+            reserveFloorCents: reserveFloor,
+            criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(c.sector, c.kind === 'open'),
+            requireMinFirstInstallment: !c.downPaymentDone,
+          });
+          if (!probe.progressed) continue;
+        }
+        c.status = 'active';
+        c.stalledTurns = 0;
+        c.waitReason = null;
+        if (maxBudget > 0) {
+          const adv = advanceAssetConstruction(state, c, {
+            ledger: opts.ledger,
+            freshOutput: opts.freshOutput,
+            maxBudgetCents: maxBudget,
+            reserveFloorCents: reserveFloor,
+            criticalStateSteelReserveUnits: getCriticalReserveUnitsForSector(c.sector, c.kind === 'open'),
+            requireMinFirstInstallment: !c.downPaymentDone,
+            allowRemoteSteel: true,
+          });
+          const spent = adv.paidCreditsCents + adv.paidMaterialCents;
+          if (spent > 0) {
+            investedCents += spent;
+            maxBudget = Math.max(0, maxBudget - spent);
+          }
+          if (adv.completed) {
+            if (c.kind === 'open') openedCount++;
+            else expandedCount++;
+          }
+        }
+      }
+    }
 
     // 0a) Energy priority: when energyRatio < 0.95, try opening or expanding a power plant before expanding factories.
     let energyActionDone = false;
@@ -11007,10 +12110,8 @@ export function openHexAssetForOwner(
     return { ok: false, reason: 'Городской актив можно открыть только в городе' };
   }
   const hKey = def.isUrban ? null : hexKey(tile.x, tile.y);
-  if ((state.pendingAssetOrders ?? []).some((order) =>
-    order.cityId === city.id && order.kind === 'open' && order.hexId === hKey && order.sector === sector
-  )) {
-    return { ok: true, waitingForDelivery: true, reason: 'Открытие уже ожидает доставку стали' };
+  if (findUnfinishedConstructionForTarget(state, city.id, 'open', { hexId: hKey, sector })) {
+    return { ok: false, reason: 'Для этого объекта уже есть незавершённая стройка' };
   }
   const existingDuplicate = state.assets.some((a) => {
     if (!(def.isUrban ? a.cityId === city.id && a.hexId === null : a.hexId === hKey)) return false;
@@ -11130,12 +12231,23 @@ export function expandAssetForOwner(
   assetId: string,
   addUnits: number,
   owner: OwnerKey
-): { ok: boolean; reason?: string; costCents?: number; addedUnits?: number; materials?: AssetMaterialCost; waitingForDelivery?: boolean } {
+): {
+  ok: boolean;
+  reason?: string;
+  costCents?: number;
+  addedUnits?: number;
+  materials?: AssetMaterialCost;
+  waitingForDelivery?: boolean;
+  staged?: boolean;
+  constructionId?: string;
+  progressBps?: number;
+  waitReason?: AssetConstructionWaitReason;
+} {
   ensureStateMoneyCents(state);
   const asset = state.assets.find((a) => a.id === assetId && a.units > 0);
   if (!asset) return { ok: false, reason: 'Актив не найден' };
-  if ((state.pendingAssetOrders ?? []).some((order) => order.assetId === assetId && order.kind === 'expand')) {
-    return { ok: true, waitingForDelivery: true, reason: 'Расширение уже ожидает доставку стали' };
+  if (findUnfinishedConstructionForTarget(state, asset.cityId, 'expand', { assetId })) {
+    return { ok: false, reason: 'Для этого актива уже есть незавершённая стройка' };
   }
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (!city) return { ok: false, reason: 'Город не найден' };
@@ -11156,10 +12268,64 @@ export function expandAssetForOwner(
   const costCents = expansionRangeCostCents(asset.sector, asset.units, actualAdd, rRatio, getBuilderWageMultiplier(city));
   const payer = getOwnerWallet(city, owner);
   if (!payer) return { ok: false, reason: 'Нет кошелька владельца' };
+  const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
+  const mat = computeAssetMaterialCost(asset.sector, actualAdd, false, asset.units, rRatio);
+
+  // Player state orders are always staged: no 2-per-city cap, no 10% down-payment, no auto-freeze.
+  // First purchase happens immediately; if everything is affordable now, it completes right away.
+  if (owner === 'state') {
+    const construction = createAssetConstruction(state, {
+      cityId: city.id,
+      faction: city.owner,
+      origin: 'player',
+      kind: 'expand',
+      sector: asset.sector,
+      hexId: asset.hexId,
+      x: assetX,
+      y: assetY,
+      resource: asset.resource,
+      hardCap: asset.hardCap,
+      assetId: asset.id,
+      targetUnits: actualAdd,
+      baseUnits: asset.units,
+      reserveRatio: rRatio,
+      owner: 'state',
+      totalCreditsCents: costCents,
+      requiredSteelUnits: toStockUnits(mat.steel),
+      requiredHitechUnits: toStockUnits(mat.hitech),
+    });
+    const res = advanceAssetConstruction(state, construction, {
+      ledger: state.lastTransferLedger,
+      criticalStateSteelReserveUnits: 0,
+      allowRemoteSteel: true,
+      requireMinFirstInstallment: false,
+    });
+    if (res.completed) {
+      return {
+        ok: true,
+        costCents: res.paidCreditsCents,
+        addedUnits: actualAdd,
+        materials: mat,
+        waitingForDelivery: false,
+        staged: false,
+      };
+    }
+    return {
+      ok: true,
+      costCents: res.paidCreditsCents,
+      addedUnits: 0,
+      materials: mat,
+      waitingForDelivery: res.waitReason === 'in_transit',
+      staged: true,
+      constructionId: construction.id,
+      progressBps: construction.progressBps,
+      waitReason: res.waitReason,
+    };
+  }
+
   if (getWalletBalanceCents(state, payer) < costCents) {
     return { ok: false, reason: 'Недостаточно средств' };
   }
-  const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
   const matCheck = checkAssetMaterialCost(city, owner, asset.sector, actualAdd, false, state, assetX, assetY, asset.units, rRatio);
   if (!matCheck.ok) {
     return { ok: false, reason: matCheck.reason };
@@ -11207,10 +12373,8 @@ export function expandAssetForOwner(
   }
   asset.equityCents[owner] += paid;
   asset.units += actualAdd;
-  if (owner !== 'state') {
-    asset.lastExpandedTurn = state.turn ?? 1;
-  }
-  asset.lastFundingSource = owner === 'state' ? 'treasury' : `investPool:${owner}`;
+  asset.lastExpandedTurn = state.turn ?? 1;
+  asset.lastFundingSource = `investPool:${owner}`;
   return { ok: true, costCents: paid, addedUnits: actualAdd, materials: materialResult.cost };
 }
 
@@ -11295,6 +12459,7 @@ export function closeAssetAndLiquidate(
 ): boolean {
   const asset = state.assets.find((a) => a.id === assetId);
   if (!asset) return false;
+  cancelAssetConstructionsForAsset(state, assetId, 'Стройка отменена: объект закрыт');
   const transferLedger = ledger ?? state.lastTransferLedger;
   const city = state.cities.find((c) => c.id === asset.cityId);
   if (city) {
@@ -11367,9 +12532,13 @@ export function runFactionPropertyEconomyTurn(
         allowAIExpansion: options?.allowAIExpansion ?? true,
         allowStateInvestment: options?.allowStateInvestment ?? false,
         tradedVillageIds,
+        deferPlayerConstructions: true,
       })
     );
   }
+
+  // Advance player staged orders in global FIFO order strictly AFTER all cities' maintenance & wages.
+  advancePlayerAssetConstructions(state, faction, { ledger });
 
   const after = sumAllMoneyCents(state);
   const totalSalvagedCents = results.reduce((acc, r) => acc + r.salvagedCreditsCents, 0);

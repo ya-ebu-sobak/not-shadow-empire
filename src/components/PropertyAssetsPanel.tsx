@@ -12,6 +12,7 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  ASSET_CONSTRUCTION_PROGRESS_BPS,
   ASSET_SECTOR_LIST,
   SECTOR_DEFS,
   compareExpandVsOpen,
@@ -40,6 +41,7 @@ import {
   type AssetTurnFlows,
 } from '../game/propertyEconomy';
 import type {
+  AssetConstruction,
   AssetSector,
   City,
   GameAction,
@@ -61,6 +63,33 @@ function fmtFlow(value: number): string {
   if (Math.abs(value) >= 100) return Math.round(value).toString();
   const r = Number(value.toFixed(1));
   return Number.isInteger(r) ? r.toString() : r.toFixed(1);
+}
+
+function getConstructionStatusMeta(c: AssetConstruction): { label: string; cls: string } {
+  if (c.status === 'paused') {
+    return {
+      label: c.waitReason === 'captured' ? 'на паузе (захвачен)' : 'на паузе',
+      cls: 'text-[#F59E0B] border-[#F59E0B]/50 bg-[#F59E0B]/10',
+    };
+  }
+  if (c.status === 'frozen') {
+    return {
+      label: c.waitReason === 'frozen_stalled' ? 'заморожена (простой)' : 'заморожена',
+      cls: 'text-[#94A3B8] border-[#64748B]/50 bg-[#64748B]/10',
+    };
+  }
+  switch (c.waitReason) {
+    case 'steel':
+      return { label: 'ждёт сталь', cls: 'text-[#F59E0B] border-[#F59E0B]/50 bg-[#F59E0B]/10' };
+    case 'hitech':
+      return { label: 'ждёт электронику', cls: 'text-[#C084FC] border-[#C084FC]/50 bg-[#C084FC]/10' };
+    case 'in_transit':
+      return { label: 'в пути', cls: 'text-[#38BDF8] border-[#38BDF8]/50 bg-[#38BDF8]/10' };
+    case 'budget':
+      return { label: 'ждёт бюджет', cls: 'text-[#FCA5A5] border-[#EF4444]/50 bg-[#EF4444]/10' };
+    default:
+      return { label: 'в работе', cls: 'text-[#4ADE80] border-[#22C55E]/40 bg-[#22C55E]/10' };
+  }
 }
 
 function AssetSectorFlow({ sector }: { sector: AssetSector }) {
@@ -202,6 +231,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
   hideBulkDetailsControls = false,
 }) => {
   const [showOpenList, setShowOpenList] = useState(false);
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [expandTip, setExpandTip] = useState<ExpandTooltipState | null>(null);
   const expandTipRef = useRef<HTMLDivElement | null>(null);
   const [detailsState, setDetailsState] = useState<{
@@ -321,8 +351,17 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
     return out;
   }, [hideOpenList, regionCity, city, tile, assets, state, sectorFilter]);
 
-  if (!regionCity && assets.length === 0) return null;
-  if (hideOpenList && assets.length === 0) return null;
+  const openConstructions = useMemo(() => {
+    return (state.assetConstructions ?? []).filter((c) => {
+      if (c.kind !== 'open') return false;
+      if (city && includeAllCityAssets) return c.cityId === city.id;
+      if (city) return c.cityId === city.id && (c.hexId === null || c.hexId === hexId);
+      return c.hexId === hexId;
+    });
+  }, [state.assetConstructions, city, hexId, includeAllCityAssets]);
+
+  if (!regionCity && assets.length === 0 && openConstructions.length === 0) return null;
+  if (hideOpenList && assets.length === 0 && openConstructions.length === 0) return null;
 
   const isNeutral = (regionCity?.owner ?? tile.owner) < 0;
   const driftCents = state.lastMoneyDriftCents ?? 0;
@@ -442,10 +481,15 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const matCheck10 = regionCity
             ? checkAssetMaterialCost(regionCity, 'state', asset.sector, add10, false, state, tile.x, tile.y, asset.units, reserveRatio)
             : null;
-          const canExpand1 =
-            asset.units < cap && treasuryCents >= nextCost1 && Boolean(matCheck1?.ok);
-          const canExpand10 =
-            add10 > 0 && treasuryCents >= nextCost10 && Boolean(matCheck10?.ok);
+          const activeConstruction = (state.assetConstructions ?? []).find(
+            (c) => c.kind === 'expand' && c.assetId === asset.id
+          );
+          const hasPendingOrder = (state.pendingAssetOrders ?? []).some(
+            (o) => o.kind === 'expand' && o.assetId === asset.id
+          );
+          const hasUnfinished = Boolean(activeConstruction || hasPendingOrder);
+          const canExpand1 = asset.units < cap && !hasUnfinished;
+          const canExpand10 = add10 > 0 && !hasUnfinished;
           const matText1 = matCheck1 ? formatMatCost(matCheck1.cost.steel, matCheck1.cost.hitech) : '';
           const matText10 = matCheck10 ? formatMatCost(matCheck10.cost.steel, matCheck10.cost.hitech) : '';
           const dist =
@@ -484,22 +528,30 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
 
           const reason1 = isNeutral
             ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
-            : asset.units >= cap
-              ? asset.sector === 'recycler'
-                ? `Достигнут лимит утилизатора (${cap})`
-                : 'Достигнут предел гекса'
-              : treasuryCents < nextCost1
-                ? 'Недостаточно средств'
-                : matCheck1?.reason ?? undefined;
+            : hasUnfinished
+              ? 'Для этого актива уже есть незавершённая стройка'
+              : asset.units >= cap
+                ? asset.sector === 'recycler'
+                  ? `Достигнут лимит утилизатора (${cap})`
+                  : 'Достигнут предел гекса'
+                : treasuryCents < nextCost1
+                  ? 'Будет создан заказ: первая покупка сразу, остальное по ходам'
+                  : matCheck1?.reason
+                    ? `${matCheck1.reason} — заказ будет докупать сам`
+                    : undefined;
           const reason10 = isNeutral
             ? 'Нельзя расширять актив нейтрального города: сначала захватите город'
-            : add10 <= 0
-              ? asset.sector === 'recycler'
-                ? `Достигнут лимит утилизатора (${cap})`
-                : 'Достигнут предел гекса'
-              : treasuryCents < nextCost10
-                ? 'Недостаточно средств'
-                : matCheck10?.reason ?? undefined;
+            : hasUnfinished
+              ? 'Для этого актива уже есть незавершённая стройка'
+              : add10 <= 0
+                ? asset.sector === 'recycler'
+                  ? `Достигнут лимит утилизатора (${cap})`
+                  : 'Достигнут предел гекса'
+                : treasuryCents < nextCost10
+                  ? 'Будет создан заказ: первая покупка сразу, остальное по ходам'
+                  : matCheck10?.reason
+                    ? `${matCheck10.reason} — заказ будет докупать сам`
+                    : undefined;
 
           const expanded = isAssetExpanded(asset.id);
 
@@ -568,6 +620,87 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   </ul>
                 </div>
               )}
+
+              {activeConstruction && (() => {
+                const stMeta = getConstructionStatusMeta(activeConstruction);
+                const pct = Math.min(
+                  100,
+                  Math.max(0, Math.round((activeConstruction.progressBps / ASSET_CONSTRUCTION_PROGRESS_BPS) * 100))
+                );
+                const canManageOrder =
+                  canAct &&
+                  !isNeutral &&
+                  activeConstruction.origin === 'player' &&
+                  activeConstruction.faction === state.currentFaction;
+                const confirming = confirmCancelId === activeConstruction.id;
+                return (
+                  <div className="rounded border border-[#2A3B52] bg-[#0E1621] px-2 py-1.5 space-y-1 text-[10px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[#E2E8F0]">
+                        Расширение +{activeConstruction.targetUnits} ед. · {pct}%
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono ${stMeta.cls}`}>
+                        {stMeta.label}
+                      </span>
+                    </div>
+                    <div className="h-1 w-full rounded bg-[#0B0F14] overflow-hidden">
+                      <div
+                        className="h-full bg-[#38BDF8] transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    {canManageOrder && (
+                      <div className="flex items-center justify-end gap-1 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onDispatch({
+                              type: 'TOGGLE_PAUSE_ASSET_CONSTRUCTION',
+                              constructionId: activeConstruction.id,
+                            })
+                          }
+                          className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[#E2E8F0] text-[9.5px]"
+                        >
+                          {activeConstruction.status === 'paused' ? 'Продолжить' : 'Пауза'}
+                        </button>
+                        {confirming ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDispatch({
+                                  type: 'CANCEL_ASSET_CONSTRUCTION',
+                                  constructionId: activeConstruction.id,
+                                });
+                                setConfirmCancelId(null);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-[#7F1D1D] hover:bg-[#991B1B] text-[#FECACA] text-[9.5px]"
+                              title="Без возврата потраченных средств и материалов"
+                            >
+                              Подтвердить (без возврата)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelId(null)}
+                              className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[#94A3B8] text-[9.5px]"
+                            >
+                              Нет
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmCancelId(activeConstruction.id)}
+                            className="px-1.5 py-0.5 rounded bg-[#3B1D24] hover:bg-[#7F1D1D] text-[#FCA5A5] text-[9.5px]"
+                          >
+                            Отмена
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Equity ownership bar (4 classes: state / workers / specialists / elites) */}
               <div className="space-y-0.5">
@@ -831,6 +964,83 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           );
         })}
       </div>
+
+      {openConstructions.length > 0 && (
+        <div className="space-y-1.5 pt-1 border-t border-[#1E293B]">
+          {openConstructions.map((c) => {
+            const stMeta = getConstructionStatusMeta(c);
+            const pct = Math.min(
+              100,
+              Math.max(0, Math.round((c.progressBps / ASSET_CONSTRUCTION_PROGRESS_BPS) * 100))
+            );
+            const sectorName = SECTOR_DEFS[c.sector]?.name ?? c.sector;
+            const canManageOrder =
+              canAct && !isNeutral && c.origin === 'player' && c.faction === state.currentFaction;
+            const confirming = confirmCancelId === c.id;
+            return (
+              <div
+                key={c.id}
+                className="rounded border border-[#2A3B52] bg-[#0E1621] px-2 py-1.5 space-y-1 text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#E2E8F0] truncate">
+                    Стройка: {sectorName} (+{c.targetUnits} ед.) · {pct}%
+                  </span>
+                  <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono shrink-0 ${stMeta.cls}`}>
+                    {stMeta.label}
+                  </span>
+                </div>
+                <div className="h-1 w-full rounded bg-[#0B0F14] overflow-hidden">
+                  <div className="h-full bg-[#38BDF8]" style={{ width: `${pct}%` }} />
+                </div>
+                {canManageOrder && (
+                  <div className="flex items-center justify-end gap-1 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatch({ type: 'TOGGLE_PAUSE_ASSET_CONSTRUCTION', constructionId: c.id })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[#E2E8F0] text-[9.5px]"
+                    >
+                      {c.status === 'paused' ? 'Продолжить' : 'Пауза'}
+                    </button>
+                    {confirming ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDispatch({ type: 'CANCEL_ASSET_CONSTRUCTION', constructionId: c.id });
+                            setConfirmCancelId(null);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-[#7F1D1D] hover:bg-[#991B1B] text-[#FECACA] text-[9.5px]"
+                          title="Без возврата потраченных средств и материалов"
+                        >
+                          Подтвердить (без возврата)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelId(null)}
+                          className="px-1.5 py-0.5 rounded bg-[#1E293B] hover:bg-[#334155] text-[#94A3B8] text-[9.5px]"
+                        >
+                          Нет
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmCancelId(c.id)}
+                        className="px-1.5 py-0.5 rounded bg-[#3B1D24] hover:bg-[#7F1D1D] text-[#FCA5A5] text-[9.5px]"
+                      >
+                        Отмена
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {!hideOpenList && canAct && !isNeutral && candidateSectors.length > 0 && (
         <div className="pt-1 border-t border-[#1E293B]">

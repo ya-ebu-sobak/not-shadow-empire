@@ -1895,6 +1895,14 @@ export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
 /** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
 export const INVEST_BUFFER_CAP_STEPS = 2;
+/** Basis points representing 100% completion for staged asset constructions. */
+export const ASSET_CONSTRUCTION_PROGRESS_BPS = 10_000;
+/** Max simultaneously active private AI constructions per city (including pendingAssetOrders). */
+export const MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY = 2;
+/** Consecutive turns without progress after which a private AI construction freezes (preserving progress). */
+export const PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS = 12;
+/** Minimum first installment share (basis points) required before private AI starts a staged construction (10%). */
+export const PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS = 1000;
 /** Skip funding assets whose output stockpile is this many times above the city target. */
 export const OVERPRODUCTION_STOCK_TARGET_MULT = 2;
 export const PAYBACK_MAX_TURNS = 60;

@@ -42,7 +42,7 @@ import type {
   WalletAudit,
   WalletId,
 } from './types';
-import type { CityTurnSummary } from './propertyEconomy';
+import { summarizeCityPendingConstructions, type CityTurnSummary } from './propertyEconomy';
 
 const CLASS_KEYS: readonly SocialClassKey[] = ['workers', 'specialists', 'elites'];
 
@@ -477,10 +477,10 @@ export function buildLedgerFlowLines(
           ? 'private_ai'
           : /intercity_|shipment_|b2g_supply_procure/i.test(transfer.reason)
             ? 'prep'
-            : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages|co_invest(?:_rollback)?)|expand_asset|open_asset|action/i.test(transfer.reason)
-              ? 'action'
-              : /private_project_buy_materials|private_build_/i.test(transfer.reason)
-                ? 'construction'
+            : /^(staged_open|staged_expand|construction_wages|construction_material|construction_material_remote)|private_project_buy_materials|private_build_/i.test(transfer.reason)
+              ? 'construction'
+              : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages|co_invest(?:_rollback)?)|expand_asset|open_asset|action/i.test(transfer.reason)
+                ? 'action'
                 : 'economy';
     const key = [from, to, transfer.reason, stage].join('|');
     const existing = grouped.get(key);
@@ -1089,7 +1089,8 @@ function buildResourceSnapshotsForCities(
 function buildCitySummary(
   city: City,
   eco: EconomyBreakdown | null,
-  citySummary?: CityTurnSummary | null
+  citySummary?: CityTurnSummary | null,
+  stateRef?: Pick<GameState, 'assetConstructions' | 'pendingAssetOrders'>
 ): DebugCitySummary {
   const reg = eco?.regions.find((r) => r.cityId === city.id);
   const foodDeficit =
@@ -1260,6 +1261,7 @@ function buildCitySummary(
       count: ev.count,
       transferredCashCents: Math.trunc(ev.transferredCashCents),
     })),
+    pendingConstructions: stateRef ? summarizeCityPendingConstructions(stateRef, city.id) : undefined,
     issues,
   };
 }
@@ -1310,7 +1312,7 @@ function extractFundingEvents(
 ): DebugFundingEvent[] {
   const out: DebugFundingEvent[] = [];
   for (const t of ledger ?? []) {
-    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|police_upkeep|police_refund|police_takeover|invest|state_invest|co_invest(?:_rollback)?|loss_call):/i.test(t.reason);
+    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|staged_open|staged_expand|construction_wages|construction_material|construction_material_remote|police_upkeep|police_refund|police_takeover|invest|state_invest|co_invest(?:_rollback)?|loss_call):/i.test(t.reason);
     if (!isFunding) continue;
     const belongs =
       [...cityIds].some((cid) => t.from.includes(cid) || t.to.includes(cid) || t.reason.includes(cid)) ||
@@ -1408,7 +1410,7 @@ export function finalizeFactionTurnAudit(
   const stalledProjects = state.tiles.reduce((sum, tile) => sum + [...tile.buildingProjects, ...(tile.roadProject ? [tile.roadProject] : [])].filter((p) => p.faction === faction && Boolean(p.stalledReason)).length, 0) + ownedCities.filter((c) => c.construction?.stalledReason).length;
 
   const summaryByCity = new Map((citySummaries ?? []).map((s) => [s.cityId, s]));
-  const cities = ownedCities.map((c) => buildCitySummary(c, eco, summaryByCity.get(c.id) ?? null));
+  const cities = ownedCities.map((c) => buildCitySummary(c, eco, summaryByCity.get(c.id) ?? null, state));
   const ownedCityIdSet = new Set(ownedCities.map((c) => c.id));
   const workforceAvailable = cities.reduce((s, c) => s + c.availableWorkers, 0);
   const publicWorkforceUsed = cities.reduce((s, c) => s + c.publicWorkers, 0);
@@ -1728,7 +1730,7 @@ export function finalizeNeutralCityTurnAudit(
   const cityOverflows = sink.overflowEvents.filter((e) => e.cityId === city.id);
   const totalOverflowBlocked = r1(cityOverflows.reduce((s, e) => s + e.blocked, 0));
   const totalOverflowSold = r1(cityOverflows.reduce((s, e) => s + e.sold, 0));
-  const summary = buildCitySummary(city, eco, citySummary);
+  const summary = buildCitySummary(city, eco, citySummary, state);
 
   const cityMonetary: MonetaryAuditSnapshot | null = cityMon
     ? {

@@ -42,6 +42,10 @@ import {
   computeNextCityResourcePrice,
   computeNextCityResourcePriceCents,
   getBaseMarketPriceCents,
+  ASSET_CONSTRUCTION_PROGRESS_BPS,
+  MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY,
+  PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS,
+  PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS,
   getCityMarketPriceCents,
   unitCostCents,
 } from './constants';
@@ -73,8 +77,21 @@ import {
   openHexAssetForOwner,
   regenForestTimber,
   runCityClassMobility,
+  advanceAssetConstruction,
+  advancePlayerAssetConstructions,
+  cancelAssetConstruction,
+  cancelAssetConstructionsForAsset,
+  closeAssetAndLiquidate,
+  countActivePrivateConstructions,
+  createAssetConstruction,
+  findAssetSteelDonors,
+  findUnfinishedConstructionForTarget,
+  handleCityCaptureAssetConstructions,
   runCityPropertyTurn,
+  runFactionPropertyEconomyTurn,
   setAssetStateLoadPct,
+  summarizeCityPendingConstructions,
+  togglePauseAssetConstruction,
 } from './propertyEconomy';
 import { advanceNeutralCityArmies } from './neutralArmies';
 import {
@@ -119,8 +136,8 @@ import {
 } from './money';
 import { createSetupState, gameReducer, startGameState } from './reducer';
 import { classifyPoliceMaterialShortage, isCityFoodOrWaterDeficit } from './security';
-import { syncFactionStockpilesFromCities } from './logistics';
-import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey } from './hexMath';
+import { advanceCargoShipments, syncFactionStockpilesFromCities } from './logistics';
+import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, setRoadEdgeTier } from './hexMath';
 import {
   addWarehouseQty,
   calcCostCents,
@@ -4976,6 +4993,14 @@ test('steel_mill expansion is blocked by low inputRatio, lossStreak > 0, or raw 
   setPrivateStockTotal(city, 'coal', 500);
   city.marketPricesCents!.iron = getBaseMarketPriceCents('iron') + 100; // iron above base -> deficit
   city.marketPricesCents!.coal = getBaseMarketPriceCents('coal');
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  cityTile.deposit = {
+    type: 'iron',
+    richness: 2,
+    difficulty: 2,
+    reserves: 5000,
+    maxReserves: 5000,
+  };
 
   state.assets = [
     {
@@ -6477,3 +6502,506 @@ test('critical steel reserve is reduced only by explicit new-construction steel 
     'buying operational production inputs must not release construction reserve'
   );
 });
+
+test('staged construction: private AI cap counts pendingAssetOrders and excludes frozen and player orders', () => {
+  const state = makeStartedTestState(973);
+  const city = state.cities.find((c) => c.owner === state.currentFaction)!;
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+
+  createAssetConstruction(state, {
+    cityId: city.id,
+    faction: city.owner,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'farm',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 10_000,
+    requiredSteelUnits: toStockUnits(5),
+    requiredHitechUnits: 0,
+  });
+  const frozen = createAssetConstruction(state, {
+    cityId: city.id,
+    faction: city.owner,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'water',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 10_000,
+    requiredSteelUnits: toStockUnits(5),
+    requiredHitechUnits: 0,
+  });
+  frozen.status = 'frozen';
+  frozen.waitReason = 'frozen_stalled';
+
+  createAssetConstruction(state, {
+    cityId: city.id,
+    faction: city.owner,
+    origin: 'player',
+    kind: 'open',
+    sector: 'consumer_goods_factory',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'state',
+    totalCreditsCents: 10_000,
+    requiredSteelUnits: toStockUnits(5),
+    requiredHitechUnits: 0,
+  });
+
+  state.pendingAssetOrders.push({
+    id: 'leg-1',
+    cityId: city.id,
+    faction: city.owner,
+    owner: 'elites',
+    ownerKey: 'elites',
+    kind: 'open',
+    sector: 'farm',
+    units: 1,
+    hexId: '1,1',
+    x: 1,
+    y: 1,
+    hardCap: 50,
+    costCents: 5000,
+    paidCents: 0,
+    requiredSteel: 5,
+    localSteel: 0,
+    deliveredSteel: 0,
+    createdTurn: state.turn,
+  });
+
+  assert.equal(
+    countActivePrivateConstructions(state, city.id),
+    MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY,
+    'active private AI (1) + non-state pendingAssetOrder (1) = 2; frozen and player orders excluded'
+  );
+  const summary = summarizeCityPendingConstructions(state, city.id);
+  assert.equal(summary.active, 3);
+  assert.equal(summary.frozen, 1);
+  assert.equal(summary.paused, 0);
+  assert.equal(summary.waitReasons.frozen_stalled, 1);
+  assert.equal(summary.waitReasons.in_transit, 1);
+  assert.ok(findUnfinishedConstructionForTarget(state, city.id, 'open', { hexId: null, sector: 'water' }));
+});
+
+test('staged construction: private AI requires 10% min first installment, proportional materials, and zero drift', () => {
+  const state = makeStartedTestState(974);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assetConstructions = [];
+  city.classes!.workers.investPoolCents = 1_000_000;
+  setPublicStock(city, 'steel', 0);
+  setPrivateStockTotal(city, 'steel', 0);
+  setWarehouseQty(city, 'steel', 'workers', toStockUnits(2));
+  setPublicStock(city, 'hitech', 0);
+  setPrivateStockTotal(city, 'hitech', 0);
+
+  const moneyBefore = sumAllMoneyCents(state);
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'farm',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 100_000,
+    requiredSteelUnits: toStockUnits(40), // 2 steel = 5% < 10%
+    requiredHitechUnits: 0,
+  });
+
+  const denied = advanceAssetConstruction(state, c, {
+    requireMinFirstInstallment: true,
+    allowRemoteSteel: false,
+  });
+  assert.equal(denied.progressed, false, '5% steel must not pass 10% minimum first installment');
+  assert.equal(c.progressBps, 0);
+  assert.equal(c.paidCreditsCents, 0);
+
+  // Raise steel to 10 (25% >= 10%), still partial -> proportional purchase, no labor ahead of steel.
+  setWarehouseQty(city, 'steel', 'workers', toStockUnits(10));
+  const okStep = advanceAssetConstruction(state, c, {
+    requireMinFirstInstallment: true,
+    allowRemoteSteel: false,
+  });
+  assert.equal(okStep.progressed, true);
+  assert.equal(okStep.completed, false);
+  assert.ok(c.progressBps >= PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS && c.progressBps <= 2500);
+  assert.ok(c.consumedSteelUnits >= Math.ceil((c.requiredSteelUnits * c.progressBps) / ASSET_CONSTRUCTION_PROGRESS_BPS));
+  assert.equal(sumAllMoneyCents(state) - moneyBefore, 0, 'zero money drift on partial staged purchase');
+});
+
+test('staged construction: private AI freezes on stall/unprofitable expand, cancels on downsize/close without refund, preserves old equity', () => {
+  const state = makeStartedTestState(975);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assetConstructions = [];
+  city.classes!.workers.investPoolCents = 0; // no money to progress
+
+  const asset: PropertyAsset = {
+    id: 'st-freeze-farm',
+    cityId: city.id,
+    hexId: null,
+    sector: 'farm',
+    units: 5,
+    hardCap: 50,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    equityCents: { state: 0, workers: 50_000, specialists: 25_000, elites: 0 },
+    lossStreak: 2,
+  };
+  state.assets.push(asset);
+
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'expand',
+    sector: 'farm',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    assetId: asset.id,
+    targetUnits: 1,
+    baseUnits: 5,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 20_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+  c.progressBps = 2500;
+  c.paidCreditsCents = 5000;
+  c.contributionsCents.workers = 5000;
+  c.downPaymentDone = true;
+
+  runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
+  assert.equal(c.status, 'frozen', 'expanding an unprofitable asset must freeze');
+  assert.equal(c.waitReason, 'frozen_unprofitable');
+  assert.equal(c.progressBps, 2500, 'progress must be preserved when frozen');
+
+  // Verify stalledTurns >= 12 freezes a healthy private AI construction with positive forecast.
+  const openStall = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'steel_mill',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 20_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+  openStall.progressBps = 1500;
+  openStall.stalledTurns = PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS;
+  runCityPropertyTurn(state, city, { allowAIExpansion: true, allowStateInvestment: false });
+  assert.equal(openStall.status, 'frozen', '12 stalled turns must freeze private AI construction');
+  assert.equal(openStall.waitReason, 'frozen_stalled');
+
+  // Old equity is never lost (loss_call recapitalization during the turn can only add to it); closing cancels without refund.
+  assert.ok(asset.equityCents.workers >= 50_000);
+  assert.ok(asset.equityCents.specialists >= 25_000);
+  const workersPoolBeforeClose = city.classes!.workers.investPoolCents;
+  closeAssetAndLiquidate(state, asset.id);
+  assert.ok(!(state.assetConstructions ?? []).some((x) => x.assetId === asset.id), 'closing asset cancels construction');
+  assert.equal(city.classes!.workers.investPoolCents, workersPoolBeforeClose, 'no refund on cancel');
+});
+
+test('staged construction: player orders run FIFO, spend buffer first, have no 2-cap or 10% min, respect steel reserve', () => {
+  const state = makeStartedTestState(976);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assetConstructions = [];
+  state.treasuryCents[faction] = 500; // small treasury
+  setPublicStock(city, 'steel', 100);
+  setPublicStock(city, 'hitech', 100);
+
+  const a1: PropertyAsset = {
+    id: 'pl-fifo-1',
+    cityId: city.id,
+    hexId: null,
+    sector: 'farm',
+    units: 4,
+    hardCap: 50,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    equityCents: { state: 10_000, workers: 0, specialists: 0, elites: 0 },
+  };
+  const a2: PropertyAsset = {
+    id: 'pl-fifo-2',
+    cityId: city.id,
+    hexId: null,
+    sector: 'farm',
+    units: 4,
+    hardCap: 50,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    equityCents: { state: 10_000, workers: 0, specialists: 0, elites: 0 },
+  };
+  const a3: PropertyAsset = {
+    id: 'pl-fifo-3',
+    cityId: city.id,
+    hexId: null,
+    sector: 'farm',
+    units: 4,
+    hardCap: 50,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    equityCents: { state: 10_000, workers: 0, specialists: 0, elites: 0 },
+  };
+  state.assets.push(a1, a2, a3);
+
+  // Give a1 an accumulated buffer -> must be spent FIRST.
+  a1.investmentBufferCents = 10_000;
+  a1.investmentBufferByOwnerCents = { state: 10_000, workers: 0, specialists: 0, elites: 0 };
+
+  const moneyBefore = sumAllMoneyCents(state);
+  const r1 = expandAssetForOwner(state, a1.id, 1, 'state');
+  const r2 = expandAssetForOwner(state, a2.id, 1, 'state');
+  const r3 = expandAssetForOwner(state, a3.id, 1, 'state');
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, true);
+  // All 3 player orders allowed (no 2-per-city cap).
+  assert.ok(a1.investmentBufferCents < 10_000, 'accumulated investmentBufferCents must be spent first');
+  // Duplicate order on same asset rejected.
+  const dup = expandAssetForOwner(state, a2.id, 1, 'state');
+  assert.equal(dup.ok, false, 'only one unfinished construction per asset allowed');
+
+  // With plenty of money added, FIFO advances a2 (earlier seq) before a3.
+  const injectedCents = Math.max(0, 2000 - state.treasuryCents[faction]);
+  state.treasuryCents[faction] += injectedCents;
+  const c2 = (state.assetConstructions ?? []).find((c) => c.assetId === a2.id);
+  const c3 = (state.assetConstructions ?? []).find((c) => c.assetId === a3.id);
+  if (c2 && c3) {
+    const p2Before = c2.progressBps;
+    const p3Before = c3.progressBps;
+    advancePlayerAssetConstructions(state, faction);
+    assert.ok(c2.progressBps > p2Before, 'first queued player order must be served first');
+    assert.equal(c3.progressBps, p3Before, 'later queued player order waits while earlier consumes budget');
+  }
+  assert.equal(sumAllMoneyCents(state) - moneyBefore - injectedCents, 0, 'player staged orders preserve zero drift');
+});
+
+test('staged construction: capture pauses foreign player order; manual pause/cancel work without refund', () => {
+  const state = makeStartedTestState(977);
+  const faction = state.currentFaction;
+  const otherFaction = state.players.findIndex((_, idx) => idx !== faction);
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assetConstructions = [];
+
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'player',
+    kind: 'open',
+    sector: 'farm',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'state',
+    totalCreditsCents: 20_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+
+  // Manual pause / resume
+  assert.equal(togglePauseAssetConstruction(state, c.id, faction).status, 'paused');
+  assert.equal(c.waitReason, 'paused');
+  assert.equal(togglePauseAssetConstruction(state, c.id, faction).status, 'active');
+
+  // Capture pauses previous owner's order and blocks conqueror from toggling/cancelling it.
+  city.owner = otherFaction >= 0 ? otherFaction : 1;
+  handleCityCaptureAssetConstructions(state, city.id, faction, city.owner);
+  assert.equal(c.status, 'paused');
+  assert.equal(c.waitReason, 'captured');
+  assert.equal(togglePauseAssetConstruction(state, c.id, city.owner).ok, false);
+  assert.equal(cancelAssetConstruction(state, c.id, city.owner).ok, false);
+
+  // Restore owner and verify cancel removes construction with no refund.
+  city.owner = faction;
+  const treasBefore = state.treasuryCents[faction];
+  assert.equal(cancelAssetConstruction(state, c.id, faction).ok, true);
+  assert.equal((state.assetConstructions ?? []).length, 0);
+  assert.equal(state.treasuryCents[faction], treasBefore);
+});
+
+test('staged construction: intercity steel pull respects donor reserves and delivers into bufferedSteelUnits', () => {
+  const state = makeStartedTestState(978);
+  const faction = state.currentFaction;
+  if (!state.roadEdges) state.roadEdges = {};
+  const factionCities = state.cities.filter((c) => c.owner === faction);
+  const targetCity = factionCities[0];
+  let donorCity = factionCities[1];
+  if (!donorCity) {
+    const [nbx, nby] = getNeighbors(targetCity.x, targetCity.y, state.width, state.height)[0];
+    donorCity = structuredClone(targetCity);
+    donorCity.id = 'donor-city-test';
+    donorCity.name = 'Donor';
+    donorCity.isCapital = false;
+    donorCity.x = nbx;
+    donorCity.y = nby;
+    state.cities.push(donorCity);
+    const t = state.tiles[donorCity.y * state.width + donorCity.x];
+    t.owner = faction;
+    t.regionCityId = donorCity.id;
+    t.terrain = 1;
+  }
+  // Ensure direct road connection between target and donor so findLogisticsRoute succeeds.
+  const startKey = hexKey(targetCity.x, targetCity.y);
+  const goalKey = hexKey(donorCity.x, donorCity.y);
+  const queue: string[] = [startKey];
+  const prev = new Map<string, string | null>([[startKey, null]]);
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (cur === goalKey) break;
+    const [cx, cy] = cur.split(',').map(Number);
+    for (const [nbx, nby] of getNeighbors(cx, cy, state.width, state.height)) {
+      const nk = hexKey(nbx, nby);
+      if (prev.has(nk)) continue;
+      prev.set(nk, cur);
+      queue.push(nk);
+    }
+  }
+  for (let cur: string | null = goalKey; cur; cur = prev.get(cur) ?? null) {
+    const [cx, cy] = cur.split(',').map(Number);
+    const tile = state.tiles[cy * state.width + cx];
+    tile.owner = faction;
+    if (tile.terrain === 0) tile.terrain = 1;
+    const p = prev.get(cur);
+    if (p) {
+      const [px, py] = p.split(',').map(Number);
+      setRoadEdgeTier(state.roadEdges, cx, cy, px, py, 2);
+    }
+  }
+  state.tiles[donorCity.y * state.width + donorCity.x].owner = faction;
+
+  setPublicStock(targetCity, 'steel', 0);
+  setPrivateStockTotal(targetCity, 'steel', 0);
+  setPublicStock(donorCity, 'steel', 200);
+  setPrivateStockTotal(donorCity, 'steel', 0);
+  donorCity.avgConsumption = { ...donorCity.avgConsumption, steel: 5 };
+  state.autoTradeRules![faction] = {
+    steel: { sellBalancePct: 100, sellAboveStock: 100 },
+  };
+  state.cargoShipments = [];
+  state.assetConstructions = [];
+  state.treasuryCents[faction] = 500_000;
+
+  const donors = findAssetSteelDonors(state, targetCity, 'state', targetCity.x, targetCity.y, 150, false, {
+    respectDonorStateReserve: true,
+  });
+  const totalDonorSteel = donors.reduce((s, d) => s + fromStockUnits(d.unitsFixed), 0);
+  assert.ok(totalDonorSteel <= 100.01, `donor reserve (100) must be protected, got ${totalDonorSteel}`);
+
+  // Run staged construction requiring 10 steel with zero local steel -> dispatches remote cargo.
+  const c = createAssetConstruction(state, {
+    cityId: targetCity.id,
+    faction,
+    origin: 'player',
+    kind: 'open',
+    sector: 'farm',
+    hexId: null,
+    x: targetCity.x,
+    y: targetCity.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'state',
+    totalCreditsCents: 10_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+  const moneyBefore = sumAllMoneyCents(state);
+  const adv = advanceAssetConstruction(state, c, {
+    allowRemoteSteel: true,
+    requireMinFirstInstallment: false,
+  });
+  assert.ok(adv.dispatchedRemoteSteelUnits > 0, 'should dispatch remote steel shipment');
+  assert.equal(c.inTransitSteelUnits, adv.dispatchedRemoteSteelUnits);
+  assert.equal(sumAllMoneyCents(state) - moneyBefore, 0, 'immediate remote steel payment has zero drift');
+
+  // Advance cargo until arrived -> moves into bufferedSteelUnits.
+  for (let i = 0; i < 20 && (c.inTransitSteelUnits ?? 0) > 0; i++) {
+    advanceCargoShipments(state, faction);
+  }
+  assert.equal(c.inTransitSteelUnits, 0);
+  assert.ok(c.bufferedSteelUnits > 0, 'arrived steel must enter bufferedSteelUnits');
+});
+
+test('staged construction: legacy save without assetConstructions runs cleanly and ledger classifies construction stage', () => {
+  const state = makeStartedTestState(979);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  delete state.assetConstructions;
+  delete state.nextAssetConstructionId;
+
+  const summary = runFactionPropertyEconomyTurn(state, faction);
+  assert.ok(summary.length > 0);
+  assert.equal(state.lastMoneyDriftCents, 0);
+
+  const relevant = new Set([`state:${faction}`, `wallet:workers:${city.id}`]);
+  const lines = buildLedgerFlowLines(
+    [
+      {
+        turn: state.turn,
+        from: `state:${faction}`,
+        to: `wallet:workers:${city.id}`,
+        amountCents: 500,
+        reason: 'staged_expand:asset-1:state',
+      },
+      {
+        turn: state.turn,
+        from: `state:${faction}`,
+        to: `wallet:workers:${city.id}`,
+        amountCents: 300,
+        reason: 'construction_material_remote:ac-1:workers',
+      },
+    ],
+    relevant
+  );
+  assert.equal(lines.length, 2);
+  assert.ok(lines.every((l) => l.stage === 'construction'), 'staged construction reasons must classify as construction');
+});
+

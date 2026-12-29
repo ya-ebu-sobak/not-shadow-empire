@@ -589,6 +589,88 @@ export interface PendingPropertyAssetOrder {
   };
 }
 
+export type AssetConstructionKind = 'open' | 'expand';
+export type AssetConstructionStatus = 'active' | 'frozen' | 'paused';
+export type AssetConstructionWaitReason =
+  | 'steel'
+  | 'hitech'
+  | 'budget'
+  | 'in_transit'
+  | 'paused'
+  | 'frozen_stalled'
+  | 'frozen_unprofitable'
+  | 'captured'
+  | null;
+
+export interface AssetConstruction {
+  id: string;
+  cityId: string;
+  /** Owning faction at creation time (checked on city capture so new owner never claims foreign orders). */
+  faction: number;
+  origin: 'private_ai' | 'player';
+  kind: AssetConstructionKind;
+  sector: AssetSector;
+  hexId: string | null;
+  x: number;
+  y: number;
+  resource?: RawResourceType;
+  hardCap: number | null;
+  /** Target asset id for `expand` constructions. */
+  assetId?: string;
+  /** Units to add (`expand`) or create (`open`) at 100%. */
+  targetUnits: number;
+  /** Starting unit count used for cost quoting (0 for `open`). */
+  baseUnits: number;
+  reserveRatio: number;
+  /** Lead owner key ('state' for player orders, social class key for private AI). */
+  owner: OwnerKey;
+  /** Monotonic completion progress in integer basis points (0..10_000). */
+  progressBps: number;
+  /** Total quoted labor/build credits in integer cents. */
+  totalCreditsCents: number;
+  /** Cumulative labor/build credits already paid directly to builders (integer cents). */
+  paidCreditsCents: number;
+  /** Required steel in integer stock units (STOCK_SCALE = 100). */
+  requiredSteelUnits: number;
+  /** Steel already consumed locally or from arrived shipments into completed progress (stock units). */
+  consumedSteelUnits: number;
+  /** Remote steel already paid and dispatched in transit (stock units). */
+  inTransitSteelUnits: number;
+  /** Arrived remote steel waiting on site for labor payment/progress advancement (stock units). */
+  bufferedSteelUnits: number;
+  /** Required electronics (hitech) in integer stock units. */
+  requiredHitechUnits: number;
+  /** Electronics already consumed into completed progress (stock units). */
+  consumedHitechUnits: number;
+  /** Actual credits paid per owner (labor + materials) for exact equity calculation at completion. */
+  contributionsCents: EquityMap;
+  /** Cumulative material costs paid (integer cents). */
+  paidMaterialCents: number;
+  status: AssetConstructionStatus;
+  waitReason: AssetConstructionWaitReason;
+  createdTurn: number;
+  lastProgressTurn: number;
+  /** Consecutive turns with zero progress (private AI auto-freezes at 12). */
+  stalledTurns: number;
+  /** Whether the 10% minimum first installment was completed (private AI). */
+  downPaymentDone?: boolean;
+  /** Monotonic sequence for strict FIFO player order processing. */
+  seq: number;
+  /** Whether private AI co-investment used multiple classes. */
+  hasCoInvestors?: boolean;
+  roadPlan?: {
+    pathTiles: { x: number; y: number }[];
+    neededTiles: { x: number; y: number }[];
+  };
+}
+
+export interface CityPendingConstructionsSummary {
+  active: number;
+  frozen: number;
+  paused: number;
+  waitReasons: Record<string, number>;
+}
+
 export type MarketPricePressure = 'deficit' | 'surplus' | 'balanced';
 
 export type ServiceKey =
@@ -1339,6 +1421,8 @@ export interface GameState {
   nextShipmentId?: number;
   nextPendingAssetOrderId?: number;
   pendingAssetOrders?: PendingPropertyAssetOrder[];
+  nextAssetConstructionId?: number;
+  assetConstructions?: AssetConstruction[];
   autoProcurePrivate: boolean[];
   autoProcureEnergy?: boolean[];
   autoProcureLogistics?: boolean[];
@@ -1544,6 +1628,7 @@ export interface DebugCitySummary {
   policeShortfallCents?: number;
   policeInvestStopReason?: string;
   policeInvestStopDetail?: PoliceMaterialShortageDetail;
+  pendingConstructions?: CityPendingConstructionsSummary;
   consumerGoodsOpenBlockReason?: string;
   steelChainOpenBlockReason?: string;
   issues: string[];
@@ -1724,6 +1809,8 @@ export type GameAction =
   | { type: 'CANCEL_CARGO_SHIPMENT'; shipmentId: string }
   | { type: 'OPEN_HEX_ASSET'; x: number; y: number; sector: AssetSector; resource?: RawResourceType }
   | { type: 'EXPAND_ASSET'; assetId: string; units: number }
+  | { type: 'TOGGLE_PAUSE_ASSET_CONSTRUCTION'; constructionId: string }
+  | { type: 'CANCEL_ASSET_CONSTRUCTION'; constructionId: string }
   | { type: 'BUY_ASSET_SHARES'; assetId: string; amountCents: number; fromOwner?: OwnerKey }
   | { type: 'SELL_ASSET_SHARES'; assetId: string; amountCents: number; toOwner?: OwnerKey }
   | { type: 'SET_ASSET_STATE_LOAD'; assetId: string; stateLoadPct: number }

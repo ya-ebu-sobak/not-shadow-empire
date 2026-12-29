@@ -7,10 +7,11 @@ import {
   getCityServicePriceCents,
 } from '../src/game/constants.ts';
 import { createSetupState, gameReducer, startGameState } from '../src/game/reducer.ts';
-import { getRuinsRemaining } from '../src/game/propertyEconomy.ts';
+import { getRuinsRemaining, summarizeCityPendingConstructions } from '../src/game/propertyEconomy.ts';
 import { getWarehouseTotal } from '../src/game/warehouse.ts';
 import { sumAllMoneyCents } from '../src/game/money.ts';
 import type {
+  CityPendingConstructionsSummary,
   GameState,
   MoneyTransferRecord,
   PhysicalResourceKey,
@@ -38,6 +39,7 @@ interface CityCheckpoint {
   cityBuildingsCount: number;
   hexBuildingsCount: number;
   ruinsRemaining: number;
+  pendingConstructions: CityPendingConstructionsSummary;
 }
 
 interface TurnCheckpoint {
@@ -218,6 +220,7 @@ function captureCheckpoint(
       cityBuildingsCount: cityB,
       hexBuildingsCount: hexB,
       ruinsRemaining: round2(ruinsByCity.get(city.id) ?? 0),
+      pendingConstructions: summarizeCityPendingConstructions(state, city.id),
     };
   }
 
@@ -450,6 +453,13 @@ function printSummary(report: SimReport): void {
     console.log(`    prices: ${keyPrices} | hosp=${(c.servicePricesCents.hospital / 100).toFixed(2)}`);
     console.log(`    stocks: ${keyStocks}`);
     if (defKeys) console.log(`    deficits(turns): ${defKeys}`);
+    const pc = c.pendingConstructions;
+    if (pc && (pc.active > 0 || pc.frozen > 0 || pc.paused > 0)) {
+      const reasons = Object.entries(pc.waitReasons)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(', ');
+      console.log(`    constr: active=${pc.active} frozen=${pc.frozen} paused=${pc.paused}${reasons ? ` (${reasons})` : ''}`);
+    }
   }
 }
 

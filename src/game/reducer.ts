@@ -156,6 +156,9 @@ import {
   tradeAssetEquity,
   completePendingAssetSteelOrders,
   cancelPendingAssetSteelOrder,
+  handleCityCaptureAssetConstructions,
+  togglePauseAssetConstruction,
+  cancelAssetConstruction,
 } from './propertyEconomy';
 import {
   clampSpecialistWageCents,
@@ -1396,6 +1399,8 @@ function moveUnitStepToTile(
     if (city.construction) {
       city.construction.supplyCityId = city.id;
     }
+    // Pause previous owner's player asset construction orders so the conqueror never inherits them.
+    handleCityCaptureAssetConstructions(next, city.id, previousCityOwner, unit.owner);
     // Disband the neutral city's privately funded militia on capture; survivors rejoin civilians.
     const disbandedMilitia = Math.max(0, city.neutralArmy?.personnel ?? 0);
     const militiaUnitId = city.neutralArmy?.unitId;
@@ -2321,6 +2326,8 @@ const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
   'BUY_ASSET_SHARES',
   'SELL_ASSET_SHARES',
   'TOGGLE_PAUSE_ASSET',
+  'TOGGLE_PAUSE_ASSET_CONSTRUCTION',
+  'CANCEL_ASSET_CONSTRUCTION',
   'CLOSE_ASSET',
 ]);
 
@@ -2366,6 +2373,10 @@ function describeEconomicAction(action: GameAction): string {
       return `Продажа доли актива ${action.assetId} (${fromCents(action.amountCents).toFixed(2)} Кр)`;
     case 'TOGGLE_PAUSE_ASSET':
       return `Пауза актива ${action.assetId}`;
+    case 'TOGGLE_PAUSE_ASSET_CONSTRUCTION':
+      return `Пауза стройки ${action.constructionId}`;
+    case 'CANCEL_ASSET_CONSTRUCTION':
+      return `Отмена стройки ${action.constructionId}`;
     case 'CLOSE_ASSET':
       return `Закрытие актива ${action.assetId}`;
     default:
@@ -3736,6 +3747,23 @@ function gameReducerCore(
         next.log = next.log.slice(-10);
         return next;
       }
+      if (res.staged) {
+        syncFactionStockpilesFromCities(next, next.currentFaction);
+        const pct = Math.round((res.progressBps ?? 0) / 100);
+        const waitLabel =
+          res.waitReason === 'steel'
+            ? 'ждёт сталь'
+            : res.waitReason === 'hitech'
+              ? 'ждёт электронику'
+              : res.waitReason === 'in_transit'
+                ? 'в пути'
+                : res.waitReason === 'paused'
+                  ? 'на паузе'
+                  : 'ждёт бюджет';
+        next.log.push(`Заказано расширение актива ${action.assetId} (+${action.units} ед.): ${pct}%, ${waitLabel}${res.costCents ? ` (−${fromCents(res.costCents).toFixed(2)} Кр)` : ''}.`);
+        next.log = next.log.slice(-10);
+        return next;
+      }
       if (res.waitingForDelivery) {
         syncFactionStockpilesFromCities(next, next.currentFaction);
         next.log.push(res.reason ?? `Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
@@ -3801,6 +3829,24 @@ function gameReducerCore(
       const ownerCity = next.cities.find((c) => c.id === asset.cityId);
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       asset.paused = !asset.paused;
+      return next;
+    }
+    case 'TOGGLE_PAUSE_ASSET_CONSTRUCTION': {
+      const next = structuredClone(state);
+      const res = togglePauseAssetConstruction(next, action.constructionId, next.currentFaction);
+      if (!res.ok) {
+        next.log.push(res.reason ?? 'Не удалось изменить статус стройки');
+        next.log = next.log.slice(-10);
+      }
+      return next;
+    }
+    case 'CANCEL_ASSET_CONSTRUCTION': {
+      const next = structuredClone(state);
+      const res = cancelAssetConstruction(next, action.constructionId, next.currentFaction);
+      if (!res.ok) {
+        next.log.push(res.reason ?? 'Не удалось отменить стройку');
+      }
+      next.log = next.log.slice(-10);
       return next;
     }
     case 'CLOSE_ASSET': {
