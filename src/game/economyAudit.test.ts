@@ -57,6 +57,7 @@ import {
   balanceCityStartingEconomy,
   canOpenSteelMill,
   checkAssetMaterialCost,
+  checkChainedProductionPreflight,
   computeAssetTurnFlows,
   computeCityFreeCoal,
   computeCityFullDemandBalance,
@@ -8634,6 +8635,8 @@ test('resource selection: private AI opens hitech_fab on persistent hitech defic
   setPrivateStockTotal(city, 'water', 5_000);
   setPrivateStockTotal(city, 'fuel', 5_000);
   setPrivateStockTotal(city, 'goods', 5_000);
+  setPrivateStockTotal(city, 'rare', 500);
+  setPrivateStockTotal(city, 'oil', 500);
   setPrivateStockTotal(city, 'steel', 5_000);
   setPublicStock(city, 'steel', 5_000);
   setPrivateStockTotal(city, 'hitech', 0);
@@ -9409,4 +9412,434 @@ test('overstocked state retail asset with zero retail revenue buys no inputs and
     false,
     'paused state factory must not request loss_call'
   );
+});
+
+test('open_core never opens a duplicate consumer_goods_factory under surplus pause, loss_call, or active construction', () => {
+  const setupBase = (seed: number) => {
+    const state = makeStartedTestState(seed);
+    state.turn = 15; // divisible by state autopilot cadence
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.villages = [];
+    state.units = [];
+    state.assetConstructions = [];
+    state.pendingAssetOrders = [];
+    city.pop = 20_000;
+    city.civTier = 2;
+    const cls = ensureCityClasses(city);
+    cls.workers.pop = 15_000;
+    cls.specialists.pop = 4_000;
+    cls.elites.pop = 1_000;
+    for (const ck of ['workers', 'specialists', 'elites'] as const) {
+      cls[ck].walletCents = 500_000;
+      cls[ck].investPoolCents = 0; // isolate state open_core path
+    }
+    syncCityLegacyMirrors(city);
+    state.autoTradeRules![faction] = {}; // state goods sale disabled so tradable goods stock is 0
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    setPublicStock(city, 'steel', 2_000);
+    setPublicStock(city, 'goods', 5_000); // large state warehouse surplus
+    const ceilingGoodsPrice = Math.round(getBaseMarketPriceCents('goods') * PRICE_MAX_MULT);
+    city.marketPricesCents = { ...(city.marketPricesCents ?? {}), goods: ceilingGoodsPrice };
+    city.marketPrices = { ...(city.marketPrices ?? {}), goods: ceilingGoodsPrice / 100 };
+    state.treasuryCents[faction] = 20_000_000;
+    syncDisplayCreditsFromCents(state);
+    const power: PropertyAsset = {
+      id: `dup-cgf-power-${seed}`,
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'solar_panel',
+      units: 80,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+      lossStreak: 0,
+    };
+    return { state, faction, city, power };
+  };
+
+  // Case A: existing factory auto-paused due to surplus
+  {
+    const { state, city, power } = setupBase(2501);
+    const cgf: PropertyAsset = {
+      id: 'existing-cgf-surplus',
+      cityId: city.id,
+      hexId: null,
+      sector: 'consumer_goods_factory',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      paused: true,
+      autoPaused: true,
+      autoPausedReason: 'surplus',
+      lastOutput: 12,
+      lastInputRatio: 1,
+      cashCents: 0,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 200_000, workers: 0, specialists: 0, elites: 0 },
+      lossStreak: 0,
+    };
+    state.assets = [power, cgf];
+    const moneyBefore = sumAllMoneyCents(state);
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: true,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0);
+    assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, moneyBefore);
+    assert.equal(
+      state.assets.filter((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory').length,
+      1,
+      'must not open a second consumer_goods_factory when existing one is surplus-paused'
+    );
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith('open_core:consumer_goods_factory:state')),
+      false,
+      'must not execute open_core:consumer_goods_factory:state for surplus-paused duplicate'
+    );
+  }
+
+  // Case B: existing factory is unprofitable / on loss_call
+  {
+    const { state, city, power } = setupBase(2502);
+    setPublicStock(city, 'goods', 0);
+    const cgf: PropertyAsset = {
+      id: 'existing-cgf-loss',
+      cityId: city.id,
+      hexId: null,
+      sector: 'consumer_goods_factory',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      paused: false,
+      autoPaused: false,
+      lastOutput: 5,
+      lastInputRatio: 1,
+      lastRevenueCents: 1_000,
+      lastOperatingCostCents: 5_000,
+      cashCents: 0,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 200_000, workers: 0, specialists: 0, elites: 0 },
+      lossStreak: 2,
+    };
+    state.assets = [power, cgf];
+    const moneyBefore = sumAllMoneyCents(state);
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: true,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0);
+    assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, moneyBefore);
+    assert.equal(
+      state.assets.filter((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory').length,
+      1,
+      'must not open a second consumer_goods_factory when existing one is unprofitable/loss_call'
+    );
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith('open_core:consumer_goods_factory:state')),
+      false,
+      'must not execute open_core:consumer_goods_factory:state when existing factory is unprofitable'
+    );
+  }
+
+  // Case C: existing consumer_goods_factory already under construction
+  {
+    const { state, city, faction, power } = setupBase(2503);
+    setPublicStock(city, 'goods', 0);
+    state.assets = [power];
+    const existingOrder = createAssetConstruction(state, {
+      cityId: city.id,
+      faction,
+      origin: 'player',
+      kind: 'open',
+      sector: 'consumer_goods_factory',
+      hexId: null,
+      x: city.x,
+      y: city.y,
+      hardCap: null,
+      targetUnits: 10,
+      baseUnits: 0,
+      reserveRatio: 1,
+      owner: 'state',
+      totalCreditsCents: 200_000,
+      requiredSteelUnits: toStockUnits(100),
+      requiredHitechUnits: 0,
+    });
+    existingOrder.status = 'paused';
+    const moneyBefore = sumAllMoneyCents(state);
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: true,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0);
+    assert.equal(sumAllMoneyCents(state) - summary.salvagedCreditsCents, moneyBefore);
+    assert.equal(
+      state.assets.filter((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory').length,
+      0,
+      'must not open a second consumer_goods_factory while one is under construction'
+    );
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith('open_core:consumer_goods_factory:state')),
+      false,
+      'must not execute open_core:consumer_goods_factory:state while construction is active'
+    );
+  }
+});
+
+test('hitech_fab does not start without available inputs and demand and does not freeze co-investor capital', () => {
+  const setupBase = (seed: number) => {
+    const state = makeStartedTestState(seed);
+    state.turn = 15;
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    const cityKey = hexKey(city.x, city.y);
+    state.villages = [];
+    state.units = [];
+    state.assetConstructions = [];
+    state.pendingAssetOrders = [];
+    city.pop = 15_000;
+    city.civTier = 2;
+    const cls = ensureCityClasses(city);
+    for (const ck of ['workers', 'specialists', 'elites'] as const) {
+      cls[ck].walletCents = 2_000_000;
+      cls[ck].investPoolCents = 5_000_000;
+    }
+    syncCityLegacyMirrors(city);
+    state.autoTradeRules![faction] = { steel: { sellBalancePct: 100, sellAboveStock: 0.01 } };
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    setPrivateStockTotal(city, 'food', 5_000);
+    setPrivateStockTotal(city, 'water', 5_000);
+    setPrivateStockTotal(city, 'fuel', 5_000);
+    setPrivateStockTotal(city, 'goods', 5_000);
+    setPrivateStockTotal(city, 'steel', 5_000);
+    setPublicStock(city, 'steel', 5_000);
+    city.marketPricesCents = {
+      ...(city.marketPricesCents ?? {}),
+      hitech: Math.round(getBaseMarketPriceCents('hitech') * 2),
+    };
+    city.marketPrices = {
+      ...(city.marketPrices ?? {}),
+      hitech: Math.round(getBaseMarketPriceCents('hitech') * 2) / 100,
+    };
+    state.assets = [
+      {
+        id: `ht-power-${seed}`,
+        cityId: city.id,
+        hexId: cityKey,
+        sector: 'solar_panel',
+        units: 100,
+        hardCap: 200,
+        builtTurn: 1,
+        cashCents: 100_000,
+        investmentBufferCents: 0,
+        equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      },
+      {
+        id: `ht-iron-${seed}`,
+        cityId: city.id,
+        hexId: cityKey,
+        sector: 'iron',
+        units: 10,
+        hardCap: 100,
+        builtTurn: 1,
+        cashCents: 100_000,
+        investmentBufferCents: 0,
+        equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      },
+      {
+        id: `ht-coal-${seed}`,
+        cityId: city.id,
+        hexId: cityKey,
+        sector: 'coal',
+        units: 10,
+        hardCap: 100,
+        builtTurn: 1,
+        cashCents: 100_000,
+        investmentBufferCents: 0,
+        equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      },
+      {
+        id: `ht-mill-${seed}`,
+        cityId: city.id,
+        hexId: cityKey,
+        sector: 'steel_mill',
+        units: 10,
+        hardCap: 100,
+        builtTurn: 1,
+        cashCents: 100_000,
+        investmentBufferCents: 0,
+        equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      },
+    ];
+    return { state, city, cls };
+  };
+
+  // Case A: demand exists, but rare and oil inputs are completely unavailable
+  {
+    const { state, city } = setupBase(2601);
+    city.avgConsumption = { ...(city.avgConsumption ?? {}), hitech: 5 };
+    city.marketStats = { ...(city.marketStats ?? {}), hitech: { ...(city.marketStats?.hitech ?? {}), localCons: 5 } as never };
+    const preflight = checkChainedProductionPreflight(state, city, 'hitech_fab', { forState: false });
+    assert.equal(preflight.ok, false);
+    assert.equal(preflight.reason, 'missing_inputs:rare,oil');
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: true,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0);
+    assert.equal(
+      state.assets.some((a) => a.cityId === city.id && a.sector === 'hitech_fab'),
+      false,
+      'hitech_fab must not open without rare/oil inputs'
+    );
+    assert.equal(
+      (state.assetConstructions ?? []).some((c) => c.cityId === city.id && c.sector === 'hitech_fab'),
+      false,
+      'hitech_fab construction must not start without rare/oil inputs'
+    );
+    assert.equal(
+      ledger.some((t) => /hitech_fab/.test(t.reason) && t.reason.startsWith('co_invest:')),
+      false,
+      'must not freeze co-investor capital in hitech_fab without inputs'
+    );
+  }
+
+  // Case B: rare and oil inputs are available, but there is zero demand for hitech
+  {
+    const { state, city } = setupBase(2602);
+    setPrivateStockTotal(city, 'rare', 500);
+    setPrivateStockTotal(city, 'oil', 500);
+    city.avgConsumption = { ...(city.avgConsumption ?? {}), hitech: 0 };
+    city.marketStats = { ...(city.marketStats ?? {}), hitech: { ...(city.marketStats?.hitech ?? {}), localCons: 0 } as never };
+    const preflight = checkChainedProductionPreflight(state, city, 'hitech_fab', { forState: false });
+    assert.equal(preflight.ok, false);
+    assert.equal(preflight.reason, 'no_demand:hitech');
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: true,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0);
+    assert.equal(
+      state.assets.some((a) => a.cityId === city.id && a.sector === 'hitech_fab'),
+      false,
+      'hitech_fab must not open without hitech demand'
+    );
+    assert.equal(
+      (state.assetConstructions ?? []).some((c) => c.cityId === city.id && c.sector === 'hitech_fab'),
+      false,
+      'hitech_fab construction must not start without hitech demand'
+    );
+    assert.equal(
+      ledger.some((t) => /hitech_fab/.test(t.reason) && t.reason.startsWith('co_invest:')),
+      false,
+      'must not freeze co-investor capital in hitech_fab without demand'
+    );
+  }
+});
+
+test('b2g_supply_procure routes payment through seller asset wallet (or classWallet) instead of investPool and keeps 0¢ drift', () => {
+  const runScenario = (seed: number, withProducerAsset: boolean) => {
+    let state = makeStartedTestState(seed);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.villages = [];
+    state.assetConstructions = [];
+    state.pendingAssetOrders = [];
+    state.autoProcurePrivate[faction] = true;
+    state.treasuryCents[faction] = 5_000_000;
+    const cls = ensureCityClasses(city);
+    for (const ck of ['workers', 'specialists', 'elites'] as const) {
+      cls[ck].investPoolCents = 0;
+    }
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    // Put food exclusively in elites private warehouse so B2G supply procurement triggers.
+    setWarehouseQty(city, 'food', 'elites', toStockUnits(500));
+    setWarehouseQty(city, 'ammo', 'state', toStockUnits(500));
+    setWarehouseQty(city, 'fuel', 'state', toStockUnits(500));
+
+    const farm: PropertyAsset = {
+      id: `b2g-farm-${seed}`,
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'farm',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 0,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lossStreak: 0,
+    };
+    state.assets = withProducerAsset ? [farm] : [];
+
+    // Place a hungry unit on the city tile so refillUnitSupplies buys food.
+    const unit = state.units.find((u) => u.owner === faction);
+    assert.ok(unit, 'expected a starting unit for faction');
+    unit.x = city.x;
+    unit.y = city.y;
+    unit.food = 0;
+    unit.ammo = 100;
+    unit.fuel = 100;
+
+    // Restrict units to this single unit so logistics procurement is isolated.
+    state.units = [unit];
+    syncFactionStockpilesFromCities(state, faction);
+    syncDisplayCreditsFromCents(state);
+
+    const moneyBefore = sumAllMoneyCents(state);
+    state = gameReducer(state, { type: 'END_TURN' });
+    const moneyAfter = sumAllMoneyCents(state);
+    const ledger = state.lastTransferLedger ?? [];
+    const supplyTransfers = ledger.filter((t) => t.reason.startsWith('b2g_supply_procure'));
+    assert.ok(supplyTransfers.length > 0, 'expected b2g_supply_procure transfer to run');
+    assert.equal(
+      supplyTransfers.some((t) => t.to.startsWith('investPool:') || t.to.startsWith('privatePool:')),
+      false,
+      'b2g_supply_procure must never route treasury credits straight into investPool'
+    );
+    if (withProducerAsset) {
+      assert.ok(
+        supplyTransfers.every((t) => t.from === `state:${faction}` && t.to === `asset:${farm.id}`),
+        `expected b2g_supply_procure to pay seller asset wallet, got ${JSON.stringify(supplyTransfers)}`
+      );
+    } else {
+      assert.ok(
+        supplyTransfers.every((t) => t.from === `state:${faction}` && t.to === `wallet:elites:${city.id}`),
+        `expected b2g_supply_procure fallback to pay classWallet, got ${JSON.stringify(supplyTransfers)}`
+      );
+    }
+    assert.equal(
+      moneyAfter - moneyBefore,
+      0,
+      'total world money drift across END_TURN with b2g_supply_procure must stay strictly 0¢'
+    );
+  };
+
+  runScenario(2701, true);
+  runScenario(2702, false);
 });

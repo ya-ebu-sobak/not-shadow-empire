@@ -13,6 +13,7 @@ import {
   RAW_RESOURCE_META,
   READINESS_CFG,
   ROAD_META,
+  SECTOR_DEFS,
   STAGES_AT_FULL_AP,
   STARTING_PRIVATE_GOODS_STOCK,
   STATE_VERSION,
@@ -168,6 +169,7 @@ import {
   ensureCityWageRates,
   getBuilderWageMultiplier,
 } from './wages';
+import { isPoliceAsset } from './security';
 import type {
   AssetSector,
   BuildMaterial,
@@ -1674,29 +1676,63 @@ function refillUnitSupplies(
         );
         if (privateKeys.length === 0) continue;
         const priceCents = getCityMarketPriceCents(cand.city, res);
-        const resTrade = tradeStockAcrossOwners(next, {
-          cityId: cand.city.id,
-          resource: res,
-          qtyUnitsFixed: remainingUnits,
-          buyerWallet: stateWallet,
-          consume: true,
-          unitPriceCents: priceCents,
-          reason: 'b2g_supply_procure',
-          ledger: next.lastTransferLedger,
-          sellerOrder: privateKeys,
-        });
-        for (const slice of resTrade.slices) {
-          const movedDisplay = fromStockUnits(slice.movedUnits);
-          const paidCredits = fromCents(slice.paidCents);
+        const pickSupplySellerAsset = (sellerKey: SocialClassKey) => {
+          const candidates = (next.assets ?? []).filter(
+            (a) =>
+              a.cityId === cand.city.id &&
+              a.units > 0 &&
+              !isPoliceAsset(a) &&
+              SECTOR_DEFS[a.sector].outputResource === res
+          );
+          if (candidates.length === 0) return null;
+          candidates.sort((a, b) => {
+            const aActive = !a.paused && !a.autoPaused ? 1 : 0;
+            const bActive = !b.paused && !b.autoPaused ? 1 : 0;
+            if (bActive !== aActive) return bActive - aActive;
+            const aEq = Math.max(0, Math.trunc(a.equityCents?.[sellerKey] ?? 0));
+            const bEq = Math.max(0, Math.trunc(b.equityCents?.[sellerKey] ?? 0));
+            if (bEq !== aEq) return bEq - aEq;
+            if (b.units !== a.units) return b.units - a.units;
+            return a.id.localeCompare(b.id);
+          });
+          return candidates[0];
+        };
+        for (const sellerKey of privateKeys) {
+          if (remainingUnits <= 0) break;
+          const availUnits = getWarehouseQty(cand.city, res, sellerKey);
+          if (availUnits <= 0) continue;
+          const sellerAsset = pickSupplySellerAsset(sellerKey);
+          // Never route state supply procurement straight into investPool bypassing the city economy:
+          // pay the real producer asset wallet (which feeds revenue/expenses/wages/dividends),
+          // or fall back to the owning class's regular wallet if no producer asset exists in the city.
+          const sellerRevenueWallet: WalletRef = sellerAsset
+            ? { kind: 'asset', assetId: sellerAsset.id }
+            : { kind: 'classWallet', cityId: cand.city.id, classKey: sellerKey };
+          const tradeRes = tradeStockAtomic(next, {
+            cityId: cand.city.id,
+            resource: res,
+            qtyUnitsFixed: Math.min(availUnits, remainingUnits),
+            sellerKey,
+            buyerWallet: stateWallet,
+            consume: true,
+            unitPriceCents: priceCents,
+            reason: 'b2g_supply_procure',
+            ledger: next.lastTransferLedger,
+            sellerRevenueWallet,
+          });
+          if (tradeRes.movedUnits <= 0) continue;
+          if (sellerAsset && tradeRes.paidCents > 0) {
+            sellerAsset.lastRevenueCents = Math.max(0, sellerAsset.lastRevenueCents ?? 0) + tradeRes.paidCents;
+          }
+          const movedDisplay = fromStockUnits(tradeRes.movedUnits);
+          const paidCredits = fromCents(tradeRes.paidCents);
           recordCityMarketTrade(cand.city, res, 'private', 'sell', movedDisplay, paidCredits);
           recordCityMarketTrade(cand.city, res, 'public', 'buy', movedDisplay, paidCredits);
           cand.city.logisticsStats!.privateCons[res] = Number(
             ((cand.city.logisticsStats!.privateCons[res] ?? 0) + movedDisplay).toFixed(2)
           );
-        }
-        if (resTrade.movedUnits > 0) {
-          remainingUnits -= resTrade.movedUnits;
-          suppliedUnits += resTrade.movedUnits;
+          remainingUnits -= tradeRes.movedUnits;
+          suppliedUnits += tradeRes.movedUnits;
         }
       }
     }

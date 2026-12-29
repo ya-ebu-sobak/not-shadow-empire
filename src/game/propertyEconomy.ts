@@ -9635,15 +9635,63 @@ function hasActiveConsumerDeficitForResource(
   return false;
 }
 
+function getCityResourceDemandEstimate(
+  state: GameState,
+  city: City,
+  resource: PhysicalResourceKey,
+  summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
+): { demand: number; hasRecordedDeficit: boolean } {
+  const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
+  const climateHeatMult = 0.75 + latitude * 0.35;
+  const popK = Math.max(0, city.pop / 1000);
+  let popBase = 0;
+  if (resource === 'food') popBase = popK * 2.0;
+  else if (resource === 'water') popBase = popK * 1.0;
+  else if (resource === 'fuel') popBase = popK * tMeta.fuelPer1k;
+  else if (resource === 'goods') {
+    const wK = (city.classes?.workers?.pop ?? city.pop) / 1000;
+    const sK = (city.classes?.specialists?.pop ?? 0) / 1000;
+    const eK = (city.classes?.elites?.pop ?? 0) / 1000;
+    popBase =
+      wK * CLASS_BASKET_MULT.workers.goodsPer1k +
+      sK * CLASS_BASKET_MULT.specialists.goodsPer1k +
+      eK * CLASS_BASKET_MULT.elites.goodsPer1k;
+  } else if (resource === 'coal') {
+    popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
+  }
+  const prevCons = city.marketStats?.[resource]?.localCons ?? 0;
+  const avgCons = city.avgConsumption?.[resource] ?? 0;
+  const curCons = summary?.consumed?.[resource] ?? 0;
+  const curProd = summary?.produced?.[resource] ?? 0;
+  const curDeficit = summary?.deficits?.[resource] ?? 0;
+  const logiDeficit = city.logisticsStats?.deficits?.[resource] ?? 0;
+  let constructionDemand = 0;
+  if (resource === 'hitech') {
+    for (const c of state.assetConstructions ?? []) {
+      if (c.cityId !== city.id || c.sector === 'hitech_fab') continue;
+      if (c.status === 'cancelled' as never) continue;
+      const remUnits = Math.max(0, (c.requiredHitechUnits ?? 0) - (c.consumedHitechUnits ?? 0));
+      constructionDemand += fromStockUnits(remUnits);
+    }
+  }
+  const demand = Math.max(popBase, prevCons, avgCons, curCons, curProd + curDeficit, constructionDemand);
+  const hasRecordedDeficit = curDeficit > 0.05 || logiDeficit > 0.05;
+  return { demand, hasRecordedDeficit };
+}
+
 function hasRealResourceDemand(
   state: GameState,
   city: City,
   resource: PhysicalResourceKey,
   summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
 ): boolean {
+  const { demand, hasRecordedDeficit } = getCityResourceDemandEstimate(state, city, resource, summary);
+  if (hasRecordedDeficit) return true;
+  if (demand <= 0.01) return false;
   const cover = getCityResourceTurnsCover(state, city, resource);
-  if (Number.isFinite(cover) && cover < FROZEN_GATE_MIN_REAL_COVER_TURNS) return true;
-  return hasActiveConsumerDeficitForResource(city, resource, summary);
+  return Number.isFinite(cover) && cover < FROZEN_GATE_MIN_REAL_COVER_TURNS;
 }
 
 /**
@@ -9690,6 +9738,16 @@ export function isProjectFrozenUnprofitable(
     project.kind === 'open' &&
     project.sector === 'charcoal_kiln' &&
     shouldBlockNewCharcoalKilnOpen(state, city, opts?.summary)
+  ) {
+    return true;
+  }
+  if (
+    project.kind === 'open' &&
+    CHAINED_PRODUCTION_SECTORS.has(project.sector) &&
+    !checkChainedProductionPreflight(state, city, project.sector, {
+      summary: opts?.summary,
+      forState: false,
+    }).ok
   ) {
     return true;
   }
@@ -9775,6 +9833,87 @@ const isFactorySector = (s: AssetSector): boolean =>
   s === 'ammo_plant' ||
   s === 'hitech_fab' ||
   s === 'consumer_goods_factory';
+
+const CHAINED_PRODUCTION_SECTORS = new Set<AssetSector>([
+  'hitech_fab',
+  'refinery',
+  'biofuel_plant',
+  'ammo_plant',
+]);
+
+/**
+ * Preflight check for chained manufacturing factories (excluding steel_mill, which uses
+ * its dedicated steel-chain gate, and consumer_goods_factory, which has its own rules).
+ * Verifies real availability of required input resources and current/expected demand in the city
+ * before launching construction or collecting co-investor capital.
+ */
+export function checkChainedProductionPreflight(
+  state: GameState,
+  city: City,
+  sector: AssetSector,
+  opts?: {
+    summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>;
+    forState?: boolean;
+  }
+): { ok: boolean; reason?: string; missingInputs?: PhysicalResourceKey[] } {
+  if (!CHAINED_PRODUCTION_SECTORS.has(sector)) return { ok: true };
+  const def = SECTOR_DEFS[sector];
+  const forState = Boolean(opts?.forState);
+  const summary = opts?.summary;
+
+  const missingInputs: PhysicalResourceKey[] = [];
+  for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
+    if (!perUnit || perUnit <= 0) continue;
+    const rk = rkRaw as PhysicalResourceKey;
+    const availStock = forState
+      ? getWarehouseTotal(city, rk, 'total')
+      : getCityTradableStock(state, city, rk);
+    const hasLiveProducer =
+      (summary?.produced?.[rk] ?? 0) > 0.05 ||
+      (state.assets ?? []).some(
+        (a) =>
+          a.cityId === city.id &&
+          a.units > 0 &&
+          !a.paused &&
+          !a.autoPaused &&
+          getAssetOutputResource(a) === rk &&
+          (a.lastOutput === undefined || a.lastOutput > 0.05)
+      );
+    if (availStock + 1e-6 < perUnit && !hasLiveProducer) {
+      missingInputs.push(rk);
+    }
+  }
+  if (missingInputs.length > 0) {
+    return {
+      ok: false,
+      reason: `missing_inputs:${missingInputs.join(',')}`,
+      missingInputs,
+    };
+  }
+
+  const outRes = def.outputResource;
+  if (outRes) {
+    const { demand, hasRecordedDeficit } = getCityResourceDemandEstimate(state, city, outRes, summary);
+    const hasPositiveDemand = demand > 0.01 || hasRecordedDeficit;
+    if (!hasPositiveDemand) {
+      return { ok: false, reason: `no_demand:${outRes}` };
+    }
+    const baseCents = Math.max(1, getBaseMarketPriceCents(outRes));
+    const curCents = getCityMarketPriceCents(city, outRes);
+    const priceRatio = curCents / baseCents;
+    const cover = getCityResourceTurnsCover(state, city, outRes);
+    if (
+      !hasRecordedDeficit &&
+      Number.isFinite(cover) &&
+      cover > 15 &&
+      priceRatio <= 1.05 &&
+      isResourceStrongSurplus(state, city, outRes)
+    ) {
+      return { ok: false, reason: `surplus:${outRes}` };
+    }
+  }
+  return { ok: true };
+}
 
 function recordCitySteelBuildConsumption(
   city: City,
@@ -11115,7 +11254,56 @@ function runCityPaybackInvestment(
     stateAllowed: boolean;
   }> = [];
 
-  const hasConsumerGoodsFactory = hasSector('consumer_goods_factory');
+  const existingCgfAssets = (state.assets ?? []).filter(
+    (a) => a.cityId === city.id && a.sector === 'consumer_goods_factory' && a.units > 0
+  );
+  const hasAnyConsumerGoodsFactory = existingCgfAssets.length > 0;
+  const hasCgfOpenConstruction =
+    hasActiveOrJustCompletedOpenConstruction(state, city.id, 'consumer_goods_factory') ||
+    (state.pendingAssetOrders ?? []).some(
+      (o) => o.cityId === city.id && o.kind === 'open' && o.sector === 'consumer_goods_factory'
+    );
+  const hasExcessGoodsWarehouseStock = (): boolean => {
+    const totalGoods = getWarehouseTotal(city, 'goods', 'total');
+    const stateGoods = getWarehouseTotal(city, 'goods', 'state');
+    const goodsTarget = getCityResourceStockTarget(state, city, 'goods');
+    const goodsReserve = getDefaultPublicStockReserve(city, 'goods');
+    return (
+      totalGoods > goodsTarget * OVERPRODUCTION_STOCK_TARGET_MULT ||
+      stateGoods > goodsReserve ||
+      isResourceStrongSurplus(state, city, 'goods')
+    );
+  };
+  const getCgfDuplicateBlockReason = (owner: OwnerKey): string | undefined => {
+    if (existingCgfAssets.length > 0) {
+      const pausedAsset = existingCgfAssets.find((a) => a.paused || a.autoPaused);
+      if (pausedAsset) {
+        return pausedAsset.autoPausedReason === 'surplus'
+          ? 'duplicate_cgf_surplus_paused: в городе уже есть consumer_goods_factory на паузе по surplus'
+          : 'duplicate_cgf_paused: в городе уже есть consumer_goods_factory на паузе';
+      }
+      const unprofitableOrLossCall = existingCgfAssets.find(
+        (a) =>
+          (a.lossStreak ?? 0) > 0 ||
+          Boolean(a.lastLossDownsize) ||
+          ((a.lastOperatingCostCents ?? 0) > 0 &&
+            isAssetOperatingLoss(a.lastRevenueCents ?? 0, a.lastOperatingCostCents ?? 0)) ||
+          Boolean(opts.ledger?.some((t) => t.reason.startsWith(`loss_call:${a.id}:`)))
+      );
+      if (unprofitableOrLossCall) {
+        return 'duplicate_cgf_loss_call: в городе уже есть убыточный consumer_goods_factory / loss_call';
+      }
+      return 'duplicate_cgf_exists: в городе уже есть consumer_goods_factory';
+    }
+    if (hasCgfOpenConstruction) {
+      return 'duplicate_cgf_under_construction: consumer_goods_factory уже строится';
+    }
+    if (owner === 'state' && hasExcessGoodsWarehouseStock()) {
+      return 'state_cgf_excess_goods: на складе уже есть избыточный запас goods';
+    }
+    return undefined;
+  };
+  const hasConsumerGoodsFactory = hasAnyConsumerGoodsFactory || hasCgfOpenConstruction;
   const urgentGoodsDeficit =
     !hasConsumerGoodsFactory && isGoodsPriceNearCeiling(city) && getCityTradableStock(state, city, 'steel') > 0;
 
@@ -11330,6 +11518,11 @@ function runCityPaybackInvestment(
 
   for (const sector of CORE_MISSING_SECTORS) {
     if (hasSector(sector)) continue;
+    if (sector === 'consumer_goods_factory' && (hasAnyConsumerGoodsFactory || hasCgfOpenConstruction)) {
+      const dupReason = getCgfDuplicateBlockReason('state');
+      if (dupReason) setConsumerGoodsBlock(dupReason);
+      continue;
+    }
     if (sector === 'charcoal_kiln' && shouldBlockNewCharcoalKiln()) continue;
     if (hasStalledDuplicateSector(sector)) {
       if (sector === 'consumer_goods_factory') {
@@ -11401,7 +11594,19 @@ function runCityPaybackInvestment(
         continue;
       }
     }
-    if (sector === 'refinery' && !hasSector('oil')) continue;
+    let chainedPrivatePreflightOk = true;
+    let chainedStatePreflightOk = true;
+    if (CHAINED_PRODUCTION_SECTORS.has(sector)) {
+      chainedPrivatePreflightOk = checkChainedProductionPreflight(state, city, sector, {
+        summary: opts.summary,
+        forState: false,
+      }).ok;
+      chainedStatePreflightOk = checkChainedProductionPreflight(state, city, sector, {
+        summary: opts.summary,
+        forState: true,
+      }).ok;
+      if (!chainedPrivatePreflightOk && !chainedStatePreflightOk) continue;
+    }
     if (sector === 'coal_power' && !hasSector('coal')) continue;
     if (sector === 'heating_plant' && cityCivTier < 3) continue;
 
@@ -11489,7 +11694,13 @@ function runCityPaybackInvestment(
       isSteelChainMissing || preview.expectedNetPerUnitCents > 0 || activeDeficit || powerOrLogi;
     const stateRawPayback =
       preview.paybackTurns ?? (isVital || isSteelChainMissing ? PAYBACK_MAX_TURNS : 999);
-    const stateAllowed = stateMarginOk && (isVital || isSteelChainMissing || stateRawPayback <= PAYBACK_MAX_TURNS);
+    const stateCgfBlocked =
+      sector === 'consumer_goods_factory' ? Boolean(getCgfDuplicateBlockReason('state')) : false;
+    const stateAllowed =
+      stateMarginOk &&
+      (isVital || isSteelChainMissing || stateRawPayback <= PAYBACK_MAX_TURNS) &&
+      chainedStatePreflightOk &&
+      !stateCgfBlocked;
 
     const steelChainLaunchNeeded =
       Math.max(steelFlowDeficit, steelChainDemandForecast - steelMillInflow) > STEEL_FLOW_DEFICIT_EPSILON ||
@@ -11518,11 +11729,13 @@ function runCityPaybackInvestment(
       energyPowerOverride: needsEnergyPriority && isPowerPlantSector(sector),
       preview,
     });
-    const privateAllowed = privateRoi.allowed;
+    const privateAllowed = privateRoi.allowed && chainedPrivatePreflightOk;
 
     if (!stateAllowed && !privateAllowed) {
-      if (sector === 'consumer_goods_factory' && privateRoi.reason) {
-        setConsumerGoodsBlock(privateRoi.reason);
+      if (sector === 'consumer_goods_factory') {
+        const dupReason = getCgfDuplicateBlockReason('state');
+        if (dupReason) setConsumerGoodsBlock(dupReason);
+        else if (privateRoi.reason) setConsumerGoodsBlock(privateRoi.reason);
       }
       continue;
     }
@@ -12160,6 +12373,20 @@ function runCityPaybackInvestment(
       const oc = openCandidates[i];
       if (owner === 'state' ? !oc.stateAllowed : !oc.privateAllowed) continue;
       if (targetSector && oc.sector !== targetSector) continue;
+      if (oc.sector === 'consumer_goods_factory') {
+        const dupReason = getCgfDuplicateBlockReason(owner);
+        if (dupReason) {
+          setConsumerGoodsBlock(dupReason);
+          continue;
+        }
+      }
+      if (CHAINED_PRODUCTION_SECTORS.has(oc.sector)) {
+        const preflight = checkChainedProductionPreflight(state, city, oc.sector, {
+          summary: opts.summary,
+          forState: owner === 'state',
+        });
+        if (!preflight.ok) continue;
+      }
       if (hasStalledDuplicateSector(oc.sector)) {
         if (oc.sector === 'consumer_goods_factory') {
           setConsumerGoodsBlock(`duplicate_stalled_asset: в городе уже есть активный/autoPaused ${oc.sector} с нулевым выпуском или inputRatio < 0.5`);
