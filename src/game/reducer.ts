@@ -131,6 +131,7 @@ import {
   toCents,
   transfer,
   transferBuilderWages,
+  withMoneyTransferStage,
   type WalletRef,
 } from './money';
 import {
@@ -151,6 +152,7 @@ import {
   closeAssetAndLiquidate,
   expandAssetForOwner,
   openHexAssetForOwner,
+  shouldBlockNewCharcoalKilnOpen,
   regenForestTimber,
   setAssetStateLoadPct,
   tradeAssetEquity,
@@ -348,6 +350,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     autoProcureEnergy: players.map(() => true),
     autoProcureLogistics: players.map(() => true),
     autoTradeRules: players.map(() => ({})),
+    stateAutoInvest: players.map(() => ({ enabled: false, treasurySharePct: 25 })),
     research: players.map(() => []),
     lastRaiderSpawnTurn: 1,
     log: ['Настройте параметры планеты и нажмите «Начать колонизацию».'],
@@ -431,6 +434,7 @@ export function startGameState(state: GameState): GameState {
     autoProcureEnergy: state.players.map(() => true),
     autoProcureLogistics: state.players.map(() => true),
     autoTradeRules: state.players.map(() => ({})),
+    stateAutoInvest: state.players.map(() => ({ enabled: false, treasurySharePct: 25 })),
     research: state.players.map(() => []),
     lastRaiderSpawnTurn: 1,
     debugLog: state.config.debugLogEnabled ? createEmptyDebugLog() : undefined,
@@ -1808,8 +1812,22 @@ function finalizeFinishedFactionTurn(next: GameState, finishedFaction: number): 
 function beginActiveFactionTurn(next: GameState, active: number): void {
   const debugActive = isDebugLogEnabled(next);
   const turnWalletsBefore = debugActive ? captureFactionWallets(next, active) : null;
-  const auditSink = debugActive ? createTurnAuditSink() : undefined;
   const ledgerStartIdx = next.lastTransferLedger?.length ?? 0;
+  const auditSink = debugActive ? createTurnAuditSink(ledgerStartIdx) : undefined;
+  let stageLedgerStart = 0;
+
+  // AI-controlled states let state-owned consumer-goods output reach the market.
+  // Human players keep manual control over their state warehouse sale rules.
+  if (next.players[active]?.isAI) {
+    if (!next.autoTradeRules) next.autoTradeRules = next.players.map(() => ({}));
+    if (!next.autoTradeRules[active]) next.autoTradeRules[active] = {};
+    if (!next.autoTradeRules[active].goods) {
+      next.autoTradeRules[active].goods = { sellBalancePct: 100, sellAboveStock: null };
+    }
+    if (!next.autoTradeRules[active].fuel) {
+      next.autoTradeRules[active].fuel = { sellBalancePct: 100, sellAboveStock: null };
+    }
+  }
 
   for (const c of next.cities) {
     if (c.owner !== active) continue;
@@ -1838,73 +1856,108 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
     }
   }
 
-  advanceCargoShipments(next, active);
-  const completedAssetOrders = completePendingAssetSteelOrders(next, active);
-  syncFactionStockpilesFromCities(next, active);
-  for (const order of completedAssetOrders) {
-    if (!order.roadPlan?.neededTiles.length) continue;
-    const pathTiles = order.roadPlan.pathTiles;
-    for (const point of order.roadPlan.neededTiles) {
-      const roadTile = next.tiles[point.y * next.width + point.x];
-      if (!roadTile) {
-        next.log.push(`Не удалось запустить автодорогу к активу: гекс (${point.x}, ${point.y}) отсутствует.`);
-        continue;
-      }
-      if (roadTile.roadProject) {
-        next.log.push(`Автодорога к активу частично пропущена: на гексе (${point.x}, ${point.y}) уже есть дорожный проект.`);
-        continue;
-      }
-      const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
-      const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
-      const resolvedRoad = getRoadBuildSpec(1, 'steel');
-      const roadRes = reserveProjectMaterialsInSectorCity(
-        next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
-        roadTile.regionCityId ?? undefined, false
-      );
-      if (!roadRes.ok) {
-        next.log.push(`Не удалось запустить автодорогу к активу: не хватает материалов на гексе (${point.x}, ${point.y}).`);
-        break;
-      }
-      const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
-      const roadRegionId = payBuilderWages(
-        next, active, roadTile.x, roadTile.y, roadCredits,
-        roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined, 'road_wages'
-      );
-      roadTile.roadProject = {
-        id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
-        faction: active, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
-        regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
-        turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
-        materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
-        requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
-        reservedByOwner: roadRes.reservedByOwner, ownerKey: 'state',
-        deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
-        roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
-      };
-    }
+  let supLogi: ReturnType<typeof computeFactionLogistics> | null = null;
+  withMoneyTransferStage('prep', () => {
+    advanceCargoShipments(next, active);
+    const completedAssetOrders = completePendingAssetSteelOrders(next, active);
     syncFactionStockpilesFromCities(next, active);
-  }
-  const supLogi = computeFactionLogistics(next, active);
-  processTrainingAndReturns(next, active);
-  autoReinforceUnits(next, active, supLogi);
-  refillUnitSupplies(next, active, supLogi);
+    for (const order of completedAssetOrders) {
+      if (!order.roadPlan?.neededTiles.length) continue;
+      const pathTiles = order.roadPlan.pathTiles;
+      for (const point of order.roadPlan.neededTiles) {
+        const roadTile = next.tiles[point.y * next.width + point.x];
+        if (!roadTile) {
+          next.log.push(`Не удалось запустить автодорогу к активу: гекс (${point.x}, ${point.y}) отсутствует.`);
+          continue;
+        }
+        if (roadTile.roadProject) {
+          next.log.push(`Автодорога к активу частично пропущена: на гексе (${point.x}, ${point.y}) уже есть дорожный проект.`);
+          continue;
+        }
+        const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
+        const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
+        const resolvedRoad = getRoadBuildSpec(1, 'steel');
+        const roadRes = reserveProjectMaterialsInSectorCity(
+          next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
+          roadTile.regionCityId ?? undefined, false
+        );
+        if (!roadRes.ok) {
+          next.log.push(`Не удалось запустить автодорогу к активу: не хватает материалов на гексе (${point.x}, ${point.y}).`);
+          break;
+        }
+        const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
+        const roadRegionId = payBuilderWages(
+          next, active, roadTile.x, roadTile.y, roadCredits,
+          roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined, 'road_wages'
+        );
+        roadTile.roadProject = {
+          id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
+          faction: active, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
+          regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
+          turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
+          materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
+          requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
+          reservedByOwner: roadRes.reservedByOwner, ownerKey: 'state',
+          deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
+          roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
+        };
+      }
+      syncFactionStockpilesFromCities(next, active);
+    }
+    supLogi = computeFactionLogistics(next, active);
+    processTrainingAndReturns(next, active);
+    autoReinforceUnits(next, active, supLogi);
+    refillUnitSupplies(next, active, supLogi);
+  });
   if (auditSink && turnWalletsBefore) {
-    auditSink.recordStage('prep', turnWalletsBefore, captureFactionWallets(next, active));
+    const end = (next.lastTransferLedger?.length ?? 0) - ledgerStartIdx;
+    auditSink.recordStage(
+      'prep',
+      turnWalletsBefore,
+      captureFactionWallets(next, active),
+      stageLedgerStart,
+      end
+    );
+    stageLedgerStart = end;
   }
 
   const consBefore = auditSink ? captureFactionWallets(next, active) : null;
-  advanceConstructionTurn(next, active, auditSink);
+  withMoneyTransferStage('construction', () => {
+    advanceConstructionTurn(next, active, auditSink);
+  });
   if (auditSink && consBefore) {
-    auditSink.recordStage('construction', consBefore, captureFactionWallets(next, active));
+    const end = (next.lastTransferLedger?.length ?? 0) - ledgerStartIdx;
+    auditSink.recordStage(
+      'construction',
+      consBefore,
+      captureFactionWallets(next, active),
+      stageLedgerStart,
+      end
+    );
+    stageLedgerStart = end;
   }
 
-  const eco = applyEconomyTurn(next, active, auditSink);
-  refillUnitSupplies(next, active, supLogi);
+  withMoneyTransferStage('economy', () => {
+    const ecoBefore = auditSink ? captureFactionWallets(next, active) : null;
+    const eco = applyEconomyTurn(next, active, auditSink);
+    refillUnitSupplies(next, active, supLogi ?? computeFactionLogistics(next, active));
 
-  if (auditSink && turnWalletsBefore) {
-    const ledgerSlice = (next.lastTransferLedger ?? []).slice(ledgerStartIdx);
-    finalizeFactionTurnAudit(next, active, turnWalletsBefore, auditSink, eco, ledgerSlice);
-  }
+    if (auditSink && ecoBefore) {
+      const end = (next.lastTransferLedger?.length ?? 0) - ledgerStartIdx;
+      auditSink.recordStage(
+        'economy',
+        ecoBefore,
+        captureFactionWallets(next, active),
+        stageLedgerStart,
+        end
+      );
+      stageLedgerStart = end;
+    }
+    if (auditSink && turnWalletsBefore) {
+      const ledgerSlice = (next.lastTransferLedger ?? []).slice(ledgerStartIdx);
+      finalizeFactionTurnAudit(next, active, turnWalletsBefore, auditSink, eco, ledgerSlice);
+    }
+  });
 
   const queuedUnits: number[] = [];
   for (const u of next.units) {
@@ -2148,7 +2201,7 @@ function runBasicAI(state: GameState, faction: number): void {
     });
     if (forestTile) {
       const city = getOwnerCityForTile(forestTile);
-      if (city) {
+      if (city && !shouldBlockNewCharcoalKilnOpen(state, city)) {
         const res = openHexAssetForOwner(state, city, forestTile, 'charcoal_kiln', 'state');
         if (res.ok && !res.waitingForDelivery) {
           queueAiRoadPlan(res.roadPlan);
@@ -2311,6 +2364,11 @@ const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
   'CANCEL_HEX_PROJECT',
   'BUILD_ROAD',
   'BUILD_ROAD_PATH',
+  'BUILD_CITY',
+  'TOGGLE_PAUSE_CITY_BUILDING',
+  'SET_CITY_BUILDING_RATE',
+  'DEMOLISH_CITY_BUILDING',
+  'CANCEL_DEMOLISH_CITY_BUILDING',
   'CANCEL_CITY_PROJECT',
   'REFIT_UNIT',
   'RECRUIT_UNIT',
@@ -2408,6 +2466,7 @@ export function gameReducer(
   const walletsBefore = captureFactionWallets(state, faction);
   const stocksBefore = captureFactionPhysicalStocks(state, faction);
   const ownershipBefore = captureWorldCityOwnership(state);
+  const ledgerStartIdx = state.lastTransferLedger?.length ?? 0;
   const next = gameReducerCore(state, action, godMode, onBeforeTurnLedgerReset);
   if (next === state) return state;
   recordActionEventIfChanged(
@@ -2417,7 +2476,8 @@ export function gameReducer(
     describeEconomicAction(action),
     walletsBefore,
     stocksBefore,
-    ownershipBefore
+    ownershipBefore,
+    ledgerStartIdx
   );
   return next;
 }
@@ -3328,6 +3388,16 @@ function gameReducerCore(
         if (!Number.isFinite(policyPatch.salesTaxRate)) return state;
         policyPatch.salesTaxRate = Math.max(0, Math.min(25, Math.round(policyPatch.salesTaxRate)));
       }
+      if (policyPatch.stateEssentialSupplyEnabled !== undefined) {
+        policyPatch.stateEssentialSupplyEnabled = Boolean(policyPatch.stateEssentialSupplyEnabled);
+      }
+      if (policyPatch.stateEssentialSupplySharePct !== undefined) {
+        if (!Number.isFinite(policyPatch.stateEssentialSupplySharePct)) return state;
+        policyPatch.stateEssentialSupplySharePct = Math.max(
+          0,
+          Math.min(100, Math.round(policyPatch.stateEssentialSupplySharePct))
+        );
+      }
       city.policy = { ...city.policy, ...policyPatch };
       if (policyPatch.incomeTaxRate !== undefined) {
         const classes = ensureCityClasses(city);
@@ -3424,6 +3494,30 @@ function gameReducerCore(
         next.autoProcureLogistics![faction]
           ? 'Автозакупка частной логистики государством включена'
           : 'Автозакупка частной логистики государством отключена'
+      );
+      next.log = next.log.slice(-10);
+      return next;
+    }
+    case 'UPDATE_STATE_AUTO_INVEST': {
+      const next = structuredClone(state);
+      ensurePrivateMarketFields(next);
+      const faction = next.currentFaction;
+      if (!next.stateAutoInvest) {
+        next.stateAutoInvest = next.players.map(() => ({ enabled: false, treasurySharePct: 25 }));
+      }
+      const prev = next.stateAutoInvest[faction] ?? { enabled: false, treasurySharePct: 25 };
+      const pct = action.patch.treasurySharePct ?? prev.treasurySharePct;
+      next.stateAutoInvest[faction] = {
+        ...prev,
+        enabled: action.patch.enabled ?? prev.enabled,
+        treasurySharePct: Number.isFinite(pct)
+          ? Math.max(0, Math.min(100, Math.round(pct)))
+          : 25,
+      };
+      next.log.push(
+        next.stateAutoInvest[faction].enabled
+          ? `Автоинвест государства включён (${next.stateAutoInvest[faction].treasurySharePct}% казны каждые 3 хода)`
+          : 'Автоинвест государства отключён'
       );
       next.log = next.log.slice(-10);
       return next;
@@ -3829,6 +3923,18 @@ function gameReducerCore(
       const ownerCity = next.cities.find((c) => c.id === asset.cityId);
       if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
       asset.paused = !asset.paused;
+      asset.autoPaused = false;
+      asset.autoPausedReason = undefined;
+      asset.autoResumeReadyTurns = 0;
+      if (asset.paused) {
+        asset.lastOutput = 0;
+        asset.lastWorkersAllocated = 0;
+        asset.lastPublicWorkersAllocated = 0;
+        asset.lastPrivateWorkersAllocated = 0;
+        asset.lastEnergyAllocated = 0;
+      } else {
+        asset.idleTurns = 0;
+      }
       return next;
     }
     case 'TOGGLE_PAUSE_ASSET_CONSTRUCTION': {
@@ -3919,6 +4025,7 @@ function gameReducerCore(
             const aiWalletsBefore = captureFactionWallets(next, aiFaction);
             const aiStocksBefore = captureFactionPhysicalStocks(next, aiFaction);
             const aiOwnershipBefore = captureWorldCityOwnership(next);
+            const aiLedgerStartIdx = next.lastTransferLedger?.length ?? 0;
             runBasicAI(next, aiFaction);
             recordActionEventIfChanged(
               next,
@@ -3927,7 +4034,8 @@ function gameReducerCore(
               'Действия ИИ за ход (стройки/найм)',
               aiWalletsBefore,
               aiStocksBefore,
-              aiOwnershipBefore
+              aiOwnershipBefore,
+              aiLedgerStartIdx
             );
           } else {
             runBasicAI(next, aiFaction);

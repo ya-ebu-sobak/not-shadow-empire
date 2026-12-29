@@ -498,6 +498,16 @@ function normalizeGameState(parsed: GameState): GameState {
     autoProcureEnergy,
     autoProcureLogistics,
     autoTradeRules,
+    stateAutoInvest: Array.isArray(parsed.stateAutoInvest)
+      ? parsed.stateAutoInvest.map((c) => ({
+          enabled: Boolean(c?.enabled),
+          treasurySharePct: Math.max(
+            0,
+            Math.min(100, Number.isFinite(c?.treasurySharePct) ? Math.round(c.treasurySharePct) : 25)
+          ),
+          lastRunTurn: Number.isFinite(c?.lastRunTurn) ? c.lastRunTurn : undefined,
+        }))
+      : Array.from({ length: count }, () => ({ enabled: false, treasurySharePct: 25 })),
     config: {
       ...parsed.config,
       debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
@@ -1580,6 +1590,7 @@ export default function App() {
             assets={state.assets}
             transferLedger={state.lastTransferLedger ?? []}
             moneyDriftCents={state.lastMoneyDriftCents ?? 0}
+            autoInvest={state.stateAutoInvest?.[viewerFaction]}
           />
 
           <EconomyLogModal

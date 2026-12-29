@@ -35,6 +35,8 @@ Read the relevant types and existing call paths before changing a system. Prefer
 2. For economy changes, account for every credit transfer and every stockpile change. Distinguish transfers between holders from money creation and destruction; never describe a debit as a money sink until its destination has been traced.
 3. Treat conservation of money as a core design preference: ordinary actions such as recruitment, training, construction and refitting should transfer credits to workers, suppliers or other holders rather than silently destroy them. Any intentional money sink must be explicit, justified and approved by the user.
 4. Resource production does not automatically create credits. Credits should enter a holder's balance through a defined payment, sale, tax, transfer or explicit monetary mechanism.
+5. Do not change existing tests unless explicitly asked to do so.
+6. Do not apply bandaid fixes unless explicity asked to do so. All fixes should eradicate root cause of the problem to not destroy the economic system.
 
 ## Verification and delivery
 

@@ -686,7 +686,15 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                         Три кошелька · {activeEntry.subjectName} · Ход {activeEntry.turn}
                       </h3>
                       <div className="font-mono-tabular text-[#8B98A8]">
-                        Внешний приход: +{fmt(activeEntry.externalIn)} Кр · Внешний сток: −{fmt(activeEntry.externalOut)} Кр · Общая сверка:{' '}
+                        Внешний приход: +{fmt(activeEntry.externalIn)} Кр
+                        {(activeEntry.ruinsIn ?? 0) > 0 || (activeEntry.villageIn ?? 0) > 0
+                          ? ` (руины +${fmt(activeEntry.ruinsIn ?? 0)}, деревни +${fmt(activeEntry.villageIn ?? 0)})`
+                          : ''}{' '}
+                        · Внешний сток: −{fmt(activeEntry.externalOut)} Кр
+                        {(activeEntry.ruinsOut ?? 0) > 0 || (activeEntry.villageOut ?? 0) > 0
+                          ? ` (руины −${fmt(activeEntry.ruinsOut ?? 0)}, деревни −${fmt(activeEntry.villageOut ?? 0)})`
+                          : ''}{' '}
+                        · Общая сверка:{' '}
                         <span className={driftStatus(activeEntry.internalBalanceDrift).cls}>
                           {fmtSigned(activeEntry.internalBalanceDrift)} Кр
                         </span>
@@ -1085,8 +1093,17 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                                 ? 'text-[#F59E0B]'
                                 : 'text-[#8B98A8]'
                           }`}
+                          title={
+                            r.turnsCover === null && r.net >= -0.1
+                              ? 'Поток сбалансирован, запаса нет (∞)'
+                              : undefined
+                          }
                         >
-                          {r.turnsCover !== null ? fmt(r.turnsCover) : '—'}
+                          {r.turnsCover !== null
+                            ? fmt(r.turnsCover)
+                            : r.net >= -0.1 && r.pubProd + r.privProd + r.pubCons + r.privCons > 0
+                              ? '∞'
+                              : '—'}
                         </td>
                       </tr>
                     ))}
@@ -1183,7 +1200,10 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#2A3441]">
-                        {activeEntry.cities.map((c) => (
+                        {activeEntry.cities.map((c) => {
+                          const marketUnemployed =
+                            c.marketUnemployed ?? Math.max(0, c.unemployed - (c.subsistenceCovered ?? 0));
+                          return (
                           <tr key={c.cityId} className="hover:bg-[#1E2732]/40">
                             <td className="px-3 py-1.5 text-[#E6EDF3] whitespace-nowrap">
                               {c.cityName}
@@ -1198,8 +1218,16 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                               <span className="text-[#22C55E]">+{c.births}</span> /{' '}
                               <span className="text-[#F87171]">−{c.deaths}</span>
                             </td>
-                            <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#8B98A8] whitespace-nowrap">
-                              {c.unemployed} / {c.openJobs}
+                            <td
+                              className="px-2.5 py-1.5 text-right font-mono-tabular text-[#8B98A8] whitespace-nowrap"
+                              title={`Рыночная безработица ${marketUnemployed}; в натуральном секторе занято ${c.subsistenceCovered ?? 0}`}
+                            >
+                              {marketUnemployed} / {c.openJobs}
+                              {(c.subsistenceCovered ?? 0) > 0 && (
+                                <span className="ml-1 text-[10px] text-[#64748B]">
+                                  (нат. {c.subsistenceCovered})
+                                </span>
+                              )}
                             </td>
                             <td className="px-2.5 py-1.5 text-right font-mono-tabular text-[#E6EDF3] whitespace-nowrap">
                               {fmt(c.citizenCreditsCents / 100)} / {fmt(c.regionalPoolCents / 100)}
@@ -1208,7 +1236,8 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                               {c.issues.length > 0 ? c.issues.join(' · ') : <span className="text-[#22C55E]">норма</span>}
                             </td>
                           </tr>
-                        ))}
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

@@ -36,6 +36,7 @@ import type {
   GameState,
   MoneyFlowLine,
   MoneyFlowStage,
+  MoneyTransferRecord,
   PhysicalResourceKey,
   SocialClassKey,
   TreasuryIncomeBreakdown,
@@ -210,31 +211,48 @@ export interface MonetaryAuditSnapshot {
   >;
 }
 
+export interface StageCheckpoint {
+  stage: MoneyFlowStage;
+  before: WalletSnapshot;
+  after: WalletSnapshot;
+  lineStartIdx: number;
+  lineEndIdx?: number;
+  /** Relative ledger indices for this stage (used to rebuild exact per-stage lines). */
+  ledgerStartIdx?: number;
+  ledgerEndIdx?: number;
+  /** Pre-hydrated flow lines for the exact stage ledger slice. */
+  lines?: MoneyFlowLine[];
+}
+
 export interface TurnAuditSink {
   flowLines: MoneyFlowLine[];
   overflowEvents: OverflowAuditEvent[];
   monetary: MonetaryAuditSnapshot | null;
-  stageCheckpoints: Array<{
-    stage: MoneyFlowStage;
-    before: WalletSnapshot;
-    after: WalletSnapshot;
-    lineStartIdx: number;
-  }>;
+  /** Absolute ledger index at which this audit turn started (0 for standalone use). */
+  ledgerBaseIdx: number;
+  stageCheckpoints: StageCheckpoint[];
   recordLine: (line: MoneyFlowLine) => void;
   recordOverflow: (evt: OverflowAuditEvent) => void;
-  recordStage: (stage: MoneyFlowStage, before: WalletSnapshot, after: WalletSnapshot) => void;
+  recordStage: (
+    stage: MoneyFlowStage,
+    before: WalletSnapshot,
+    after: WalletSnapshot,
+    ledgerStartIdx?: number,
+    ledgerEndIdx?: number
+  ) => void;
 }
 
-export function createTurnAuditSink(): TurnAuditSink {
+export function createTurnAuditSink(ledgerBaseIdx = 0): TurnAuditSink {
   const flowLines: MoneyFlowLine[] = [];
   const overflowEvents: OverflowAuditEvent[] = [];
-  const stageCheckpoints: TurnAuditSink['stageCheckpoints'] = [];
+  const stageCheckpoints: StageCheckpoint[] = [];
   let cursor = 0;
 
   return {
     flowLines,
     overflowEvents,
     monetary: null,
+    ledgerBaseIdx,
     stageCheckpoints,
     recordLine(line) {
       const amount = r2(line.amount);
@@ -245,15 +263,217 @@ export function createTurnAuditSink(): TurnAuditSink {
       if (evt.blocked <= 0.01 && evt.sold <= 0.01 && evt.revenue <= 0.01) return;
       overflowEvents.push(evt);
     },
-    recordStage(stage, before, after) {
+    recordStage(stage, before, after, ledgerStartIdx, ledgerEndIdx) {
+      const lineStartIdx = cursor;
       stageCheckpoints.push({
         stage,
         before: { ...before },
         after: { ...after },
-        lineStartIdx: cursor,
+        lineStartIdx,
+        ...(ledgerEndIdx !== undefined ? { lineEndIdx: flowLines.length } : {}),
+        ...(ledgerStartIdx !== undefined && ledgerEndIdx !== undefined
+          ? { ledgerStartIdx, ledgerEndIdx }
+          : {}),
       });
       cursor = flowLines.length;
     },
+  };
+}
+
+function sumSummaryCents(
+  summaries: CityTurnSummary[],
+  pick: (s: CityTurnSummary) => number | undefined
+): number {
+  return summaries.reduce((acc, s) => acc + Math.max(0, Math.trunc(pick(s) ?? 0)), 0);
+}
+
+/**
+ * Builds the authoritative monetary audit snapshot from property-economy
+ * obligations/shortfalls and the real transfer ledger (never legacy float model).
+ */
+export function buildMonetaryAuditSnapshotFromSummaries(
+  summaries: CityTurnSummary[],
+  ledger: MoneyTransferRecord[] = []
+): MonetaryAuditSnapshot {
+  const treasuryDueCents = sumSummaryCents(summaries, (s) => s.treasuryObligationDueCents);
+  const treasuryPaidCents = sumSummaryCents(summaries, (s) => s.treasuryObligationPaidCents);
+  const privateDueCents = sumSummaryCents(summaries, (s) => s.privateObligationDueCents);
+  const privatePaidCents = sumSummaryCents(summaries, (s) => s.privateObligationPaidCents);
+  const treasuryShortfallCents = Math.max(0, treasuryDueCents - treasuryPaidCents);
+  const privateShortfallCents = Math.max(0, privateDueCents - privatePaidCents);
+  const summaryById = new Map(summaries.map((s) => [s.cityId, s]));
+
+  const byCity: MonetaryAuditSnapshot['byCity'] = new Map();
+  const cityClamps: MonetaryAuditSnapshot['cityClamps'] = [];
+  let publicWagesCents = 0;
+  let privateWagesCents = 0;
+  let privateDividendsCents = 0;
+  let privateRetainedCents = 0;
+  let subsidiesCents = 0;
+  let incomeTaxCents = 0;
+  let salesTaxCents = 0;
+  let stateRetailCents = 0;
+  let privateRetailCents = 0;
+  let b2pCents = 0;
+  let energyBillCents = 0;
+  let logisticsBillCents = 0;
+  let ruinsPrivateCents = 0;
+  let villageNetCents = 0;
+  let citizenSavingsCents = 0;
+  let citizenClampCents = 0;
+  let minCollectScale = 1;
+  let collectWeightedDue = 0;
+  let collectWeightedPaid = 0;
+
+  for (const s of summaries) {
+    const cityId = s.cityId;
+    const cityLedger = ledger.filter(
+      (t) => t.from.includes(cityId) || t.to.includes(cityId) || t.reason.includes(cityId)
+    );
+    const sumReason = (pred: (t: MoneyTransferRecord) => boolean): number =>
+      cityLedger.reduce((acc, t) => acc + (pred(t) ? Math.max(0, Math.trunc(t.amountCents)) : 0), 0);
+
+    const cityPrivateDividendsCents = sumReason(
+      (t) => t.reason.startsWith('dividend:') && !t.to.startsWith('state:')
+    );
+    const citySavingsCents = sumReason(
+      (t) => t.reason.startsWith('savings:') || t.reason.startsWith('reinvest:')
+    );
+    const cityRuinsPrivateCents = sumReason(
+      (t) => t.reason.startsWith('ruins_credits:') && !t.to.startsWith('state:')
+    );
+    const cityPrivateRetainedCents = Math.max(
+      0,
+      Math.trunc(s.totalRevenueCents) -
+        Math.trunc(s.totalWagesCents) -
+        Math.trunc(s.totalInputSpendCents) -
+        Math.trunc(s.totalEnergyTariffCents) -
+        Math.trunc(s.totalLogisticsTariffCents) -
+        Math.trunc(s.totalTaxCents) -
+        Math.trunc(s.totalDividendsCents)
+    );
+    const cityVillageNetCents =
+      Math.trunc(s.villageTradeBuyCents) - Math.trunc(s.villageTradeSellCents);
+    const cityPublicWagesCents = Math.trunc(s.publicWagesCents);
+    const cityPrivateWagesCents = Math.trunc(s.privateWagesCents);
+    const citySubsidiesCents = Math.trunc(s.subsidyCents);
+    const cityIncomeTaxCents = Math.trunc(s.incomeTaxCents);
+    const citySalesTaxCents = Math.trunc(s.totalTaxCents);
+    const cityPrivateRetailCents = Math.trunc(s.citizenRetailCents);
+    const cityB2pCents = Math.trunc(s.totalInputSpendCents);
+    const cityEnergyBillCents = Math.trunc(s.totalEnergyTariffCents);
+    const cityLogisticsBillCents = Math.trunc(s.totalLogisticsTariffCents);
+    const cityTreasuryShortfall = Math.max(
+      0,
+      Math.trunc(s.treasuryShortfallCents ?? Math.max(0, (s.treasuryObligationDueCents ?? 0) - (s.treasuryObligationPaidCents ?? 0)))
+    );
+    const cityPrivateShortfall = Math.max(
+      0,
+      Math.trunc(s.privatePoolShortfallCents ?? Math.max(0, (s.privateObligationDueCents ?? 0) - (s.privateObligationPaidCents ?? 0)))
+    );
+    const cityCitizenClamp = Math.max(0, Math.trunc(s.citizenClampLossCents ?? 0));
+    const cityPrivateDue = Math.max(0, Math.trunc(s.privateObligationDueCents ?? 0));
+    const cityPrivatePaid = Math.max(0, Math.trunc(s.privateObligationPaidCents ?? 0));
+    const cityCollectScale =
+      cityPrivateDue > 0 ? Math.max(0, Math.min(1, cityPrivatePaid / cityPrivateDue)) : 1;
+
+    publicWagesCents += cityPublicWagesCents;
+    privateWagesCents += cityPrivateWagesCents;
+    privateDividendsCents += cityPrivateDividendsCents;
+    privateRetainedCents += cityPrivateRetainedCents;
+    subsidiesCents += citySubsidiesCents;
+    incomeTaxCents += cityIncomeTaxCents;
+    salesTaxCents += citySalesTaxCents;
+    privateRetailCents += cityPrivateRetailCents;
+    b2pCents += cityB2pCents;
+    energyBillCents += cityEnergyBillCents;
+    logisticsBillCents += cityLogisticsBillCents;
+    ruinsPrivateCents += cityRuinsPrivateCents;
+    villageNetCents += cityVillageNetCents;
+    citizenSavingsCents += citySavingsCents;
+    citizenClampCents += cityCitizenClamp;
+    if (cityPrivateDue > 0) {
+      collectWeightedDue += cityPrivateDue;
+      collectWeightedPaid += cityPrivatePaid;
+      minCollectScale = Math.min(minCollectScale, cityCollectScale);
+    }
+
+    if (cityTreasuryShortfall > 0 || cityPrivateShortfall > 0 || cityCitizenClamp > 0) {
+      cityClamps.push({
+        cityId,
+        cityName: cityId,
+        poolClampLoss: cityPrivateShortfall / 100,
+        citizenClampLoss: cityCitizenClamp / 100,
+        collectScale: cityCollectScale,
+      });
+    }
+
+    byCity.set(cityId, {
+      publicWages: cityPublicWagesCents / 100,
+      privateWages: cityPrivateWagesCents / 100,
+      privateDividends: cityPrivateDividendsCents / 100,
+      privateRetained: cityPrivateRetainedCents / 100,
+      subsidies: citySubsidiesCents / 100,
+      incomeTax: cityIncomeTaxCents / 100,
+      salesTax: citySalesTaxCents / 100,
+      stateRetail: stateRetailCents / 100,
+      privateRetail: cityPrivateRetailCents / 100,
+      b2pCredits: cityB2pCents / 100,
+      autoB2pCredits: 0,
+      energyBillCredits: cityEnergyBillCents / 100,
+      logisticsBillCredits: cityLogisticsBillCents / 100,
+      b2gCredits: 0,
+      energyPayout: cityEnergyBillCents / 100,
+      logisticsPayout: cityLogisticsBillCents / 100,
+      ruinsPrivateCredits: cityRuinsPrivateCents / 100,
+      villageTradeNetCredits: cityVillageNetCents / 100,
+      citizenSavings: citySavingsCents / 100,
+      collectScale: cityCollectScale,
+      poolClampLoss: cityPrivateShortfall / 100,
+      citizenClampLoss: cityCitizenClamp / 100,
+    });
+  }
+
+  const treasuryPayRatio =
+    treasuryDueCents > 0
+      ? Math.max(0, Math.min(1, treasuryPaidCents / treasuryDueCents))
+      : 1;
+  const avgCollectScale =
+    collectWeightedDue > 0
+      ? Math.max(0, Math.min(1, collectWeightedPaid / collectWeightedDue))
+      : 1;
+
+  return {
+    treasuryPayRatio,
+    avgCollectScale,
+    minCollectScale,
+    incomeTax: incomeTaxCents / 100,
+    salesTax: salesTaxCents / 100,
+    villageSalesTax: 0,
+    stateRetail: stateRetailCents / 100,
+    privateRetail: privateRetailCents / 100,
+    b2pCredits: b2pCents / 100,
+    autoB2pCredits: 0,
+    energyBillCredits: energyBillCents / 100,
+    logisticsBillCredits: logisticsBillCents / 100,
+    publicWages: publicWagesCents / 100,
+    privateWages: privateWagesCents / 100,
+    privateDividends: privateDividendsCents / 100,
+    privateRetained: privateRetainedCents / 100,
+    subsidies: subsidiesCents / 100,
+    b2gCredits: 0,
+    energyPayout: energyBillCents / 100,
+    logisticsPayout: logisticsBillCents / 100,
+    ruinsStateCredits: 0,
+    ruinsPrivateCredits: ruinsPrivateCents / 100,
+    villageTradeNetCredits: villageNetCents / 100,
+    emissionCredits: 0,
+    citizenSavings: citizenSavingsCents / 100,
+    privatePoolClampLoss: privateShortfallCents / 100,
+    citizenClampLoss: citizenClampCents / 100,
+    treasuryClampLoss: treasuryShortfallCents / 100,
+    cityClamps,
+    byCity,
   };
 }
 
@@ -458,6 +678,37 @@ function combineWalletAudits(audits: WalletAudit[]): WalletAudit {
   };
 }
 
+/**
+ * Fallback classification for legacy ledger records that were logged without an explicit stage.
+ * New records carry `transfer.stage` captured at the exact simulation phase (see money.ts).
+ */
+export function classifyTransferReasonStage(reason: string): MoneyFlowStage {
+  if (/militia|neutral_army/i.test(reason)) return 'militia';
+  if (/overflow_sell/i.test(reason)) return 'overflow';
+  if (/^(invest|state_invest|co_invest(?:_rollback)?|input_funding):/i.test(reason)) return 'private_ai';
+  if (/intercity_|shipment_|b2g_supply_procure/i.test(reason)) return 'prep';
+  // Executed inside advanceConstructionTurn (construction checkpoint).
+  if (/^(private_project_buy|demolish_refund_wages)(?::|$)/i.test(reason)) return 'construction';
+  // Property-economy staged construction, asset investment and private-project spending all
+  // execute inside applyEconomyTurn (economy phase), not the construction phase.
+  if (
+    /^(staged_open|staged_expand|construction_|open_core|open_hex|open_asset|expand_material|expand_asset|open_core_material|open_hex_material|open_asset_material|private_build_|road_upkeep:)/i.test(
+      reason
+    )
+  ) {
+    return 'economy';
+  }
+  if (
+    /^(open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages|action)/i.test(
+      reason
+    )
+  ) {
+    return 'action';
+  }
+  // Property-economy transfers execute inside the economy phase by default.
+  return 'economy';
+}
+
 export function buildLedgerFlowLines(
   ledger: GameState['lastTransferLedger'],
   relevantWalletKeys: Set<string>
@@ -469,19 +720,7 @@ export function buildLedgerFlowLines(
     const from = walletId(transfer.from);
     const to = walletId(transfer.to);
     if (from === to) continue;
-    const stage: MoneyFlowStage = /militia|neutral_army/i.test(transfer.reason)
-      ? 'militia'
-      : /overflow_sell/i.test(transfer.reason)
-        ? 'overflow'
-        : /^(invest|state_invest|co_invest(?:_rollback)?):/i.test(transfer.reason)
-          ? 'private_ai'
-          : /intercity_|shipment_|b2g_supply_procure/i.test(transfer.reason)
-            ? 'prep'
-            : /^(staged_open|staged_expand|construction_wages|construction_material|construction_material_remote)|private_project_buy_materials|private_build_/i.test(transfer.reason)
-              ? 'construction'
-              : /^(open_core|open_hex|open_police|expand|expand_police|police_takeover|equity_trade|close_|liquidate|subsidy|market_|road_|refit_|train_|unit_recruit|artisanal_ammo|project_refund|ai_build|demolish_refund|builder_wages|upgrade_wages|co_invest(?:_rollback)?)|expand_asset|open_asset|action/i.test(transfer.reason)
-                ? 'action'
-                : 'economy';
+    const stage: MoneyFlowStage = transfer.stage ?? classifyTransferReasonStage(transfer.reason);
     const key = [from, to, transfer.reason, stage].join('|');
     const existing = grouped.get(key);
     if (existing) existing.amountCents += Math.trunc(transfer.amountCents);
@@ -605,41 +844,127 @@ export function buildStageDrifts(
   flowLines: MoneyFlowLine[] = sink.flowLines
 ): DebugStageDrift[] {
   const result: DebugStageDrift[] = [];
-  for (let i = 0; i < sink.stageCheckpoints.length; i++) {
-    const cp = sink.stageCheckpoints[i];
-    const nextIdx =
-      i + 1 < sink.stageCheckpoints.length
-        ? sink.stageCheckpoints[i + 1].lineStartIdx
-        : sink.flowLines.length;
-    const stageLines = flowLines.filter((ln) => ln.stage === cp.stage);
-    void nextIdx;
+  const cps = sink.stageCheckpoints;
+  const hasRange = (cp: StageCheckpoint): cp is StageCheckpoint & { ledgerStartIdx: number; ledgerEndIdx: number } =>
+    cp.ledgerStartIdx !== undefined && cp.ledgerEndIdx !== undefined;
 
-    const tDelta = hasTreasury ? (cp.after.treasury - cp.before.treasury) / 100 : null;
-    const cDelta = (cp.after.citizens - cp.before.citizens) / 100;
-    const pBefore = cp.before.totalInvestPools ?? cp.before.privatePool;
-    const pAfter = cp.after.totalInvestPools ?? cp.after.privatePool;
-    const pDelta = (pAfter - pBefore) / 100;
+  const cents = (v: number): number => Math.round(v * 100) / 100;
+  const deltaCents = (b: WalletSnapshot, a: WalletSnapshot, key: 'treasury' | 'citizens' | 'assets' | 'assetBuffers' | 'totalInvestPools' | 'privatePool'): number => {
+    if (key === 'treasury') return Math.trunc(a.treasury - b.treasury);
+    if (key === 'citizens') return Math.trunc(a.citizens - b.citizens);
+    if (key === 'assets') return Math.trunc((a.assets ?? 0) - (b.assets ?? 0));
+    if (key === 'assetBuffers') return Math.trunc((a.assetBuffers ?? 0) - (b.assetBuffers ?? 0));
+    const bv = b.totalInvestPools ?? b.privatePool;
+    const av = a.totalInvestPools ?? a.privatePool;
+    return Math.trunc(av - bv);
+  };
+
+  for (let i = 0; i < cps.length; i++) {
+    const cp = cps[i];
+    // Prefer exact lines hydrated from this checkpoint's ledger range.
+    // Otherwise use the flowLines slice belonging to this checkpoint, filtered by stage
+    // so legacy/manual checkpoints never count another stage's lines.
+    const stageLines = cp.lines
+      ? cp.lines.filter((ln) => ln.stage === cp.stage)
+      : (() => {
+          let end = cp.lineEndIdx ?? flowLines.length;
+          if (cp.lineEndIdx === undefined) {
+            for (let j = i + 1; j < cps.length; j++) {
+              const n = cps[j].lineStartIdx;
+              if (n > cp.lineStartIdx) {
+                end = n;
+                break;
+              }
+            }
+          }
+          return flowLines.slice(cp.lineStartIdx, end).filter((ln) => ln.stage === cp.stage);
+        })();
+
+    // Nested subphase checkpoints (e.g. overflow/private_ai inside economy) are reported
+    // separately; subtract direct children from the enclosing checkpoint delta.
+    let childTreasury = 0;
+    let childCitizens = 0;
+    let childPools = 0;
+    let childAssets = 0;
+    let childBuffers = 0;
+    if (hasRange(cp)) {
+      const inside = cps.filter(
+        (o) =>
+          o !== cp &&
+          hasRange(o) &&
+          o.ledgerStartIdx >= cp.ledgerStartIdx &&
+          o.ledgerEndIdx <= cp.ledgerEndIdx &&
+          (o.ledgerStartIdx > cp.ledgerStartIdx || o.ledgerEndIdx < cp.ledgerEndIdx)
+      );
+      const direct = inside.filter(
+        (o) =>
+          !inside.some(
+            (p) =>
+              p !== o &&
+              (p.ledgerStartIdx ?? Infinity) <= (o.ledgerStartIdx ?? -Infinity) &&
+              (p.ledgerEndIdx ?? -Infinity) >= (o.ledgerEndIdx ?? Infinity) &&
+              ((p.ledgerStartIdx ?? Infinity) < (o.ledgerStartIdx ?? -Infinity) ||
+                (p.ledgerEndIdx ?? -Infinity) > (o.ledgerEndIdx ?? Infinity))
+          )
+      );
+      for (const child of direct) {
+        childTreasury += deltaCents(child.before, child.after, 'treasury');
+        childCitizens += deltaCents(child.before, child.after, 'citizens');
+        childPools += deltaCents(child.before, child.after, 'totalInvestPools');
+        childAssets += deltaCents(child.before, child.after, 'assets');
+        childBuffers += deltaCents(child.before, child.after, 'assetBuffers');
+      }
+    }
+
+    const tDeltaCents = hasTreasury ? deltaCents(cp.before, cp.after, 'treasury') - childTreasury : null;
+    const cDeltaCents = deltaCents(cp.before, cp.after, 'citizens') - childCitizens;
+    const pDeltaCents = deltaCents(cp.before, cp.after, 'totalInvestPools') - childPools;
+    const hasAssets =
+      typeof cp.before.assets === 'number' && typeof cp.after.assets === 'number';
+    const hasAssetBuffers =
+      typeof cp.before.assetBuffers === 'number' && typeof cp.after.assetBuffers === 'number';
+    const aDeltaCents = hasAssets ? deltaCents(cp.before, cp.after, 'assets') - childAssets : null;
+    const bDeltaCents = hasAssetBuffers ? deltaCents(cp.before, cp.after, 'assetBuffers') - childBuffers : null;
 
     const tFlow = sumLinesForWallet(stageLines, 'treasury');
     const cFlow = sumLinesForWallet(stageLines, 'citizens');
     const pFlow = sumLinesForWallets(stageLines, [...INVEST_POOL_WALLET_IDS]);
+    const aFlow = sumLinesForWallet(stageLines, 'asset');
+    const bFlow = sumLinesForWallet(stageLines, 'assetBuffer');
 
-    const tLogged = hasTreasury ? r1(tFlow.inflows - tFlow.outflows) : null;
-    const cLogged = r1(cFlow.inflows - cFlow.outflows);
-    const pLogged = r1(pFlow.inflows - pFlow.outflows);
+    const tLoggedCents = hasTreasury ? Math.round((tFlow.inflows - tFlow.outflows) * 100) : null;
+    const cLoggedCents = Math.round((cFlow.inflows - cFlow.outflows) * 100);
+    const pLoggedCents = Math.round((pFlow.inflows - pFlow.outflows) * 100);
+    const aLoggedCents = hasAssets ? Math.round((aFlow.inflows - aFlow.outflows) * 100) : null;
+    const bLoggedCents = hasAssetBuffers ? Math.round((bFlow.inflows - bFlow.outflows) * 100) : null;
 
     result.push({
       stage: cp.stage,
       label: STAGE_LABELS[cp.stage],
-      treasuryDelta: tDelta,
-      citizensDelta: cDelta,
-      poolDelta: pDelta,
-      treasuryLogged: tLogged,
-      citizensLogged: cLogged,
-      poolLogged: pLogged,
-      treasuryDrift: tDelta !== null && tLogged !== null ? r1(tDelta - tLogged) : null,
-      citizensDrift: r1(cDelta - cLogged),
-      poolDrift: r1(pDelta - pLogged),
+      treasuryDelta: tDeltaCents !== null ? cents(tDeltaCents / 100) : null,
+      citizensDelta: cents(cDeltaCents / 100),
+      poolDelta: cents(pDeltaCents / 100),
+      assetDelta: aDeltaCents !== null ? cents(aDeltaCents / 100) : null,
+      assetBufferDelta: bDeltaCents !== null ? cents(bDeltaCents / 100) : null,
+      treasuryLogged: tLoggedCents !== null ? cents(tLoggedCents / 100) : null,
+      citizensLogged: cents(cLoggedCents / 100),
+      poolLogged: cents(pLoggedCents / 100),
+      assetLogged: aLoggedCents !== null ? cents(aLoggedCents / 100) : null,
+      assetBufferLogged: bLoggedCents !== null ? cents(bLoggedCents / 100) : null,
+      treasuryDrift:
+        tDeltaCents !== null && tLoggedCents !== null
+          ? cents((tDeltaCents - tLoggedCents) / 100)
+          : null,
+      citizensDrift: cents((cDeltaCents - cLoggedCents) / 100),
+      poolDrift: cents((pDeltaCents - pLoggedCents) / 100),
+      assetDrift:
+        aDeltaCents !== null && aLoggedCents !== null
+          ? cents((aDeltaCents - aLoggedCents) / 100)
+          : null,
+      assetBufferDrift:
+        bDeltaCents !== null && bLoggedCents !== null
+          ? cents((bDeltaCents - bLoggedCents) / 100)
+          : null,
     });
   }
   return result;
@@ -649,14 +974,56 @@ export function findUntracedOutflows(lines: MoneyFlowLine[]): MoneyFlowLine[] {
   return lines.filter((line) => line.to === 'external' && line.from !== 'external' && line.amount > 0.5);
 }
 
-function computeExternalSummary(lines: MoneyFlowLine[]): { externalIn: number; externalOut: number } {
-  let externalIn = 0;
-  let externalOut = 0;
+interface ExternalFlowSummary {
+  externalIn: number;
+  externalOut: number;
+  ruinsIn: number;
+  ruinsOut: number;
+  villageIn: number;
+  villageOut: number;
+  externalWorldIn: number;
+  externalWorldOut: number;
+  netCents: number;
+}
+
+const EXTERNAL_WALLETS = new Set<WalletId>(['external', 'ruins', 'village']);
+
+function computeExternalSummary(lines: MoneyFlowLine[]): ExternalFlowSummary {
+  let inCents = 0;
+  let outCents = 0;
+  let ruinsInCents = 0;
+  let ruinsOutCents = 0;
+  let villageInCents = 0;
+  let villageOutCents = 0;
+  let worldInCents = 0;
+  let worldOutCents = 0;
   for (const ln of lines) {
-    if (ln.from === 'external' && ln.to !== 'external') externalIn += ln.amount;
-    if (ln.to === 'external' && ln.from !== 'external') externalOut += ln.amount;
+    const fromExt = EXTERNAL_WALLETS.has(ln.from);
+    const toExt = EXTERNAL_WALLETS.has(ln.to);
+    const cents = Math.round(ln.amount * 100);
+    if (fromExt && !toExt) {
+      inCents += cents;
+      if (ln.from === 'ruins') ruinsInCents += cents;
+      else if (ln.from === 'village') villageInCents += cents;
+      else worldInCents += cents;
+    } else if (toExt && !fromExt) {
+      outCents += cents;
+      if (ln.to === 'ruins') ruinsOutCents += cents;
+      else if (ln.to === 'village') villageOutCents += cents;
+      else worldOutCents += cents;
+    }
   }
-  return { externalIn: r1(externalIn), externalOut: r1(externalOut) };
+  return {
+    externalIn: r2(inCents / 100),
+    externalOut: r2(outCents / 100),
+    ruinsIn: r2(ruinsInCents / 100),
+    ruinsOut: r2(ruinsOutCents / 100),
+    villageIn: r2(villageInCents / 100),
+    villageOut: r2(villageOutCents / 100),
+    externalWorldIn: r2(worldInCents / 100),
+    externalWorldOut: r2(worldOutCents / 100),
+    netCents: inCents - outCents,
+  };
 }
 
 function detectAnomaliesForEntry(
@@ -712,6 +1079,21 @@ function detectAnomaliesForEntry(
   checkWalletDrift('Инвест-пул: рабочие', entry.wallets['investPool.workers']);
   checkWalletDrift('Инвест-пул: специалисты', entry.wallets['investPool.specialists']);
   checkWalletDrift('Инвест-пул: элита', entry.wallets['investPool.elites']);
+  checkWalletDrift('Касса активов', entry.wallets.asset ?? null);
+  checkWalletDrift('Инвестрезерв активов', entry.wallets.assetBuffer ?? null);
+
+  if (Math.abs(entry.internalBalanceDrift) > 0.5) {
+    const abs = Math.abs(entry.internalBalanceDrift);
+    const sign = entry.internalBalanceDrift > 0 ? '+' : '';
+    push(
+      'money',
+      abs > 5 ? 'critical' : 'warn',
+      'internal_balance_drift',
+      `Общая невязка баланса (${sign}${r1(entry.internalBalanceDrift)} Кр)`,
+      `Изменение всех кошельков не совпало с внешними потоками на ${r1(entry.internalBalanceDrift)} Кр.`,
+      entry.internalBalanceDrift
+    );
+  }
 
   if (monetary) {
     if (monetary.treasuryClampLoss > 0.1) {
@@ -719,8 +1101,8 @@ function detectAnomaliesForEntry(
         'money',
         monetary.treasuryClampLoss > 5 ? 'critical' : 'warn',
         'treasury_clamp',
-        `Обрезка казны до 0 (−${r1(monetary.treasuryClampLoss)} Кр)`,
-        'Расходы казны превысили остаток; разница срезана через Math.max(0, ...).',
+        `Неоплаченные обязательства казны (−${r1(monetary.treasuryClampLoss)} Кр)`,
+        'Казна не смогла полностью покрыть обязательные платежи (зарплаты, субсидии, покрытие дефицита).',
         -monetary.treasuryClampLoss
       );
     }
@@ -729,8 +1111,8 @@ function detectAnomaliesForEntry(
         'money',
         monetary.privatePoolClampLoss > 5 ? 'critical' : 'warn',
         'pool_clamp',
-        `Обрезка частного пула до 0 (${r1(monetary.privatePoolClampLoss)} Кр)`,
-        'Списания (напр. авто-B2P или зарплаты) ушли ниже нуля; возможна скрытая эмиссия в казну.',
+        `Не покрытые частные обязательства (${r1(monetary.privatePoolClampLoss)} Кр)`,
+        'Частным владельцам не хватило средств на обязательные платежи или покрытие дефицита активов.',
         monetary.privatePoolClampLoss
       );
     }
@@ -739,8 +1121,8 @@ function detectAnomaliesForEntry(
         'money',
         monetary.citizenClampLoss > 5 ? 'critical' : 'warn',
         'citizen_clamp',
-        `Обрезка наличных граждан до 0 (${r1(monetary.citizenClampLoss)} Кр)`,
-        'Потребительские расходы превысили наличные граждан.',
+        `Неоплаченные расходы граждан (${r1(monetary.citizenClampLoss)} Кр)`,
+        'Потребительские расходы граждан были ограничены недостатком наличных.',
         monetary.citizenClampLoss
       );
     }
@@ -836,23 +1218,27 @@ function detectAnomaliesForEntry(
   }
 
   // 3. Market, taxes & payroll anomalies
-  if (entry.kind === 'faction' && entry.treasuryPayRatio < 0.95) {
+  if (
+    entry.kind === 'faction' &&
+    entry.treasuryPayRatio !== null &&
+    entry.treasuryPayRatio < 0.95
+  ) {
     push(
       'market',
       entry.treasuryPayRatio < 0.7 ? 'critical' : 'warn',
       'treasury_insolvency',
       `Кассовый разрыв бюджета (${Math.round(entry.treasuryPayRatio * 100)}%)`,
-      'Казна не смогла полностью оплатить зарплаты, субсидии или закупки энергии/логистики.',
+      'Казна не смогла полностью оплатить зарплаты, субсидии или покрытие дефицита активов.',
       entry.treasuryPayRatio
     );
   }
-  if (entry.collectScale < 0.95) {
+  if (entry.collectScale !== null && entry.collectScale < 0.95) {
     push(
       'market',
       entry.collectScale < 0.7 ? 'critical' : 'warn',
       'private_collect_shortfall',
-      `Недоплата счетов частниками (${Math.round(entry.collectScale * 100)}%)`,
-      'Частный сектор не смог полностью оплатить сырьё, госэнергию или логистику.',
+      `Недоплата обязательств частниками (${Math.round(entry.collectScale * 100)}%)`,
+      'Частные владельцы не смогли полностью покрыть обязательные платежи активов.',
       entry.collectScale
     );
   }
@@ -929,14 +1315,16 @@ function detectAnomaliesForEntry(
         c.cityName
       );
     }
-    if (c.availableWorkers > 200 && c.unemployed / c.availableWorkers > 0.25) {
+    const subsistenceCovered = Math.max(0, c.subsistenceCovered ?? 0);
+    const marketUnemployed = Math.max(0, c.marketUnemployed ?? c.unemployed - subsistenceCovered);
+    if (c.availableWorkers > 200 && marketUnemployed / c.availableWorkers > 0.25) {
       push(
         'labor',
         'warn',
         'high_unemployment',
-        `${c.cityName}: высокая безработица (${Math.round((c.unemployed / c.availableWorkers) * 100)}%)`,
-        `Безработных ${c.unemployed} из ${c.availableWorkers} трудоспособных.`,
-        c.unemployed,
+        `${c.cityName}: высокая рыночная безработица (${Math.round((marketUnemployed / c.availableWorkers) * 100)}%)`,
+        `Безработных на рынке труда ${marketUnemployed} из ${c.availableWorkers} трудоспособных (в натуральном секторе занято ${subsistenceCovered}).`,
+        marketUnemployed,
         c.cityId,
         c.cityName
       );
@@ -1049,8 +1437,11 @@ function buildResourceSnapshotsForCities(
     let turnsCover: number | null = null;
     if (net < -0.1) {
       turnsCover = r1(totalStock / Math.abs(net));
-    } else if (totalCons > 0.5) {
+    } else if (totalCons > 0.5 && totalStock > 1e-6) {
       turnsCover = r1(totalStock / totalCons);
+    } else if (totalCons > 0.5) {
+      // Balanced flow with zero stock is not a finite depletion buffer; keep it unknown (∞).
+      turnsCover = null;
     }
 
     if (
@@ -1104,13 +1495,15 @@ function buildCitySummary(
   const waterShortageDeaths = city.demographics.waterShortageDeaths ?? 0;
   const heatingFuelDeaths = city.demographics.heatingFuelDeaths ?? 0;
   const affordabilityDeaths = city.demographics.affordabilityDeaths ?? 0;
+  const subsistenceCovered = citySummary?.subsistenceCovered ?? city.subsistenceCovered ?? 0;
+  const marketUnemployed = Math.max(0, city.privateEco.unemployed - subsistenceCovered);
   const issues: string[] = [];
   if (city.demographics.starvationDeaths > 0 || foodPhysicalDeficit > 0.25) issues.push('голод');
   if (waterShortageDeaths > 0) issues.push('дефицит воды');
   if (affordabilityDeaths > 0 || foodAffordabilityDeficit > 0.25) issues.push('нет денег на корзину');
   if (heatingFuelDeaths > 0) issues.push('дефицит тепла');
   if (reg?.overcrowded || city.demographics.overcrowdingDeaths > 0) issues.push('перенаселение');
-  if (city.privateEco.availableWorkers > 200 && city.privateEco.unemployed / city.privateEco.availableWorkers > 0.25) {
+  if (city.privateEco.availableWorkers > 200 && marketUnemployed / city.privateEco.availableWorkers > 0.25) {
     issues.push('безработица');
   }
   if (city.privateEco.availableWorkers > 200 && city.privateEco.openJobs / city.privateEco.availableWorkers > 0.15) {
@@ -1175,6 +1568,7 @@ function buildCitySummary(
     publicWorkers: city.privateEco.publicWorkers,
     privateWorkers: city.privateEco.privateWorkers,
     unemployed: city.privateEco.unemployed,
+    marketUnemployed,
     openJobs: city.privateEco.openJobs,
     laborCompetition: Boolean(reg?.laborCompetition),
     workerWageCents: mktWorkerWageCents,
@@ -1191,7 +1585,7 @@ function buildCitySummary(
     wageSwitchedDirection,
     wageSwitchCapWorkers,
     subsistenceCapacity: citySummary?.subsistenceCapacity ?? city.subsistenceCapacity ?? 0,
-    subsistenceCovered: citySummary?.subsistenceCovered ?? city.subsistenceCovered ?? 0,
+    subsistenceCovered,
     marketWorkers: citySummary?.marketWorkers ?? city.marketWorkers ?? city.classes?.workers?.pop ?? city.pop,
     cottageWorkers: citySummary?.cottageWorkers ?? city.cottageWorkers ?? 0,
     cottageInputResource: citySummary?.cottageInputResource ?? city.cottageInputResource ?? null,
@@ -1312,7 +1706,7 @@ function extractFundingEvents(
 ): DebugFundingEvent[] {
   const out: DebugFundingEvent[] = [];
   for (const t of ledger ?? []) {
-    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|staged_open|staged_expand|construction_wages|construction_material|construction_material_remote|police_upkeep|police_refund|police_takeover|invest|state_invest|co_invest(?:_rollback)?|loss_call):/i.test(t.reason);
+    const isFunding = /^(open_core|open_hex|open_asset|open_police|expand|expand_police|staged_open|staged_expand|construction_wages|construction_material|construction_material_remote|police_upkeep|police_refund|police_takeover|invest|state_invest|co_invest(?:_rollback)?|loss_call|input_funding):/i.test(t.reason);
     if (!isFunding) continue;
     const belongs =
       [...cityIds].some((cid) => t.from.includes(cid) || t.to.includes(cid) || t.reason.includes(cid)) ||
@@ -1356,11 +1750,29 @@ export function finalizeFactionTurnAudit(
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   const player = state.players[faction];
 
-  const activeLedger = ledgerSlice ?? state.lastTransferLedger;
-  const ledgerLines = buildLedgerFlowLines(activeLedger, factionLedgerWalletKeys(state, faction, activeLedger));
+  const activeLedger = ledgerSlice ?? state.lastTransferLedger ?? [];
+  const walletKeys = factionLedgerWalletKeys(state, faction, activeLedger);
+  const ledgerLines = buildLedgerFlowLines(activeLedger, walletKeys);
   const auditLines = ledgerLines.length > 0 ? ledgerLines : sink.flowLines;
+  // Hydrate every checkpoint with its exact ledger slice so stage drift uses ranges,
+  // not the whole turn's lines filtered only by stage name.
+  for (const cp of sink.stageCheckpoints) {
+    if (cp.ledgerStartIdx !== undefined && cp.ledgerEndIdx !== undefined) {
+      cp.lines = buildLedgerFlowLines(
+        activeLedger.slice(cp.ledgerStartIdx, cp.ledgerEndIdx),
+        walletKeys
+      );
+    }
+  }
   const treasuryAudit = buildWalletAudit(before.treasury, after.treasury, auditLines, 'treasury');
   const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditLines, 'citizens');
+  const assetAudit = buildWalletAudit(before.assets ?? 0, after.assets ?? 0, auditLines, 'asset');
+  const assetBufferAudit = buildWalletAudit(
+    before.assetBuffers ?? 0,
+    after.assetBuffers ?? 0,
+    auditLines,
+    'assetBuffer'
+  );
   const poolBefore = before.totalInvestPools ?? before.privatePool;
   const poolAfter = after.totalInvestPools ?? after.privatePool;
   const workersPoolAudit = buildWalletAudit(
@@ -1383,23 +1795,24 @@ export function finalizeFactionTurnAudit(
   );
   const poolAudit = combineWalletAudits([workersPoolAudit, specialistsPoolAudit, elitesPoolAudit]);
 
-  const { externalIn, externalOut } = computeExternalSummary(auditLines);
-  const ruinsInCents = auditLines
-    .filter((ln) => ln.from === 'ruins' && ln.to !== 'ruins')
-    .reduce((sum, ln) => sum + Math.round(ln.amount * 100), 0);
-  const villageNetCents = auditLines.reduce((sum, ln) => {
-    if (ln.from === 'village' && ln.to !== 'village') return sum + Math.round(ln.amount * 100);
-    if (ln.to === 'village' && ln.from !== 'village') return sum - Math.round(ln.amount * 100);
-    return sum;
-  }, 0);
+  const external = computeExternalSummary(auditLines);
+  const {
+    externalIn,
+    externalOut,
+    ruinsIn,
+    ruinsOut,
+    villageIn,
+    villageOut,
+    externalWorldIn,
+    externalWorldOut,
+  } = external;
   const totalDeltaCents =
     (after.treasury - before.treasury) +
     (after.citizens - before.citizens) +
     (poolAfter - poolBefore) +
     ((after.assets ?? 0) - (before.assets ?? 0)) +
     ((after.assetBuffers ?? 0) - (before.assetBuffers ?? 0));
-  const externalNetCents = Math.round(externalIn * 100) - Math.round(externalOut * 100) + ruinsInCents + villageNetCents;
-  const internalBalanceDrift = (totalDeltaCents - externalNetCents) / 100;
+  const internalBalanceDrift = (totalDeltaCents - external.netCents) / 100;
 
   const totalOverflowBlocked = r1(sink.overflowEvents.reduce((s, e) => s + e.blocked, 0));
   const totalOverflowSold = r1(sink.overflowEvents.reduce((s, e) => s + e.sold, 0));
@@ -1416,7 +1829,12 @@ export function finalizeFactionTurnAudit(
   const publicWorkforceUsed = cities.reduce((s, c) => s + c.publicWorkers, 0);
   const privateWorkforceUsed = cities.reduce((s, c) => s + c.privateWorkers, 0);
   const unemployedTotal = cities.reduce((s, c) => s + c.unemployed, 0);
+  const marketUnemployedTotal = cities.reduce(
+    (s, c) => s + (c.marketUnemployed ?? Math.max(0, c.unemployed - (c.subsistenceCovered ?? 0))),
+    0
+  );
   const openJobsTotal = cities.reduce((s, c) => s + c.openJobs, 0);
+  const stageDrifts = buildStageDrifts(sink, true, auditLines);
 
   const partialEntry: Omit<DebugTurnLogEntry, 'anomalies'> = {
     id: log.nextEntryId++,
@@ -1433,14 +1851,22 @@ export function finalizeFactionTurnAudit(
       'investPool.workers': workersPoolAudit,
       'investPool.specialists': specialistsPoolAudit,
       'investPool.elites': elitesPoolAudit,
+      asset: assetAudit,
+      assetBuffer: assetBufferAudit,
     },
     flowLines: auditLines,
-    stageDrifts: buildStageDrifts(sink, true, auditLines),
+    stageDrifts,
     externalIn,
     externalOut,
+    ruinsIn,
+    ruinsOut,
+    villageIn,
+    villageOut,
+    externalWorldIn,
+    externalWorldOut,
     internalBalanceDrift,
-    treasuryPayRatio: sink.monetary?.treasuryPayRatio ?? 1,
-    collectScale: sink.monetary?.minCollectScale ?? 1,
+    treasuryPayRatio: sink.monetary ? sink.monetary.treasuryPayRatio : null,
+    collectScale: sink.monetary ? sink.monetary.minCollectScale : null,
     treasuryIncomeBreakdown: (() => {
       const b: TreasuryIncomeBreakdown = {
         incomeTax: 0,
@@ -1498,6 +1924,7 @@ export function finalizeFactionTurnAudit(
     publicWorkforceUsed,
     privateWorkforceUsed,
     unemployedTotal,
+    marketUnemployedTotal,
     openJobsTotal,
     cities,
   };
@@ -1525,7 +1952,14 @@ export function finalizeNeutralCityTurnAudit(
   const after = captureCityWallets(city, state);
 
   const cityLines: MoneyFlowLine[] = [];
-  const cityMon = sink.monetary?.byCity.get(city.id);
+  const fallbackNeutralMon = citySummary
+    ? buildMonetaryAuditSnapshotFromSummaries(
+        [citySummary],
+        ledgerSlice ?? state.lastTransferLedger ?? []
+      )
+    : null;
+  const cityMon =
+    sink.monetary?.byCity.get(city.id) ?? fallbackNeutralMon?.byCity.get(city.id);
   if (cityMon) {
     if (cityMon.privateWages > 0) {
       cityLines.push({
@@ -1637,7 +2071,7 @@ export function finalizeNeutralCityTurnAudit(
     }
   }
 
-  const activeLedger = ledgerSlice ?? state.lastTransferLedger;
+  const activeLedger = ledgerSlice ?? state.lastTransferLedger ?? [];
   const ledgerCityLines = buildLedgerFlowLines(activeLedger, cityLedgerWalletKeys(state, city.id, activeLedger));
   const auditCityLines = ledgerCityLines.length > 0 ? ledgerCityLines : cityLines;
   const citizensAudit = buildWalletAudit(before.citizens, after.citizens, auditCityLines, 'citizens');
@@ -1663,67 +2097,106 @@ export function finalizeNeutralCityTurnAudit(
     'investPool.elites'
   );
   const poolAudit = combineWalletAudits([workersPoolAudit, specialistsPoolAudit, elitesPoolAudit]);
-  const { externalIn, externalOut } = computeExternalSummary(auditCityLines);
-  const ruinsInCents = auditCityLines
-    .filter((ln) => ln.from === 'ruins' && ln.to !== 'ruins')
-    .reduce((sum, ln) => sum + Math.round(ln.amount * 100), 0);
-  const villageNetCents = auditCityLines.reduce((sum, ln) => {
-    if (ln.from === 'village' && ln.to !== 'village') return sum + Math.round(ln.amount * 100);
-    if (ln.to === 'village' && ln.from !== 'village') return sum - Math.round(ln.amount * 100);
-    return sum;
-  }, 0);
+  const assetAudit = buildWalletAudit(before.assets ?? 0, after.assets ?? 0, auditCityLines, 'asset');
+  const assetBufferAudit = buildWalletAudit(
+    before.assetBuffers ?? 0,
+    after.assetBuffers ?? 0,
+    auditCityLines,
+    'assetBuffer'
+  );
+  const external = computeExternalSummary(auditCityLines);
+  const {
+    externalIn,
+    externalOut,
+    ruinsIn,
+    ruinsOut,
+    villageIn,
+    villageOut,
+    externalWorldIn,
+    externalWorldOut,
+  } = external;
   const totalDeltaCents =
     (after.citizens - before.citizens) +
     (poolAfter - poolBefore) +
     ((after.assets ?? 0) - (before.assets ?? 0)) +
     ((after.assetBuffers ?? 0) - (before.assetBuffers ?? 0));
-  const externalNetCents = Math.round(externalIn * 100) - Math.round(externalOut * 100) + ruinsInCents + villageNetCents;
-  const internalBalanceDrift = (totalDeltaCents - externalNetCents) / 100;
+  const internalBalanceDrift = (totalDeltaCents - external.netCents) / 100;
 
   // Build two stage checkpoints: economy + militia
   const econLines = auditCityLines.filter((ln) => ln.stage !== 'militia');
   const militiaLines = auditCityLines.filter((ln) => ln.stage === 'militia');
   const ecCitFlow = sumLinesForWallet(econLines, 'citizens');
   const ecPoolFlow = sumLinesForWallets(econLines, [...INVEST_POOL_WALLET_IDS]);
+  const ecAssetFlow = sumLinesForWallet(econLines, 'asset');
+  const ecAssetBufferFlow = sumLinesForWallet(econLines, 'assetBuffer');
   const milCitFlow = sumLinesForWallet(militiaLines, 'citizens');
   const milPoolFlow = sumLinesForWallets(militiaLines, [...INVEST_POOL_WALLET_IDS]);
+  const milAssetFlow = sumLinesForWallet(militiaLines, 'asset');
+  const milAssetBufferFlow = sumLinesForWallet(militiaLines, 'assetBuffer');
 
   const ecCitDelta = (afterEconomy.citizens - before.citizens) / 100;
   const ecPoolDelta = (poolAfterEco - poolBefore) / 100;
   const milCitDelta = (after.citizens - afterEconomy.citizens) / 100;
   const milPoolDelta = (poolAfter - poolAfterEco) / 100;
+  const beforeAssets = before.assets ?? 0;
+  const afterEcoAssets = afterEconomy.assets ?? beforeAssets;
+  const afterAssets = after.assets ?? afterEcoAssets;
+  const beforeBuffers = before.assetBuffers ?? 0;
+  const afterEcoBuffers = afterEconomy.assetBuffers ?? beforeBuffers;
+  const afterBuffers = after.assetBuffers ?? afterEcoBuffers;
+  const ecAssetDelta = (afterEcoAssets - beforeAssets) / 100;
+  const ecAssetBufferDelta = (afterEcoBuffers - beforeBuffers) / 100;
+  const milAssetDelta = (afterAssets - afterEcoAssets) / 100;
+  const milAssetBufferDelta = (afterBuffers - afterEcoBuffers) / 100;
+  const cents = (v: number): number => Math.round(v * 100) / 100;
 
-  const ecCitLogged = r1(ecCitFlow.inflows - ecCitFlow.outflows);
-  const ecPoolLogged = r1(ecPoolFlow.inflows - ecPoolFlow.outflows);
-  const milCitLogged = r1(milCitFlow.inflows - milCitFlow.outflows);
-  const milPoolLogged = r1(milPoolFlow.inflows - milPoolFlow.outflows);
+  const ecCitLogged = cents(ecCitFlow.inflows - ecCitFlow.outflows);
+  const ecPoolLogged = cents(ecPoolFlow.inflows - ecPoolFlow.outflows);
+  const ecAssetLogged = cents(ecAssetFlow.inflows - ecAssetFlow.outflows);
+  const ecAssetBufferLogged = cents(ecAssetBufferFlow.inflows - ecAssetBufferFlow.outflows);
+  const milCitLogged = cents(milCitFlow.inflows - milCitFlow.outflows);
+  const milPoolLogged = cents(milPoolFlow.inflows - milPoolFlow.outflows);
+  const milAssetLogged = cents(milAssetFlow.inflows - milAssetFlow.outflows);
+  const milAssetBufferLogged = cents(milAssetBufferFlow.inflows - milAssetBufferFlow.outflows);
 
   const stageDrifts: DebugStageDrift[] = [
     {
       stage: 'economy',
       label: 'Экономика города',
       treasuryDelta: null,
-      citizensDelta: r1(ecCitDelta),
-      poolDelta: r1(ecPoolDelta),
+      citizensDelta: cents(ecCitDelta),
+      poolDelta: cents(ecPoolDelta),
+      assetDelta: cents(ecAssetDelta),
+      assetBufferDelta: cents(ecAssetBufferDelta),
       treasuryLogged: null,
       citizensLogged: ecCitLogged,
       poolLogged: ecPoolLogged,
+      assetLogged: ecAssetLogged,
+      assetBufferLogged: ecAssetBufferLogged,
       treasuryDrift: null,
-      citizensDrift: r1(ecCitDelta - ecCitLogged),
-      poolDrift: r1(ecPoolDelta - ecPoolLogged),
+      citizensDrift: cents(ecCitDelta - ecCitLogged),
+      poolDrift: cents(ecPoolDelta - ecPoolLogged),
+      assetDrift: cents(ecAssetDelta - ecAssetLogged),
+      assetBufferDrift: cents(ecAssetBufferDelta - ecAssetBufferLogged),
     },
     {
       stage: 'militia',
       label: 'Ополчение нейтрала',
       treasuryDelta: null,
-      citizensDelta: r1(milCitDelta),
-      poolDelta: r1(milPoolDelta),
+      citizensDelta: cents(milCitDelta),
+      poolDelta: cents(milPoolDelta),
+      assetDelta: cents(milAssetDelta),
+      assetBufferDelta: cents(milAssetBufferDelta),
       treasuryLogged: null,
       citizensLogged: milCitLogged,
       poolLogged: milPoolLogged,
+      assetLogged: milAssetLogged,
+      assetBufferLogged: milAssetBufferLogged,
       treasuryDrift: null,
-      citizensDrift: r1(milCitDelta - milCitLogged),
-      poolDrift: r1(milPoolDelta - milPoolLogged),
+      citizensDrift: cents(milCitDelta - milCitLogged),
+      poolDrift: cents(milPoolDelta - milPoolLogged),
+      assetDrift: cents(milAssetDelta - milAssetLogged),
+      assetBufferDrift: cents(milAssetBufferDelta - milAssetBufferLogged),
     },
   ];
 
@@ -1795,14 +2268,22 @@ export function finalizeNeutralCityTurnAudit(
       'investPool.workers': workersPoolAudit,
       'investPool.specialists': specialistsPoolAudit,
       'investPool.elites': elitesPoolAudit,
+      asset: assetAudit,
+      assetBuffer: assetBufferAudit,
     },
     flowLines: auditCityLines,
     stageDrifts,
     externalIn,
     externalOut,
+    ruinsIn,
+    ruinsOut,
+    villageIn,
+    villageOut,
+    externalWorldIn,
+    externalWorldOut,
     internalBalanceDrift,
-    treasuryPayRatio: 1,
-    collectScale: cityMon?.collectScale ?? 1,
+    treasuryPayRatio: cityMonetary ? 1 : null,
+    collectScale: cityMon ? cityMon.collectScale : null,
     resources: buildResourceSnapshotsForCities([city], eco, cityOverflows, city.id),
     marketPrices: buildMarketPriceSnapshots([city]),
     fundingEvents: extractFundingEvents(ledgerSlice ?? state.lastTransferLedger, new Set([city.id])),
@@ -1833,6 +2314,7 @@ export function finalizeNeutralCityTurnAudit(
     publicWorkforceUsed: 0,
     privateWorkforceUsed: summary.privateWorkers,
     unemployedTotal: summary.unemployed,
+    marketUnemployedTotal: summary.marketUnemployed ?? 0,
     openJobsTotal: summary.openJobs,
     cities: [summary],
   };
@@ -1854,7 +2336,8 @@ export function recordActionEventIfChanged(
   summary: string,
   walletsBefore: WalletSnapshot,
   stocksBefore: Record<PhysicalResourceKey, number>,
-  ownershipBefore?: WorldOwnershipSnapshot
+  ownershipBefore?: WorldOwnershipSnapshot,
+  ledgerStartIdx?: number
 ): void {
   if (!isDebugLogEnabled(state)) return;
   const walletsAfter = captureFactionWallets(state, faction);
@@ -1945,7 +2428,14 @@ export function recordActionEventIfChanged(
 
   const log = ensureDebugLog(state);
   const player = state.players[faction];
-  const untracedDelta = r1((totalDeltaCents - annexedTotalCents) / 100);
+  let ledgerExternalNetCents = 0;
+  if (ledgerStartIdx !== undefined) {
+    const ledgerSlice = (state.lastTransferLedger ?? []).slice(ledgerStartIdx);
+    const keys = factionLedgerWalletKeys(state, faction, ledgerSlice);
+    const actionLines = buildLedgerFlowLines(ledgerSlice, keys);
+    ledgerExternalNetCents = computeExternalSummary(actionLines).netCents;
+  }
+  const untracedDelta = r1((totalDeltaCents - annexedTotalCents - ledgerExternalNetCents) / 100);
   const hasLeak = hasMoneyChange && Math.abs(untracedDelta) > 0.25;
   const event: DebugActionEvent = {
     id: log.nextEventId++,
@@ -2042,8 +2532,14 @@ export function buildDebugLogCsv(state: GameState): string {
     'Пул расход',
     'Пул после',
     'Пул невязка',
+    'Касса активов невязка',
+    'Инвестрезерв невязка',
     'Внешн. влив',
     'Внешн. сток',
+    'Руины приход',
+    'Руины расход',
+    'Деревни приход',
+    'Деревни расход',
     'Сверка переводов',
     'КПД бюджета',
     'Оплата частн.',
@@ -2053,7 +2549,8 @@ export function buildDebugLogCsv(state: GameState): string {
     'Узких мест',
     'Без сети',
     'Население',
-    'Безработные',
+    'Безработные (рынок)',
+    'Натур. сектор',
     'Вакансии',
     'Гос. з/п выпл.',
     'Частн. з/п выпл.',
@@ -2070,6 +2567,11 @@ export function buildDebugLogCsv(state: GameState): string {
     const sumTopup = r2(e.cities.reduce((s, c) => s + (c.stateWageTopup ?? 0), 0));
     const sumSavings = r2(e.cities.reduce((s, c) => s + (c.stateWageSavings ?? 0), 0));
     const sumSwitched = e.cities.reduce((s, c) => s + (c.wageSwitchedWorkers ?? 0), 0);
+    const marketUnemployedTotal = e.cities.reduce(
+      (s, c) => s + (c.marketUnemployed ?? Math.max(0, c.unemployed - (c.subsistenceCovered ?? 0))),
+      0
+    );
+    const subsistenceCoveredTotal = e.cities.reduce((s, c) => s + (c.subsistenceCovered ?? 0), 0);
     return [
       e.id,
       e.turn,
@@ -2090,18 +2592,25 @@ export function buildDebugLogCsv(state: GameState): string {
       e.wallets.privatePool.outflows,
       e.wallets.privatePool.after,
       e.wallets.privatePool.drift,
+      e.wallets.asset?.drift ?? '',
+      e.wallets.assetBuffer?.drift ?? '',
       e.externalIn,
       e.externalOut,
+      e.ruinsIn ?? 0,
+      e.ruinsOut ?? 0,
+      e.villageIn ?? 0,
+      e.villageOut ?? 0,
       e.internalBalanceDrift,
-      e.treasuryPayRatio,
-      e.collectScale,
+      e.treasuryPayRatio ?? '',
+      e.collectScale ?? '',
       e.energyRatio,
       e.totalOverflowBlocked,
       e.totalOverflowSold,
       e.bottleneckHexes,
       e.disconnectedBuildings,
       e.populationTotal,
-      e.unemployedTotal,
+      marketUnemployedTotal,
+      subsistenceCoveredTotal,
       e.openJobsTotal,
       sumPubWages,
       sumPrivWages,
@@ -2121,7 +2630,7 @@ export function buildDebugLogCsv(state: GameState): string {
     'Revenue cents', 'Wages cents', 'Public wages cents', 'Private wages cents', 'Public workers', 'Private workers',
     'Upkeep cents', 'Tax cents', 'Dividend cents', 'Payback turns', 'Loss downsize',
   ];
-  const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Причина'];
+  const ledgerHeaders = ['TRANSFER', 'Ход', 'Откуда', 'Куда', 'Сумма cents', 'Этап', 'Причина'];
   const csvWidth = Math.max(headers.length, assetHeaders.length);
   const padCsvRow = (cells: Array<string | number | null | undefined>) =>
     [...cells, ...Array(Math.max(0, csvWidth - cells.length)).fill('')].map(csvCell).join(';');
@@ -2134,7 +2643,7 @@ export function buildDebugLogCsv(state: GameState): string {
     a.lastUpkeepCents ?? '', a.lastTaxCents ?? '', a.lastDividendCents ?? '', a.lastPaybackTurns ?? '', a.lastLossDownsize ? 1 : 0,
   ]));
   const ledgerRows = (state.lastTransferLedger ?? []).map((t) =>
-    padCsvRow(['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.reason])
+    padCsvRow(['TRANSFER', t.turn, t.from, t.to, t.amountCents, t.stage ?? '', t.reason])
   );
   const driftRow = padCsvRow(['DRIFT', state.turn, state.lastMoneyDriftCents ?? 0]);
   return '\uFEFF' + [

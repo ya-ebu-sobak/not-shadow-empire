@@ -12,6 +12,7 @@ import type {
   HexBuildingLevel,
   HexBuildingType,
   HexUpgradeLevel,
+  GameState,
   PhysicalDerivedResourceType,
   PhysicalResourceKey,
   RawResourceType,
@@ -55,7 +56,9 @@ export const HEX_LEVEL_OUTPUT_MULT: Record<HexBuildingLevel, number> = {
   7: 15,
 };
 export const SOLAR_PANEL_ENERGY = 9;
-export const BASE_CITY_HOUSING_CAP = 5000;
+export const BASE_CITY_HOUSING_CAP = 3000;
+/** Ruin units required per 1 head of dynamic city housing capacity: floor(ruins / 2). */
+export const CITY_HOUSING_RUINS_DIVISOR = 2;
 export const POLICE_CAPACITY_PER_UNIT = 700;
 export const OUTPOST_SECURITY_CAPACITY_PER_UNIT = 200;
 export const ARMY_SECURITY_CAPACITY_PER_UNIT = 2000;
@@ -1891,6 +1894,8 @@ export const STEEL_FLOW_DEFICIT_EPSILON = 0.05;
 export const STEEL_CHAIN_FORECAST_MIN_DEMAND = 1;
 /** Price fraction of PRICE_MAX_MULT ceiling considered a severe goods deficit (bypasses steel_chain_priority). */
 export const GOODS_CEILING_PRICE_RATIO = 0.95;
+/** Minimum goods price vs base at which accumulated state goods surplus above reserve may be auto-sold during a deficit. */
+export const GOODS_EMERGENCY_SALE_PRICE_MULT = 1.5;
 export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
 /** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
@@ -1901,6 +1906,16 @@ export const ASSET_CONSTRUCTION_PROGRESS_BPS = 10_000;
 export const MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY = 2;
 /** Consecutive turns without progress after which a private AI construction freezes (preserving progress). */
 export const PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS = 12;
+/** Consecutive turns a private AI construction may remain frozen_stalled/frozen_unprofitable before auto-cancel without refund. */
+export const PRIVATE_CONSTRUCTION_FROZEN_AUTO_CANCEL_TURNS = 12;
+/** Progress (basis points) below which a construction turn counts as stalled rather than resetting the stall counter. */
+export const PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS = 200; // 2%
+/** Turns of zero-input idleness before steel-chain loss protection is lifted. */
+export const STEEL_CHAIN_IDLE_PROTECTION_TURNS = 2;
+/** Consecutive zero-input turns after which an asset is automatically paused. */
+export const ASSET_AUTO_PAUSE_IDLE_TURNS = 3;
+/** Consecutive ready turns required before an auto-paused asset is resumed (hysteresis against flip-flop). */
+export const ASSET_AUTO_RESUME_READY_TURNS = 2;
 /** Minimum first installment share (basis points) required before private AI starts a staged construction (10%). */
 export const PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS = 1000;
 /** Skip funding assets whose output stockpile is this many times above the city target. */
@@ -3075,6 +3090,62 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
 };
 
 export const ASSET_SECTOR_LIST: AssetSector[] = Object.keys(SECTOR_DEFS) as AssetSector[];
+
+/** Dynamic housing bonus from remaining ruins in a city region: 1 housing per 2 ruin units. */
+export function computeRuinsHousingCapacityBonus(ruinsRemaining: number): number {
+  if (!Number.isFinite(ruinsRemaining) || ruinsRemaining <= 0) return 0;
+  return Math.floor(ruinsRemaining / CITY_HOUSING_RUINS_DIVISOR);
+}
+
+/** Base city housing + housing asset units + dynamic ruins bonus. */
+export function computeCityHousingCap(housingUnits: number, ruinsRemaining: number): number {
+  const units = Math.max(0, Math.trunc(Number.isFinite(housingUnits) ? housingUnits : 0));
+  const perUnit = SECTOR_DEFS.housing.housingCapacityPerUnit ?? 2500;
+  return Math.round(
+    BASE_CITY_HOUSING_CAP + units * perUnit + computeRuinsHousingCapacityBonus(ruinsRemaining)
+  );
+}
+
+/** Total remaining ruins units across all tiles belonging to a city region. */
+export function computeCityRegionRuinsRemaining(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y'>
+): number {
+  let total = 0;
+  for (const tile of state.tiles) {
+    if (tile.regionCityId !== city.id && !(tile.x === city.x && tile.y === city.y)) continue;
+    const r = tile.ruins;
+    if (!r) continue;
+    total +=
+      Math.max(0, r.credits ?? 0) +
+      Math.max(0, r.steel ?? 0) +
+      Math.max(0, r.iron ?? 0) +
+      Math.max(0, r.fuel ?? 0) +
+      Math.max(0, r.rare ?? 0) +
+      Math.max(0, r.water ?? 0) +
+      Math.max(0, r.food ?? 0) +
+      Math.max(0, r.hitech ?? 0);
+  }
+  return total;
+}
+
+/**
+ * Base per-turn spoilage rate as a fraction of on-hand stock.
+ * Food spoils noticeably; metals/steel and all unlisted resources default to 0.
+ */
+export const RESOURCE_SPOILAGE_RATE_PER_TURN: Partial<Record<PhysicalResourceKey, number>> = {
+  food: 0.05,
+  iron: 0,
+  steel: 0,
+};
+
+export const DEFAULT_SPOILAGE_MULTIPLIER = 1;
+
+export function getBaseResourceSpoilageRate(resource: PhysicalResourceKey): number {
+  if (resource === 'iron' || resource === 'steel') return 0;
+  const rate = RESOURCE_SPOILAGE_RATE_PER_TURN[resource];
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 0;
+}
 
 export const HEX_BUILDING_TO_SECTOR: Record<HexBuildingType, AssetSector> = {
   iron_mine: 'iron',

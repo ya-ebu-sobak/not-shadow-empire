@@ -452,6 +452,12 @@ export interface ClassLaborSignal {
   employed: number;
   activePop: number;
   unemployed: number;
+  /**
+   * Workers only: unemployed heads covered by the ruin/subistence sector this turn.
+   * They are an outside option and do not compete for market vacancies, so wage
+   * pressure uses (activePop - subsistenceCovered) and (unemployed - subsistenceCovered).
+   */
+  subsistenceCovered?: number;
 }
 
 /**
@@ -499,9 +505,18 @@ export function stepCityWageRates(
     const needed = Math.max(0, Math.round(sig.needed));
     const employed = Math.max(0, Math.round(sig.employed));
     const unemployed = Math.max(0, Math.round(sig.unemployed));
+    // Ruin/subsistence-covered unemployed workers are an outside option rather than
+    // active market job-seekers: they do not push market wages down, but remain
+    // available to fill newly opened jobs. Specialists have no such sector.
+    const subsistenceCovered =
+      ck === 'workers'
+        ? Math.min(unemployed, Math.max(0, Math.round(sig.subsistenceCovered ?? 0)))
+        : 0;
+    const marketUnemployed = Math.max(0, unemployed - subsistenceCovered);
+    const marketActivePop = Math.max(1, activePop - subsistenceCovered);
     const openJobs = Math.max(0, needed - employed);
-    const vacancyRatio = openJobs / activePop;
-    const unemploymentRatio = unemployed / activePop;
+    const vacancyRatio = openJobs / marketActivePop;
+    const unemploymentRatio = marketUnemployed / marketActivePop;
     const pressure = vacancyRatio - unemploymentRatio;
 
     if (Math.abs(pressure) <= WAGE_DEADZONE_PCT) {

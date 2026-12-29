@@ -2247,6 +2247,8 @@ export interface AutoRoadPlan {
   pathTiles: HexTile[];
   neededTiles: HexTile[];
   cost: ResourceCost;
+  /** True when the target is already road-connected or a road path to the city network exists. */
+  connected?: boolean;
 }
 
 export function findAutoRoadPlan(
@@ -2259,10 +2261,10 @@ export function findAutoRoadPlan(
   const { width, height, tiles, cities } = state;
   const target = tiles[y * width + x];
   if (!target || TERRAIN_MOVE_COST[target.terrain] > 9) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
   }
   if (target.owner !== faction) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
   }
 
   const ownedCityKeys = new Set(
@@ -2283,7 +2285,7 @@ export function findAutoRoadPlan(
     return false;
   };
   if (ownedCityKeys.has(targetKey)) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: true };
   }
 
   const chainSet = new Set<string>();
@@ -2343,7 +2345,7 @@ export function findAutoRoadPlan(
   }
 
   if (chainSet.has(targetKey)) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: true };
   }
 
   if (chainSet.size === 0) {
@@ -2354,7 +2356,7 @@ export function findAutoRoadPlan(
     }
   }
   if (chainSet.size === 0) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
   }
 
   const distMap = new Map<string, number>([[targetKey, 0]]);
@@ -2399,7 +2401,7 @@ export function findAutoRoadPlan(
   }
 
   if (!reached) {
-    return { pathTiles: [], neededTiles: [], cost: {} };
+    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
   }
 
   const pathTiles: HexTile[] = [];
@@ -2426,7 +2428,7 @@ export function findAutoRoadPlan(
       ? multiplyResourceCost(roadSpec.cost, neededTiles.length)
       : {};
 
-  return { pathTiles, neededTiles, cost };
+  return { pathTiles, neededTiles, cost, connected: true };
 }
 
 export function extractPhysicalCostMap(cost: ResourceCost): Partial<Record<PhysicalResourceKey, number>> {

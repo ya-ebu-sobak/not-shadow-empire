@@ -53,6 +53,7 @@ import type {
   Village,
   PropertyAsset,
   MoneyTransferRecord,
+  StateAutoInvestConfig,
 } from '../game/types';
 
 interface EconomyLedgerModalProps {
@@ -76,6 +77,7 @@ interface EconomyLedgerModalProps {
   assets?: PropertyAsset[];
   transferLedger?: MoneyTransferRecord[];
   moneyDriftCents?: number;
+  autoInvest?: StateAutoInvestConfig;
 }
 
 type LedgerTab = 'resources' | 'demographics' | 'private' | 'logistics' | 'property';
@@ -107,6 +109,7 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
   assets = [],
   transferLedger = [],
   moneyDriftCents = 0,
+  autoInvest,
 }) => {
   const [tab, setTab] = useState<LedgerTab>('resources');
   const [allBalPct, setAllBalPct] = useState<number>(0);
@@ -218,6 +221,57 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-6">
+          {autoInvest && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-[#2A3441] bg-[#141A21] px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-2 text-[#E6EDF3] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoInvest.enabled}
+                    disabled={!canAct}
+                    onChange={(e) =>
+                      onDispatch({
+                        type: 'UPDATE_STATE_AUTO_INVEST',
+                        patch: { enabled: e.target.checked },
+                      })
+                    }
+                    className="accent-[#E08A3C]"
+                  />
+                  Автоинвест государства (каждые 3 хода)
+                </label>
+                <label className="flex items-center gap-1.5 text-[#8B98A8]">
+                  <span>% казны:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={autoInvest.treasurySharePct}
+                    disabled={!canAct}
+                    onChange={(e) => {
+                      const value = Number(e.target.value);
+                      if (!Number.isFinite(value)) return;
+                      onDispatch({
+                        type: 'UPDATE_STATE_AUTO_INVEST',
+                        patch: { treasurySharePct: Math.max(0, Math.min(100, Math.round(value))) },
+                      });
+                    }}
+                    className="w-16 rounded border border-[#2A3441] bg-[#0F151D] px-1.5 py-0.5 text-right font-mono-tabular text-[#E6EDF3]"
+                  />
+                </label>
+                <span className="text-[#64748B]">
+                  {autoInvest.enabled
+                    ? autoInvest.lastRunTurn !== undefined
+                      ? `последний запуск: ход ${autoInvest.lastRunTurn}`
+                      : 'следующий ход — запуск'
+                    : 'имитирует инвестиции игрока в критическую промышленность и прибыльные активы'}
+                </span>
+              </div>
+              <span className="text-[#64748B] font-mono-tabular">
+                лимит: {fmtSigned(Math.floor((Math.max(0, stockpile.derived.credits) * (autoInvest.treasurySharePct ?? 0)) / 100))} Кр
+              </span>
+            </div>
+          )}
           {tab === 'resources' && (
             <>
               {/* 4 System Health Metrics */}

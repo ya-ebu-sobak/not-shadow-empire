@@ -1,5 +1,4 @@
 import {
-  BASE_CITY_HOUSING_CAP,
   DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   FOREST_BASE_TIMBER,
@@ -64,13 +63,9 @@ function makeInitialCity(
   pop: number,
   r: () => number
 ): City {
-  // Player cities start with minimal housing (only flag urban housing when pop exceeds base cap).
-  const housing =
-    owner >= 0
-      ? pop > BASE_CITY_HOUSING_CAP
-        ? 1
-        : 0
-      : Math.max(0, Math.ceil((pop * 1.15 - BASE_CITY_HOUSING_CAP) / BASE_CITY_HOUSING_CAP));
+  // No starting housing assets/buildings: base city cap + dynamic ruins bonus cover early population.
+  // The housing catalog entry remains available for future research-gated construction.
+  const housing = 0;
   const hospital = 0;
   const security_hq = 0;
   const entertainment_hub = 0;
@@ -177,6 +172,8 @@ function makeInitialCity(
       publicSpecialistWageMarket: true,
       publicWorkerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
       publicSpecialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
+      stateEssentialSupplyEnabled: false,
+      stateEssentialSupplySharePct: 0,
     },
     privateEco: {
       // Preserve 650 starting credits per 15,000 residents (stored authoritatively in integer cents).

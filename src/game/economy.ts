@@ -35,6 +35,9 @@ import {
   addStockpilePhysicalValue,
   computeNextCityResourcePrice,
   ensureCityMarketPrices,
+  DEFAULT_SPOILAGE_MULTIPLIER,
+  computeRuinsHousingCapacityBonus,
+  getBaseResourceSpoilageRate,
   getCityBuildingRate,
   getCityMarketPriceCents,
   getCityPhysicalMarketPrice,
@@ -87,6 +90,7 @@ import {
 } from './logistics';
 import {
   captureCityWallets,
+  buildMonetaryAuditSnapshotFromSummaries,
   captureFactionWallets,
   createTurnAuditSink,
   finalizeNeutralCityTurnAudit,
@@ -112,6 +116,7 @@ import type {
   HexTile,
   HexUpgradeLevel,
   LogisticsSnapshot,
+  MoneyFlowStage,
   OwnerKey,
   PhysicalResourceKey,
   QoLBreakdown,
@@ -147,6 +152,7 @@ import {
   toCents,
   transfer,
   walletRefKey,
+  withMoneyTransferStage,
   type WalletRef,
 } from './money';
 import {
@@ -280,6 +286,58 @@ export function createEmptyPrivateStockpile(): FactionStockpile {
 
 export function getPrivateStockpile(state: GameState, faction: number): FactionStockpile {
   return state.privateStockpiles?.[faction] ?? createEmptyPrivateStockpile();
+}
+
+/** Global spoilage multiplier hook (default 1.0; future research may scale or disable it). */
+export function getSpoilageMultiplier(state: Pick<GameState, 'spoilageMultiplier'>): number {
+  const raw = state.spoilageMultiplier;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_SPOILAGE_MULTIPLIER;
+  return Math.max(0, raw);
+}
+
+/**
+ * Spoil private and public city warehouse stock once per turn as a pure physical sink.
+ * No money wallets or transfer ledger entries are touched (money drift stays 0).
+ */
+export function applyCityResourceSpoilage(state: GameState, city: City): number {
+  ensureCityWarehouse(city);
+  const mult = getSpoilageMultiplier(state);
+  if (mult <= 0) return 0;
+  const liveKeys = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
+  if (liveKeys.length === 0) return 0;
+  let totalSpoiledUnits = 0;
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
+    const baseRate = getBaseResourceSpoilageRate(resource);
+    const rate = baseRate * mult;
+    if (rate <= 0) continue;
+    for (const ownerKey of OWNER_STOCK_ORDER) {
+      if (!liveKeys.includes(ownerKey)) continue;
+      const qtyUnits = getWarehouseQty(city, resource, ownerKey);
+      if (qtyUnits <= 0) continue;
+      const spoilUnits = Math.min(qtyUnits, Math.floor(qtyUnits * rate));
+      if (spoilUnits <= 0) continue;
+      const sunk = sinkStock(
+        state,
+        city,
+        ownerKey,
+        resource,
+        spoilUnits,
+        `spoilage:${resource}:${ownerKey}`
+      );
+      totalSpoiledUnits += sunk;
+    }
+  }
+  return fromStockUnits(totalSpoiledUnits);
+}
+
+/** Apply one turn of physical spoilage to all cities owned by `faction`. */
+export function applyFactionResourceSpoilage(state: GameState, faction: number): number {
+  let totalSpoiled = 0;
+  for (const city of state.cities) {
+    if (city.owner !== faction) continue;
+    totalSpoiled += applyCityResourceSpoilage(state, city);
+  }
+  return totalSpoiled;
 }
 
 function getLivePrivateKeysForCity(city: City, state: Pick<GameState, 'assets'>): SocialClassKey[] {
@@ -642,8 +700,12 @@ export function getActiveCityBuildings(city: City, type: City['construction'] ex
   return Number((activeCount * getCityBuildingRate(city, type)).toFixed(2));
 }
 
-export function getCityPopCap(city: City): number {
-  return Math.round(BASE_CITY_HOUSING_CAP + getActiveCityBuildings(city, 'housing') * 5000);
+export function getCityPopCap(city: City, ruinsRemaining = 0): number {
+  return Math.round(
+    BASE_CITY_HOUSING_CAP +
+      getActiveCityBuildings(city, 'housing') * 5000 +
+      computeRuinsHousingCapacityBonus(ruinsRemaining)
+  );
 }
 
 export function formatPop(n: number): string {
@@ -6192,18 +6254,72 @@ export function applyEconomyTurn(
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   for (const c of ownedCities) ensureCityStocks(c);
   ensureStateMoneyCents(state);
+  const propertyLedgerStartIdx = state.lastTransferLedger?.length ?? 0;
 
   const logistics = computeFactionLogistics(state, faction);
+  const runInAuditStage = <T,>(stage: MoneyFlowStage, fn: () => T): T => {
+    if (!auditSink) return withMoneyTransferStage(stage, fn);
+    const before = captureFactionWallets(state, faction);
+    const beforeIdx = state.lastTransferLedger?.length ?? 0;
+    const result = withMoneyTransferStage(stage, fn);
+    const afterIdx = state.lastTransferLedger?.length ?? 0;
+    if (afterIdx > beforeIdx) {
+      auditSink.recordStage(
+        stage,
+        before,
+        captureFactionWallets(state, faction),
+        beforeIdx - auditSink.ledgerBaseIdx,
+        afterIdx - auditSink.ledgerBaseIdx
+      );
+    }
+    return result;
+  };
+  const isAIFaction = Boolean(state.players[faction]?.isAI);
+  let allowStateInvestment = isAIFaction;
+  let stateInvestmentBudgetRef: { remainingCents: number } | undefined;
+  if (!isAIFaction) {
+    if (!state.stateAutoInvest) {
+      state.stateAutoInvest = state.players.map(() => ({ enabled: false, treasurySharePct: 25 }));
+    }
+    if (!state.stateAutoInvest[faction]) {
+      state.stateAutoInvest[faction] = { enabled: false, treasurySharePct: 25 };
+    }
+    const cfg = state.stateAutoInvest[faction];
+    const due = cfg.lastRunTurn === undefined || state.turn - cfg.lastRunTurn >= 3;
+    if (cfg.enabled && due) {
+      cfg.lastRunTurn = state.turn;
+      const pct = Math.max(0, Math.min(100, Number.isFinite(cfg.treasurySharePct) ? cfg.treasurySharePct : 25));
+      const treasury = Math.max(0, Math.trunc(state.treasuryCents?.[faction] ?? 0));
+      const budgetCents = Math.floor((treasury * pct) / 100);
+      if (budgetCents > 0) {
+        allowStateInvestment = true;
+        stateInvestmentBudgetRef = { remainingCents: budgetCents };
+        state.log.push(
+          `Автоинвест государства: лимит ${fromCents(budgetCents).toFixed(2)} Кр (${pct}% казны)`
+        );
+      }
+    }
+  }
   // Execute the authoritative deterministic PropertyAsset ownership economy turn (strict integer cents, drift === 0)
   const assetSummaries = runFactionPropertyEconomyTurn(state, faction, {
     logistics,
     allowAIExpansion: true,
-    allowStateInvestment: Boolean(state.players[faction]?.isAI),
+    allowStateInvestment,
+    runInStage: runInAuditStage,
+    stateInvestmentBudgetRef,
   });
+
+  // Physical spoilage: one pass per turn over private and public city stock, with no monetary legs.
+  applyFactionResourceSpoilage(state, faction);
 
   // Ensure private sector actively connects its hex PropertyAssets to the road network.
   for (const c of ownedCities) {
     queuePrivateRoad(state, faction, c, auditSink);
+  }
+
+  if (auditSink) {
+    const propertyLedgerSlice = (state.lastTransferLedger ?? []).slice(propertyLedgerStartIdx);
+    auditSink.monetary = buildMonetaryAuditSnapshotFromSummaries(assetSummaries, propertyLedgerSlice);
   }
 
   // Compute read-only breakdown snapshot synced from the authoritative integer-cent balances & PropertyAsset results
@@ -6934,6 +7050,9 @@ export function advanceNeutralWorldTurn(state: GameState): void {
   const ledgerStartIdx = state.lastTransferLedger?.length ?? 0;
 
   const neutralSummaries = runNeutralPropertyEconomyTurn(state);
+  for (const city of state.cities) {
+    if (city.owner === -1) applyCityResourceSpoilage(state, city);
+  }
   const summaryByCity = new Map(neutralSummaries.map((s) => [s.cityId, s]));
 
   const afterEcoByCity = new Map(neutralCities.map((c) => [c.id, captureCityWallets(c, state)]));
@@ -6967,7 +7086,8 @@ export function advanceNeutralWorldTurn(state: GameState): void {
 
   if (debugActive) {
     const ledgerSlice = (state.lastTransferLedger ?? []).slice(ledgerStartIdx);
-    const sink = createTurnAuditSink();
+    const sink = createTurnAuditSink(ledgerStartIdx);
+    sink.monetary = buildMonetaryAuditSnapshotFromSummaries(neutralSummaries, ledgerSlice);
     for (const city of neutralCities) {
       const before = beforeByCity.get(city.id);
       const afterEco = afterEcoByCity.get(city.id);

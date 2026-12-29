@@ -182,9 +182,19 @@ export interface PropertyAsset {
   legacyBufferAlreadyInEquityCents?: EquityMap;
   resource?: RawResourceType; // for deep_extractor
   paused?: boolean;
+  /** True when paused automatically by the simulation (idle/zero-input, surplus/no-demand or protected state share) rather than by the player. */
+  autoPaused?: boolean;
+  /** Why the simulation auto-paused this asset; loss-paused assets require verified unit profitability to resume. */
+  autoPausedReason?: 'idle' | 'loss' | 'surplus';
+  /** Consecutive turns an auto-paused asset has been ready to resume (hysteresis before unpausing). */
+  autoResumeReadyTurns?: number;
+  /** Consecutive turns with zero input coverage (inputRatio === 0). */
+  idleTurns?: number;
   builtTurn: number;
   /** Turn of the most recent expansion of this asset (blocks further expansion for ASSET_EXPAND_COOLDOWN_TURNS). */
   lastExpandedTurn?: number;
+  /** Turn when a staged open construction completed into this asset (prevents duplicate same-turn opens). */
+  stagedOpenCompletedTurn?: number;
   // Read-only last-turn telemetry (computed strictly during turn simulation)
   lastRevenueCents?: number;
   /** Full accrued operating cost (wages, upkeep, tax, inputs, energy and logistics). */
@@ -279,6 +289,8 @@ export interface MoneyTransferRecord {
   to: string;
   amountCents: number;
   reason: string;
+  /** Actual simulation phase that executed the transfer (authoritative for stage audits). */
+  stage?: MoneyFlowStage;
 }
 
 export type UnitType = 'inf' | 'tank' | 'art' | 'recon';
@@ -408,6 +420,10 @@ export interface RegionPolicy {
   publicSpecialistWageMarket?: boolean;
   /** Manual state wage per 1,000 specialists (integer cents), used when publicSpecialistWageMarket is false. */
   publicSpecialistWageCents?: number;
+  /** Future-reform switch: allow treasury to buy missing food/water/heating essentials from private sellers. Default off. */
+  stateEssentialSupplyEnabled?: boolean;
+  /** Share (0..100) of remaining essential shortage treasury may buy when stateEssentialSupplyEnabled is true. Default 0. */
+  stateEssentialSupplySharePct?: number;
 }
 
 export interface CityDemographics {
@@ -652,6 +668,8 @@ export interface AssetConstruction {
   lastProgressTurn: number;
   /** Consecutive turns with zero progress (private AI auto-freezes at 12). */
   stalledTurns: number;
+  /** Consecutive turns spent frozen in frozen_stalled/frozen_unprofitable before timeout auto-cancel. */
+  frozenTurns?: number;
   /** Whether the 10% minimum first installment was completed (private AI). */
   downPaymentDone?: boolean;
   /** Monotonic sequence for strict FIFO player order processing. */
@@ -841,6 +859,10 @@ export interface City {
   overflowMode?: CityOverflowMode;
   autoOrderConfig?: CityAutoOrderConfig;
   avgConsumption?: Partial<Record<PhysicalResourceKey, number>>;
+  /** Previous turn's opening private stock per resource (used to detect growing private surplus). */
+  lastPrivateStock?: Partial<Record<PhysicalResourceKey, number>>;
+  /** Previous turn's actual retail revenue paid from the state warehouse per resource (integer cents). */
+  lastStateRetailRevenueCents?: Partial<Record<PhysicalResourceKey, number>>;
   logisticsStats?: CityLogisticsStats;
   marketPrices?: Partial<Record<PhysicalResourceKey, number>>;
   /** Authoritative integer-cent local market prices (1 Cr = 100 cents). */
@@ -1355,6 +1377,14 @@ export interface PlayerSlot {
   color: string;
 }
 
+/** Optional human-player state investment autopilot (runs every 3 turns). */
+export interface StateAutoInvestConfig {
+  enabled: boolean;
+  /** Share of treasury available for state investment on an autopilot turn (0..100). */
+  treasurySharePct: number;
+  lastRunTurn?: number;
+}
+
 export type GamePhase = 'setup' | 'play';
 
 export interface BanditGang {
@@ -1427,7 +1457,11 @@ export interface GameState {
   autoProcureEnergy?: boolean[];
   autoProcureLogistics?: boolean[];
   autoTradeRules?: Partial<Record<TradableResourceKey, AutoTradeRule>>[];
+  /** Per-faction optional state-investment autopilot configuration. */
+  stateAutoInvest?: StateAutoInvestConfig[];
   research?: string[][]; // [faction] -> id изученных технологий (на будущее)
+  /** Global spoilage multiplier hook for future research/tech (default 1.0). */
+  spoilageMultiplier?: number;
   lastRaiderSpawnTurn?: number;
   banditGangs?: BanditGang[];
   lootRegions?: LootRegion[];
@@ -1486,12 +1520,18 @@ export interface DebugStageDrift {
   treasuryDelta: number | null;
   citizensDelta: number;
   poolDelta: number;
+  assetDelta?: number | null;
+  assetBufferDelta?: number | null;
   treasuryLogged: number | null;
   citizensLogged: number;
   poolLogged: number;
+  assetLogged?: number | null;
+  assetBufferLogged?: number | null;
   treasuryDrift: number | null;
   citizensDrift: number;
   poolDrift: number;
+  assetDrift?: number | null;
+  assetBufferDrift?: number | null;
 }
 
 export type DebugAnomalyCategory = 'money' | 'resources' | 'market' | 'labor';
@@ -1581,6 +1621,8 @@ export interface DebugCitySummary {
   publicWorkers: number;
   privateWorkers: number;
   unemployed: number;
+  /** Unemployed workers actually competing on the market (excludes subsistence-covered). */
+  marketUnemployed?: number;
   openJobs: number;
   laborCompetition: boolean;
   /** @deprecated Legacy snapshot field, kept for reading old debug logs. */
@@ -1661,17 +1703,27 @@ export interface DebugTurnLogEntry {
     'investPool.workers': WalletAudit;
     'investPool.specialists': WalletAudit;
     'investPool.elites': WalletAudit;
+    asset?: WalletAudit | null;
+    assetBuffer?: WalletAudit | null;
     workersWallet?: WalletAudit;
     specialistsWallet?: WalletAudit;
     elitesWallet?: WalletAudit;
   };
   flowLines: MoneyFlowLine[];
   stageDrifts: DebugStageDrift[];
+  /** All external inflows (external world + ruins + villages). */
   externalIn: number;
+  /** All external outflows (external world + ruins + villages). */
   externalOut: number;
+  ruinsIn?: number;
+  ruinsOut?: number;
+  villageIn?: number;
+  villageOut?: number;
+  externalWorldIn?: number;
+  externalWorldOut?: number;
   internalBalanceDrift: number;
-  treasuryPayRatio: number;
-  collectScale: number;
+  treasuryPayRatio: number | null;
+  collectScale: number | null;
   /** Breakdown of treasury inflows for the turn by source category. */
   treasuryIncomeBreakdown?: TreasuryIncomeBreakdown;
   resources: Partial<Record<PhysicalResourceKey, DebugResourceSnapshot>>;
@@ -1695,6 +1747,7 @@ export interface DebugTurnLogEntry {
   publicWorkforceUsed: number;
   privateWorkforceUsed: number;
   unemployedTotal: number;
+  marketUnemployedTotal?: number;
   openJobsTotal: number;
   classes?: Record<SocialClassKey, DebugClassSnapshot>;
   classMobility?: ClassMobilityEvent[];
@@ -1796,6 +1849,7 @@ export type GameAction =
   | { type: 'TOGGLE_AUTO_PROCURE' }
   | { type: 'TOGGLE_AUTO_PROCURE_ENERGY' }
   | { type: 'TOGGLE_AUTO_PROCURE_LOGISTICS' }
+  | { type: 'UPDATE_STATE_AUTO_INVEST'; patch: Partial<Pick<StateAutoInvestConfig, 'enabled' | 'treasurySharePct'>> }
   | { type: 'UPDATE_AUTO_TRADE_RULE'; resource: TradableResourceKey; patch: Partial<AutoTradeRule> }
   | { type: 'APPLY_AUTO_TRADE_ALL'; rule: AutoTradeRule }
   | {

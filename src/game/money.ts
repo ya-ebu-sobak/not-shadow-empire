@@ -3,6 +3,7 @@ import type {
   CityClasses,
   EquityMap,
   GameState,
+  MoneyFlowStage,
   MoneyTransferRecord,
   OwnerKey,
   PropertyAsset,
@@ -929,6 +930,27 @@ export interface TransferOptions {
 }
 
 /**
+ * Single source of truth for the currently executing simulation phase.
+ * Money transfers executed inside `withMoneyTransferStage` are tagged with the actual
+ * phase, so stage audits never have to guess a phase from a reason string.
+ */
+let activeMoneyTransferStage: MoneyFlowStage | undefined;
+
+export function withMoneyTransferStage<T>(stage: MoneyFlowStage | undefined, fn: () => T): T {
+  const prev = activeMoneyTransferStage;
+  activeMoneyTransferStage = stage;
+  try {
+    return fn();
+  } finally {
+    activeMoneyTransferStage = prev;
+  }
+}
+
+export function getActiveMoneyTransferStage(): MoneyFlowStage | undefined {
+  return activeMoneyTransferStage;
+}
+
+/**
  * Single unified monetary transfer primitive.
  * Enforces strict integer cents, exact double-entry conservation (debit == credit).
  */
@@ -965,6 +987,7 @@ export function transfer(
       to: walletRefKey(to),
       amountCents: actual,
       reason,
+      stage: activeMoneyTransferStage,
     });
   }
   return actual;
@@ -992,6 +1015,7 @@ export function creditFromRuinsCents(
       to: walletRefKey(to),
       amountCents: actual,
       reason,
+      stage: activeMoneyTransferStage,
     });
   }
   return actual;
