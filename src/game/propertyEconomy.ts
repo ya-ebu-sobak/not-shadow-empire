@@ -26,6 +26,7 @@ import {
   GOODS_CEILING_PRICE_RATIO,
   GOODS_EMERGENCY_SALE_PRICE_MULT,
   INVEST_BUFFER_CAP_STEPS,
+  INVEST_BUFFER_IDLE_TIMEOUT_TURNS,
   INVEST_MAX_STEP_UNITS,
   LABOR_WAGE_SWITCH_CAP_PCT,
   LOSS_CALL_MAX_POOL_SHARE_PER_TURN,
@@ -151,12 +152,14 @@ import {
   getWarehouseTotalUnits,
   makeFreshOutputRegistry,
   maxAffordableStockUnits,
+  recordFreshOutput,
   sinkStock,
   splitStockUnits,
   takeStockFromLiveKeys,
   toStockUnits,
   tradeStockAtomic,
   type FreshOutputRegistry,
+  type TradeStockWalletTransfer,
 } from './warehouse';
 import {
   applyRoadEdgeDelta,
@@ -1550,6 +1553,54 @@ export interface MaterialConsumeCharge {
   units: number;
   costCents: number;
   internal: boolean;
+  /** Exact external wallet transfers executed for this slice (for lossless rollback). */
+  walletTransfers?: TradeStockWalletTransfer[];
+  /** Exact fresh-output claims consumed by this slice (for lossless rollback). */
+  freshClaims?: Array<{ assetId: string; units: number }>;
+}
+
+/**
+ * Refund previously charged construction/expansion material slices back to `payerWallet`,
+ * restoring physical warehouse stock and fresh-output producer claims with 0¢ drift.
+ */
+export function refundMaterialCharges(
+  state: GameState,
+  city: City,
+  payerWallet: WalletRef,
+  charges: MaterialConsumeCharge[] | undefined,
+  reason: string,
+  opts?: { ledger?: MoneyTransferRecord[]; freshOutput?: FreshOutputRegistry }
+): number {
+  if (!charges || charges.length === 0) return 0;
+  let refundedCents = 0;
+  for (let i = charges.length - 1; i >= 0; i--) {
+    const ch = charges[i];
+    if (ch.units > 0) {
+      addWarehouseQty(city, ch.resource, ch.ownerKey, ch.units);
+    }
+    if (opts?.freshOutput && ch.freshClaims && ch.freshClaims.length > 0) {
+      for (const fc of ch.freshClaims) {
+        if (fc.units > 0) {
+          recordFreshOutput(opts.freshOutput, ch.resource, fc.assetId, ch.ownerKey, fc.units);
+        }
+      }
+    }
+    if (ch.walletTransfers && ch.walletTransfers.length > 0) {
+      for (let j = ch.walletTransfers.length - 1; j >= 0; j--) {
+        const wt = ch.walletTransfers[j];
+        if (wt.amountCents <= 0) continue;
+        refundedCents += transfer(
+          state,
+          wt.to,
+          payerWallet,
+          wt.amountCents,
+          `${reason}:${ch.resource}:${wt.tag}`,
+          { capToAvailable: true, ledger: opts?.ledger }
+        );
+      }
+    }
+  }
+  return refundedCents;
 }
 
 export interface MaterialConsumeOptions extends MaterialAccessOptions {
@@ -1696,16 +1747,20 @@ export function consumeAssetMaterialCost(
       ledger: opts?.ledger,
       freshOutput: opts?.freshOutput,
     });
+    if (res.movedUnits > 0) {
+      charges.push({
+        resource: sl.resource,
+        ownerKey: sl.ownerKey,
+        units: res.movedUnits,
+        costCents: res.costCents,
+        internal: res.internal,
+        walletTransfers: res.walletTransfers,
+        freshClaims: res.freshClaims,
+      });
+    }
     if (res.movedUnits < sl.units) {
       return { ok: false, cost: check.cost, reason: 'Не удалось полностью списать материалы', charges };
     }
-    charges.push({
-      resource: sl.resource,
-      ownerKey: sl.ownerKey,
-      units: res.movedUnits,
-      costCents: res.costCents,
-      internal: res.internal,
-    });
   }
   recordCitySteelBuildConsumption(city, check.cost.steel, sector);
   return { ok: true, cost: check.cost, charges };
@@ -5362,6 +5417,20 @@ export function runCityPropertyTurn(
     const steelUpkeepFullCostCents = steelUpkeepOnly
       ? calcCostCents(steelUpkeepFullUnits, steelUpkeepPriceCents)
       : 0;
+    const prevSteelDeg = steelUpkeepOnly
+      ? Math.max(
+          0,
+          Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, Math.trunc(a.steelUpkeepDegradation ?? 0))
+        )
+      : 0;
+    const prevSteelEffMult = Math.max(
+      1 - STEEL_UPKEEP_DEGRADATION_MAX,
+      1 - prevSteelDeg * STEEL_UPKEEP_DEGRADATION_STEP
+    );
+    const maxNextSteelEffMult = Math.max(
+      1 - STEEL_UPKEEP_DEGRADATION_MAX,
+      1 - Math.max(0, prevSteelDeg - 1) * STEEL_UPKEEP_DEGRADATION_STEP
+    );
     const cash = remainingInputCashCentsByAsset.has(a.id)
       ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
       : Math.max(0, Math.trunc(a.cashCents ?? 0));
@@ -5424,47 +5493,113 @@ export function runCityPropertyTurn(
           // input funding, the asset cannot reserve or consume any input.
           ratio = 0;
         } else if (fullBundleCostCents > 0) {
-          const affordableBundleUnits = maxAffordableStockUnits(
-            availableInputBudgetCents,
-            fullBundleCostCents
-          );
-          ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
+          const effectiveBundleCostCents =
+            steelUpkeepOnly && maxNextSteelEffMult < 1
+              ? inputs.reduce(
+                  (sum, input) =>
+                    sum +
+                    calcCostCents(
+                      toStockUnits(input.requestedAmount * externalRatio * maxNextSteelEffMult),
+                      getCityMarketPriceCents(city, input.resource)
+                    ),
+                  0
+                )
+              : fullBundleCostCents;
+          if (effectiveBundleCostCents > 0) {
+            const affordableBundleUnits = maxAffordableStockUnits(
+              availableInputBudgetCents,
+              effectiveBundleCostCents
+            );
+            ratio = Math.min(ratio, affordableBundleUnits / toStockUnits(1));
+          }
         }
       }
     }
-    const coreRatio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
+    let coreRatio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
     ratio = coreRatio;
     let reservedSteelUpkeepUnits = 0;
     let steelEffMult = 1;
     if (steelUpkeepOnly && coreRatio > 1e-6) {
-      const steelNeedUnits = toStockUnits(baseScale * coreRatio * steelUpkeepPerUnit);
-      if (steelNeedUnits > 0) {
-        const coreCostAtRatio = inputs.reduce(
+      const calcCoreCostAtRatio = (r: number): number =>
+        inputs.reduce(
           (sum, input) =>
-            sum + calcCostCents(toStockUnits(input.requestedAmount * coreRatio), getCityMarketPriceCents(city, input.resource)),
+            sum +
+            calcCostCents(
+              toStockUnits(input.requestedAmount * r),
+              getCityMarketPriceCents(city, input.resource)
+            ),
           0
         );
-        const budgetAfterCore = Math.max(0, availableInputBudgetCents - coreCostAtRatio);
-        const steelPurchasableUnits = getAssetInputPurchasableUnits(
+      let steelNeedUnits = toStockUnits(baseScale * coreRatio * steelUpkeepPerUnit * prevSteelEffMult);
+      if (steelNeedUnits > 0) {
+        let coreCostAtMaxNext = calcCoreCostAtRatio(coreRatio * maxNextSteelEffMult);
+        let budgetAfterCore = Math.max(0, availableInputBudgetCents - coreCostAtMaxNext);
+        let steelPurchasableUnits = getAssetInputPurchasableUnits(
           a,
           'steel',
           steelNeedUnits,
           criticalSteelReserveUnits,
           accessOpts
         );
-        const steelAffordableUnits =
+        let steelAffordableUnits =
           steelUpkeepPriceCents > 0
             ? maxAffordableStockUnits(budgetAfterCore, steelUpkeepPriceCents)
             : steelNeedUnits;
+        // When steel is physically available but core inputs consume the budget first,
+        // rescale coreRatio against the combined core+steel upkeep cost so a degraded
+        // enterprise with tight working capital does not get permanently stuck at 0.25.
+        if (
+          steelPurchasableUnits >= steelNeedUnits &&
+          steelAffordableUnits < steelNeedUnits &&
+          coreCostAtMaxNext > 0 &&
+          availableInputBudgetCents > 0
+        ) {
+          const steelNeedCostCents = calcCostCents(steelNeedUnits, steelUpkeepPriceCents);
+          const combinedCostCents = coreCostAtMaxNext + steelNeedCostCents;
+          if (combinedCostCents > 0) {
+            let budgetProbe = availableInputBudgetCents;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const fracUnits = maxAffordableStockUnits(budgetProbe, combinedCostCents);
+              const scaledCoreRatio = Math.max(
+                0,
+                Math.min(coreRatio, coreRatio * (fracUnits / toStockUnits(1)))
+              );
+              const nextSteelNeed = toStockUnits(
+                baseScale * scaledCoreRatio * steelUpkeepPerUnit * prevSteelEffMult
+              );
+              const nextCoreCost = calcCoreCostAtRatio(scaledCoreRatio * maxNextSteelEffMult);
+              const nextBudgetAfterCore = Math.max(0, availableInputBudgetCents - nextCoreCost);
+              const nextSteelAffordable =
+                steelUpkeepPriceCents > 0
+                  ? maxAffordableStockUnits(nextBudgetAfterCore, steelUpkeepPriceCents)
+                  : nextSteelNeed;
+              if (nextSteelNeed > 0 && nextSteelAffordable >= nextSteelNeed) {
+                coreRatio = scaledCoreRatio;
+                steelNeedUnits = nextSteelNeed;
+                coreCostAtMaxNext = nextCoreCost;
+                budgetAfterCore = nextBudgetAfterCore;
+                steelPurchasableUnits = getAssetInputPurchasableUnits(
+                  a,
+                  'steel',
+                  steelNeedUnits,
+                  criticalSteelReserveUnits,
+                  accessOpts
+                );
+                steelAffordableUnits = nextSteelAffordable;
+                break;
+              }
+              const nextSteelCost = calcCostCents(nextSteelNeed, steelUpkeepPriceCents);
+              const overshoot = Math.max(1, nextCoreCost + nextSteelCost - availableInputBudgetCents);
+              budgetProbe = Math.max(0, budgetProbe - overshoot);
+              if (budgetProbe <= 0) break;
+            }
+          }
+        }
         const steelTakeUnits = Math.min(steelNeedUnits, steelPurchasableUnits, steelAffordableUnits);
         const steelUpkeepCovered = steelTakeUnits >= steelNeedUnits;
-        const prevDeg = Math.max(
-          0,
-          Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, Math.trunc(a.steelUpkeepDegradation ?? 0))
-        );
         const nextDeg = steelUpkeepCovered
-          ? Math.max(0, prevDeg - 1)
-          : Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, prevDeg + 1);
+          ? Math.max(0, prevSteelDeg - 1)
+          : Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, prevSteelDeg + 1);
         a.steelUpkeepDegradation = nextDeg;
         steelEffMult = Math.max(
           1 - STEEL_UPKEEP_DEGRADATION_MAX,
@@ -5473,7 +5608,9 @@ export function runCityPropertyTurn(
         assetSteelUpkeepEffMult.set(a.id, steelEffMult);
         ratio = coreRatio * steelEffMult;
         physicalRatio = Math.min(physicalRatio, coreRatio * steelEffMult);
-        if (steelTakeUnits > 0) {
+        // Reserve steel only when upkeep is covered; never burn partial steel or drain
+        // working capital on a turn that still incurs a degradation penalty.
+        if (steelUpkeepCovered && steelTakeUnits > 0) {
           reservedSteelUpkeepUnits = reserveAssetInputSellerUnits(
             a,
             'steel',
@@ -5483,14 +5620,7 @@ export function runCityPropertyTurn(
           );
         }
       } else {
-        const prevDeg = Math.max(
-          0,
-          Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, Math.trunc(a.steelUpkeepDegradation ?? 0))
-        );
-        steelEffMult = Math.max(
-          1 - STEEL_UPKEEP_DEGRADATION_MAX,
-          1 - prevDeg * STEEL_UPKEEP_DEGRADATION_STEP
-        );
+        steelEffMult = prevSteelEffMult;
         assetSteelUpkeepEffMult.set(a.id, steelEffMult);
       }
       assetSteelUpkeepReservedUnits.set(a.id, reservedSteelUpkeepUnits);
@@ -6400,7 +6530,14 @@ export function runCityPropertyTurn(
     const group = byPriority[p];
     if (group.length === 0) continue;
 
-    const inputAssets = group.filter((a) => SECTOR_DEFS[a.sector].energyProdPerUnit <= 0);
+    const inputAssets = group
+      .filter((a) => SECTOR_DEFS[a.sector].energyProdPerUnit <= 0)
+      .sort((a, b) => {
+        const aDeg = Math.max(0, Math.trunc(a.steelUpkeepDegradation ?? 0));
+        const bDeg = Math.max(0, Math.trunc(b.steelUpkeepDegradation ?? 0));
+        if (aDeg !== bDeg) return bDeg - aDeg;
+        return 0;
+      });
     const tierInputNeed: Partial<Record<PhysicalResourceKey, number>> = {};
     for (const a of inputAssets) {
       if (idleZeroOutputAssetIds.has(a.id)) continue;
@@ -8014,6 +8151,7 @@ export function runCityPropertyTurn(
     10,
     Math.ceil((fuelNeed + cityAssetFuelInputPerTurn) * 2)
   );
+  const cityOperatingSteelReserve = fromStockUnits(computeOperatingSteelNeedUnits(state, city));
   const connectedVillages = findConnectedVillagesForCity(state, city, options?.tradedVillageIds);
   for (const village of connectedVillages) {
     if (!Number.isInteger(village.creditsCents)) {
@@ -8025,6 +8163,8 @@ export function runCityPropertyTurn(
 
     // Village buys ONLY processed goods from the private warehouse (above safetyReserve).
     // Raw resources are forbidden and public/state stock is never sold to villages.
+    // For steel, also reserve 1 turn of operatingSteelNeed for active city enterprises
+    // so villages may purchase only genuine surplus above operating needs.
     for (const rk of VILLAGE_BUY_ALLOWLIST) {
       const privAvail = getWarehouseTotal(city, rk, 'privateTotal');
       const stateAvail = getWarehouseTotal(city, rk, 'state');
@@ -8041,7 +8181,16 @@ export function runCityPropertyTurn(
               : rk === 'fuel'
                 ? cityFuelPrivateReserve
                 : 0;
-      const privExportable = Math.max(0, privAvail - Math.max(standardPrivateReserve, fromStockUnits(criticalPrivateReserve)));
+      const operatingPrivateReserve = rk === 'steel' ? cityOperatingSteelReserve : 0;
+      const privExportable = Math.max(
+        0,
+        privAvail -
+          Math.max(
+            standardPrivateReserve,
+            fromStockUnits(criticalPrivateReserve),
+            operatingPrivateReserve
+          )
+      );
       const exportable = privExportable;
       const demand = vPopK * VILLAGE_DEMAND_PER_1K[rk];
       const buyQty = Math.min(exportable, demand);
@@ -8067,7 +8216,6 @@ export function runCityPropertyTurn(
     }
 
     // Closed-loop two-way trade: village sells modest rural timber/food surplus back to live private pools.
-    const lowVillageCash = (village.creditsCents ?? 0) < Math.round(village.pop * 5);
     const livePrivateBuyers = PRIVATE_OWNER_ORDER.filter(
       (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
     );
@@ -8080,9 +8228,16 @@ export function runCityPropertyTurn(
     }, 0);
     if (totalPrivatePoolSpendable > 200) {
       for (const rk of VILLAGE_SELL_ALLOWLIST) {
-        const cityStockNow = getWarehouseTotal(city, rk, 'total');
-        const avgC = Math.max(2, city.avgConsumption?.[rk] ?? 5);
-        if (!lowVillageCash && cityStockNow / avgC >= 10) continue;
+        const pubStockUnits = getWarehouseTotalUnits(city, rk, 'state');
+        const privStockUnits = getWarehouseTotalUnits(city, rk, 'privateTotal');
+        const cityStockNow = fromStockUnits(pubStockUnits + privStockUnits);
+        const baseDemand =
+          rk === 'food'
+            ? Math.max(foodNeed, city.avgConsumption?.[rk] ?? 0)
+            : (city.avgConsumption?.[rk] ?? 5);
+        const avgC = Math.max(2, baseDemand);
+        const turnsCover = cityStockNow / avgC;
+        if (turnsCover >= 10) continue;
         const maxOffer = vPopK * 0.35;
         const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
         let remainingUnits = Math.min(toStockUnits(maxOffer), maxAffordableStockUnits(totalPrivatePoolSpendable, unitPriceCents));
@@ -9556,6 +9711,41 @@ export function runCityPropertyTurn(
     summary.totalInvestmentsCents = investResult.investedCents;
     summary.assetsExpanded = investResult.expandedCount;
     summary.assetsOpened = investResult.openedCount;
+  } else {
+    // Even when AI expansion is disabled, still return unspent buffers that stay idle
+    // past the timeout so credits do not remain locked in assetBuffer wallets forever.
+    runInStage('private_ai', () => {
+      for (const a of cityAssets) {
+        const bufferCents = Math.max(0, Math.trunc(a.investmentBufferCents ?? 0));
+        if (bufferCents <= 0) {
+          if (a.bufferIdleTurns) a.bufferIdleTurns = 0;
+          continue;
+        }
+        const hasActiveExpansionPlan =
+          (state.assetConstructions ?? []).some(
+            (c) => c.kind === 'expand' && c.assetId === a.id && c.status === 'active'
+          ) ||
+          (state.pendingAssetOrders ?? []).some((o) => o.kind === 'expand' && o.assetId === a.id);
+        if (hasActiveExpansionPlan) {
+          a.bufferIdleTurns = 0;
+          continue;
+        }
+        const nextIdleTurns = Math.max(0, Math.trunc(a.bufferIdleTurns ?? 0)) + 1;
+        a.bufferIdleTurns = nextIdleTurns;
+        if (nextIdleTurns >= INVEST_BUFFER_IDLE_TIMEOUT_TURNS) {
+          returnInvestmentBufferCents(
+            state,
+            city,
+            a,
+            bufferCents,
+            'return_buffer_timeout',
+            ledger,
+            `idle_timeout=${nextIdleTurns}t`
+          );
+          a.bufferIdleTurns = 0;
+        }
+      }
+    });
   }
 
   // Advance player staged orders for this city after wages, maintenance, and AI economy (unless deferred to faction FIFO pass).
@@ -13103,6 +13293,10 @@ function runCityPaybackInvestment(
         }
       );
       if (!consumed.ok) {
+        refundMaterialCharges(state, city, bufRef, consumed.charges, 'expand_rollback', {
+          ledger: opts.ledger,
+          freshOutput: opts.freshOutput,
+        });
         refundBuilderWages(state, city, bufRef, paidRes, 'expand_rollback', {
           ledger: opts.ledger,
         });
@@ -13120,6 +13314,8 @@ function runCityPaybackInvestment(
     }
     if (stepsAdded > 0) {
       a.lastExpandedTurn = curTurn;
+      a.bufferIdleTurns = 0;
+      bufferActiveAssetIdsThisTurn.add(a.id);
     }
   };
 
@@ -13286,6 +13482,8 @@ function runCityPaybackInvestment(
               }
               if (deposited > 0) {
                 fundedAssetIdsThisTurn.add(a.id);
+                bufferActiveAssetIdsThisTurn.add(a.id);
+                a.bufferIdleTurns = 0;
                 convertBufferToUnits(a, reserveRatio, leadClass, remainingExpandUnits);
                 a.lastFundingSource = 'investPool:co-invest';
                 return deposited;
@@ -13303,6 +13501,8 @@ function runCityPaybackInvestment(
     if (transferred > 0) {
       // Unspent deposits stay strictly in investmentBufferByOwnerCents; equityCents changes only when units are built.
       fundedAssetIdsThisTurn.add(a.id);
+      bufferActiveAssetIdsThisTurn.add(a.id);
+      a.bufferIdleTurns = 0;
       depositAssetBufferByOwner(a, owner, transferred, city);
       a.lastFundingSource = fundingTag(owner);
       const beforeUnits = a.units;
@@ -13552,17 +13752,44 @@ function runCityPaybackInvestment(
   // but never strip a justified buffer from an eligible asset (e.g. a state autoinvest
   // deposit accumulating toward the next expansion step) in the same turn.
   const fundedAssetIdsThisTurn = new Set<string>();
-  const reclaimUnplannedAssetBuffers = () => {
+  const bufferActiveAssetIdsThisTurn = new Set<string>();
+  const reclaimUnplannedAssetBuffers = (tickIdleTimeout = false) => {
     for (const a of cityAssets) {
-      if (fundedAssetIdsThisTurn.has(a.id)) continue;
       const bufferCents = Math.max(0, Math.trunc(a.investmentBufferCents ?? 0));
-      if (bufferCents <= 0) continue;
+      if (bufferCents <= 0) {
+        if (a.bufferIdleTurns) a.bufferIdleTurns = 0;
+        continue;
+      }
+      if (fundedAssetIdsThisTurn.has(a.id) || bufferActiveAssetIdsThisTurn.has(a.id)) {
+        a.bufferIdleTurns = 0;
+        continue;
+      }
       const hasActiveExpansionPlan =
         (state.assetConstructions ?? []).some(
           (c) => c.kind === 'expand' && c.assetId === a.id && c.status === 'active'
         ) ||
         (state.pendingAssetOrders ?? []).some((o) => o.kind === 'expand' && o.assetId === a.id);
-      if (hasActiveExpansionPlan) continue;
+      if (hasActiveExpansionPlan) {
+        a.bufferIdleTurns = 0;
+        continue;
+      }
+      if (tickIdleTimeout) {
+        const nextIdleTurns = Math.max(0, Math.trunc(a.bufferIdleTurns ?? 0)) + 1;
+        a.bufferIdleTurns = nextIdleTurns;
+        if (nextIdleTurns >= INVEST_BUFFER_IDLE_TIMEOUT_TURNS) {
+          returnInvestmentBufferCents(
+            state,
+            city,
+            a,
+            bufferCents,
+            'return_buffer_timeout',
+            opts.ledger,
+            `idle_timeout=${nextIdleTurns}t`
+          );
+          a.bufferIdleTurns = 0;
+          continue;
+        }
+      }
       const reasons = getAssetInvestmentIneligibilityReasons(state, city, a);
       // Temporary expansion cooldown does not invalidate an already justified buffer:
       // keep it up to cap so the next expansion can use it.
@@ -13582,9 +13809,12 @@ function runCityPaybackInvestment(
         opts.ledger,
         diagnostic
       );
+      if (Math.max(0, Math.trunc(a.investmentBufferCents ?? 0)) <= 0) {
+        a.bufferIdleTurns = 0;
+      }
     }
   };
-  reclaimUnplannedAssetBuffers();
+  reclaimUnplannedAssetBuffers(false);
 
   const policeAttemptResults = new Map<SocialClassKey, PoliceAttemptResult>();
   let extraPoliceUnitsAddedThisTurn = 0;
@@ -14205,7 +14435,7 @@ function runCityPaybackInvestment(
 
   // Final cleanup: new deposits made above may now have their plans; keep justified
   // buffers for eligible assets, reclaim only orphaned/ineligible/excess credits.
-  reclaimUnplannedAssetBuffers();
+  reclaimUnplannedAssetBuffers(true);
 
   if (hasConsumerGoodsFactory || consumerGoodsOpened) {
     city.consumerGoodsOpenBlockReason = undefined;

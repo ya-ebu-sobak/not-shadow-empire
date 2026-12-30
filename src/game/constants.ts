@@ -1912,6 +1912,8 @@ export const INVEST_MIN_STEP_UNITS = 1;
 export const INVEST_MAX_STEP_UNITS = 10;
 /** Hard cap on idle investmentBufferCents, expressed in expansion step costs. */
 export const INVEST_BUFFER_CAP_STEPS = 2;
+/** Consecutive idle turns after which an unspent investmentBufferCents is returned to its owner(s). */
+export const INVEST_BUFFER_IDLE_TIMEOUT_TURNS = 6;
 /** Basis points representing 100% completion for staged asset constructions. */
 export const ASSET_CONSTRUCTION_PROGRESS_BPS = 10_000;
 /** Max simultaneously active private AI constructions per city (including pendingAssetOrders). */

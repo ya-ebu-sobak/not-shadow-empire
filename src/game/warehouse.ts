@@ -507,6 +507,12 @@ export interface TradeStockParams {
   silent?: boolean;
 }
 
+export interface TradeStockWalletTransfer {
+  to: WalletRef;
+  amountCents: number;
+  tag: 'fresh' | 'cottage' | 'seller';
+}
+
 export interface TradeStockResult {
   movedUnits: number;
   paidCents: number;
@@ -516,6 +522,8 @@ export interface TradeStockResult {
   assetPayments: Array<{ assetId: string; units: number; cents: number }>;
   sellerCents: number;
   internal: boolean;
+  walletTransfers?: TradeStockWalletTransfer[];
+  freshClaims?: Array<{ assetId: string; units: number }>;
 }
 
 /**
@@ -545,6 +553,8 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     assetPayments: [],
     sellerCents: 0,
     internal: false,
+    walletTransfers: [],
+    freshClaims: [],
   };
   const city = state.cities.find((c) => c.id === cityId);
   if (!city) return empty;
@@ -629,6 +639,7 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
   const freshConsumed = consumeFreshClaims(freshOutput, resource, sellerKey, movedUnits);
   const freshUnits = freshConsumed.reduce((s, c) => s + c.units, 0);
   const assetPayments: Array<{ assetId: string; units: number; cents: number }> = [];
+  const walletTransfers: TradeStockWalletTransfer[] = [];
   let internal = false;
   let paidCents = 0;
 
@@ -658,6 +669,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
             allowNegative: allowBuyerDebt,
             ledger,
           });
+          if (paid > 0) {
+            walletTransfers.push({ to: cottageWallet, amountCents: paid, tag: 'cottage' });
+          }
         }
         paidCents += paid;
         assetPayments.push({ assetId: c.assetId, units: c.units, cents: paid });
@@ -677,6 +691,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
           allowNegative: allowBuyerDebt,
           ledger,
         });
+        if (paid > 0) {
+          walletTransfers.push({ to: assetWallet, amountCents: paid, tag: 'fresh' });
+        }
       }
       paidCents += paid;
       assetPayments.push({ assetId: c.assetId, units: c.units, cents: paid });
@@ -687,11 +704,15 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
         internal = true;
         paidCents += sellerCents;
       } else if (revenueWallet) {
-        paidCents += transfer(state, buyerWallet, revenueWallet, sellerCents, reason, {
+        const sellerPaid = transfer(state, buyerWallet, revenueWallet, sellerCents, reason, {
           capToAvailable: false,
           allowNegative: allowBuyerDebt,
           ledger,
         });
+        if (sellerPaid > 0) {
+          walletTransfers.push({ to: revenueWallet, amountCents: sellerPaid, tag: 'seller' });
+        }
+        paidCents += sellerPaid;
       }
     }
   } else if (costCents > 0) {
@@ -704,6 +725,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
         allowNegative: allowBuyerDebt,
         ledger,
       });
+      if (paidCents > 0) {
+        walletTransfers.push({ to: revenueWallet, amountCents: paidCents, tag: 'seller' });
+      }
     }
   }
 
@@ -742,6 +766,8 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     assetPayments,
     sellerCents: Math.max(0, costCents - assetPayments.reduce((s, p) => s + p.cents, 0)),
     internal,
+    walletTransfers,
+    freshClaims: freshConsumed,
   };
 }
 

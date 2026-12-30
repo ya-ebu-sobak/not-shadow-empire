@@ -192,6 +192,8 @@ export interface PropertyAsset {
   idleTurns?: number;
   /** Accumulated missed steel-upkeep levels (0..3); each level cuts output efficiency by 25% (floor 25%). */
   steelUpkeepDegradation?: number;
+  /** Consecutive turns investmentBufferCents > 0 stayed unspent with no active expansion plan or new deposit. */
+  bufferIdleTurns?: number;
   builtTurn: number;
   /** Turn of the most recent expansion of this asset (blocks further expansion for ASSET_EXPAND_COOLDOWN_TURNS). */
   lastExpandedTurn?: number;

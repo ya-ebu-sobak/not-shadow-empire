@@ -489,14 +489,16 @@ export function stepCityWageRates(
 
   for (const ck of ['workers', 'specialists'] as const) {
     const sig = signals[ck];
-    const minFloor = ck === 'workers' ? workerFloorCents : specialistFloorCents;
+    // Specialists are stepped after workers so their floor never drops below the active worker wage.
+    const minFloor =
+      ck === 'workers' ? workerFloorCents : Math.max(specialistFloorCents, city.workerWageCents);
     const key = ck === 'workers' ? 'workerWageCents' : 'specialistWageCents';
     if (!sig) {
       if (city[key] < minFloor) {
         city[key] =
           ck === 'workers'
-            ? clampWorkerWageCents(city[key], workerFloorCents)
-            : clampSpecialistWageCents(city[key], specialistFloorCents);
+            ? clampWorkerWageCents(city[key], minFloor)
+            : clampSpecialistWageCents(city[key], minFloor);
       }
       continue;
     }
@@ -523,8 +525,8 @@ export function stepCityWageRates(
       if (cur < minFloor) {
         city[key] =
           ck === 'workers'
-            ? clampWorkerWageCents(cur, workerFloorCents)
-            : clampSpecialistWageCents(cur, specialistFloorCents);
+            ? clampWorkerWageCents(cur, minFloor)
+            : clampSpecialistWageCents(cur, minFloor);
       }
       continue;
     }
@@ -535,8 +537,8 @@ export function stepCityWageRates(
     const next = cur + step;
     city[key] =
       ck === 'workers'
-        ? clampWorkerWageCents(next, workerFloorCents)
-        : clampSpecialistWageCents(next, specialistFloorCents);
+        ? clampWorkerWageCents(next, minFloor)
+        : clampSpecialistWageCents(next, minFloor);
   }
   // Keep public wages synchronized with updated market rates when checkboxes are enabled.
   ensureCityWageRates(city);
