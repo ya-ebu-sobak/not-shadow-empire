@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  ASSET_AUTO_PAUSE_IDLE_TURNS,
   CLASS_BASKET_MULT,
   CIV_TIER_META,
   COTTAGE_FREE_UNEMPLOYED_LABOR_SHARE,
@@ -74,6 +75,7 @@ import {
   getInputBuyMaterialAccessOptions,
   getMaterialKeyAvailUnits,
   computeCriticalSteelReserveUnits,
+  computeOperatingSteelNeedUnits,
   getTotalForestTimberInRadius,
   getTreasuryPropertyFlowForecast,
   getWoodAssetRadius,
@@ -10181,4 +10183,588 @@ test('tradeStockAcrossOwners avoids per-slice rounding error and keeps 0¢ drift
   assert.equal(resB.paidCents, calcCostCents(20, 15));
   assert.equal(resB.paidCents, 3, '2 slices of 10 units @ 15¢/100 must total 3¢, not 2¢');
   assert.equal(sumAllMoneyCents(state), moneyBeforeB, 'money drift must stay 0¢');
+});
+
+test('coal_power with mixed ownership enters idle without coal, exits autoPausedReason "idle" immediately when coal arrives in pubStock during energy deficit, and keeps 0¢ drift', () => {
+  const state = makeStartedTestState(2901);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  state.autoTradeRules![faction] = {}; // state warehouse sales disabled (default)
+
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 20_000;
+  cls.specialists.pop = 5_000;
+  cls.elites.pop = 1_000;
+  city.pop = 26_000;
+  cls.workers.walletCents = 2_000_000;
+  cls.specialists.walletCents = 1_000_000;
+  cls.elites.walletCents = 1_000_000;
+  cls.workers.investPoolCents = 500_000;
+  cls.specialists.investPoolCents = 500_000;
+  cls.elites.investPoolCents = 1_000_000;
+  syncCityLegacyMirrors(city);
+  state.treasuryCents[faction] = 5_000_000;
+
+  // Keep housing supplied so energy demand remains active across turns.
+  setPublicStock(city, 'water', 200);
+  setPublicStock(city, 'steel', 200);
+  setPublicStock(city, 'goods', 500);
+  setPrivateStockTotal(city, 'goods', 200);
+
+  const cityKey = hexKey(city.x, city.y);
+  const coalPower: PropertyAsset = {
+    id: 'reg-coal-power',
+    cityId: city.id,
+    hexId: cityKey,
+    sector: 'coal_power',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 70_000, workers: 0, specialists: 0, elites: 30_000 },
+    lossStreak: 0,
+  };
+  const housing: PropertyAsset = {
+    id: 'reg-coal-housing',
+    cityId: city.id,
+    hexId: null,
+    sector: 'housing',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+    lossStreak: 0,
+  };
+  // Place housing before coal_power to ensure phase order is independent of array order.
+  state.assets = [housing, coalPower];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+
+  // Phase 1: With coal = 0, coal_power idles and enters autoPausedReason: 'idle' after threshold turns.
+  for (let i = 0; i < ASSET_AUTO_PAUSE_IDLE_TURNS; i++) {
+    state.turn += 1;
+    setPublicStock(city, 'goods', 500);
+    setPrivateStockTotal(city, 'goods', 200);
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+    });
+    assert.equal(summary.driftCents, 0, `idle turn ${i + 1}: drift must be 0¢`);
+    assert.equal(sumAllMoneyCents(state), moneyBefore, `idle turn ${i + 1}: money must be conserved`);
+  }
+  assert.equal(coalPower.paused, true, 'coal_power must pause after consecutive zero-coal turns');
+  assert.equal(coalPower.autoPaused, true);
+  assert.equal(coalPower.autoPausedReason, 'idle');
+  assert.equal(coalPower.lastOutput, 0);
+  assert.equal(coalPower.lastInputRatio, 0);
+
+  // Phase 2: Add coal = 15 (below default standard reserve 20) to pubStock while state sale stays OFF.
+  // coal_power must immediately exit idle, buy coal from pubStock, produce energy before Step 2d,
+  // and allocate energy to housing with 0¢ drift.
+  state.turn += 1;
+  setPublicStock(city, 'coal', 15);
+  setPublicStock(city, 'water', 200);
+  setPublicStock(city, 'steel', 200);
+  setPublicStock(city, 'goods', 500);
+  setPrivateStockTotal(city, 'goods', 200);
+  const resumeLedger: MoneyTransferRecord[] = [];
+  const resumeSummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger: resumeLedger,
+  });
+  assert.equal(resumeSummary.driftCents, 0, 'resume turn: drift must be 0¢');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'resume turn: money must be conserved');
+  assert.equal(coalPower.paused, false, 'coal_power must immediately exit idle pause when coal is available');
+  assert.equal(coalPower.autoPaused, false);
+  assert.equal(coalPower.autoPausedReason, undefined);
+  assert.ok(
+    resumeLedger.some((t) => t.reason === 'input_buy:coal_power:coal:state' && t.amountCents > 0),
+    'coal_power must purchase coal from state warehouse during active energy deficit'
+  );
+  assert.ok((coalPower.lastOutput ?? 0) > 0, `expected coal_power lastOutput > 0, got ${coalPower.lastOutput}`);
+  assert.ok((coalPower.lastInputRatio ?? 0) > 0, `expected coal_power lastInputRatio > 0, got ${coalPower.lastInputRatio}`);
+  assert.ok((coalPower.lastWagesCents ?? 0) > 0, `expected coal_power lastWagesCents > 0, got ${coalPower.lastWagesCents}`);
+  assert.ok(resumeSummary.energyProduced > 0, `expected summary.energyProduced > 0, got ${resumeSummary.energyProduced}`);
+  assert.ok((housing.lastEnergyAllocated ?? 0) > 0, `expected housing to receive energy, got ${housing.lastEnergyAllocated}`);
+
+  // Phase 3: With abundant coal, coal_power stays active at full input ratio and does not re-enter idle.
+  state.turn += 1;
+  setPublicStock(city, 'coal', 100);
+  setPublicStock(city, 'water', 200);
+  setPublicStock(city, 'steel', 200);
+  setPublicStock(city, 'goods', 500);
+  setPrivateStockTotal(city, 'goods', 200);
+  const steadySummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+  assert.equal(steadySummary.driftCents, 0, 'steady turn: drift must be 0¢');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'steady turn: money must be conserved');
+  assert.equal(coalPower.paused, false, 'coal_power must remain active with coal stocked');
+  assert.equal(coalPower.lastInputRatio, 1, `expected full coal_power input ratio, got ${coalPower.lastInputRatio}`);
+  assert.ok((coalPower.lastOutput ?? 0) > 0);
+});
+
+test('wood_power with mixed ownership produces energy on the same forest hex as charcoal_kiln regardless of asset order and keeps 0¢ drift', () => {
+  const state = makeStartedTestState(2902);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  state.autoTradeRules![faction] = {}; // state warehouse sales disabled (default)
+
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 20_000;
+  cls.specialists.pop = 5_000;
+  cls.elites.pop = 1_000;
+  city.pop = 26_000;
+  cls.workers.walletCents = 2_000_000;
+  cls.specialists.walletCents = 1_000_000;
+  cls.elites.walletCents = 1_000_000;
+  cls.workers.investPoolCents = 500_000;
+  cls.specialists.investPoolCents = 500_000;
+  cls.elites.investPoolCents = 1_000_000;
+  syncCityLegacyMirrors(city);
+  state.treasuryCents[faction] = 5_000_000;
+
+  // Pick a single forest hex and isolate surrounding tiles from timber so tests are deterministic.
+  for (const t of state.tiles) {
+    if (t.terrain === 2) t.forestTimber = 0;
+  }
+  const forestTile = state.tiles.find((t) => t.terrain === 2 && !(t.x === city.x && t.y === city.y))!;
+  forestTile.owner = faction;
+  forestTile.forestMaxTimber = 10_000;
+  forestTile.forestTimber = 1_000;
+  const forestHexId = hexKey(forestTile.x, forestTile.y);
+
+  setPublicStock(city, 'water', 100);
+  setPublicStock(city, 'steel', 100);
+
+  const charcoalKiln: PropertyAsset = {
+    id: 'reg-charcoal-kiln',
+    cityId: city.id,
+    hexId: forestHexId,
+    sector: 'charcoal_kiln',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    // State-owned so charcoal_kiln can purchase steel from pubStock with state sales disabled,
+    // while wood_power stays mixed-ownership (70/30) to verify power-plant deficit access.
+    equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+    lossStreak: 0,
+  };
+  const woodPower: PropertyAsset = {
+    id: 'reg-wood-power',
+    cityId: city.id,
+    hexId: forestHexId,
+    sector: 'wood_power',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 70_000, workers: 0, specialists: 0, elites: 30_000 },
+    lossStreak: 0,
+  };
+  // Place charcoal_kiln BEFORE wood_power in state.assets to verify phase ordering.
+  state.assets = [charcoalKiln, woodPower];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+
+  assert.equal(summary.driftCents, 0, 'drift must be 0¢');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'money must be strictly conserved');
+  assert.ok(state.assets.some((a) => a.id === 'reg-wood-power'), 'wood_power must remain active');
+  assert.ok(
+    ledger.some((t) => t.reason === 'input_buy:wood_power:water:state' && t.amountCents > 0),
+    'wood_power must purchase water from state warehouse during active energy deficit'
+  );
+  assert.ok(
+    ledger.some((t) => t.reason === 'input_buy:wood_power:steel:state' && t.amountCents > 0),
+    'wood_power must purchase steel from state warehouse during active energy deficit'
+  );
+  assert.equal(woodPower.lastInputRatio, 1, `expected wood_power lastInputRatio = 1, got ${woodPower.lastInputRatio}`);
+  assert.ok((woodPower.lastOutput ?? 0) > 0, `expected wood_power lastOutput > 0, got ${woodPower.lastOutput}`);
+  assert.ok((woodPower.lastWagesCents ?? 0) > 0, `expected wood_power lastWagesCents > 0, got ${woodPower.lastWagesCents}`);
+  assert.ok(summary.energyProduced > 0, `expected summary.energyProduced > 0, got ${summary.energyProduced}`);
+  assert.ok(forestTile.forestTimber < 1_000, 'forest timber must be consumed');
+  assert.ok(
+    (charcoalKiln.lastEnergyAllocated ?? 0) > 0,
+    `expected charcoal_kiln to receive energy, got ${charcoalKiln.lastEnergyAllocated}`
+  );
+  assert.ok(
+    (charcoalKiln.lastOutput ?? 0) > 0,
+    `expected charcoal_kiln to produce coal, got ${charcoalKiln.lastOutput}`
+  );
+
+  // Partial remaining timber (units < 10 => radius 0) capped by water must leave positive timber
+  // and yield partial energy without prematurely auto-destroying wood_power.
+  woodPower.units = 5;
+  charcoalKiln.units = 1;
+  forestTile.forestTimber = 3.0; // less than wood_power full need (5 * 0.65 = 3.25), but strictly > 0
+  setPublicStock(city, 'water', 0.15); // caps wood_power fuelRatio to 0.2, consuming 0.65 timber
+  setPublicStock(city, 'steel', 100);
+  const partialSummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+  assert.equal(partialSummary.driftCents, 0, 'partial timber turn: drift must be 0¢');
+  assert.ok(forestTile.forestTimber > 0, `expected remaining timber > 0, got ${forestTile.forestTimber}`);
+  assert.ok(state.assets.some((a) => a.id === 'reg-wood-power'), 'wood_power must not auto-destroy with positive timber left');
+  assert.ok((woodPower.lastOutput ?? 0) > 0, `expected partial wood_power output > 0, got ${woodPower.lastOutput}`);
+  assert.ok((woodPower.lastInputRatio ?? 0) > 0 && (woodPower.lastInputRatio ?? 0) < 1, `expected partial inputRatio in (0, 1), got ${woodPower.lastInputRatio}`);
+});
+
+test('construction_material:steel reserves operatingSteelNeed from privStock and waits without zeroing privStock when no surplus exists', () => {
+  const state = makeStartedTestState(3001);
+  state.turn = 10;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  state.autoTradeRules![faction] = {}; // state sales disabled
+
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 500_000;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.investPoolCents = 0;
+  syncCityLegacyMirrors(city);
+
+  // Active farm needs 100 * 0.04 = 4 steel; paused water pump must be excluded from operatingSteelNeed.
+  state.assets = [
+    {
+      id: 'op-steel-farm',
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'farm',
+      units: 100,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 100_000, specialists: 0, elites: 0 },
+    },
+    {
+      id: 'op-steel-paused-water',
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'water',
+      units: 50,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 100_000, specialists: 0, elites: 0 },
+      paused: true,
+    },
+  ];
+  assert.equal(
+    computeOperatingSteelNeedUnits(state, city),
+    toStockUnits(4),
+    'operatingSteelNeed must count only active (non-paused) city enterprises'
+  );
+
+  // Case A: privStock === operatingSteelNeed (4 steel, zero surplus) -> construction waits, privStock untouched.
+  setWarehouseQty(city, 'steel', 'workers', toStockUnits(4));
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'farm',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 50,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 100_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+  const moneyBefore = sumAllMoneyCents(state);
+  const blocked = advanceAssetConstruction(state, c, {
+    requireMinFirstInstallment: true,
+    allowRemoteSteel: false,
+  });
+  assert.equal(blocked.progressed, false, 'construction must wait when privStock has no surplus above operatingSteelNeed');
+  assert.equal(c.progressBps, 0);
+  assert.equal(
+    getWarehouseQty(city, 'steel', 'workers'),
+    toStockUnits(4),
+    'privStock must not be drained below operatingSteelNeed'
+  );
+  assert.equal(sumAllMoneyCents(state) - moneyBefore, 0, 'zero money drift when blocked');
+
+  // Case B: privStock === 7 steel (surplus = 3 steel) -> construction may buy only up to 3 steel surplus.
+  setWarehouseQty(city, 'steel', 'workers', toStockUnits(7));
+  const partial = advanceAssetConstruction(state, c, {
+    requireMinFirstInstallment: true,
+    allowRemoteSteel: false,
+  });
+  assert.equal(partial.progressed, true, 'construction should progress using only the steel surplus');
+  assert.equal(partial.completed, false);
+  assert.ok(
+    c.consumedSteelUnits > 0 && c.consumedSteelUnits <= toStockUnits(3),
+    `expected consumed steel in (0, 3], got ${fromStockUnits(c.consumedSteelUnits)}`
+  );
+  assert.ok(
+    getWarehouseQty(city, 'steel', 'workers') >= toStockUnits(4),
+    `privStock must retain operatingSteelNeed (4), got ${fromStockUnits(getWarehouseQty(city, 'steel', 'workers'))}`
+  );
+  assert.equal(sumAllMoneyCents(state) - moneyBefore, 0, 'zero money drift on surplus-capped construction buy');
+});
+
+test('steel-upkeep-only sectors degrade by 25% per missed turn down to 25% floor instead of 0 and recover when steel returns', () => {
+  assert.equal(
+    SECTOR_DEFS.charcoal_kiln.inputsPerUnit.steel,
+    0.04,
+    'charcoal_kiln steel upkeep requirement must remain defined'
+  );
+
+  const state = makeStartedTestState(3002);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  state.autoTradeRules![faction] = {};
+
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 20_000;
+  cls.specialists.pop = 5_000;
+  cls.elites.pop = 1_000;
+  city.pop = 26_000;
+  cls.workers.walletCents = 2_000_000;
+  cls.specialists.walletCents = 1_000_000;
+  cls.elites.walletCents = 1_000_000;
+  cls.workers.investPoolCents = 500_000;
+  cls.specialists.investPoolCents = 500_000;
+  cls.elites.investPoolCents = 500_000;
+  syncCityLegacyMirrors(city);
+  state.treasuryCents[faction] = 5_000_000;
+
+  const farmTile = state.tiles.find(
+    (t) => !(t.x === city.x && t.y === city.y) && evaluateAssetSite(state, city, 'farm', t).valid
+  );
+  if (farmTile) farmTile.owner = faction;
+  const farmHex = farmTile ? hexKey(farmTile.x, farmTile.y) : hexKey(city.x, city.y);
+  const farm: PropertyAsset = {
+    id: 'upkeep-deg-farm',
+    cityId: city.id,
+    hexId: farmHex,
+    sector: 'farm',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 200_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+    lossStreak: 0,
+  };
+  const power: PropertyAsset = {
+    id: 'upkeep-deg-solar',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'solar_panel',
+    units: 12, // 12 * 0.95 * 0.25 = 2.85 energy even at max steel-upkeep degradation (> farm's 2.0 need)
+    hardCap: 100,
+    builtTurn: state.turn,
+    cashCents: 200_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+    lossStreak: 0,
+  };
+  state.assets = [power, farm];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+
+  // Baseline turn with steel and water stocked.
+  setPublicStock(city, 'water', 500);
+  setPublicStock(city, 'steel', 100);
+  const baseSummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+  const baseOutput = farm.lastOutput ?? 0;
+  const baseWages = farm.lastWagesCents ?? 0;
+  assert.equal(baseSummary.driftCents, 0);
+  assert.equal(farm.steelUpkeepDegradation ?? 0, 0);
+  assert.ok(baseOutput > 0, `expected positive baseline farm output, got ${baseOutput}`);
+  assert.ok(baseWages > 0, `expected positive baseline farm wages, got ${baseWages}`);
+
+  // 4 consecutive turns with zero steel upkeep (water still available): 75% -> 50% -> 25% -> 25% floor.
+  const expectedDown = [0.75, 0.5, 0.25, 0.25];
+  for (let i = 0; i < expectedDown.length; i++) {
+    state.turn += 1;
+    setPublicStock(city, 'water', 500);
+    setPublicStock(city, 'steel', 0);
+    setPrivateStockTotal(city, 'steel', 0);
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+      ledger,
+    });
+    const mult = expectedDown[i];
+    assert.equal(summary.driftCents, 0, `degrade turn ${i + 1}: drift must be 0¢`);
+    assert.equal(sumAllMoneyCents(state), moneyBefore, `degrade turn ${i + 1}: money must be conserved`);
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith('input_buy:farm:steel:')),
+      false,
+      `degrade turn ${i + 1}: missing steel upkeep must never be charged`
+    );
+    assert.equal(
+      farm.steelUpkeepDegradation,
+      Math.min(3, i + 1),
+      `degrade turn ${i + 1}: unexpected degradation level`
+    );
+    assert.ok(
+      Math.abs((farm.lastOutput ?? 0) - baseOutput * mult) <= 0.15,
+      `degrade turn ${i + 1}: expected output ~${(baseOutput * mult).toFixed(1)}, got ${farm.lastOutput}`
+    );
+    assert.ok(
+      Math.abs((farm.lastWagesCents ?? 0) - baseWages * mult) <= Math.max(5, Math.round(baseWages * 0.02)),
+      `degrade turn ${i + 1}: expected wages ~${Math.round(baseWages * mult)}, got ${farm.lastWagesCents}`
+    );
+  }
+
+  // 3 consecutive turns with steel restored: 50% -> 75% -> 100%.
+  const expectedUp = [0.5, 0.75, 1.0];
+  for (let i = 0; i < expectedUp.length; i++) {
+    state.turn += 1;
+    setPublicStock(city, 'water', 500);
+    setPublicStock(city, 'steel', 100);
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: false,
+      allowStateInvestment: false,
+    });
+    const mult = expectedUp[i];
+    assert.equal(summary.driftCents, 0, `recover turn ${i + 1}: drift must be 0¢`);
+    assert.equal(sumAllMoneyCents(state), moneyBefore, `recover turn ${i + 1}: money must be conserved`);
+    assert.equal(
+      farm.steelUpkeepDegradation,
+      Math.max(0, 2 - i),
+      `recover turn ${i + 1}: unexpected degradation level`
+    );
+    assert.ok(
+      Math.abs((farm.lastOutput ?? 0) - baseOutput * mult) <= 0.15,
+      `recover turn ${i + 1}: expected output ~${(baseOutput * mult).toFixed(1)}, got ${farm.lastOutput}`
+    );
+  }
+});
+
+test('b2g_supply_procure skips idle and paused producer assets and keeps 0¢ drift', () => {
+  const runIdleScenario = (seed: number, assetPatch: Partial<PropertyAsset>) => {
+    let state = makeStartedTestState(seed);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.villages = [];
+    state.assetConstructions = [];
+    state.pendingAssetOrders = [];
+    state.autoProcurePrivate[faction] = true;
+    state.treasuryCents[faction] = 5_000_000;
+    const cls = ensureCityClasses(city);
+    for (const ck of ['workers', 'specialists', 'elites'] as const) {
+      cls[ck].investPoolCents = 0;
+    }
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    setWarehouseQty(city, 'food', 'elites', toStockUnits(500));
+    setWarehouseQty(city, 'ammo', 'state', toStockUnits(500));
+    setWarehouseQty(city, 'fuel', 'state', toStockUnits(500));
+
+    const idleFarm: PropertyAsset = {
+      id: `idle-b2g-farm-${seed}`,
+      cityId: city.id,
+      hexId: hexKey(city.x, city.y),
+      sector: 'farm',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 0,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lossStreak: 0,
+      ...assetPatch,
+    };
+    state.assets = [idleFarm];
+
+    const unit = state.units.find((u) => u.owner === faction)!;
+    unit.x = city.x;
+    unit.y = city.y;
+    unit.food = 0;
+    unit.ammo = 100;
+    unit.fuel = 100;
+    state.units = [unit];
+    syncFactionStockpilesFromCities(state, faction);
+    syncDisplayCreditsFromCents(state);
+
+    const moneyBefore = sumAllMoneyCents(state);
+    state = gameReducer(state, { type: 'END_TURN' });
+    const moneyAfter = sumAllMoneyCents(state);
+    const ledger = state.lastTransferLedger ?? [];
+    const supplyTransfers = ledger.filter((t) => t.reason.startsWith('b2g_supply_procure'));
+    assert.ok(supplyTransfers.length > 0, 'expected b2g_supply_procure transfer to run');
+    assert.equal(
+      supplyTransfers.some((t) => t.to === `asset:${idleFarm.id}`),
+      false,
+      `b2g_supply_procure must not pay idle/paused asset wallet, got ${JSON.stringify(supplyTransfers)}`
+    );
+    assert.ok(
+      supplyTransfers.every((t) => t.from === `state:${faction}` && t.to === `wallet:elites:${city.id}`),
+      `expected fallback to elites classWallet, got ${JSON.stringify(supplyTransfers)}`
+    );
+    assert.equal(moneyAfter - moneyBefore, 0, 'world money drift must stay strictly 0¢');
+  };
+
+  runIdleScenario(3003, { lastOutput: 0, idleTurns: 2 });
+  runIdleScenario(3004, { paused: true, autoPaused: true, autoPausedReason: 'idle', lastOutput: 0 });
 });

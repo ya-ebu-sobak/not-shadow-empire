@@ -1713,19 +1713,22 @@ function refillUnitSupplies(
         );
         if (privateKeys.length === 0) continue;
         const priceCents = getCityMarketPriceCents(cand.city, res);
+        const isIdleOrPausedAsset = (a: (typeof next.assets)[number]): boolean =>
+          Boolean(a.paused) ||
+          Boolean(a.autoPaused) ||
+          (a.lastOutput !== undefined && a.lastOutput <= 0) ||
+          (a.idleTurns ?? 0) > 0;
         const pickSupplySellerAsset = (sellerKey: SocialClassKey) => {
           const candidates = (next.assets ?? []).filter(
             (a) =>
               a.cityId === cand.city.id &&
               a.units > 0 &&
               !isPoliceAsset(a) &&
+              !isIdleOrPausedAsset(a) &&
               SECTOR_DEFS[a.sector].outputResource === res
           );
           if (candidates.length === 0) return null;
           candidates.sort((a, b) => {
-            const aActive = !a.paused && !a.autoPaused ? 1 : 0;
-            const bActive = !b.paused && !b.autoPaused ? 1 : 0;
-            if (bActive !== aActive) return bActive - aActive;
             const aEq = Math.max(0, Math.trunc(a.equityCents?.[sellerKey] ?? 0));
             const bEq = Math.max(0, Math.trunc(b.equityCents?.[sellerKey] ?? 0));
             if (bEq !== aEq) return bEq - aEq;

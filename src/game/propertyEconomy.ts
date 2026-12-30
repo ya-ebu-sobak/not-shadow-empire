@@ -1161,6 +1161,41 @@ export interface MaterialAccessOptions {
   criticalStateSteelReserveUnits?: number;
   /** Steel-chain construction may use private steel without applying the critical reserve to private keys. */
   preservePrivateSteel?: boolean;
+  /** When true, bypasses the default/explicit state warehouse reserve floor (used for power plants during active energy deficits). */
+  bypassStateReserve?: boolean;
+  /** Protected private steel reserve (in stock units) reserved for 1 turn of active city operations. */
+  operatingSteelReserveUnits?: number;
+}
+
+/** Maximum per-unit steel input that represents maintenance/upkeep rather than primary feedstock. */
+export const STEEL_UPKEEP_ONLY_MAX_PER_UNIT = 0.1;
+/** Efficiency penalty per missed turn of steel upkeep (25%). */
+export const STEEL_UPKEEP_DEGRADATION_STEP = 0.25;
+/** Maximum accumulated steel upkeep penalty (75% => 25% minimum output floor). */
+export const STEEL_UPKEEP_DEGRADATION_MAX = 0.75;
+export const STEEL_UPKEEP_DEGRADATION_MAX_LEVEL = 3;
+
+export function isSteelUpkeepOnlySector(sector: AssetSector): boolean {
+  const steelPerUnit = SECTOR_DEFS[sector].inputsPerUnit.steel ?? 0;
+  return steelPerUnit > 0 && steelPerUnit <= STEEL_UPKEEP_ONLY_MAX_PER_UNIT;
+}
+
+/** Steel stock units needed for 1 turn of ongoing operations across active (non-paused) city enterprises. */
+export function computeOperatingSteelNeedUnits(
+  state: Pick<GameState, 'assets'> | undefined,
+  city: Pick<City, 'id' | 'owner'>
+): number {
+  if (!state) return 0;
+  let total = 0;
+  const isNeutral = city.owner < 0;
+  for (const a of state.assets ?? []) {
+    if (a.cityId !== city.id || a.units <= 0 || a.paused) continue;
+    const perUnitSteel = SECTOR_DEFS[a.sector].inputsPerUnit.steel ?? 0;
+    if (perUnitSteel <= 0) continue;
+    const loadRatio = getAssetEffectiveLoadRatio(a, isNeutral).effectiveRatio;
+    total += a.units * perUnitSteel * loadRatio;
+  }
+  return toStockUnits(total);
 }
 
 export interface CriticalSteelReserveInputs {
@@ -1208,12 +1243,15 @@ export function reduceCriticalSteelReserveForConstruction(
 export function getInputBuyMaterialAccessOptions(
   stateShare: number,
   forceStateSaleFlag: boolean,
-  criticalSteelReserveUnits = 0
+  criticalSteelReserveUnits = 0,
+  opts?: { allowPowerDeficitStateStock?: boolean }
 ): MaterialAccessOptions {
+  const allowStateBypass = Boolean(opts?.allowPowerDeficitStateStock) && !forceStateSaleFlag;
   return {
-    enforceStateSaleFlag: stateShare < 1 || forceStateSaleFlag,
+    enforceStateSaleFlag: allowStateBypass ? false : stateShare < 1 || forceStateSaleFlag,
     allowStateSurplusAboveReserve: true,
     privateKeysFirst: true,
+    bypassStateReserve: allowStateBypass,
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(criticalSteelReserveUnits)),
   };
 }
@@ -1260,29 +1298,34 @@ export function getMaterialKeyAvailUnits(
   const saleEnabled = isStateWarehouseSaleEnabled(state, city, resource);
 
   if (key !== 'state') {
-    if (resource === 'steel' && opts?.preservePrivateSteel) return raw;
-    // The critical steel reserve is a city-wide physical buffer: state stock counts
-    // toward covering it even when state sales are locked. The sale flag still blocks
-    // private buyers from purchasing state stock in the key === 'state' branch below.
-    let privateCriticalRemaining = Math.max(
-      0,
-      criticalReserveUnits - stateSteelUnits
-    );
+    const operatingSteelReserveUnits =
+      resource === 'steel'
+        ? Math.max(0, Math.trunc(opts?.operatingSteelReserveUnits ?? 0))
+        : 0;
+    let privateCriticalRemaining = 0;
+    if (!(resource === 'steel' && opts?.preservePrivateSteel)) {
+      // The critical steel reserve is a city-wide physical buffer: state stock counts
+      // toward covering it even when state sales are locked. The sale flag still blocks
+      // private buyers from purchasing state stock in the key === 'state' branch below.
+      privateCriticalRemaining = Math.max(0, criticalReserveUnits - stateSteelUnits);
+    }
+    let privateReserveRemaining = Math.max(privateCriticalRemaining, operatingSteelReserveUnits);
+    if (privateReserveRemaining <= 0) return raw;
     for (const privateKey of OWNER_STOCK_ORDER.filter((k) => k !== 'state')) {
       const allocated = Math.min(
         Math.max(0, getWarehouseQty(city, resource, privateKey)),
-        privateCriticalRemaining
+        privateReserveRemaining
       );
       if (privateKey === key) return Math.max(0, raw - allocated);
-      privateCriticalRemaining -= allocated;
-      if (privateCriticalRemaining <= 0) break;
+      privateReserveRemaining -= allocated;
+      if (privateReserveRemaining <= 0) break;
     }
     return raw;
   }
 
   if (owner !== 'state' && opts?.enforceStateSaleFlag && !saleEnabled) return 0;
   const standardReserve =
-    owner !== 'state' && saleEnabled
+    owner !== 'state' && saleEnabled && !opts?.bypassStateReserve
       ? getStateMaterialReserveUnits(state, city, resource)
       : 0;
   const criticalForState = Math.min(raw, criticalReserveUnits);
@@ -1446,6 +1489,7 @@ export function checkAssetMaterialCost(
     privateKeysFirst: Boolean(opts?.privateKeysFirst),
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
     preservePrivateSteel: Boolean(opts?.preservePrivateSteel),
+    operatingSteelReserveUnits: Math.max(0, Math.trunc(opts?.operatingSteelReserveUnits ?? 0)),
   };
   const localSum = (rk: PhysicalResourceKey) => {
     let u = 0;
@@ -1530,6 +1574,7 @@ function planLocalMaterialSlices(
     ...access,
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(access.criticalStateSteelReserveUnits ?? 0)),
     preservePrivateSteel: Boolean(access.preservePrivateSteel),
+    operatingSteelReserveUnits: Math.max(0, Math.trunc(access.operatingSteelReserveUnits ?? 0)),
   };
   const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }> = [];
   let missing = false;
@@ -1581,6 +1626,7 @@ export function consumeAssetMaterialCost(
     privateKeysFirst: Boolean(opts?.privateKeysFirst),
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
     preservePrivateSteel: Boolean(opts?.preservePrivateSteel),
+    operatingSteelReserveUnits: Math.max(0, Math.trunc(opts?.operatingSteelReserveUnits ?? 0)),
   };
   const check = checkAssetMaterialCost(
     city,
@@ -2510,12 +2556,17 @@ export function advanceAssetConstruction(
   const isPlayerOrder = c.origin === 'player';
   const ledger = opts?.ledger ?? state.lastTransferLedger;
   const curTurn = state.turn ?? 1;
+  const operatingSteelReserveUnits =
+    c.origin === 'private_ai' || c.owner !== 'state'
+      ? computeOperatingSteelNeedUnits(state, city)
+      : 0;
   const access: MaterialAccessOptions = {
     enforceStateSaleFlag: c.owner !== 'state',
     allowStateSurplusAboveReserve: true,
     privateKeysFirst: c.owner !== 'state',
     criticalStateSteelReserveUnits: Math.max(0, Math.trunc(opts?.criticalStateSteelReserveUnits ?? 0)),
     preservePrivateSteel: c.owner !== 'state' && STEEL_CHAIN_SECTORS.has(c.sector),
+    operatingSteelReserveUnits,
   };
 
   const reserveFloor = Math.max(0, Math.trunc(opts?.reserveFloorCents ?? 0));
@@ -4624,10 +4675,11 @@ export function runCityPropertyTurn(
     if ((a.lastInputRatio ?? 1) > 1e-6) continue;
     if ((a.lastOutput ?? 0) > 0.05) continue;
     const def = SECTOR_DEFS[a.sector];
+    const steelIsUpkeepOnly = isSteelUpkeepOnlySector(a.sector);
     const inputEntries = Object.entries(def.inputsPerUnit).filter(
-      ([, perUnit]) => (perUnit ?? 0) > 0
+      ([rk, perUnit]) => (perUnit ?? 0) > 0 && !(steelIsUpkeepOnly && rk === 'steel')
     );
-    if (inputEntries.length === 0) continue;
+    if (inputEntries.length === 0 && !steelIsUpkeepOnly) continue;
     const allInputsStockedNow = inputEntries.every(
       ([rk]) => (availableInputs[rk as PhysicalResourceKey] ?? 0) > 1e-6
     );
@@ -4643,12 +4695,43 @@ export function runCityPropertyTurn(
     idleZeroOutputAssetIds.add(a.id);
   }
 
+  // Detect active city energy deficit before Step 2 using non-power consumers'
+  // energy demand vs active non-stalled power plant capacity. Power plants never
+  // block themselves on their own previous lastEnergyAllocated.
+  let activeNonPowerEnergyNeedForResume = 0;
+  let activePowerCapacityForResume = 0;
+  for (const cand of state.assets ?? []) {
+    if (cand.cityId !== city.id || cand.units <= 0 || isAssetPausedForTurn(cand)) continue;
+    const cDef = SECTOR_DEFS[cand.sector];
+    const cLoad = getAssetEffectiveLoadRatio(cand, isNeutral).effectiveRatio;
+    if (cDef.energyNeedPerUnit > 0) {
+      const cReserve = getReserveRatioForAsset(state, cand);
+      activeNonPowerEnergyNeedForResume += cand.units * cLoad * assetEnergyNeedPerUnit(cand.sector, cReserve);
+    }
+    if (cDef.energyProdPerUnit > 0) {
+      const stalled = (cand.lastInputRatio ?? 1) <= 1e-6 && (cand.lastOutput ?? 0) <= 0.05;
+      if (!stalled) {
+        activePowerCapacityForResume += cand.units * cLoad * cDef.energyProdPerUnit;
+      }
+    }
+  }
+  const prevEnergyBreak = city.lastEnergyFlowBreakdowns;
+  const prevEnergyDeficit = Boolean(
+    prevEnergyBreak && prevEnergyBreak.energyRequired > prevEnergyBreak.energyProduced + 1e-6
+  );
+  const hasEnergyDeficitForPower =
+    activeNonPowerEnergyNeedForResume > 1e-6 &&
+    (activeNonPowerEnergyNeedForResume > activePowerCapacityForResume + 1e-6 || prevEnergyDeficit);
+
   // Auto-resume candidates are evaluated here against opening stock/funding, but the
   // actual unpause is applied only AFTER this turn's production/settlement loop.
   // A paused asset must never spend input_funding/loss_call or produce output in the
   // same turn it was still paused. Idle-paused assets require several consecutive
   // ready turns to break pause/resume flip-flop; loss-paused assets are rechecked
   // against current market prices and resume once their estimated margin is positive.
+  // Exception: idle-paused power plants during an active energy deficit unpause
+  // immediately once fuel/inputs and funding are available so they produce energy
+  // before Step 2d allocates energy to consumers.
   const pendingAutoResumeAssetIds: string[] = [];
   for (const a of state.assets ?? []) {
     if (a.cityId !== city.id || a.units <= 0 || !a.paused || !a.autoPaused) continue;
@@ -4683,13 +4766,19 @@ export function runCityPropertyTurn(
     const def = SECTOR_DEFS[a.sector];
     const eqTot = totalEquityCents(a.equityCents);
     const stateShare = isNeutral || eqTot <= 0 ? 0 : Math.max(0, Math.min(1, a.equityCents.state / eqTot));
-    const access = getInputBuyMaterialAccessOptions(stateShare, false, 0);
+    const isIdlePowerUnderDeficit =
+      a.autoPausedReason === 'idle' && isPowerPlantSector(a.sector) && hasEnergyDeficitForPower;
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, 0, {
+      allowPowerDeficitStateStock: isIdlePowerUnderDeficit,
+    });
     const buyerKey: OwnerKey = stateShare >= 1 ? 'state' : 'elites';
     const liveSellerKeys = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
     let inputsReady = true;
     let bundleCostCents = 0;
+    const steelIsUpkeepOnly = isSteelUpkeepOnlySector(a.sector);
     for (const [rkRaw, perUnit] of Object.entries(def.inputsPerUnit)) {
       if ((perUnit ?? 0) <= 0) continue;
+      if (steelIsUpkeepOnly && rkRaw === 'steel') continue;
       const rk = rkRaw as PhysicalResourceKey;
       const fullNeedUnits = toStockUnits(a.units * perUnit);
       let accessibleUnits = 0;
@@ -4737,10 +4826,21 @@ export function runCityPropertyTurn(
       if (fundingAvailable < minBudgetCents) inputsReady = false;
     }
     if (inputsReady) {
-      const readyTurns = Math.max(0, Math.trunc(a.autoResumeReadyTurns ?? 0)) + 1;
-      a.autoResumeReadyTurns = readyTurns;
-      if (readyTurns >= ASSET_AUTO_RESUME_READY_TURNS) {
-        pendingAutoResumeAssetIds.push(a.id);
+      if (isIdlePowerUnderDeficit) {
+        a.paused = false;
+        a.autoPaused = false;
+        a.autoPausedReason = undefined;
+        a.autoResumeReadyTurns = 0;
+        a.idleTurns = 0;
+        idleZeroOutputAssetIds.delete(a.id);
+        activePowerCapacityForResume +=
+          a.units * getAssetEffectiveLoadRatio(a, isNeutral).effectiveRatio * def.energyProdPerUnit;
+      } else {
+        const readyTurns = Math.max(0, Math.trunc(a.autoResumeReadyTurns ?? 0)) + 1;
+        a.autoResumeReadyTurns = readyTurns;
+        if (readyTurns >= ASSET_AUTO_RESUME_READY_TURNS) {
+          pendingAutoResumeAssetIds.push(a.id);
+        }
       }
     } else {
       a.autoResumeReadyTurns = 0;
@@ -4841,6 +4941,8 @@ export function runCityPropertyTurn(
   const assetHeatCapacity = new Map<string, number>();
   const assetHeatSupplied = new Map<string, number>();
   const assetRevenueCents = new Map<string, number>();
+  const assetSteelUpkeepEffMult = new Map<string, number>();
+  const assetSteelUpkeepReservedUnits = new Map<string, number>();
 
   const recordAssetInput = (assetId: string, rk: PhysicalResourceKey, amt: number) => {
     if (amt <= 0) return;
@@ -5100,7 +5202,7 @@ export function runCityPropertyTurn(
 
     const openingRaw = Math.max(0, getWarehouseQty(city, resource, 'state'));
     const standardReserve =
-      stateShare < 1 && saleEnabled
+      stateShare < 1 && saleEnabled && !access.bypassStateReserve
         ? getStateMaterialReserveUnits(state, city, resource)
         : 0;
     const openingAvailable = getMaterialKeyAvailUnits(
@@ -5124,12 +5226,13 @@ export function runCityPropertyTurn(
     a: PropertyAsset,
     resource: PhysicalResourceKey,
     requestedUnits: number,
-    criticalReserveUnits: number
+    criticalReserveUnits: number,
+    accessOpts?: { allowPowerDeficitStateStock?: boolean }
   ): number => {
     const requiredUnits = Math.max(0, Math.trunc(requestedUnits));
     if (requiredUnits <= 0) return 0;
     const stateShare = getAssetStateShare(a);
-    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits);
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits, accessOpts);
     let remaining = requiredUnits;
     let purchasable = 0;
     for (const sellerKey of getInputSellerOrder(a)) {
@@ -5164,11 +5267,12 @@ export function runCityPropertyTurn(
     resource: PhysicalResourceKey,
     requestedUnits: number,
     criticalReserveUnits: number,
+    accessOpts?: { allowPowerDeficitStateStock?: boolean }
   ): number => {
     let remaining = Math.max(0, Math.trunc(requestedUnits));
     if (remaining <= 0) return 0;
     const stateShare = getAssetStateShare(a);
-    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits);
+    const access = getInputBuyMaterialAccessOptions(stateShare, false, criticalReserveUnits, accessOpts);
     let reserved = 0;
     for (const sellerKey of getInputSellerOrder(a)) {
       if (remaining <= 0) break;
@@ -5211,12 +5315,15 @@ export function runCityPropertyTurn(
     a: PropertyAsset,
     baseScale: number,
     criticalSteelReserveUnits: number,
-    externalRatio = 1
+    externalRatio = 1,
+    accessOpts?: { allowPowerDeficitStateStock?: boolean }
   ): number => {
     const def = SECTOR_DEFS[a.sector];
     const hasDefinedInputs = Object.values(def.inputsPerUnit).some(
       (perUnit) => (perUnit ?? 0) > 0
     );
+    const steelUpkeepOnly = isSteelUpkeepOnlySector(a.sector);
+    const steelUpkeepPerUnit = steelUpkeepOnly ? (def.inputsPerUnit.steel ?? 0) : 0;
     let ratio = 1;
     let physicalRatio = Math.max(0, Math.min(1, externalRatio));
     let fullBundleCostCents = 0;
@@ -5224,6 +5331,7 @@ export function runCityPropertyTurn(
     for (const [resourceKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
       const resource = resourceKey as PhysicalResourceKey;
+      if (steelUpkeepOnly && resource === 'steel') continue;
       const requestedAmount = baseScale * perUnit;
       const requestedUnits = toStockUnits(requestedAmount * externalRatio);
       if (requestedUnits <= 0) continue;
@@ -5239,7 +5347,7 @@ export function runCityPropertyTurn(
             0,
             Math.min(
               1,
-              getAssetInputPurchasableUnits(a, resource, requestedUnits, reserve) / requestedUnits
+              getAssetInputPurchasableUnits(a, resource, requestedUnits, reserve, accessOpts) / requestedUnits
             )
           );
       ratio = Math.min(ratio, stockRatio);
@@ -5247,13 +5355,21 @@ export function runCityPropertyTurn(
       fullBundleCostCents += calcCostCents(requestedUnits, getCityMarketPriceCents(city, resource));
       inputs.push({ resource, requestedUnits, requestedAmount });
     }
+    const steelUpkeepPriceCents = steelUpkeepOnly ? getCityMarketPriceCents(city, 'steel') : 0;
+    const steelUpkeepFullUnits = steelUpkeepOnly
+      ? toStockUnits(baseScale * steelUpkeepPerUnit * externalRatio)
+      : 0;
+    const steelUpkeepFullCostCents = steelUpkeepOnly
+      ? calcCostCents(steelUpkeepFullUnits, steelUpkeepPriceCents)
+      : 0;
     const cash = remainingInputCashCentsByAsset.has(a.id)
       ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
       : Math.max(0, Math.trunc(a.cashCents ?? 0));
 
     // A zero-priced/rounded input bundle must not bypass the financing gate:
     // an asset with no cash and no eligible owner funding cannot reserve stock.
-    const fundingProbeCents = Math.max(1, fullBundleCostCents - cash);
+    const fundingBundleCostCents = fullBundleCostCents + steelUpkeepFullCostCents;
+    const fundingProbeCents = Math.max(1, fundingBundleCostCents - cash);
     const fundingProbeOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
     const fundingProbeShares = splitEquityCentsForCity(
       city,
@@ -5280,10 +5396,12 @@ export function runCityPropertyTurn(
       elites: 0,
     };
     let fundingDeficitCents = 0;
-    if (fullBundleCostCents > cash) {
-      fundingDeficitCents = fullBundleCostCents - cash;
+    let availableInputBudgetCents = cash;
+    if (fundingBundleCostCents > cash) {
+      fundingDeficitCents = fundingBundleCostCents - cash;
       if (isPoliceAsset(a)) {
         ratio = 0;
+        availableInputBudgetCents = 0;
       } else {
         const liveOwners = getLiveOwnerKeys(city, { includeState: !isNeutral, state });
         fundingShares = splitEquityCentsForCity(
@@ -5300,12 +5418,12 @@ export function runCityPropertyTurn(
           const availableFunding = plannedInputFundingRemainingCents[owner];
           affordableFunding += Math.min(share, Math.max(0, availableFunding));
         }
-        const availableInputBudgetCents = cash + affordableFunding;
+        availableInputBudgetCents = cash + affordableFunding;
         if (availableInputBudgetCents <= 0) {
           // A physically available seller is not enough: without cash or available
           // input funding, the asset cannot reserve or consume any input.
           ratio = 0;
-        } else {
+        } else if (fullBundleCostCents > 0) {
           const affordableBundleUnits = maxAffordableStockUnits(
             availableInputBudgetCents,
             fullBundleCostCents
@@ -5314,7 +5432,72 @@ export function runCityPropertyTurn(
         }
       }
     }
-    ratio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
+    const coreRatio = Math.max(0, Math.min(externalRatio, externalRatio * ratio));
+    ratio = coreRatio;
+    let reservedSteelUpkeepUnits = 0;
+    let steelEffMult = 1;
+    if (steelUpkeepOnly && coreRatio > 1e-6) {
+      const steelNeedUnits = toStockUnits(baseScale * coreRatio * steelUpkeepPerUnit);
+      if (steelNeedUnits > 0) {
+        const coreCostAtRatio = inputs.reduce(
+          (sum, input) =>
+            sum + calcCostCents(toStockUnits(input.requestedAmount * coreRatio), getCityMarketPriceCents(city, input.resource)),
+          0
+        );
+        const budgetAfterCore = Math.max(0, availableInputBudgetCents - coreCostAtRatio);
+        const steelPurchasableUnits = getAssetInputPurchasableUnits(
+          a,
+          'steel',
+          steelNeedUnits,
+          criticalSteelReserveUnits,
+          accessOpts
+        );
+        const steelAffordableUnits =
+          steelUpkeepPriceCents > 0
+            ? maxAffordableStockUnits(budgetAfterCore, steelUpkeepPriceCents)
+            : steelNeedUnits;
+        const steelTakeUnits = Math.min(steelNeedUnits, steelPurchasableUnits, steelAffordableUnits);
+        const steelUpkeepCovered = steelTakeUnits >= steelNeedUnits;
+        const prevDeg = Math.max(
+          0,
+          Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, Math.trunc(a.steelUpkeepDegradation ?? 0))
+        );
+        const nextDeg = steelUpkeepCovered
+          ? Math.max(0, prevDeg - 1)
+          : Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, prevDeg + 1);
+        a.steelUpkeepDegradation = nextDeg;
+        steelEffMult = Math.max(
+          1 - STEEL_UPKEEP_DEGRADATION_MAX,
+          1 - nextDeg * STEEL_UPKEEP_DEGRADATION_STEP
+        );
+        assetSteelUpkeepEffMult.set(a.id, steelEffMult);
+        ratio = coreRatio * steelEffMult;
+        physicalRatio = Math.min(physicalRatio, coreRatio * steelEffMult);
+        if (steelTakeUnits > 0) {
+          reservedSteelUpkeepUnits = reserveAssetInputSellerUnits(
+            a,
+            'steel',
+            steelTakeUnits,
+            criticalSteelReserveUnits,
+            accessOpts
+          );
+        }
+      } else {
+        const prevDeg = Math.max(
+          0,
+          Math.min(STEEL_UPKEEP_DEGRADATION_MAX_LEVEL, Math.trunc(a.steelUpkeepDegradation ?? 0))
+        );
+        steelEffMult = Math.max(
+          1 - STEEL_UPKEEP_DEGRADATION_MAX,
+          1 - prevDeg * STEEL_UPKEEP_DEGRADATION_STEP
+        );
+        assetSteelUpkeepEffMult.set(a.id, steelEffMult);
+      }
+      assetSteelUpkeepReservedUnits.set(a.id, reservedSteelUpkeepUnits);
+    } else if (steelUpkeepOnly) {
+      assetSteelUpkeepReservedUnits.set(a.id, 0);
+    }
+
     for (const input of inputs) {
       const usedUnits = toStockUnits(input.requestedAmount * ratio);
       const reserve = input.resource === 'steel' ? criticalSteelReserveUnits : 0;
@@ -5322,7 +5505,8 @@ export function runCityPropertyTurn(
         a,
         input.resource,
         usedUnits,
-        reserve
+        reserve,
+        accessOpts
       );
       // Keep the production forecast bounded by the actual reservations even if
       // stock-unit rounding made a proportional allocation one unit too large.
@@ -5332,12 +5516,17 @@ export function runCityPropertyTurn(
         physicalRatio = Math.min(physicalRatio, reservationRatio);
       }
     }
-    if (fullBundleCostCents > 0) {
-      const usedCost = inputs.reduce(
+    if (fundingBundleCostCents > 0) {
+      const coreUsedCost = inputs.reduce(
         (sum, input) =>
           sum + calcCostCents(toStockUnits(input.requestedAmount * ratio), getCityMarketPriceCents(city, input.resource)),
         0
       );
+      const steelUsedCost =
+        reservedSteelUpkeepUnits > 0
+          ? calcCostCents(reservedSteelUpkeepUnits, steelUpkeepPriceCents)
+          : 0;
+      const usedCost = coreUsedCost + steelUsedCost;
       const currentCash = remainingInputCashCentsByAsset.has(a.id)
         ? Math.max(0, Math.trunc(remainingInputCashCentsByAsset.get(a.id) ?? 0))
         : Math.max(0, Math.trunc(a.cashCents ?? 0));
@@ -5853,6 +6042,18 @@ export function runCityPropertyTurn(
   }
 
   // 2c. Allocate opening fuel & compute total energy produced (strictly from opening stock!)
+  // Measure non-power consumer demand up front so power plants can access state warehouse
+  // fuel/inputs (still paid at market price to the state treasury) when energy is in deficit,
+  // without ever depending on power plants' own lastEnergyAllocated.
+  let baselineNonPowerEnergyNeed = 0;
+  for (const consumer of cityAssets) {
+    const cDef = SECTOR_DEFS[consumer.sector];
+    if (cDef.energyProdPerUnit > 0 || cDef.energyNeedPerUnit <= 0) continue;
+    if (idleZeroOutputAssetIds.has(consumer.id)) continue;
+    const cLabor = getAssetLaborRatio(consumer);
+    const cReserve = assetReserveRatio.get(consumer.id) ?? 1;
+    baselineNonPowerEnergyNeed += consumer.units * assetEnergyNeedPerUnit(consumer.sector, cReserve) * cLabor;
+  }
   let energyPool = 0;
   for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
@@ -5867,6 +6068,7 @@ export function runCityPropertyTurn(
     const laborRatio = getAssetLaborRatio(a);
     const tile = getTileByHexId(state, a.hexId);
 
+    const steelUpkeepOnly = isSteelUpkeepOnlySector(a.sector);
     let fuelRatio = 1;
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
@@ -5877,7 +6079,9 @@ export function runCityPropertyTurn(
         if (avail < need) {
           summary.deficits[rk] = (summary.deficits[rk] ?? 0) + (need - avail);
         }
-        fuelRatio = Math.min(fuelRatio, avail / need);
+        if (!(steelUpkeepOnly && rk === 'steel')) {
+          fuelRatio = Math.min(fuelRatio, avail / need);
+        }
       }
     }
     const forestPerUnit = def.forestTimberPerUnit ?? 0;
@@ -5886,22 +6090,28 @@ export function runCityPropertyTurn(
       const forestAvail = getTotalForestTimberInRadius(state, tile ?? undefined, radius);
       const forestNeed = a.units * forestPerUnit * laborRatio;
       if (forestNeed > 0) {
-        if (forestAvail + 1e-6 < forestNeed) woodAssetsToDismiss.add(a.id);
+        if (forestAvail <= 1e-6) woodAssetsToDismiss.add(a.id);
         fuelRatio = Math.min(fuelRatio, forestAvail / forestNeed);
       }
     }
+    const needsPowerFuelNow =
+      baselineNonPowerEnergyNeed > 1e-6 && energyPool + 1e-6 < baselineNonPowerEnergyNeed;
     // Construction reserves must not throttle operational input purchases.
     fuelRatio = getAssetInputProcurementRatio(
       a,
       a.units * laborRatio,
       0,
-      fuelRatio
+      fuelRatio,
+      { allowPowerDeficitStateStock: needsPowerFuelNow }
     );
     fuelRatio = Math.max(0, Math.min(1, fuelRatio));
     for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
       if (!perUnit || perUnit <= 0) continue;
       const rk = resKey as PhysicalResourceKey;
-      const used = a.units * perUnit * laborRatio * fuelRatio;
+      const used =
+        steelUpkeepOnly && rk === 'steel'
+          ? fromStockUnits(assetSteelUpkeepReservedUnits.get(a.id) ?? 0)
+          : a.units * perUnit * laborRatio * fuelRatio;
       availableInputs[rk] = Math.max(0, (availableInputs[rk] ?? 0) - used);
       recordAssetInput(a.id, rk, used);
       summary.consumed[rk] = (summary.consumed[rk] ?? 0) + used;
@@ -6222,10 +6432,12 @@ export function runCityPropertyTurn(
         continue;
       }
       const def = SECTOR_DEFS[a.sector];
+      const steelUpkeepOnly = isSteelUpkeepOnlySector(a.sector);
       let minRatio = 1;
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
         if (!perUnit || perUnit <= 0) continue;
         const rk = resKey as PhysicalResourceKey;
+        if (steelUpkeepOnly && rk === 'steel') continue;
         const tierNeed = tierInputNeed[rk] ?? 0;
         if (tierNeed <= 0) continue;
         // Allocate each same-tier enterprise from the remaining shared stock
@@ -6246,7 +6458,7 @@ export function runCityPropertyTurn(
         const forestAvail = getTotalForestTimberInRadius(state, tile ?? undefined, radius);
         const forestNeed = a.units * forestPerUnit * laborRatio * enRatio;
         if (forestNeed > 0) {
-          if (forestAvail + 1e-6 < forestNeed) woodAssetsToDismiss.add(a.id);
+          if (forestAvail <= 1e-6) woodAssetsToDismiss.add(a.id);
           minRatio = Math.min(minRatio, Math.max(0, forestAvail / forestNeed));
         }
       }
@@ -6263,7 +6475,10 @@ export function runCityPropertyTurn(
       for (const [resKey, perUnit] of Object.entries(def.inputsPerUnit)) {
         if (!perUnit || perUnit <= 0) continue;
         const rk = resKey as PhysicalResourceKey;
-        const used = scale * perUnit;
+        const used =
+          steelUpkeepOnly && rk === 'steel'
+            ? fromStockUnits(assetSteelUpkeepReservedUnits.get(a.id) ?? 0)
+            : scale * perUnit;
         availableInputs[rk] = Math.max(0, (availableInputs[rk] ?? 0) - used);
         recordAssetInput(a.id, rk, used);
         summary.consumed[rk] = (summary.consumed[rk] ?? 0) + used;
@@ -8509,7 +8724,9 @@ export function runCityPropertyTurn(
     let assetStateSavingsDueCents = 0;
     let assetStateTopupDueCents = 0;
     const otKForWage = overtimeFactorByAsset.get(a.id) ?? 1;
+    const steelUpkeepEffMult = assetSteelUpkeepEffMult.get(a.id) ?? 1;
     const overtimeWageMult = otKForWage > 1 ? 1 + (otKForWage - 1) * 1.5 : 1;
+    const wageScaleMult = overtimeWageMult * steelUpkeepEffMult;
     if (!haltedByZeroInput) {
       for (const ck of activeClassKeys) {
         const split = computeAssetClassWageSplit(
@@ -8519,28 +8736,28 @@ export function runCityPropertyTurn(
           mix[ck],
           effectiveStateWageShare
         );
-        classWagePrivateDue[ck] = Math.round(split.privateDueCents * overtimeWageMult);
+        classWagePrivateDue[ck] = Math.round(split.privateDueCents * wageScaleMult);
         // On mixed assets, above-market state wage top-ups are paid directly by the state treasury
         // so private shareholders' operating cash, loss calls, and dividends remain strictly at market rate.
         if (isMixedOwnership) {
           classWagePublicAssetDue[ck] = Math.round(
-            Math.min(split.publicActualDueCents, split.publicMarketDueCents) * overtimeWageMult
+            Math.min(split.publicActualDueCents, split.publicMarketDueCents) * wageScaleMult
           );
-          classWagePublicTopupDue[ck] = Math.round(split.stateTopupDueCents * overtimeWageMult);
-          assetStateSavingsDueCents += Math.round(split.stateSavingsDueCents * overtimeWageMult);
-          assetStateTopupDueCents += Math.round(split.stateTopupDueCents * overtimeWageMult);
+          classWagePublicTopupDue[ck] = Math.round(split.stateTopupDueCents * wageScaleMult);
+          assetStateSavingsDueCents += Math.round(split.stateSavingsDueCents * wageScaleMult);
+          assetStateTopupDueCents += Math.round(split.stateTopupDueCents * wageScaleMult);
         } else {
-          classWagePublicAssetDue[ck] = Math.round(split.publicActualDueCents * overtimeWageMult);
+          classWagePublicAssetDue[ck] = Math.round(split.publicActualDueCents * wageScaleMult);
           classWagePublicTopupDue[ck] = 0;
         }
         wagesAssetDueCents += classWagePrivateDue[ck] + classWagePublicAssetDue[ck];
-        wagesMarketTotalDueCents += Math.round(split.marketTotalDueCents * overtimeWageMult);
+        wagesMarketTotalDueCents += Math.round(split.marketTotalDueCents * wageScaleMult);
       }
     }
     const wagesDueCents = wagesAssetDueCents;
     const baseUpkeepDueCents = haltedByZeroInput
       ? 0
-      : Math.round(a.units * def.upkeepCentsPerUnit);
+      : Math.round(a.units * def.upkeepCentsPerUnit * steelUpkeepEffMult);
     const roadUpkeepDueCents = haltedByZeroInput ? 0 : assetRoadUpkeepDueCents.get(a.id) ?? 0;
     const upkeepDueCents = baseUpkeepDueCents + roadUpkeepDueCents;
     const taxDueCents =
