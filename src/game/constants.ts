@@ -1,6 +1,7 @@
 import type {
   AssetPriority,
   AssetSector,
+  AutoTradeRule,
   BanditGang,
   BuildMaterial,
   City,
@@ -19,12 +20,33 @@ import type {
   ResourceCost,
   RoadTier,
   ServiceKey,
+  StateAutoInvestConfig,
   TerrainType,
   TradableResourceKey,
   UnitType,
 } from './types';
 
 export const STATE_VERSION = 100;
+
+/** Starting state warehouse sale rules for a human player. */
+export const DEFAULT_PLAYER_STEEL_SALE_PCT = 25;
+export const DEFAULT_PLAYER_GOODS_SALE_PCT = 100;
+/** Starting treasury share allocated by the human player's state investment autopilot. */
+export const DEFAULT_AUTO_INVEST_SHARE_PCT = 25;
+
+export function createDefaultAutoTradeRules(
+  isAI = false
+): Partial<Record<TradableResourceKey, AutoTradeRule>> {
+  if (isAI) return {};
+  return {
+    steel: { sellBalancePct: DEFAULT_PLAYER_STEEL_SALE_PCT, sellAboveStock: null },
+    goods: { sellBalancePct: DEFAULT_PLAYER_GOODS_SALE_PCT, sellAboveStock: null },
+  };
+}
+
+export function createDefaultStateAutoInvestConfig(isAI = false): StateAutoInvestConfig {
+  return { enabled: !isAI, treasurySharePct: DEFAULT_AUTO_INVEST_SHARE_PCT };
+}
 
 export const RESEARCH_ENABLED = false; // включишь, когда появятся исследования
 

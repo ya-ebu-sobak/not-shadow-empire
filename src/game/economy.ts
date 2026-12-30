@@ -34,6 +34,7 @@ import {
   addResourceCosts,
   addStockpilePhysicalValue,
   computeNextCityResourcePrice,
+  createDefaultStateAutoInvestConfig,
   ensureCityMarketPrices,
   DEFAULT_SPOILAGE_MULTIPLIER,
   computeRuinsHousingCapacityBonus,
@@ -6281,10 +6282,10 @@ export function applyEconomyTurn(
   let stateInvestmentBudgetRef: { remainingCents: number } | undefined;
   if (!isAIFaction) {
     if (!state.stateAutoInvest) {
-      state.stateAutoInvest = state.players.map(() => ({ enabled: false, treasurySharePct: 25 }));
+      state.stateAutoInvest = state.players.map((p) => createDefaultStateAutoInvestConfig(p?.isAI));
     }
     if (!state.stateAutoInvest[faction]) {
-      state.stateAutoInvest[faction] = { enabled: false, treasurySharePct: 25 };
+      state.stateAutoInvest[faction] = createDefaultStateAutoInvestConfig(false);
     }
     const cfg = state.stateAutoInvest[faction];
     const due = cfg.lastRunTurn === undefined || state.turn - cfg.lastRunTurn >= 3;

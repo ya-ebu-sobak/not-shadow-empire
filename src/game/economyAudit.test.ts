@@ -21,6 +21,7 @@ import {
   NEUTRAL_MILITIA_OWNER,
   PHYSICAL_RESOURCE_KEYS,
   PRICE_MAX_MULT,
+  PRICE_MIN_MULT,
   RAIDER_FACTION,
   RECYCLER_OUTPUT_PER_UNIT,
   RECYCLER_RUIN_DEPLETION_PER_OUTPUT,
@@ -97,6 +98,7 @@ import {
   findAssetSteelDonors,
   findUnfinishedConstructionForTarget,
   handleCityCaptureAssetConstructions,
+  LOSS_CLOSE_SECTOR_COOLDOWN_TURNS,
   runCityPropertyTurn,
   runFactionPropertyEconomyTurn,
   setAssetStateLoadPct,
@@ -8768,7 +8770,13 @@ test('state autopilot: runs every 3 turns and invests only via existing transfer
 
 function setupIronStagedOpenScenario(
   seed: number,
-  params: { ironStock: number; ironAvgCons: number; ironPriceMult?: number; withWorkingMill?: boolean }
+  params: {
+    ironStock: number;
+    ironAvgCons: number;
+    ironPriceMult?: number;
+    withWorkingMill?: boolean;
+    publicSteel?: number;
+  }
 ) {
   const state = makeStartedTestState(seed);
   state.turn = 12;
@@ -8885,6 +8893,9 @@ function setupIronStagedOpenScenario(
     1
   ).steel;
   setPrivateStockTotal(city, 'steel', Math.max(1, Math.ceil(starterSteel * 0.5)));
+  if (params.publicSteel !== undefined) {
+    setPublicStock(city, 'steel', params.publicSteel);
+  }
   setPrivateStockTotal(city, 'iron', params.ironStock);
   setPrivateStockTotal(city, 'coal', 500);
   setPrivateStockTotal(city, 'food', 200);
@@ -9047,7 +9058,13 @@ test('staged construction gate: allows staged_open:iron at low stock cover despi
     ironStock: 40,
     ironAvgCons: 5,
     ironPriceMult: 0.2,
+    publicSteel: 20,
   });
+  assert.equal(
+    state.autoTradeRules?.[state.currentFaction]?.steel?.sellBalancePct,
+    25,
+    'steel state-warehouse sale rule must remain 25%'
+  );
   const ledger: MoneyTransferRecord[] = [];
   const summary = runCityPropertyTurn(state, city, {
     allowAIExpansion: true,
@@ -9055,6 +9072,11 @@ test('staged construction gate: allows staged_open:iron at low stock cover despi
     ledger,
   });
   assert.equal(summary.driftCents, 0);
+  assert.equal(
+    state.assets.some((a) => a.cityId === city.id && a.sector === 'iron'),
+    false,
+    'iron must not open instantly when private steel is below full opening cost'
+  );
   const construction = (state.assetConstructions ?? []).find(
     (c) => c.cityId === city.id && c.origin === 'private_ai' && c.kind === 'open' && c.sector === 'iron'
   );
@@ -11617,5 +11639,265 @@ test('specialistWageCents never drops below workerWageCents during prolonged def
     specialists: { needed: 1000, employed: 1000, activePop: 1000, unemployed: 0 },
   });
   assert.equal(city.specialistWageCents, 2600, 'deadzone specialist signal must still lift specialistWageCents to workerWageCents');
+});
+
+test('village_sell:*:food does not spend investPool when combined stock is above reserve and price is at floor', () => {
+  const state = makeStartedTestState(915);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.assets = [];
+  city.pop = 10000;
+  const cls = ensureCityClasses(city);
+  // Clear inherited starting class wallets (allocated from the original larger capital pop)
+  // so discretionary retail food demand cannot consume the 100-unit buffer before the
+  // village-trade gate runs. The test isolates the combined-stock gate on the intended stock.
+  cls.workers.walletCents = 0;
+  cls.specialists.walletCents = 0;
+  cls.elites.walletCents = 0;
+  cls.workers.investPoolCents = 50000;
+  cls.specialists.investPoolCents = 50000;
+  cls.elites.investPoolCents = 50000;
+  syncCityLegacyMirrors(city);
+
+  // pubStock === 0, but total combined stock (100) > safe reserve (40) and
+  // turnsCover (5) is above reserve while food price sits at the market floor.
+  setPublicStock(city, 'food', 0);
+  setPrivateStockTotal(city, 'food', 100);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), food: 20 };
+  const foodFloor = Math.round(getBaseMarketPriceCents('food') * PRICE_MIN_MULT);
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), food: foodFloor };
+  city.marketPrices = { ...(city.marketPrices ?? {}), food: foodFloor / 100 };
+  state.villages = [
+    {
+      id: 'vil-food-floor',
+      name: 'FloorFoodVil',
+      x: Math.min(state.width - 1, city.x + 1),
+      y: city.y,
+      pop: 5000,
+      maxPop: 10000,
+      qol: 15,
+      lastMigrationOut: 0,
+      lastTargetCityName: null,
+      creditsCents: 500000,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+
+  assert.equal(summary.driftCents, 0, 'drift must remain 0¢');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'total money must stay conserved');
+  assert.equal(summary.villageTradeSellCents, 0, 'village_sell:*:food must be blocked by combined food stock');
+  const villageSellLedger = ledger.filter((t) => t.reason.startsWith('village_sell:'));
+  const villageSellTotalCents = villageSellLedger.reduce((sum, t) => sum + t.amountCents, 0);
+  assert.equal(
+    villageSellTotalCents,
+    0,
+    'village_sell:*:food ledger flow total for the turn must be 0¢'
+  );
+  const villageSellInvestPoolDebits = villageSellLedger.filter((t) => t.from.startsWith('investPool:'));
+  assert.equal(
+    villageSellInvestPoolDebits.length,
+    0,
+    'no village_sell transfer may debit investPool'
+  );
+});
+
+test('loss-closed consumer_goods_factory enforces hard reopen cooldown across all owners', () => {
+  const state = makeStartedTestState(916);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  city.pop = 20000;
+  city.civTier = 2;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 15000;
+  cls.specialists.pop = 4000;
+  cls.elites.pop = 1000;
+  cls.workers.walletCents = 500_000;
+  cls.specialists.walletCents = 500_000;
+  cls.elites.walletCents = 500_000;
+  cls.workers.investPoolCents = 2_000_000;
+  cls.specialists.investPoolCents = 2_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
+  state.treasuryCents[faction] = 20_000_000;
+  state.autoTradeRules![faction] = {};
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  setPublicStock(city, 'steel', 500);
+  setPrivateStockTotal(city, 'steel', 500);
+  setPublicStock(city, 'food', 500);
+  setPrivateStockTotal(city, 'food', 500);
+  setPublicStock(city, 'water', 500);
+  setPrivateStockTotal(city, 'water', 500);
+  const goodsFloor = Math.round(getBaseMarketPriceCents('goods') * PRICE_MIN_MULT);
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), goods: goodsFloor };
+  city.marketPrices = { ...(city.marketPrices ?? {}), goods: goodsFloor / 100 };
+
+  const power: PropertyAsset = {
+    id: 'cooldown-power-916',
+    cityId: city.id,
+    hexId: null,
+    sector: 'solar_panel',
+    units: 100,
+    hardCap: 200,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 100_000, workers: 0, specialists: 0, elites: 0 },
+    lossStreak: 0,
+  };
+  const losingCgf: PropertyAsset = {
+    id: 'cooldown-cgf-916',
+    cityId: city.id,
+    hexId: null,
+    sector: 'consumer_goods_factory',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 0,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 0, workers: 300_000, specialists: 200_000, elites: 500_000 },
+    lossStreak: 3,
+    lastRevenueCents: 0,
+    lastOperatingCostCents: 10_000,
+  };
+  state.assets = [power, losingCgf];
+  syncDisplayCreditsFromCents(state);
+
+  const ledgerClose: MoneyTransferRecord[] = [];
+  const closeSummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: true,
+    ledger: ledgerClose,
+  });
+  assert.equal(closeSummary.driftCents, 0, 'loss closure must keep 0¢ drift');
+  assert.equal(
+    state.assets.some((a) => a.id === losingCgf.id),
+    false,
+    'loss-making consumer_goods_factory with 10 units must close via loss_call downsizing'
+  );
+  const closeRecord = city.sectorLossClose?.consumer_goods_factory;
+  assert.ok(closeRecord, 'closure turn and reason must be recorded in city state');
+  assert.equal(closeRecord!.closedTurn, 12);
+  assert.ok(closeRecord!.reason.startsWith('loss_call'), `expected loss_call cause, got ${closeRecord!.reason}`);
+  assert.equal(
+    closeRecord!.cooldownUntilTurn,
+    12 + LOSS_CLOSE_SECTOR_COOLDOWN_TURNS,
+    'cooldown must span the configured number of turns'
+  );
+  assert.equal(
+    city.privateSectorCooldownUntil?.consumer_goods_factory,
+    closeRecord!.cooldownUntilTurn,
+    'legacy sector cooldown must mirror hard loss closure cooldown'
+  );
+  assert.equal(
+    state.assetConstructions?.some(
+      (c) => c.cityId === city.id && c.kind === 'open' && c.sector === 'consumer_goods_factory'
+    ) ?? false,
+    false,
+    'no staged_open consumer_goods_factory may start on closure turn'
+  );
+  assert.ok(
+    !ledgerClose.some(
+      (t) =>
+        t.reason.startsWith('open_core:consumer_goods_factory') ||
+        t.reason.startsWith('staged_open:consumer_goods_factory')
+    ),
+    'no open_core/staged_open transfer for consumer_goods_factory on closure turn'
+  );
+
+  // Within cooldown: favorable goods economics, plenty of steel and capital across all owners.
+  const goodsCeiling = Math.round(getBaseMarketPriceCents('goods') * PRICE_MAX_MULT);
+  state.turn = closeRecord!.cooldownUntilTurn - 1;
+  state.assets = [power];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  cls.workers.investPoolCents = 2_000_000;
+  cls.specialists.investPoolCents = 2_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), goods: goodsCeiling };
+  city.marketPrices = { ...(city.marketPrices ?? {}), goods: goodsCeiling / 100 };
+  setPublicStock(city, 'goods', 0);
+  setPrivateStockTotal(city, 'goods', 0);
+  setPublicStock(city, 'steel', 2000);
+  setPrivateStockTotal(city, 'steel', 2000);
+  syncDisplayCreditsFromCents(state);
+  const ledgerCooldown: MoneyTransferRecord[] = [];
+  const cooldownSummary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: true,
+    ledger: ledgerCooldown,
+  });
+  assert.equal(cooldownSummary.driftCents, 0, 'cooldown turn must keep 0¢ drift');
+  assert.equal(
+    state.assets.some((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory'),
+    false,
+    'consumer_goods_factory must not reopen during cooldown'
+  );
+  assert.equal(
+    (state.assetConstructions ?? []).some(
+      (c) => c.cityId === city.id && c.kind === 'open' && c.sector === 'consumer_goods_factory'
+    ),
+    false,
+    'staged_open consumer_goods_factory must not start during cooldown'
+  );
+  assert.equal(
+    ledgerCooldown.some(
+      (t) =>
+        t.reason.startsWith('open_core:consumer_goods_factory') ||
+        t.reason.startsWith('staged_open:consumer_goods_factory')
+    ),
+    false,
+    'no open_core/staged_open consumer_goods_factory transfer may occur during cooldown'
+  );
+  assert.ok(
+    (city.consumerGoodsOpenBlockReason ?? '').includes('loss_close_cooldown'),
+    `expected loss_close_cooldown block reason, got ${city.consumerGoodsOpenBlockReason}`
+  );
+
+  // After cooldown expiry the same favorable conditions must allow opening/starting again.
+  state.turn = closeRecord!.cooldownUntilTurn;
+  state.assets = [power];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  cls.workers.investPoolCents = 2_000_000;
+  cls.specialists.investPoolCents = 2_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
+  setPublicStock(city, 'goods', 0);
+  setPrivateStockTotal(city, 'goods', 0);
+  setPublicStock(city, 'steel', 2000);
+  setPrivateStockTotal(city, 'steel', 2000);
+  syncDisplayCreditsFromCents(state);
+  const ledgerAfter: MoneyTransferRecord[] = [];
+  runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: true,
+    ledger: ledgerAfter,
+  });
+  assert.ok(
+    state.assets.some((a) => a.cityId === city.id && a.sector === 'consumer_goods_factory') ||
+      (state.assetConstructions ?? []).some(
+        (c) => c.cityId === city.id && c.kind === 'open' && c.sector === 'consumer_goods_factory'
+      ) ||
+      ledgerAfter.some(
+        (t) =>
+          t.reason.startsWith('open_core:consumer_goods_factory') ||
+          t.reason.startsWith('staged_open:consumer_goods_factory')
+      ),
+    `consumer_goods_factory must be eligible again after cooldown; reason=${city.consumerGoodsOpenBlockReason}`
+  );
 });
 

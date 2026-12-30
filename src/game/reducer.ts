@@ -3,6 +3,7 @@ import {
   ARTISANAL_AMMO_STEEL_PER_UNIT,
   ARTISANAL_AMMO_STEP,
   CITY_BUILDING_DEFS,
+  DEFAULT_AUTO_INVEST_SHARE_PCT,
   FACTION_COLORS,
   FACTION_NAMES,
   HQ_LIMIT,
@@ -22,6 +23,8 @@ import {
   TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
+  createDefaultAutoTradeRules,
+  createDefaultStateAutoInvestConfig,
   getCityMarketPriceCents,
   getCityPhysicalMarketPrice,
   getCityResourceMarketPrice,
@@ -355,8 +358,8 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     autoProcurePrivate: players.map(() => true),
     autoProcureEnergy: players.map(() => true),
     autoProcureLogistics: players.map(() => true),
-    autoTradeRules: players.map(() => ({})),
-    stateAutoInvest: players.map(() => ({ enabled: false, treasurySharePct: 25 })),
+    autoTradeRules: players.map((p) => createDefaultAutoTradeRules(p.isAI)),
+    stateAutoInvest: players.map((p) => createDefaultStateAutoInvestConfig(p.isAI)),
     research: players.map(() => []),
     lastRaiderSpawnTurn: 1,
     log: ['Настройте параметры планеты и нажмите «Начать колонизацию».'],
@@ -439,8 +442,8 @@ export function startGameState(state: GameState): GameState {
     autoProcurePrivate: state.players.map(() => true),
     autoProcureEnergy: state.players.map(() => true),
     autoProcureLogistics: state.players.map(() => true),
-    autoTradeRules: state.players.map(() => ({})),
-    stateAutoInvest: state.players.map(() => ({ enabled: false, treasurySharePct: 25 })),
+    autoTradeRules: state.players.map((p) => createDefaultAutoTradeRules(p.isAI)),
+    stateAutoInvest: state.players.map((p) => createDefaultStateAutoInvestConfig(p.isAI)),
     research: state.players.map(() => []),
     lastRaiderSpawnTurn: 1,
     debugLog: state.config.debugLogEnabled ? createEmptyDebugLog() : undefined,
@@ -666,14 +669,16 @@ function ensurePrivateMarketFields(state: GameState): void {
     state.autoProcureLogistics = state.players.map(() => true);
   }
   if (!state.autoTradeRules) {
-    state.autoTradeRules = state.players.map(() => ({}));
+    state.autoTradeRules = state.players.map((p) => createDefaultAutoTradeRules(p?.isAI));
   }
   for (let i = 0; i < state.players.length; i++) {
     if (!state.privateStockpiles[i]) state.privateStockpiles[i] = createEmptyPrivateStockpile();
     if (state.autoProcurePrivate[i] === undefined) state.autoProcurePrivate[i] = true;
     if (state.autoProcureEnergy[i] === undefined) state.autoProcureEnergy[i] = true;
     if (state.autoProcureLogistics[i] === undefined) state.autoProcureLogistics[i] = true;
-    if (!state.autoTradeRules[i]) state.autoTradeRules[i] = {};
+    if (!state.autoTradeRules[i]) {
+      state.autoTradeRules[i] = createDefaultAutoTradeRules(state.players[i]?.isAI);
+    }
   }
 }
 
@@ -3672,16 +3677,18 @@ function gameReducerCore(
       ensurePrivateMarketFields(next);
       const faction = next.currentFaction;
       if (!next.stateAutoInvest) {
-        next.stateAutoInvest = next.players.map(() => ({ enabled: false, treasurySharePct: 25 }));
+        next.stateAutoInvest = next.players.map((p) => createDefaultStateAutoInvestConfig(p?.isAI));
       }
-      const prev = next.stateAutoInvest[faction] ?? { enabled: false, treasurySharePct: 25 };
+      const prev =
+        next.stateAutoInvest[faction] ??
+        createDefaultStateAutoInvestConfig(next.players[faction]?.isAI);
       const pct = action.patch.treasurySharePct ?? prev.treasurySharePct;
       next.stateAutoInvest[faction] = {
         ...prev,
         enabled: action.patch.enabled ?? prev.enabled,
         treasurySharePct: Number.isFinite(pct)
           ? Math.max(0, Math.min(100, Math.round(pct)))
-          : 25,
+          : DEFAULT_AUTO_INVEST_SHARE_PCT,
       };
       next.log.push(
         next.stateAutoInvest[faction].enabled

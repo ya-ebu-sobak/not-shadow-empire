@@ -231,6 +231,10 @@ export interface PropertyAsset {
   targetUtilization?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
   lossStreak?: number;
+  /** Turn when this asset was closed or auto-paused due to operating losses. */
+  lastLossCloseTurn?: number;
+  /** Concrete reason recorded when this asset was closed or auto-paused due to losses. */
+  lastLossCloseReason?: string;
   /** Last turn's logistics throughput used (for distributing road upkeep across truck_station). */
   lastLisUsed?: number;
   /** Turn of the last completed equity trade in this asset (prevents same-turn counter trades). */
@@ -775,6 +779,15 @@ export interface NeutralCityArmy {
   unitId?: number;
 }
 
+export interface SectorLossCloseState {
+  /** Turn when the loss-driven closure/removal occurred. */
+  closedTurn: number;
+  /** Concrete reason (loss_call/close cause) recorded at closure time. */
+  reason: string;
+  /** Turn until which reopening the same sector in this city is blocked (exclusive). */
+  cooldownUntilTurn: number;
+}
+
 export interface City {
   id: string;
   name: string;
@@ -809,6 +822,8 @@ export interface City {
   lastHeatingSatisfied?: number;
   /** Cooldown turn per sector after private AI closes/downsizes an unprofitable asset. */
   privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
+  /** Recorded loss-driven sector closures (turn, reason, hard reopen cooldown). */
+  sectorLossClose?: Partial<Record<AssetSector, SectorLossCloseState>>;
   /** Soft repeat-penalty memory per investment need category (AI need equalization). */
   investNeedRepeat?: Partial<Record<string, { streak: number; lastTurn: number }>>;
   /** Dynamic PAYG wage per 1,000 workers per turn (integer cents). */

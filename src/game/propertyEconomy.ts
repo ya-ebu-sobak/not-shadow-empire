@@ -43,6 +43,7 @@ import {
   PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS,
   PRICE_HISTORY_LIMIT,
   PRICE_MAX_MULT,
+  PRICE_MIN_MULT,
   RECYCLER_MAX_UNITS,
   RECYCLER_OUTPUT_PER_UNIT,
   RECYCLER_PHYSICAL_KEYS,
@@ -593,6 +594,52 @@ const STEEL_CHAIN_SECTORS = new Set<AssetSector>([
   'iron', 'coal', 'charcoal_kiln', 'steel_mill',
 ]);
 
+/** Hard cooldown (turns) before a sector closed/removed by losses may be opened again. */
+export const LOSS_CLOSE_SECTOR_COOLDOWN_TURNS = 10;
+
+/** Record a loss-driven closure/removal and arm the hard reopen cooldown for this city+sector. */
+function recordSectorLossClose(
+  city: City | undefined,
+  asset: PropertyAsset | null | undefined,
+  sector: AssetSector,
+  turn: number,
+  reason: string,
+  cooldownTurns = LOSS_CLOSE_SECTOR_COOLDOWN_TURNS
+): void {
+  const closedTurn = Math.max(1, Math.trunc(turn));
+  const cooldownUntilTurn = closedTurn + Math.max(1, Math.trunc(cooldownTurns));
+  if (asset) {
+    asset.lastLossCloseTurn = closedTurn;
+    asset.lastLossCloseReason = reason;
+  }
+  if (!city) return;
+  if (!city.sectorLossClose) city.sectorLossClose = {};
+  const prev = city.sectorLossClose[sector];
+  if (
+    !prev ||
+    closedTurn >= prev.closedTurn ||
+    cooldownUntilTurn > prev.cooldownUntilTurn
+  ) {
+    city.sectorLossClose[sector] = { closedTurn, reason, cooldownUntilTurn };
+  }
+  if (!city.privateSectorCooldownUntil) city.privateSectorCooldownUntil = {};
+  city.privateSectorCooldownUntil[sector] = Math.max(
+    city.privateSectorCooldownUntil[sector] ?? 0,
+    cooldownUntilTurn
+  );
+}
+
+/** Active hard cooldown info for a loss-closed sector, or null when reopening is allowed. */
+function getActiveLossCloseCooldown(
+  city: Pick<City, 'sectorLossClose'>,
+  sector: AssetSector,
+  turn: number
+): { closedTurn: number; reason: string; cooldownUntilTurn: number } | null {
+  const rec = city.sectorLossClose?.[sector];
+  if (!rec) return null;
+  return Math.trunc(turn) < rec.cooldownUntilTurn ? rec : null;
+}
+
 /**
  * True while a city's steel production chain is actively under construction
  * (incomplete: missing iron, coal/charcoal_kiln, or steel_mill < STEEL_MILL_MIN_UNITS).
@@ -915,6 +962,7 @@ export function getTreasuryPropertyFlowForecast(
     privateSectorCooldownUntil: c.privateSectorCooldownUntil
       ? { ...c.privateSectorCooldownUntil }
       : undefined,
+    sectorLossClose: c.sectorLossClose ? { ...c.sectorLossClose } : undefined,
     lastStateRetailRevenueCents: c.lastStateRetailRevenueCents
       ? { ...c.lastStateRetailRevenueCents }
       : undefined,
@@ -8237,7 +8285,20 @@ export function runCityPropertyTurn(
             : (city.avgConsumption?.[rk] ?? 5);
         const avgC = Math.max(2, baseDemand);
         const turnsCover = cityStockNow / avgC;
-        if (turnsCover >= 10) continue;
+        // Hard combined-stock gate: never spend private investPool on village food
+        // while the city already holds a safe combined reserve (pub + priv), even if
+        // pubStock is zero and price sits at the floor or local production is positive.
+        const priceFloorCents = Math.round(getBaseMarketPriceCents(rk) * PRICE_MIN_MULT);
+        const priceAtFloor = getCityMarketPriceCents(city, rk) <= priceFloorCents;
+        const productionBalancePositive =
+          (summary.produced[rk] ?? 0) - (summary.consumed[rk] ?? 0) > 0;
+        const stockAboveSafeReserve =
+          cityStockNow > getDefaultPublicStockReserve(city, rk) && turnsCover >= 3;
+        const foodSurplusNoNeed =
+          rk === 'food' &&
+          stockAboveSafeReserve &&
+          (priceAtFloor || productionBalancePositive);
+        if (turnsCover >= 10 || foodSurplusNoNeed) continue;
         const maxOffer = vPopK * 0.35;
         const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
         let remainingUnits = Math.min(toStockUnits(maxOffer), maxAffordableStockUnits(totalPrivatePoolSpendable, unitPriceCents));
@@ -9174,6 +9235,13 @@ export function runCityPropertyTurn(
           a.autoPaused = true;
           a.autoPausedReason = 'loss';
           a.autoResumeReadyTurns = 0;
+          recordSectorLossClose(
+            city,
+            a,
+            a.sector,
+            state.turn ?? 1,
+            'loss_call:auto_paused_protected_share'
+          );
         }
       } else {
         const step = Math.min(
@@ -9249,6 +9317,13 @@ export function runCityPropertyTurn(
             }
             ensureAssetBufferByOwner(a, city, liveOwners);
           }
+          recordSectorLossClose(
+            city,
+            a,
+            a.sector,
+            state.turn ?? 1,
+            'loss_call:downsized_to_zero'
+          );
           closedAssetIds.push(a.id);
           summary.assetsClosed++;
         }
@@ -11333,6 +11408,8 @@ function runCityPaybackInvestment(
   const openJobsTotal = opts.openJobsTotal ?? city.privateEco.openJobs ?? 0;
   const curTurn = state.turn ?? 1;
   const fundingTag = (owner: OwnerKey) => (owner === 'state' ? 'treasury' : `investPool:${owner}`);
+  const isLossCloseCooldownActive = (sector: AssetSector): boolean =>
+    Boolean(getActiveLossCloseCooldown(city, sector, curTurn));
 
   // Auto-cancel private AI constructions that stayed frozen_stalled/frozen_unprofitable
   // for too long. Runs outside the per-owner investor loop so dead/logged-out private
@@ -11762,6 +11839,10 @@ function runCityPaybackInvestment(
     );
   };
   const getCgfDuplicateBlockReason = (owner: OwnerKey): string | undefined => {
+    const lossCloseCd = getActiveLossCloseCooldown(city, 'consumer_goods_factory', curTurn);
+    if (lossCloseCd) {
+      return `loss_close_cooldown: consumer_goods_factory закрыт по убыткам на ходу ${lossCloseCd.closedTurn} (${lossCloseCd.reason}); повторное открытие запрещено до хода ${lossCloseCd.cooldownUntilTurn}`;
+    }
     if (existingCgfAssets.length > 0) {
       const pausedAsset = existingCgfAssets.find((a) => a.paused || a.autoPaused);
       if (pausedAsset) {
@@ -12007,6 +12088,20 @@ function runCityPaybackInvestment(
 
   for (const sector of CORE_MISSING_SECTORS) {
     if (hasSector(sector)) continue;
+    const lossCloseCd = getActiveLossCloseCooldown(city, sector, curTurn);
+    if (lossCloseCd) {
+      if (sector === 'consumer_goods_factory') {
+        setConsumerGoodsBlock(
+          `loss_close_cooldown: consumer_goods_factory закрыт по убыткам на ходу ${lossCloseCd.closedTurn} (${lossCloseCd.reason}); повторное открытие запрещено до хода ${lossCloseCd.cooldownUntilTurn}`
+        );
+      }
+      if (STEEL_CHAIN_SECTORS.has(sector)) {
+        addSteelChainBlockReason(
+          `loss_close_cooldown: ${sector} закрыт по убыткам до хода ${lossCloseCd.cooldownUntilTurn} (${lossCloseCd.reason})`
+        );
+      }
+      continue;
+    }
     if (sector === 'consumer_goods_factory' && (hasAnyConsumerGoodsFactory || hasCgfOpenConstruction)) {
       const dupReason = getCgfDuplicateBlockReason('state');
       if (dupReason) setConsumerGoodsBlock(dupReason);
@@ -12858,6 +12953,15 @@ function runCityPaybackInvestment(
       const oc = openCandidates[i];
       if (owner === 'state' ? !oc.stateAllowed : !oc.privateAllowed) continue;
       if (targetSector && oc.sector !== targetSector) continue;
+      const lostCloseCd = getActiveLossCloseCooldown(city, oc.sector, curTurn);
+      if (lostCloseCd) {
+        if (oc.sector === 'consumer_goods_factory') {
+          setConsumerGoodsBlock(
+            `loss_close_cooldown: consumer_goods_factory закрыт по убыткам на ходу ${lostCloseCd.closedTurn} (${lostCloseCd.reason}); повторное открытие запрещено до хода ${lostCloseCd.cooldownUntilTurn}`
+          );
+        }
+        continue;
+      }
       if (oc.sector === 'consumer_goods_factory') {
         const dupReason = getCgfDuplicateBlockReason(owner);
         if (dupReason) {
@@ -13928,6 +14032,7 @@ function runCityPaybackInvestment(
       const justFrozenIds = new Set<string>();
       for (const c of ownedPrivateConstructions) {
         if (c.status !== 'active') continue;
+        if (c.kind === 'open' && isLossCloseCooldownActive(c.sector)) continue;
         if (c.kind === 'expand') {
           const target = state.assets.find((a) => a.id === c.assetId && a.units > 0 && a.cityId === city.id);
           if (!target) {
@@ -13977,6 +14082,7 @@ function runCityPaybackInvestment(
       // moving to the next; never spread the same owner's pool across parallel unfinished builds.
       for (const c of ownedPrivateConstructions) {
         if (c.status !== 'active' || justFrozenIds.has(c.id)) continue;
+        if (c.kind === 'open' && isLossCloseCooldownActive(c.sector)) continue;
         if (energyReserveBlocksNonEnergy && !isPowerPlantSector(c.sector)) continue;
         if (
           priorityExpansionPendingForOwner &&
@@ -14026,6 +14132,7 @@ function runCityPaybackInvestment(
       if (!hasActiveUnfinishedPrivate) {
         for (const c of ownedPrivateConstructions) {
           if (c.status !== 'frozen' || justFrozenIds.has(c.id)) continue;
+          if (c.kind === 'open' && isLossCloseCooldownActive(c.sector)) continue;
           if (energyReserveBlocksNonEnergy && !isPowerPlantSector(c.sector)) continue;
           if (
             priorityExpansionPendingForOwner &&
@@ -14244,6 +14351,7 @@ function runCityPaybackInvestment(
           if (
             newHexRoadPlan &&
             newHexRoadPlan.connected !== false &&
+            !isLossCloseCooldownActive(a.sector) &&
             !hasActiveOrJustCompletedOpenConstruction(state, city.id, a.sector) &&
             !hasStalledDuplicateSectorAsset(state, city.id, a.sector, { city }) &&
             !findUnfinishedConstructionForTarget(state, city.id, 'open', {
@@ -15030,6 +15138,27 @@ export function closeAssetAndLiquidate(
       const bufWeights = ensureAssetBufferByOwner(asset, city, liveOwners);
       payOwners(bufRef, bufAmount, 'close_buf', bufWeights, true);
       ensureAssetBufferByOwner(asset, city, liveOwners);
+    }
+    const lossLedgerEntry = (transferLedger ?? []).some((t) =>
+      t.reason.startsWith(`loss_call:${asset.id}:`)
+    );
+    const unprofitable =
+      (asset.lastOperatingCostCents ?? 0) > 0 &&
+      (asset.lastRevenueCents ?? 0) < (asset.lastOperatingCostCents ?? 0);
+    const lossDrivenClosure =
+      asset.autoPausedReason === 'loss' ||
+      (asset.lossStreak ?? 0) > 0 ||
+      Boolean(asset.lastLossDownsize) ||
+      unprofitable ||
+      lossLedgerEntry;
+    if (lossDrivenClosure) {
+      recordSectorLossClose(
+        city,
+        asset,
+        asset.sector,
+        state.turn ?? 1,
+        'loss_call:closed'
+      );
     }
   }
   state.assets = state.assets.filter((a) => a.id !== assetId);

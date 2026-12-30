@@ -13,6 +13,7 @@ import { PlanetSetupPanel } from './components/PlanetSetupPanel';
 import { ReservesPanel } from './components/ReservesPanel';
 import { ResourceStrip } from './components/ResourceStrip';
 import {
+  DEFAULT_AUTO_INVEST_SHARE_PCT,
   FACTION_COLORS,
   FACTION_NAMES,
   MORALE_CFG,
@@ -21,6 +22,8 @@ import {
   ROAD_META,
   STATE_VERSION,
   UNIT_DEFS,
+  createDefaultAutoTradeRules,
+  createDefaultStateAutoInvestConfig,
   ensureCityMarketPrices,
   getStockpilePhysicalValue,
 } from './game/constants';
@@ -241,7 +244,7 @@ function normalizeGameState(parsed: GameState): GameState {
     parsed.autoProcureLogistics?.[i] ?? true
   );
   const autoTradeRules = Array.from({ length: count }, (_, i) =>
-    parsed.autoTradeRules?.[i] ?? {}
+    parsed.autoTradeRules?.[i] ?? createDefaultAutoTradeRules(parsed.players?.[i]?.isAI)
   );
   const tiles = Array.isArray(parsed.tiles)
     ? parsed.tiles.map((t) => {
@@ -498,16 +501,23 @@ function normalizeGameState(parsed: GameState): GameState {
     autoProcureEnergy,
     autoProcureLogistics,
     autoTradeRules,
-    stateAutoInvest: Array.isArray(parsed.stateAutoInvest)
-      ? parsed.stateAutoInvest.map((c) => ({
-          enabled: Boolean(c?.enabled),
-          treasurySharePct: Math.max(
-            0,
-            Math.min(100, Number.isFinite(c?.treasurySharePct) ? Math.round(c.treasurySharePct) : 25)
-          ),
-          lastRunTurn: Number.isFinite(c?.lastRunTurn) ? c.lastRunTurn : undefined,
-        }))
-      : Array.from({ length: count }, () => ({ enabled: false, treasurySharePct: 25 })),
+    stateAutoInvest: Array.from({ length: count }, (_, i) => {
+      const c = Array.isArray(parsed.stateAutoInvest) ? parsed.stateAutoInvest[i] : undefined;
+      if (!c) return createDefaultStateAutoInvestConfig(parsed.players?.[i]?.isAI);
+      return {
+        enabled: Boolean(c.enabled),
+        treasurySharePct: Math.max(
+          0,
+          Math.min(
+            100,
+            Number.isFinite(c.treasurySharePct)
+              ? Math.round(c.treasurySharePct)
+              : DEFAULT_AUTO_INVEST_SHARE_PCT
+          )
+        ),
+        lastRunTurn: Number.isFinite(c.lastRunTurn) ? c.lastRunTurn : undefined,
+      };
+    }),
     config: {
       ...parsed.config,
       debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
