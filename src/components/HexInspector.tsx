@@ -133,6 +133,7 @@ import {
   getRaiderSupplyFrac,
 } from '../game/raiders';
 import { validateBuildRoad } from '../game/reducer';
+import { evaluateFoundCity } from '../game/foundCityEvaluation';
 import { getReserveAmount } from '../game/reserves';
 import {
   PriceSparkline,
@@ -185,6 +186,7 @@ interface HexInspectorProps {
   onSelectUnits?: (unitIds: number[], focusHex?: [number, number]) => void;
   onDispatch: (action: GameAction) => void;
   onStartRoadDrag?: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
+  onOpenFoundCity?: (x: number, y: number, entryId?: string) => void;
 }
 
 const RICHNESS_LABELS = ['', 'Скудное (×0.45)', 'Обычное (×1.0)', 'Богатое (×2.1)'];
@@ -221,6 +223,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
   onSelectUnits,
   onDispatch,
   onStartRoadDrag,
+  onOpenFoundCity,
 }) => {
   const [deepResource, setDeepResource] = useState<RawResourceType>('iron');
   const [cityTab, setCityTab] = useState<'info' | 'infra' | 'economy' | 'army'>('info');
@@ -486,6 +489,67 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           })()}
         </div>
       </div>
+
+      {/* Found city & active founding projects */}
+      {state.phase === 'play' && (
+        <div className="p-3 border-b border-[#2A3441] space-y-2">
+          {canAct && isOwnedByCurrent && !city && !village && onOpenFoundCity && (() => {
+            const preview = evaluateFoundCity(state, state.currentFaction, hx, hy);
+            return (
+              <button
+                type="button"
+                disabled={!preview.ok}
+                title={preview.reason ?? 'Основать новый город'}
+                onClick={() => {
+                  if (preview.ok) onOpenFoundCity(hx, hy, preview.entryId);
+                }}
+                className="w-full px-3 py-2 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-50 text-left"
+              >
+                <div className="text-xs font-semibold text-[#E6EDF3]">Основать город</div>
+                <div className="text-[10.5px] text-[#8B98A8]">
+                  {preview.ok
+                    ? `${preview.turnsTotal} х. · ${preview.population.required} чел. · ${(preview.costs.totalTreasuryNowCents / 100).toFixed(2)} Кр`
+                    : preview.reason}
+                </div>
+              </button>
+            );
+          })()}
+          {(() => {
+            const projects = (state.foundCityProjects ?? []).filter(
+              (p) => p.faction === state.currentFaction
+            );
+            if (projects.length === 0) return null;
+            return (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold text-[#F59E0B]">
+                  Активные основания городов
+                </div>
+                {projects.map((p) => (
+                  <div
+                    key={p.id}
+                    className="px-2 py-1 rounded border border-[#2A3441] bg-[#141A21] flex items-center justify-between gap-2 text-[10.5px]"
+                  >
+                    <span className="text-[#CBD5E1]">
+                      [{p.x},{p.y}] · {p.turnsDone}/{p.turnsTotal} х.
+                    </span>
+                    {canAct && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatch({ type: 'CANCEL_FOUND_CITY', projectId: p.id })
+                        }
+                        className="text-[#8B98A8] hover:text-[#EF4444]"
+                      >
+                        Отменить
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+        </div>
+      )}
 
       {/* Fogged info */}
       {!isVisible && (

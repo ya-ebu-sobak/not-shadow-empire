@@ -25,7 +25,7 @@ interface EconomyLogModalProps {
   onDispatch: (action: GameAction) => void;
 }
 
-type LogTab = 'wallets' | 'property' | 'anomalies' | 'resources' | 'actions';
+type LogTab = 'wallets' | 'property' | 'anomalies' | 'resources' | 'actions' | 'ai';
 
 const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 const fmtSigned = (n: number) => {
@@ -111,13 +111,15 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
   const debugLog = state.debugLog ?? createEmptyDebugLog();
   const entries = debugLog.turnEntries;
   const actions = debugLog.actionEvents;
+  const aiDecisions = state.aiDecisionJournal ?? debugLog.aiDecisions ?? [];
 
   const availableTurns = useMemo(() => {
     const s = new Set<number>();
     for (const e of entries) s.add(e.turn);
     for (const a of actions) s.add(a.turn);
+    for (const rec of aiDecisions) s.add(rec.turn);
     return Array.from(s).sort((a, b) => b - a);
-  }, [entries, actions]);
+  }, [entries, actions, aiDecisions]);
 
   const subjectOptions = useMemo(() => {
     const factions = state.players.map((p, i) => ({
@@ -225,6 +227,32 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
       .sort((a, b) => b.turn - a.turn || b.id - a.id);
   }, [actions, selectedTurn, selectedSubject, search]);
 
+  const filteredAiDecisions = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return [...aiDecisions]
+      .filter((rec) => {
+        if (selectedTurn !== 'all' && rec.turn !== Number(selectedTurn)) return false;
+        if (selectedSubject === 'all_neutrals' || selectedSubject.startsWith('neutral:')) {
+          if (rec.faction !== -1) return false;
+        } else if (selectedSubject.startsWith('faction:')) {
+          if (rec.faction !== Number(selectedSubject.slice(8))) return false;
+        }
+        if (!q) return true;
+        const haystack = [
+          rec.profile,
+          rec.needId ?? '',
+          rec.chosen ?? '',
+          rec.note ?? '',
+          ...rec.options.map((o) => `${o.id} ${o.kind} ${o.summary ?? ''}`),
+          ...rec.rejected.map((r) => `${r.id} ${r.reason}`),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      })
+      .sort((a, b) => b.turn - a.turn || String(a.chosen ?? '').localeCompare(String(b.chosen ?? '')));
+  }, [aiDecisions, selectedTurn, selectedSubject, search]);
+
   if (!open) return null;
 
   const totalCritical = entries.reduce(
@@ -276,7 +304,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
               Лог экономики и аудит кошельков
             </h2>
             <p className="text-xs text-[#8B98A8] mt-0.5 font-mono-tabular">
-              Записей ходов: {entries.length} · Событий: {actions.length} · Аномалий: {totalAnomalies}
+              Записей ходов: {entries.length} · Событий: {actions.length} · Решений ИИ: {aiDecisions.length} · Аномалий: {totalAnomalies}
               {totalCritical > 0 ? ` (критич. ${totalCritical})` : ''}
               {debugLog.droppedTurns > 0 || debugLog.droppedEvents > 0
                 ? ` · Срезано буфером: ${debugLog.droppedTurns} ход. / ${debugLog.droppedEvents} соб.`
@@ -338,6 +366,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                 ['anomalies', `Аномалии (${filteredAnomalies.length})`],
                 ['resources', 'Ресурсы и склады'],
                 ['actions', `Действия (${filteredActions.length})`],
+                ['ai', `Решения ИИ (${filteredAiDecisions.length})`],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -410,7 +439,7 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto space-y-5 flex-1 min-h-0">
-          {entries.length === 0 && actions.length === 0 && (
+          {entries.length === 0 && actions.length === 0 && aiDecisions.length === 0 && (
             <div className="py-12 text-center space-y-2">
               <div className="text-sm font-medium text-[#E6EDF3]">
                 Логирование активно, но записей пока нет
@@ -1110,6 +1139,69 @@ export const EconomyLogModal: React.FC<EconomyLogModalProps> = ({
                   </tbody>
                 </table>
               </div>
+            </div>
+          )}
+
+          {/* TAB 5: AI DECISION JOURNAL */}
+          {tab === 'ai' && (
+            <div className="space-y-4">
+              <h3 className="text-xs font-semibold text-[#E6EDF3]">
+                Структурный журнал решений экономического ИИ ({filteredAiDecisions.length})
+              </h3>
+              {filteredAiDecisions.length === 0 ? (
+                <div className="text-xs text-[#8B98A8] py-3">
+                  Записей решений ИИ пока нет.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredAiDecisions.map((rec, idx) => (
+                    <div
+                      key={`${rec.turn}:${rec.faction}:${rec.chosen ?? 'none'}:${idx}`}
+                      className="border border-[#2A3441] rounded bg-[#141A21] p-3 space-y-1.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-mono-tabular text-[#E6EDF3]">
+                          Ход {rec.turn} · фракция {rec.faction} · профиль {rec.profile} · потребность{' '}
+                          {rec.needId ?? '—'}
+                        </div>
+                        <div className="font-mono-tabular text-[#22C55E]">
+                          выбрано: {rec.chosen ?? 'ничего'}
+                        </div>
+                      </div>
+                      {rec.note && (
+                        <div className="text-[11px] text-[#8B98A8] font-mono-tabular">{rec.note}</div>
+                      )}
+                      {rec.options.length > 0 && (
+                        <div className="text-[11px] text-[#94A3B8]">
+                          <span className="text-[#8B98A8]">Варианты: </span>
+                          {rec.options
+                            .map(
+                              (o) =>
+                                `${o.id} (${o.kind}${
+                                  typeof o.utility === 'number' ? `, u=${o.utility}` : ''
+                                })`
+                            )
+                            .join(' · ')}
+                        </div>
+                      )}
+                      {rec.rejected.length > 0 && (
+                        <div className="text-[11px] text-[#F59E0B]">
+                          <span className="text-[#8B98A8]">Отклонено: </span>
+                          {rec.rejected.map((r) => `${r.id}: ${r.reason}`).join('; ')}
+                        </div>
+                      )}
+                      {Object.keys(rec.budgets).length > 0 && (
+                        <div className="text-[11px] text-[#8B98A8] font-mono-tabular">
+                          Бюджеты:{' '}
+                          {Object.entries(rec.budgets)
+                            .map(([k, v]) => `${k}=${fmt(v / 100)}`)
+                            .join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

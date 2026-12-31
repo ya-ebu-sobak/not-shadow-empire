@@ -1,4 +1,4 @@
-import type {
+﻿import type {
   AssetPriority,
   AssetSector,
   AutoTradeRule,
@@ -25,6 +25,45 @@ import type {
   TradableResourceKey,
   UnitType,
 } from './types';
+import { ASSET_ENTRIES, toSectorDef } from './catalog/assets';
+import { ROAD_ENTRIES } from './catalog/roads';
+import {
+  CITY_BUILDING_DEFS,
+  HEX_BUILDING_DEFS,
+  type CityBuildingDef,
+  type HexBuildingDef,
+} from './catalog/buildings';
+import {
+  CITY_BUILDING_TO_SECTOR,
+  HEX_BUILDING_TO_SECTOR,
+} from './catalog/mappings';
+import {
+  DEFAULT_SECTOR_STAFFING,
+  SECTOR_STAFFING_OVERRIDES,
+  getSectorStaffingMix,
+  type ClassStaffingMix,
+} from './catalog/staffing';
+import { hasEffect, getEffectNumber, getEffect } from './catalog/effects';
+import type { SectorDef } from './catalog/types';
+
+export {
+  CITY_BUILDING_DEFS,
+  HEX_BUILDING_DEFS,
+  CITY_BUILDING_TO_SECTOR,
+  HEX_BUILDING_TO_SECTOR,
+  DEFAULT_SECTOR_STAFFING,
+  SECTOR_STAFFING_OVERRIDES,
+  getSectorStaffingMix,
+};
+export type { CityBuildingDef, HexBuildingDef, ClassStaffingMix, SectorDef };
+
+/** Catalog-derived compatibility projection of all PropertyAsset sector definitions. */
+export const SECTOR_DEFS: Record<AssetSector, SectorDef> = Object.fromEntries(
+  (Object.keys(ASSET_ENTRIES) as AssetSector[]).map((sector) => [
+    sector,
+    toSectorDef(ASSET_ENTRIES[sector]),
+  ])
+) as Record<AssetSector, SectorDef>;
 
 export const STATE_VERSION = 100;
 
@@ -720,401 +759,35 @@ export const ROAD_META: Record<
     buildTurns: number;
     cost: ResourceCost;
   }
-> = {
-  0: {
-    name: 'Бездорожье',
-    decayMultiplier: 1,
-    baseDecay: 10,
-    moveCost: 0,
-    buildTurns: 0,
-    cost: {},
-  },
-  1: {
-    name: 'Грунтовая дорога',
-    decayMultiplier: 0.45,
-    baseDecay: 8,
-    moveCost: 1,
-    buildTurns: 1,
-    cost: { derived: { credits: 35 } },
-  },
-  2: {
-    name: 'Шоссе',
-    decayMultiplier: 0.25,
-    baseDecay: 4,
-    moveCost: 0.5,
-    buildTurns: 2,
-    cost: { derived: { credits: 80 } },
-  },
-  3: {
-    name: 'Железная дорога',
-    decayMultiplier: 0.12,
-    baseDecay: 2,
-    moveCost: 0.5,
-    buildTurns: 3,
-    cost: { derived: { credits: 140 } },
-  },
-};
-
-export interface HexBuildingDef {
-  name: string;
-  short: string;
-  category: 'extractor' | 'synth' | 'scavenger' | 'agriculture' | 'logistics' | 'industry' | 'defense';
-  description: string;
-  depositRequired?: RawResourceType;
-  requiresForest?: boolean;
-  requiresRuins?: boolean;
-  buildTurns: number; // Срок строительства из стали
-  cost: ResourceCost; // Стоимость из стали (без железа)
-  energyNeed: number;
-  energyProd?: number;
-  lisDemand: number;
-  lisGen?: number;
-  baseOutput: number;
-  techLock?: string;
-}
-
-export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
-  iron_mine: {
-    name: 'Шахта железа',
-    short: 'Fe',
-    category: 'extractor',
-    description: 'Добывает железную руду (Fe). Эффективность зависит от богатства и сложности жилы.',
-    depositRequired: 'iron',
-    buildTurns: 2,
-    cost: { derived: { steel: 30, credits: 100 } },
-    energyNeed: 3,
-    lisDemand: 9,
-    baseOutput: 26,
-  },
-  water_pump: {
-    name: 'Водокачка',
-    short: 'H2O',
-    category: 'extractor',
-    description: 'Добывает воду (H₂O) в общий склад из подземных жил, рек по краю гекса или морей.',
-    depositRequired: 'water',
-    buildTurns: 2,
-    cost: { derived: { steel: 25, credits: 90 } },
-    energyNeed: 2,
-    lisDemand: 7,
-    baseOutput: 36,
-  },
-  glacier_water_pump: {
-    name: 'Ледниковая водокачка',
-    short: 'Лед',
-    category: 'extractor',
-    description: 'Растапливает полярный лёд и качает воду (H₂O) в общий склад. Строится только на ледниках.',
-    buildTurns: 2,
-    cost: { derived: { steel: 25, credits: 90 } },
-    energyNeed: 2,
-    lisDemand: 7,
-    baseOutput: 36,
-  },
-  wind_catcher: {
-    name: 'Ветроуловитель',
-    short: 'Ветр',
-    category: 'extractor',
-    description: 'Конденсирует влагу из атмосферы и добывает воду (H₂O) в любом гексе. Дешевле водокачки, но уступает ей в эффективности.',
-    buildTurns: 1,
-    cost: { derived: { steel: 25, credits: 90 } },
-    energyNeed: 1,
-    lisDemand: 6,
-    baseOutput: 22,
-  },
-  coal_mine: {
-    name: 'Угольная шахта',
-    short: 'C',
-    category: 'extractor',
-    description: 'Добывает уголь (C) для ТЭС, металлургии и отопления городов.',
-    depositRequired: 'coal',
-    buildTurns: 2,
-    cost: { derived: { steel: 30, credits: 100 } },
-    energyNeed: 2,
-    lisDemand: 8,
-    baseOutput: 34,
-  },
-  oil_derrick: {
-    name: 'Нефтяная вышка',
-    short: 'CH',
-    category: 'extractor',
-    description: 'Качает сырую нефть (CH) для НПЗ, топлива и химической отрасли.',
-    depositRequired: 'oil',
-    buildTurns: 2,
-    cost: { derived: { steel: 50, credits: 140 } },
-    energyNeed: 3,
-    lisDemand: 10,
-    baseOutput: 30,
-  },
-  rare_mine: {
-    name: 'Карьер редкозёмов',
-    short: 'La',
-    category: 'extractor',
-    description: 'Добывает редкоземельные элементы (La) для Hi-Tech электроники.',
-    depositRequired: 'rare',
-    buildTurns: 3,
-    cost: { derived: { steel: 90, credits: 180 } },
-    energyNeed: 4,
-    lisDemand: 9,
-    baseOutput: 18,
-  },
-  uranium_mine: {
-    name: 'Урановый рудник',
-    short: 'U',
-    category: 'extractor',
-    description: 'Добывает уран (U) для АЭС и ядерного вооружения.',
-    depositRequired: 'uranium',
-    buildTurns: 3,
-    cost: { derived: { steel: 115, credits: 240 } },
-    energyNeed: 5,
-    lisDemand: 9,
-    baseOutput: 14,
-  },
-  deep_extractor: {
-    name: 'Глубинный экстрактор',
-    short: '∞',
-    category: 'synth',
-    description:
-      'Неисчерпаемый источник выбранного сырья (глубинный бур / синтез). Низкая отдача, огромный расход энергии и цена.',
-    buildTurns: 6,
-    cost: { derived: { steel: 550, hitech: 200, credits: 1500 } },
-    energyNeed: 14,
-    lisDemand: 12,
-    baseOutput: 24,
-    techLock: 'deep_extraction',
-  },
-  recycler: {
-    name: 'Утилизаторы',
-    short: 'Утл',
-    category: 'scavenger',
-    description:
-      'Разбирает древние руины (под городом или на карте), добывая кредиты, сталь, железо, топливо, редкозёмы, Hi-Tech, еду и воду (×45). Пока в руинах остаётся топливо, вырабатывает тепло как теплоцентраль на всех уровнях.',
-    requiresRuins: true,
-    buildTurns: 1,
-    cost: { derived: { steel: 25, credits: 80 } },
-    energyNeed: 1,
-    lisDemand: 6,
-    baseOutput: 30,
-  },
-  farm: {
-    name: 'Агроферма',
-    short: 'Фер',
-    category: 'agriculture',
-    description: 'Строится на плодородной земле. Река по краю гекса даёт бесплатный полив без расхода H₂O.',
-    buildTurns: 2,
-    cost: { derived: { steel: 35, credits: 110 } },
-    energyNeed: 2,
-    lisDemand: 9,
-    baseOutput: 30,
-  },
-  truck_station: {
-    name: 'Автобаза',
-    short: 'Лог',
-    category: 'logistics',
-    description: 'Генерирует +95 пропускной способности логистики в дорожную сеть. Расходует топливо.',
-    buildTurns: 2,
-    cost: { derived: { steel: 65, credits: 120 } },
-    energyNeed: 2,
-    lisDemand: 0,
-    lisGen: 95,
-    baseOutput: 95,
-  },
-  depot: {
-    name: 'Склад снабжения',
-    short: 'Скл',
-    category: 'logistics',
-    description: 'Узел снабжения войск (+4 гекса), +40 Лог. и +3 000/рес. к гос. вместимости складов города.',
-    buildTurns: 1,
-    cost: { derived: { steel: 40, credits: 100 } },
-    energyNeed: 1,
-    lisDemand: 0,
-    lisGen: 40,
-    baseOutput: 40,
-  },
-  wood_power: {
-    name: 'Дровяная ТЭС',
-    short: 'ДТЭ',
-    category: 'industry',
-    description: 'Ставится в лесу. Сжигает лес в радиусе ⌊уровень/10⌋ гексов и воду, вырабатывая энергию. Самоуничтожается, если лес вырублен.',
-    requiresForest: true,
-    buildTurns: 1,
-    cost: { derived: { steel: 45, credits: 90 } },
-    energyNeed: 0,
-    energyProd: 14,
-    lisDemand: 4,
-    baseOutput: 14,
-  },
-  charcoal_kiln: {
-    name: 'Углежог',
-    short: 'Угж',
-    category: 'industry',
-    description: 'Ставится в лесу. Выжигает уголь из деревьев в радиусе ⌊уровень/10⌋ гексов. Самоуничтожается, если лес вырублен.',
-    requiresForest: true,
-    buildTurns: 1,
-    cost: { derived: { steel: 25, credits: 85 } },
-    energyNeed: 1,
-    lisDemand: 7,
-    baseOutput: 22,
-  },
-  coal_power: {
-    name: 'Угольная ТЭС',
-    short: 'ТЭС',
-    category: 'industry',
-    description: 'Сжигает 8 Угля и 3 Воды в ход, вырабатывая +20 Энергии.',
-    buildTurns: 2,
-    cost: { derived: { steel: 75, credits: 140 } },
-    energyNeed: 0,
-    energyProd: 20,
-    lisDemand: 7,
-    baseOutput: 20,
-  },
-  nuclear_plant: {
-    name: 'Атомная станция',
-    short: 'АЭС',
-    category: 'industry',
-    description: 'Потребляет 6 Урана и 12 Воды в ход, давая +46 Энергии.',
-    buildTurns: 3,
-    cost: { derived: { steel: 185, hitech: 50, credits: 320 } },
-    energyNeed: 0,
-    energyProd: 46,
-    lisDemand: 10,
-    baseOutput: 46,
-  },
-  solar_panel: {
-    name: 'Солнечные панели',
-    short: 'СЭС',
-    category: 'industry',
-    description: 'Дорогая высокотехнологичная электростанция: требует Hi-Tech и даёт +9 Энергии каждый ход без топлива — неисчерпаемый источник.',
-    buildTurns: 2,
-    cost: { derived: { steel: 120, hitech: 45, credits: 260 } },
-    energyNeed: 0,
-    energyProd: SOLAR_PANEL_ENERGY,
-    lisDemand: 4,
-    baseOutput: SOLAR_PANEL_ENERGY,
-  },
-  steel_mill: {
-    name: 'Сталелитейный завод',
-    short: 'Стл',
-    category: 'industry',
-    description: 'Перерабатывает 16 Железа + 8 Угля → 24 Сталь/конструкции.',
-    buildTurns: 2,
-    cost: { derived: { steel: 50, credits: 160 } },
-    energyNeed: 4,
-    lisDemand: 9,
-    baseOutput: 26,
-  },
-  refinery: {
-    name: 'НПЗ',
-    short: 'НПЗ',
-    category: 'industry',
-    description: 'Перерабатывает 16 Нефти + 4 Воды → 30 Топлива.',
-    buildTurns: 2,
-    cost: { derived: { steel: 90, credits: 180 } },
-    energyNeed: 3,
-    lisDemand: 9,
-    baseOutput: 30,
-  },
-  biofuel_plant: {
-    name: 'Биотопливный завод',
-    short: 'Био',
-    category: 'industry',
-    description:
-      'Перерабатывает 36 Еды → 12 Топлива. Альтернатива нефти и НПЗ: высокий расход еды при скромной отдаче.',
-    buildTurns: 2,
-    cost: { derived: { steel: 55, credits: 130 } },
-    energyNeed: 3,
-    lisDemand: 9,
-    baseOutput: 16,
-  },
-  ammo_plant: {
-    name: 'Оружейный завод',
-    short: 'БП',
-    category: 'industry',
-    description: 'Перерабатывает 8 Стали + Энергию → 12 Боеприпасов в ход для снабжения армии.',
-    buildTurns: 2,
-    cost: { derived: { steel: 55, credits: 150 } },
-    energyNeed: 3,
-    lisDemand: 9,
-    baseOutput: 12,
-  },
-  outpost: {
-    name: 'Пограничный форпост',
-    short: 'Фрп',
-    category: 'defense',
-    description: 'Закрепляет территорию вокруг себя и даёт +25% к защите гекса.',
-    buildTurns: 1,
-    cost: { derived: { steel: 35, credits: 110 } },
-    energyNeed: 0,
-    lisDemand: 3,
-    baseOutput: 1,
-  },
-};
-
-export interface CityBuildingDef {
-  name: string;
-  description: string;
-  buildTurns: number;
-  cost: ResourceCost;
-  energyNeed: number;
-  energyProd?: number;
-}
-
-export const CITY_BUILDING_DEFS: Record<CityBuildingType, CityBuildingDef> = {
-  housing: {
-    name: 'Жилой массив',
-    description: '+5 000 к лимиту населения региона.',
-    buildTurns: 2,
-    cost: { derived: { steel: 180, credits: 500 } },
-    energyNeed: 4,
-  },
-  hospital: {
-    name: 'Госпиталь',
-    description: 'Повышает Здравоохранение региона, снижает смертность и поднимает УЖ.',
-    buildTurns: 2,
-    cost: { derived: { steel: 40, credits: 120 } },
-    energyNeed: 2,
-  },
-  security_hq: {
-    name: 'Полиция',
-    description: 'Оплачиваемая городская служба безопасности. Мощность зависит от фактической оплаты содержания.',
-    buildTurns: 1,
-    cost: { derived: { steel: 40, credits: 110 } },
-    energyNeed: 1,
-  },
-  entertainment_hub: {
-    name: 'Культурный центр',
-    description: 'Повышает Развлечение жителей, УЖ и привлекательность города для мигрантов.',
-    buildTurns: 1,
-    cost: { derived: { steel: 30, credits: 100 } },
-    energyNeed: 2,
-  },
-  city_logistics: {
-    name: 'Логистический терминал',
-    description: '+80 Лог. к пропускной способности городских магистралей и +2 000/рес. к гос. складу.',
-    buildTurns: 2,
-    cost: { derived: { steel: 65, credits: 120 } },
-    energyNeed: 1,
-  },
-  warehouse: {
-    name: 'Гос. складской комплекс',
-    description: '+5 000/рес. к вместимости государственного склада города.',
-    buildTurns: 1,
-    cost: { derived: { steel: 30, credits: 85 } },
-    energyNeed: 1,
-  },
-  hitech_fab: {
-    name: 'Завод электроники',
-    description: 'Перерабатывает 12 Редкозем. + 8 Нефти + Энергию → 16 Hi-Tech.',
-    buildTurns: 2,
-    cost: { derived: { steel: 95, credits: 200 } },
-    energyNeed: 4,
-  },
-  consumer_goods_factory: {
-    name: 'Фабрика товаров',
-    description: 'Перерабатывает сталь, труд и энергию в потребительские товары для населения и городской инфраструктуры.',
-    buildTurns: 2,
-    cost: { derived: { steel: 75, credits: 160 } },
-    energyNeed: 3,
-  },
-};
+> = Object.fromEntries(
+  (Object.keys(ROAD_ENTRIES) as unknown as RoadTier[]).map((tier) => {
+    const entry = ROAD_ENTRIES[tier];
+    return [
+      tier,
+      {
+        name: entry.name,
+        decayMultiplier: entry.effects.decayMultiplier,
+        baseDecay: entry.effects.baseDecay,
+        moveCost: entry.effects.moveCost,
+        buildTurns: entry.costs.buildTurns,
+        cost:
+          entry.costs.credits > 0
+            ? { derived: { credits: entry.costs.credits } }
+            : {},
+      },
+    ];
+  })
+) as Record<
+  RoadTier,
+  {
+    name: string;
+    decayMultiplier: number;
+    baseDecay: number;
+    moveCost: number;
+    buildTurns: number;
+    cost: ResourceCost;
+  }
+>;
 
 export interface UnitDef {
   name: string;
@@ -1417,7 +1090,9 @@ export function getRoadBuildSpec(
   wageMult = 1
 ): { cost: ResourceCost; buildTurns: number; material: BuildMaterial } {
   // Roads and railways consume credits only; credit cost scales with current builder wages.
-  const baseCost = ROAD_META[tier].cost;
+  const roadEntry = ROAD_ENTRIES[tier] ?? ROAD_ENTRIES[0];
+  const baseCost: ResourceCost =
+    roadEntry.costs.credits > 0 ? { derived: { credits: roadEntry.costs.credits } } : {};
   const baseCredits = baseCost.derived?.credits ?? 0;
   const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
   const cost =
@@ -1430,7 +1105,7 @@ export function getRoadBuildSpec(
           },
         }
       : baseCost;
-  return { cost, buildTurns: ROAD_META[tier].buildTurns, material: 'steel' };
+  return { cost, buildTurns: roadEntry.costs.buildTurns, material: 'steel' };
 }
 
 export function getHexUpgradeTurns(
@@ -1910,6 +1585,8 @@ export const SCALE_GROWTH_RATE = 0.5;
 export const LOSS_DOWNSIZE_STEP = 10;
 /** Grace period (turns after builtTurn) during which assets cannot be downsized or closed for losses. */
 export const ASSET_LOSS_GRACE_TURNS = 8;
+/** Extended loss-pause protection for starter assets of a newly founded city. */
+export const FOUND_CITY_STARTER_LOSS_GRACE_TURNS = 12;
 /** Max fraction of each private owner's investPool balance that loss_call may draw per turn. */
 export const LOSS_CALL_MAX_POOL_SHARE_PER_TURN = 0.25;
 /** Max consecutive operating losses funded by private investPool loss_call for non-protected assets. */
@@ -2004,105 +1681,6 @@ export const DEPLETION_ENERGY_MULT_AT_ZERO = 1.0; // +100% energy use at 0% rese
 export const PRICE_STEP_MAX_PCT = 0.05;
 export const PRICE_STEP_MAX_CENTS = 5;
 
-export interface SectorDef {
-  sector: AssetSector;
-  name: string;
-  short: string;
-  category: 'agriculture' | 'extractor' | 'scavenger' | 'energy' | 'logistics' | 'industry' | 'urban' | 'defense';
-  priority: AssetPriority;
-  isUrban: boolean;
-  /** True for land/deposit/ruins sectors capped at 300..1000; false/null for urban sectors (no hex hardCap). */
-  hasHexCap: boolean;
-  depletable?: boolean;
-  depositRequired?: RawResourceType;
-  requiresForest?: boolean;
-  requiresRuins?: boolean;
-  requiresGlacier?: boolean;
-  requiresWaterSource?: boolean;
-  optimalUnits: number;
-  starterUnits: number; // 10..20 units on opening a new hex
-  setupCostCents: number; // expensive one-time hex opening cost
-  baseUnitCostCents: number; // base cost per 1 unit on the U-curve
-  distanceLogisticsFeeCentsPerHex: number;
-  workersPerUnit: number; // integer workers required per 1 unit (10 units ≈ legacy lv1)
-  energyNeedPerUnit: number;
-  energyProdPerUnit: number;
-  lisDemandPerUnit: number;
-  lisGenPerUnit: number;
-  outputResource: PhysicalResourceKey | null;
-  outputPerUnit: number;
-  /** Heat units supplied per unit per turn (urban heating service, no physical stockpile). */
-  heatOutputPerUnit?: number;
-  /** Direct forest hex timber consumed per unit per turn (wood_power / charcoal_kiln). */
-  forestTimberPerUnit?: number;
-  inputsPerUnit: Partial<Record<PhysicalResourceKey, number>>;
-  /** Maintenance cost per unit per turn paid to citizens (repair labor/parts). */
-  upkeepCentsPerUnit: number;
-  /** Tariff revenue per unit per turn for non-market urban services (housing/health/safety/entertainment/logistics/storage). */
-  serviceTariffCentsPerUnit?: number;
-  /** Optional physical resource cost per 10 units for player opening/expansion. */
-  steelPer10Units?: number;
-  /** Optional electronics (hitech) cost per 10 units for player opening/expansion. */
-  hitechPer10Units?: number;
-  /** Housing capacity bonus per unit (only meaningful for `housing`). */
-  housingCapacityPerUnit?: number;
-  /** Optional link back to legacy icon/meta names. */
-  iconKey: HexBuildingType | CityBuildingType;
-}
-
-export interface ClassStaffingMix {
-  workers: number;
-  specialists: number;
-  elites: number;
-}
-
-/** Workforce class composition per sector (fractions sum to 1.0). */
-export const DEFAULT_SECTOR_STAFFING: ClassStaffingMix = {
-  workers: 0.78,
-  specialists: 0.17,
-  elites: 0.05,
-};
-
-export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffingMix>> = {
-  farm: { workers: 0.88, specialists: 0.09, elites: 0.03 },
-  water: { workers: 0.82, specialists: 0.14, elites: 0.04 },
-  glacier_water: { workers: 0.76, specialists: 0.19, elites: 0.05 },
-  wind_water: { workers: 0.80, specialists: 0.16, elites: 0.04 },
-  iron: { workers: 0.84, specialists: 0.12, elites: 0.04 },
-  coal: { workers: 0.84, specialists: 0.12, elites: 0.04 },
-  oil: { workers: 0.74, specialists: 0.20, elites: 0.06 },
-  rare: { workers: 0.68, specialists: 0.24, elites: 0.08 },
-  uranium: { workers: 0.62, specialists: 0.28, elites: 0.10 },
-  deep_extractor: { workers: 0.66, specialists: 0.25, elites: 0.09 },
-  recycler: { workers: 0.82, specialists: 0.14, elites: 0.04 },
-  wood_power: { workers: 0.78, specialists: 0.17, elites: 0.05 },
-  charcoal_kiln: { workers: 0.85, specialists: 0.11, elites: 0.04 },
-  coal_power: { workers: 0.74, specialists: 0.20, elites: 0.06 },
-  solar_panel: { workers: 0.56, specialists: 0.34, elites: 0.10 },
-  nuclear_plant: { workers: 0.38, specialists: 0.48, elites: 0.14 },
-  steel_mill: { workers: 0.72, specialists: 0.21, elites: 0.07 },
-  refinery: { workers: 0.65, specialists: 0.26, elites: 0.09 },
-  biofuel_plant: { workers: 0.70, specialists: 0.22, elites: 0.08 },
-  ammo_plant: { workers: 0.68, specialists: 0.24, elites: 0.08 },
-  hitech_fab: { workers: 0.32, specialists: 0.52, elites: 0.16 },
-  consumer_goods_factory: { workers: 0.72, specialists: 0.22, elites: 0.06 },
-  truck_station: { workers: 0.78, specialists: 0.17, elites: 0.05 },
-  depot: { workers: 0.74, specialists: 0.20, elites: 0.06 },
-  city_logistics: { workers: 0.65, specialists: 0.27, elites: 0.08 },
-  warehouse: { workers: 0.80, specialists: 0.16, elites: 0.04 },
-  housing: { workers: 0.62, specialists: 0.30, elites: 0.08 },
-  hospital: { workers: 0.35, specialists: 0.52, elites: 0.13 },
-  security_hq: { workers: 0.58, specialists: 0.32, elites: 0.10 },
-  entertainment_hub: { workers: 0.55, specialists: 0.33, elites: 0.12 },
-  heating_plant: { workers: 0.68, specialists: 0.25, elites: 0.07 },
-  outpost: { workers: 0.70, specialists: 0.22, elites: 0.08 },
-};
-
-export function getSectorStaffingMix(sector: AssetSector): ClassStaffingMix {
-  return SECTOR_STAFFING_OVERRIDES[sector] ?? DEFAULT_SECTOR_STAFFING;
-}
-
-/** Relative wage multipliers per class (workers = 1.0 baseline). */
 export const CLASS_WAGE_MULT: Record<'workers' | 'specialists' | 'elites', number> = {
   workers: 1.0,
   specialists: 1.65,
@@ -2273,858 +1851,6 @@ export const FOREST_INTERIOR_MAX_MULT = 3;
 /** Per-turn forest regeneration as a fraction of forestMaxTimber (only when current > 0). */
 export const FOREST_REGEN_PCT = 0.005;
 
-export const SECTOR_DEFS: Record<AssetSector, SectorDef> = {
-  // ---- Priority 1: Vital ----
-  farm: {
-    sector: 'farm',
-    name: 'Агроферма',
-    short: 'Фер',
-    category: 'agriculture',
-    priority: 1,
-    isUrban: false,
-    hasHexCap: true,
-    optimalUnits: 120,
-    starterUnits: 15,
-    setupCostCents: 22000,
-    baseUnitCostCents: 1800,
-    distanceLogisticsFeeCentsPerHex: 5000,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.2,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'food',
-    outputPerUnit: 3.4,
-    inputsPerUnit: { steel: 0.04, water: 0.4 },
-    upkeepCentsPerUnit: 18,
-    steelPer10Units: 100,
-    iconKey: 'farm',
-  },
-  water: {
-    sector: 'water',
-    name: 'Водокачка',
-    short: 'H2O',
-    category: 'extractor',
-    priority: 1,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: false,
-    requiresWaterSource: true,
-    optimalUnits: 100,
-    starterUnits: 15,
-    setupCostCents: 20000,
-    baseUnitCostCents: 1700,
-    distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 210,
-    energyNeedPerUnit: 0.2,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.7,
-    lisGenPerUnit: 0,
-    outputResource: 'water',
-    outputPerUnit: 4.0,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 16,
-    steelPer10Units: 80,
-    iconKey: 'water_pump',
-  },
-  glacier_water: {
-    sector: 'glacier_water',
-    name: 'Ледниковая водокачка',
-    short: 'Лед',
-    category: 'extractor',
-    priority: 1,
-    isUrban: false,
-    hasHexCap: true,
-    requiresGlacier: true,
-    optimalUnits: 90,
-    starterUnits: 15,
-    setupCostCents: 24000,
-    baseUnitCostCents: 1900,
-    distanceLogisticsFeeCentsPerHex: 6000,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.25,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.8,
-    lisGenPerUnit: 0,
-    outputResource: 'water',
-    outputPerUnit: 3.8,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 20,
-    steelPer10Units: 100,
-    iconKey: 'glacier_water_pump',
-  },
-  wind_water: {
-    sector: 'wind_water',
-    name: 'Ветроуловитель',
-    short: 'Ветр',
-    category: 'extractor',
-    priority: 1,
-    isUrban: false,
-    hasHexCap: true,
-    optimalUnits: 80,
-    starterUnits: 12,
-    setupCostCents: 18000,
-    baseUnitCostCents: 1800,
-    distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 180,
-    energyNeedPerUnit: 0.15,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.6,
-    lisGenPerUnit: 0,
-    outputResource: 'water',
-    outputPerUnit: 2.5,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 14,
-    steelPer10Units: 80,
-    iconKey: 'wind_catcher',
-  },
-  housing: {
-    sector: 'housing',
-    name: 'Жилой массив',
-    short: 'Жил',
-    category: 'urban',
-    priority: 1,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 100,
-    starterUnits: 2,
-    setupCostCents: 0,
-    baseUnitCostCents: 3200,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 60,
-    energyNeedPerUnit: 0.35,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.04 },
-    upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 300,
-    housingCapacityPerUnit: 2500,
-    steelPer10Units: 240,
-    iconKey: 'housing',
-  },
-  hospital: {
-    sector: 'hospital',
-    name: 'Госпиталь',
-    short: 'Мед',
-    category: 'urban',
-    priority: 1,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 60,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2400,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.2,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.04 },
-    upkeepCentsPerUnit: 28,
-    serviceTariffCentsPerUnit: 350,
-    steelPer10Units: 120,
-    iconKey: 'hospital',
-  },
-  security_hq: {
-    sector: 'security_hq',
-    name: 'Полиция',
-    short: 'Без',
-    category: 'urban',
-    priority: 1,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 60,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2200,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.1,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.04 },
-    upkeepCentsPerUnit: 24,
-    serviceTariffCentsPerUnit: 250,
-    steelPer10Units: 120,
-    iconKey: 'security_hq',
-  },
-
-  heating_plant: {
-    sector: 'heating_plant',
-    name: 'Теплоцентраль',
-    short: 'Теп',
-    category: 'urban',
-    priority: 1,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2600,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 105,
-    energyNeedPerUnit: 0.25,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    heatOutputPerUnit: 0.45,
-    inputsPerUnit: { goods: 0.05 },
-    upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: 300,
-    steelPer10Units: 180,
-    iconKey: 'coal_power',
-  },
-
-  // ---- Priority 2: Energy & Logistics ----
-  wood_power: {
-    sector: 'wood_power',
-    name: 'Дровяная ТЭС',
-    short: 'ДТЭ',
-    category: 'energy',
-    priority: 2,
-    isUrban: false,
-    hasHexCap: false,
-    requiresForest: true,
-    optimalUnits: 90,
-    starterUnits: 10,
-    setupCostCents: 18000,
-    baseUnitCostCents: 2000,
-    distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 150,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 1.4,
-    lisDemandPerUnit: 0.4,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    forestTimberPerUnit: 0.65,
-    inputsPerUnit: { steel: 0.04, water: 0.15 },
-    upkeepCentsPerUnit: 20,
-    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 1.4),
-    steelPer10Units: 140,
-    iconKey: 'wood_power',
-  },
-  coal_power: {
-    sector: 'coal_power',
-    name: 'Угольная ТЭС',
-    short: 'ТЭС',
-    category: 'energy',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 120,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2600,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 165,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 2.2,
-    lisDemandPerUnit: 0.6,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04, coal: 0.75, water: 0.3 },
-    upkeepCentsPerUnit: 24,
-    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 2.2),
-    steelPer10Units: 220,
-    iconKey: 'coal_power',
-  },
-  nuclear_plant: {
-    sector: 'nuclear_plant',
-    name: 'Атомная станция',
-    short: 'АЭС',
-    category: 'energy',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 100,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 6000,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 195,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 4.8,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04, uranium: 0.55, water: 1.1 },
-    upkeepCentsPerUnit: 60,
-    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 4.8),
-    steelPer10Units: 480,
-    iconKey: 'nuclear_plant',
-  },
-  solar_panel: {
-    sector: 'solar_panel',
-    name: 'Солнечные панели',
-    short: 'СЭС',
-    category: 'energy',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 120,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 5000,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 45,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 0.95,
-    lisDemandPerUnit: 0.3,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 12,
-    serviceTariffCentsPerUnit: Math.round(ENERGY_TARIFF_PRICE * 100 * 0.95),
-    steelPer10Units: 160,
-    hitechPer10Units: 160,
-    iconKey: 'solar_panel',
-  },
-  city_logistics: {
-    sector: 'city_logistics',
-    name: 'Логистический терминал',
-    short: 'Тер',
-    category: 'logistics',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2400,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.1,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 8.5,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.05 },
-    upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 8.5),
-    steelPer10Units: 160,
-    iconKey: 'city_logistics',
-  },
-  warehouse: {
-    sector: 'warehouse',
-    name: 'Складской комплекс',
-    short: 'Скл',
-    category: 'logistics',
-    priority: 2,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 1800,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.1,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.03 },
-    upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: 240,
-    steelPer10Units: 100,
-    iconKey: 'warehouse',
-  },
-  truck_station: {
-    sector: 'truck_station',
-    name: 'Автобаза',
-    short: 'Лог',
-    category: 'logistics',
-    priority: 2,
-    isUrban: false,
-    hasHexCap: false,
-    optimalUnits: 100,
-    starterUnits: 10,
-    setupCostCents: 16000,
-    baseUnitCostCents: 2300,
-    distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 165,
-    energyNeedPerUnit: 0.2,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 9.5,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04, fuel: 0.025 },
-    upkeepCentsPerUnit: 22,
-    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 9.5),
-    steelPer10Units: 160,
-    iconKey: 'truck_station',
-  },
-  depot: {
-    sector: 'depot',
-    name: 'Склад снабжения',
-    short: 'Депо',
-    category: 'logistics',
-    priority: 2,
-    isUrban: false,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 15000,
-    baseUnitCostCents: 2000,
-    distanceLogisticsFeeCentsPerHex: 3500,
-    workersPerUnit: 150,
-    energyNeedPerUnit: 0.1,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 4.0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: Math.round(LOGISTICS_TARIFF_PRICE * 100 * 4.0),
-    steelPer10Units: 120,
-    iconKey: 'depot',
-  },
-
-  // ---- Priority 3: Raw extraction & scavenging ----
-  charcoal_kiln: {
-    sector: 'charcoal_kiln',
-    name: 'Углежог',
-    short: 'Угж',
-    category: 'industry',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: false,
-    requiresForest: true,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 18000,
-    baseUnitCostCents: 1800,
-    distanceLogisticsFeeCentsPerHex: 4500,
-    workersPerUnit: 210,
-    energyNeedPerUnit: 0.05,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.7,
-    lisGenPerUnit: 0,
-    outputResource: 'coal',
-    outputPerUnit: 2.2,
-    forestTimberPerUnit: 1.2,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 16,
-    steelPer10Units: 80,
-    iconKey: 'charcoal_kiln',
-  },
-  iron: {
-    sector: 'iron',
-    name: 'Железный рудник',
-    short: 'Fe',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    depositRequired: 'iron',
-    optimalUnits: 120,
-    starterUnits: 15,
-    setupCostCents: 26000,
-    baseUnitCostCents: 2100,
-    distanceLogisticsFeeCentsPerHex: 6500,
-    workersPerUnit: 300,
-    energyNeedPerUnit: 0.3,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'iron',
-    outputPerUnit: 2.8,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 24,
-    steelPer10Units: 120,
-    iconKey: 'iron_mine',
-  },
-  coal: {
-    sector: 'coal',
-    name: 'Угольная шахта',
-    short: 'C',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    depositRequired: 'coal',
-    optimalUnits: 120,
-    starterUnits: 15,
-    setupCostCents: 25000,
-    baseUnitCostCents: 2100,
-    distanceLogisticsFeeCentsPerHex: 6500,
-    workersPerUnit: 300,
-    energyNeedPerUnit: 0.22,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.85,
-    lisGenPerUnit: 0,
-    outputResource: 'coal',
-    outputPerUnit: 3.4,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 22,
-    steelPer10Units: 120,
-    iconKey: 'coal_mine',
-  },
-  oil: {
-    sector: 'oil',
-    name: 'Нефтяная вышка',
-    short: 'Oil',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    depositRequired: 'oil',
-    optimalUnits: 100,
-    starterUnits: 12,
-    setupCostCents: 32000,
-    baseUnitCostCents: 2900,
-    distanceLogisticsFeeCentsPerHex: 7500,
-    workersPerUnit: 285,
-    energyNeedPerUnit: 0.32,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 1.0,
-    lisGenPerUnit: 0,
-    outputResource: 'oil',
-    outputPerUnit: 3.1,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 30,
-    steelPer10Units: 180,
-    iconKey: 'oil_derrick',
-  },
-  rare: {
-    sector: 'rare',
-    name: 'Карьер редкозёмов',
-    short: 'La',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    depositRequired: 'rare',
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 40000,
-    baseUnitCostCents: 3800,
-    distanceLogisticsFeeCentsPerHex: 9000,
-    workersPerUnit: 315,
-    energyNeedPerUnit: 0.4,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'rare',
-    outputPerUnit: 2.0,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 38,
-    steelPer10Units: 240,
-    iconKey: 'rare_mine',
-  },
-  uranium: {
-    sector: 'uranium',
-    name: 'Урановый рудник',
-    short: 'U',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    depositRequired: 'uranium',
-    optimalUnits: 70,
-    starterUnits: 10,
-    setupCostCents: 46000,
-    baseUnitCostCents: 4600,
-    distanceLogisticsFeeCentsPerHex: 10000,
-    workersPerUnit: 330,
-    energyNeedPerUnit: 0.5,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'uranium',
-    outputPerUnit: 1.5,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 45,
-    steelPer10Units: 320,
-    iconKey: 'uranium_mine',
-  },
-  deep_extractor: {
-    sector: 'deep_extractor',
-    name: 'Глубинный экстрактор',
-    short: '∞',
-    category: 'extractor',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: false,
-    optimalUnits: 60,
-    starterUnits: 10,
-    setupCostCents: 90000,
-    baseUnitCostCents: 12000,
-    distanceLogisticsFeeCentsPerHex: 9000,
-    workersPerUnit: 330,
-    energyNeedPerUnit: 1.1,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 1.2,
-    lisGenPerUnit: 0,
-    outputResource: 'iron',
-    outputPerUnit: 2.4,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 90,
-    steelPer10Units: 400,
-    hitechPer10Units: 400,
-    iconKey: 'deep_extractor',
-  },
-  recycler: {
-    sector: 'recycler',
-    name: 'Утилизаторы руин',
-    short: 'Утл',
-    category: 'scavenger',
-    priority: 3,
-    isUrban: false,
-    hasHexCap: true,
-    depletable: true,
-    requiresRuins: true,
-    optimalUnits: 60,
-    starterUnits: 12,
-    setupCostCents: 16000,
-    baseUnitCostCents: 1600,
-    distanceLogisticsFeeCentsPerHex: 4000,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 0.5,
-    lisDemandPerUnit: 0.6,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 3.0,
-    heatOutputPerUnit: 0.45,
-    inputsPerUnit: {},
-    upkeepCentsPerUnit: 14,
-    serviceTariffCentsPerUnit: 300,
-    steelPer10Units: 40,
-    iconKey: 'recycler',
-  },
-
-  // ---- Priority 4: Processing ----
-  steel_mill: {
-    sector: 'steel_mill',
-    name: 'Сталелитейный завод',
-    short: 'Стл',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 110,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 3100,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.4,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'steel',
-    outputPerUnit: 2.8,
-    inputsPerUnit: { iron: 1.4, coal: 0.65 },
-    upkeepCentsPerUnit: 32,
-    steelPer10Units: 160,
-    iconKey: 'steel_mill',
-  },
-  refinery: {
-    sector: 'refinery',
-    name: 'НПЗ',
-    short: 'НПЗ',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 100,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 3600,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.3,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'fuel',
-    outputPerUnit: 3.0,
-    inputsPerUnit: { steel: 0.04, oil: 1.5, water: 0.35 },
-    upkeepCentsPerUnit: 35,
-    steelPer10Units: 240,
-    iconKey: 'refinery',
-  },
-  biofuel_plant: {
-    sector: 'biofuel_plant',
-    name: 'Биотопливный завод',
-    short: 'Био',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2700,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.3,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'fuel',
-    outputPerUnit: 2.0,
-    inputsPerUnit: { steel: 0.04, food: 1.5 },
-    upkeepCentsPerUnit: 25,
-    steelPer10Units: 160,
-    iconKey: 'biofuel_plant',
-  },
-  ammo_plant: {
-    sector: 'ammo_plant',
-    name: 'Оружейный завод',
-    short: 'БП',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 80,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2900,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 225,
-    energyNeedPerUnit: 0.3,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'ammo',
-    outputPerUnit: 1.6,
-    inputsPerUnit: { steel: 0.75 },
-    upkeepCentsPerUnit: 26,
-    steelPer10Units: 180,
-    iconKey: 'ammo_plant',
-  },
-  hitech_fab: {
-    sector: 'hitech_fab',
-    name: 'Завод электроники',
-    short: 'HT',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 90,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 4200,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.4,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.9,
-    lisGenPerUnit: 0,
-    outputResource: 'hitech',
-    outputPerUnit: 1.7,
-    inputsPerUnit: { steel: 0.04, rare: 1.1, oil: 0.7 },
-    upkeepCentsPerUnit: 40,
-    steelPer10Units: 280,
-    iconKey: 'hitech_fab',
-  },
-  consumer_goods_factory: {
-    sector: 'consumer_goods_factory',
-    name: 'Фабрика товаров',
-    short: 'Тов',
-    category: 'industry',
-    priority: 4,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 90,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2400,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 180,
-    energyNeedPerUnit: 0.3,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.8,
-    lisGenPerUnit: 0,
-    outputResource: 'goods',
-    outputPerUnit: 2.0,
-    inputsPerUnit: { steel: 0.65 },
-    upkeepCentsPerUnit: 22,
-    steelPer10Units: 140,
-    iconKey: 'consumer_goods_factory',
-  },
-
-  // ---- Priority 5: Services & Defense ----
-  entertainment_hub: {
-    sector: 'entertainment_hub',
-    name: 'Культурный центр',
-    short: 'Кул',
-    category: 'urban',
-    priority: 5,
-    isUrban: true,
-    hasHexCap: false,
-    optimalUnits: 60,
-    starterUnits: 10,
-    setupCostCents: 0,
-    baseUnitCostCents: 2000,
-    distanceLogisticsFeeCentsPerHex: 0,
-    workersPerUnit: 188,
-    energyNeedPerUnit: 0.2,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { goods: 0.04 },
-    upkeepCentsPerUnit: 20,
-    serviceTariffCentsPerUnit: 280,
-    steelPer10Units: 100,
-    iconKey: 'entertainment_hub',
-  },
-  outpost: {
-    sector: 'outpost',
-    name: 'Пограничный форпост',
-    short: 'Фрп',
-    category: 'defense',
-    priority: 5,
-    isUrban: false,
-    hasHexCap: false,
-    optimalUnits: 30,
-    starterUnits: 10,
-    setupCostCents: 18000,
-    baseUnitCostCents: 2000,
-    distanceLogisticsFeeCentsPerHex: 3000,
-    workersPerUnit: 120,
-    energyNeedPerUnit: 0,
-    energyProdPerUnit: 0,
-    lisDemandPerUnit: 0.3,
-    lisGenPerUnit: 0,
-    outputResource: null,
-    outputPerUnit: 0,
-    inputsPerUnit: { steel: 0.04 },
-    upkeepCentsPerUnit: 18,
-    serviceTariffCentsPerUnit: 170,
-    steelPer10Units: 100,
-    iconKey: 'outpost',
-  },
-};
-
 export const ASSET_SECTOR_LIST: AssetSector[] = Object.keys(SECTOR_DEFS) as AssetSector[];
 
 /** Dynamic housing bonus from remaining ruins in a city region: 1 housing per 2 ruin units. */
@@ -3183,43 +1909,6 @@ export function getBaseResourceSpoilageRate(resource: PhysicalResourceKey): numb
   return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : 0;
 }
 
-export const HEX_BUILDING_TO_SECTOR: Record<HexBuildingType, AssetSector> = {
-  iron_mine: 'iron',
-  water_pump: 'water',
-  glacier_water_pump: 'glacier_water',
-  wind_catcher: 'wind_water',
-  rare_mine: 'rare',
-  coal_mine: 'coal',
-  oil_derrick: 'oil',
-  uranium_mine: 'uranium',
-  deep_extractor: 'deep_extractor',
-  recycler: 'recycler',
-  farm: 'farm',
-  truck_station: 'truck_station',
-  depot: 'depot',
-  wood_power: 'wood_power',
-  charcoal_kiln: 'charcoal_kiln',
-  coal_power: 'coal_power',
-  nuclear_plant: 'nuclear_plant',
-  solar_panel: 'solar_panel',
-  steel_mill: 'steel_mill',
-  refinery: 'refinery',
-  biofuel_plant: 'biofuel_plant',
-  ammo_plant: 'ammo_plant',
-  outpost: 'outpost',
-};
-
-export const CITY_BUILDING_TO_SECTOR: Record<CityBuildingType, AssetSector> = {
-  housing: 'housing',
-  hospital: 'hospital',
-  security_hq: 'security_hq',
-  entertainment_hub: 'entertainment_hub',
-  city_logistics: 'city_logistics',
-  warehouse: 'warehouse',
-  hitech_fab: 'hitech_fab',
-  consumer_goods_factory: 'consumer_goods_factory',
-};
-
 export function getSectorForHexBuilding(type: HexBuildingType): AssetSector {
   return HEX_BUILDING_TO_SECTOR[type];
 }
@@ -3249,45 +1938,34 @@ export const BUILDING_UI_CATEGORIES: readonly BuildingUiCategoryMeta[] = [
   { id: 'logistics_defense', label: 'Логистика и оборона', shortLabel: 'Логистика' },
 ] as const;
 
-const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = {
-  // Добыча и сельское хозяйство
-  farm: 'extraction_agri',
-  water: 'extraction_agri',
-  glacier_water: 'extraction_agri',
-  wind_water: 'extraction_agri',
-  iron: 'extraction_agri',
-  coal: 'extraction_agri',
-  oil: 'extraction_agri',
-  rare: 'extraction_agri',
-  uranium: 'extraction_agri',
-  deep_extractor: 'extraction_agri',
-  recycler: 'extraction_agri',
-  // Энергетика и отопление
-  heating_plant: 'energy_heating',
-  wood_power: 'energy_heating',
-  coal_power: 'energy_heating',
-  nuclear_plant: 'energy_heating',
-  solar_panel: 'energy_heating',
-  // Промышленность
-  charcoal_kiln: 'industry',
-  steel_mill: 'industry',
-  refinery: 'industry',
-  biofuel_plant: 'industry',
-  ammo_plant: 'industry',
-  hitech_fab: 'industry',
-  consumer_goods_factory: 'industry',
-  // Городская инфраструктура
-  housing: 'urban_infra',
-  hospital: 'urban_infra',
-  security_hq: 'urban_infra',
-  entertainment_hub: 'urban_infra',
-  city_logistics: 'urban_infra',
-  warehouse: 'urban_infra',
-  // Логистика и оборона
-  truck_station: 'logistics_defense',
-  depot: 'logistics_defense',
-  outpost: 'logistics_defense',
-};
+const SECTOR_UI_CATEGORY: Record<AssetSector, BuildingUiCategory> = Object.fromEntries(
+  Object.values(ASSET_ENTRIES).map((entry) => {
+    let uiCategory: BuildingUiCategory;
+    switch (entry.category) {
+      case 'agriculture':
+      case 'extractor':
+      case 'scavenger':
+        uiCategory = 'extraction_agri';
+        break;
+      case 'energy':
+        uiCategory = 'energy_heating';
+        break;
+      case 'industry':
+        uiCategory = 'industry';
+        break;
+      case 'urban':
+        uiCategory = hasEffect(entry, 'urbanHeating') ? 'energy_heating' : 'urban_infra';
+        break;
+      case 'logistics':
+        uiCategory = entry.tags.includes('urban') ? 'urban_infra' : 'logistics_defense';
+        break;
+      case 'defense':
+        uiCategory = 'logistics_defense';
+        break;
+    }
+    return [entry.id, uiCategory];
+  })
+) as Record<AssetSector, BuildingUiCategory>;
 
 const SECTOR_UI_CATEGORY_RANK = new Map<BuildingUiCategory, number>(
   BUILDING_UI_CATEGORIES.map((c, i) => [c.id, i])
@@ -3466,34 +2144,7 @@ export function getBaseServicePriceCents(service: ServiceKey): number {
 }
 
 export function getSectorServiceKey(sector: AssetSector): ServiceKey | null {
-  switch (sector) {
-    case 'wood_power':
-    case 'coal_power':
-    case 'nuclear_plant':
-    case 'solar_panel':
-      return 'energy';
-    case 'city_logistics':
-    case 'truck_station':
-    case 'depot':
-      return 'logistics';
-    case 'heating_plant':
-    case 'recycler':
-      return 'heat';
-    case 'housing':
-      return 'housing';
-    case 'hospital':
-      return 'hospital';
-    case 'security_hq':
-      return 'security';
-    case 'entertainment_hub':
-      return 'entertainment';
-    case 'warehouse':
-      return 'warehouse';
-    case 'outpost':
-      return 'outpost';
-    default:
-      return null;
-  }
+  return ASSET_ENTRIES[sector].serviceKey;
 }
 
 /** Integer-cent local dynamic service price for a city (defaults to base tariff). */
@@ -3745,43 +2396,55 @@ export function computeHexHardCap(params: {
   depositDifficulty?: 1 | 2 | 3;
   ruinsMaxTotal?: number;
 }): number | null {
+  const entry = ASSET_ENTRIES[params.sector];
   const def = SECTOR_DEFS[params.sector];
   if (!def.hasHexCap) return null;
 
   const clampCap = (v: number) => Math.max(300, Math.min(MAX_ASSET_UNITS, Math.round(v)));
 
-  switch (params.sector) {
-    case 'farm': {
-      const fert = params.fertility ?? TERRAIN_FERTILITY[params.terrain] ?? 0.3;
-      const moistureBonus = params.onRiver ? 1.25 : params.onSea ? 1.08 : 1.0;
-      return clampCap(300 + fert * 560 * moistureBonus);
-    }
-    case 'water': {
-      if (params.onRiver) return clampCap(950);
-      if (params.onSea) return clampCap(850);
-      const rich = params.depositRichness ?? 2;
-      return clampCap(320 + rich * 210);
-    }
-    case 'glacier_water':
-      return clampCap(820);
-    case 'wind_water':
-      return clampCap(360);
-    case 'iron':
-    case 'coal':
-    case 'oil':
-    case 'rare':
-    case 'uranium': {
-      const rich = params.depositRichness ?? 2;
-      const diff = params.depositDifficulty ?? 2;
-      const base = rich === 3 ? 920 : rich === 2 ? 640 : 380;
-      const diffAdj = diff === 1 ? 80 : diff === 3 ? -80 : 0;
-      return clampCap(base + diffAdj);
-    }
-    case 'recycler':
-      return RECYCLER_MAX_UNITS;
-    default:
-      return MAX_ASSET_UNITS;
+  if (hasEffect(entry, 'fertileAgriculture')) {
+    const fert = params.fertility ?? TERRAIN_FERTILITY[params.terrain] ?? 0.3;
+    const moistureBonus = params.onRiver
+      ? getEffectNumber(entry, 'fertileAgriculture', 'riverBonus', 1.25)
+      : params.onSea
+        ? getEffectNumber(entry, 'fertileAgriculture', 'seaBonus', 1.08)
+        : 1.0;
+    const base = getEffectNumber(entry, 'fertileAgriculture', 'capBase', 300);
+    const fertCap = getEffectNumber(entry, 'fertileAgriculture', 'capFertility', 560);
+    return clampCap(base + fert * fertCap * moistureBonus);
   }
+
+  if (hasEffect(entry, 'waterExtraction')) {
+    const water = getEffect(entry, 'waterExtraction');
+    if (typeof water?.params?.fixedCap === 'number') return clampCap(water.params.fixedCap);
+    if (params.onRiver) return clampCap(getEffectNumber(entry, 'waterExtraction', 'riverCap', 950));
+    if (params.onSea) return clampCap(getEffectNumber(entry, 'waterExtraction', 'seaCap', 850));
+    const rich = params.depositRichness ?? 2;
+    return clampCap(
+      getEffectNumber(entry, 'waterExtraction', 'aquiferBase', 320) +
+        rich * getEffectNumber(entry, 'waterExtraction', 'aquiferRich', 210)
+    );
+  }
+
+  if (hasEffect(entry, 'depositExtraction')) {
+    const rich = params.depositRichness ?? 2;
+    const diff = params.depositDifficulty ?? 2;
+    const base =
+      rich === 3
+        ? getEffectNumber(entry, 'depositExtraction', 'capRichHigh', 920)
+        : rich === 2
+          ? getEffectNumber(entry, 'depositExtraction', 'capRichMid', 640)
+          : getEffectNumber(entry, 'depositExtraction', 'capRichLow', 380);
+    const diffAdjRaw = getEffectNumber(entry, 'depositExtraction', 'difficultyAdj', 80);
+    const diffAdj = diff === 1 ? diffAdjRaw : diff === 3 ? -diffAdjRaw : 0;
+    return clampCap(base + diffAdj);
+  }
+
+  if (hasEffect(entry, 'ruinRecycling')) {
+    return getEffectNumber(entry, 'ruinRecycling', 'maxUnits', RECYCLER_MAX_UNITS);
+  }
+
+  return MAX_ASSET_UNITS;
 }
 
 /** Effective max unit cap for an asset (always enforces RECYCLER_MAX_UNITS for recyclers, including older saves). */

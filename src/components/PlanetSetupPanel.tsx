@@ -124,6 +124,21 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
           </select>
         </label>
 
+        <label className="block text-xs space-y-1">
+          <span className="text-[#8B98A8]">Сложность экономического ИИ</span>
+          <select
+            value={cfg.aiDifficulty ?? 'standard'}
+            onChange={(e) =>
+              update('aiDifficulty', e.target.value as NonNullable<PlanetConfig['aiDifficulty']>)
+            }
+            className="w-full bg-[#141A21] border border-[#2A3441] rounded px-3 py-2 text-xs text-[#E6EDF3]"
+          >
+            <option value="relaxed">Мягкий</option>
+            <option value="standard">Стандартный</option>
+            <option value="hard">Жёсткий</option>
+          </select>
+        </label>
+
         <label className="flex items-start gap-2.5 bg-[#141A21] border border-[#2A3441] rounded px-3 py-2.5 cursor-pointer hover:border-[#8B98A8] transition-colors">
           <input
             type="checkbox"

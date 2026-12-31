@@ -1079,7 +1079,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                           matCheck.cost.hitech
                         )
                       : { ok: true, reason: undefined, roadCreditsCents: 0, roadSteel: 0 };
-                  const canAfford = creditsOk && matCheck.ok && roadCheck.ok;
+                  const canAfford = roadPlan.connected !== false;
                   const reasonText = !creditsOk
                     ? 'Недостаточно средств'
                     : !matCheck.ok

@@ -90,6 +90,7 @@ interface HexMapCanvasProps {
   targets: Set<number> | null;
   moveArrows?: UnitMoveArrow[];
   roadPreviewPath?: [number, number][] | null;
+  foundCityHighlight?: { ok: Set<string>; warn: Set<string> } | null;
   disableBoxSelect?: boolean;
   focusHex?: { x: number; y: number; seq: number } | null;
   onHexClick: (x: number, y: number, shiftKey?: boolean) => void;
@@ -171,6 +172,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   targets,
   moveArrows,
   roadPreviewPath,
+  foundCityHighlight = null,
   disableBoxSelect = false,
   focusHex,
   onHexClick,
@@ -889,6 +891,29 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             if (i === 0) ctx.moveTo(ux + shiftX, uy);
             else ctx.lineTo(ux + shiftX, uy);
           });
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Found-city placement mode highlight overlay.
+    if (foundCityHighlight) {
+      ctx.save();
+      for (const tile of state.tiles) {
+        const key = hexKey(tile.x, tile.y);
+        const isOk = foundCityHighlight.ok.has(key);
+        const isWarn = !isOk && foundCityHighlight.warn.has(key);
+        if (!isOk && !isWarn) continue;
+        const [baseCx, cy] = hexCenter(tile.x, tile.y);
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          drawHexPath(ctx, cx, cy, HEX_SIZE - 2);
+          ctx.fillStyle = isOk ? 'rgba(34, 197, 94, 0.28)' : 'rgba(245, 158, 11, 0.18)';
+          ctx.fill();
+          ctx.strokeStyle = isOk ? '#22C55E' : '#F59E0B';
+          ctx.lineWidth = 2;
           ctx.stroke();
         }
       }
@@ -1744,6 +1769,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     targets,
     moveArrows,
     roadPreviewPath,
+    foundCityHighlight,
     buildingLayouts,
     riverEdgeSet,
     cityKeys,

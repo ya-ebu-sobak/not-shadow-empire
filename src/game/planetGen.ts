@@ -1,6 +1,4 @@
 import {
-  DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
-  DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
   FOREST_BASE_TIMBER,
   FOREST_INTERIOR_MAX_MULT,
   MAP_SIZES,
@@ -9,7 +7,7 @@ import {
   TERRAIN_MOVE_COST,
   WORKFORCE_PARTICIPATION,
 } from './constants';
-import { makeEmptyWarehouse, splitStockUnits, toStockUnits } from './warehouse';
+import { createCityRecord } from './cityInit';
 import {
   createRng,
   DIRS_ODD_R,
@@ -63,151 +61,7 @@ function makeInitialCity(
   pop: number,
   r: () => number
 ): City {
-  // No starting housing assets/buildings: base city cap + dynamic ruins bonus cover early population.
-  // The housing catalog entry remains available for future research-gated construction.
-  const housing = 0;
-  const hospital = 0;
-  const security_hq = 0;
-  const entertainment_hub = 0;
-  const warehouse = 0;
-  const city_logistics = 0;
-  const cityBuildings = {
-    housing,
-    hospital,
-    security_hq,
-    entertainment_hub,
-    city_logistics,
-    warehouse,
-    hitech_fab: 0,
-    consumer_goods_factory: 0,
-  };
-  const neutralJobs = 0;
-  // Keep neutral starting stocks close to the old per-city scale despite larger populations.
-  const neutralStockScale = (pop / 15000) * (0.85 + r() * 0.3);
-  const availableWorkers = Math.round(pop * WORKFORCE_PARTICIPATION);
-  const publicJobs = isCapital ? 1000 : 0; // starter recycler (500) + starter truck_station (500)
-  const privateJobs = isCapital ? 500 : neutralJobs;
-  const startingCitizenCredits = isCapital
-    ? Math.max(1, Math.round(650 * (pop / 15000)))
-    : owner === -1
-      ? Math.round((pop / 1000) * (28 + r() * 20))
-      : 280;
-  const startingRegionalPool = isCapital
-    ? 200
-    : owner === -1
-      ? Math.max(380, Math.round((pop / 1000) * (42 + r() * 22)))
-      : 80;
-  const warehouseMap = makeEmptyWarehouse();
-  if (owner === -1) {
-    const neutralStock: Partial<Record<string, number>> = {
-      iron: 0,
-      water: 50 * neutralStockScale,
-      coal: 0,
-      oil: 0,
-      rare: 0,
-      uranium: 0,
-      food: 65 * neutralStockScale,
-      fuel: 10 * neutralStockScale,
-      steel: Math.max(115, 105 * neutralStockScale),
-      goods: Math.max(10, 15 * neutralStockScale),
-      ammo: 0,
-      hitech: 0,
-    };
-    // Initial neutral private stock is split across the three social class keys (no state key).
-    for (const [res, qty] of Object.entries(neutralStock)) {
-      if (!qty || qty <= 0) continue;
-      const split = splitStockUnits(toStockUnits(qty), { workers: 75, specialists: 20, elites: 5 }, [
-        'workers',
-        'specialists',
-        'elites',
-      ]);
-      warehouseMap[res as keyof typeof warehouseMap].workers = split.workers;
-      warehouseMap[res as keyof typeof warehouseMap].specialists = split.specialists;
-      warehouseMap[res as keyof typeof warehouseMap].elites = split.elites;
-    }
-  }
-  return {
-    id,
-    name,
-    x,
-    y,
-    owner,
-    isCapital,
-    pop,
-    qol: isCapital ? 18 : 15,
-    civTier: 0,
-    health: isCapital ? 13 : 10,
-    safety: isCapital ? 11 : 6,
-    entertainment: isCapital ? 9 : 6,
-    qolBreakdown: {
-      foodScore: 7,
-      waterScore: 6,
-      housingScore: isCapital ? 7 : 5,
-      supplyScore: 6,
-      healthScore: 3,
-      safetyScore: isCapital ? 3 : 1,
-      entertainmentScore: isCapital ? 2 : 1,
-      squalorPenalty: 16,
-    },
-    demographics: {
-      births: 0,
-      deaths: 0,
-      overcrowdingDeaths: 0,
-      starvationDeaths: 0,
-      waterShortageDeaths: 0,
-      heatingFuelDeaths: 0,
-      affordabilityDeaths: 0,
-      foodPhysicalDeficit: 0,
-      foodAffordabilityDeficit: 0,
-      migrationIn: 0,
-      netChange: 0,
-    },
-    workerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
-    specialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
-    policy: {
-      incomeTaxRate: 0,
-      salesTaxRate: 0,
-      subsidyPerTurn: 0,
-      publicWorkerWageMarket: true,
-      publicSpecialistWageMarket: true,
-      publicWorkerWageCents: DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
-      publicSpecialistWageCents: DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
-      stateEssentialSupplyEnabled: false,
-      stateEssentialSupplySharePct: 0,
-    },
-    privateEco: {
-      // Preserve 650 starting credits per 15,000 residents (stored authoritatively in integer cents).
-      citizenCredits: startingCitizenCredits,
-      regionalPool: startingRegionalPool,
-      citizenCreditsCents: startingCitizenCredits * 100,
-      regionalPoolCents: startingRegionalPool * 100,
-      lastWagesPaidPublic: 0,
-      lastWagesPaidPrivate: 0,
-      lastIncomeTax: 0,
-      lastSalesTax: 0,
-      lastPrivateRevenue: 0,
-      lastPrivateSavings: 0,
-      publicWorkers: Math.min(availableWorkers, publicJobs),
-      privateWorkers: Math.min(Math.max(0, availableWorkers - publicJobs), privateJobs),
-      publicJobsNeeded: publicJobs,
-      privateJobsNeeded: privateJobs,
-      availableWorkers,
-      unemployed: Math.max(0, availableWorkers - publicJobs - privateJobs),
-      openJobs: 0,
-      privateBuildingsCount: isCapital ? 1 : 0,
-      privateConfidence: 65,
-      lastPrivateProjectNote: null,
-    },
-    builtUnitTurn: 0,
-    builtBuildingTurn: 0,
-    buildings: cityBuildings,
-    warehouse: warehouseMap,
-    overflowMode: 'block',
-    autoOrderConfig: { enabled: true, criticalTurns: 3, normalTurns: 2 },
-    avgConsumption: {},
-    pausedBuildings: {},
-    construction: null,
-  };
+  return createCityRecord({ id, name, x, y, owner, isCapital, pop, rng: r });
 }
 
 function makeDeposit(

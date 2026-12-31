@@ -195,6 +195,8 @@ export interface PropertyAsset {
   /** Consecutive turns investmentBufferCents > 0 stayed unspent with no active expansion plan or new deposit. */
   bufferIdleTurns?: number;
   builtTurn: number;
+  /** Extra loss-pause protection window (turns after builtTurn) for starter assets of a newly founded city. */
+  lossGraceTurns?: number;
   /** Turn of the most recent expansion of this asset (blocks further expansion for ASSET_EXPAND_COOLDOWN_TURNS). */
   lastExpandedTurn?: number;
   /** Turn when a staged open construction completed into this asset (prevents duplicate same-turn opens). */
@@ -684,6 +686,14 @@ export interface AssetConstruction {
   seq: number;
   /** Whether private AI co-investment used multiple classes. */
   hasCoInvestors?: boolean;
+  /** Last turn when staged-open co-investment was fully rolled back due to a construction material deficit. */
+  coInvestMaterialBlockedTurn?: number;
+  /** Construction material whose deficit suspended repeat staged-open co-investment. */
+  coInvestMaterialBlockedResource?: PhysicalResourceKey;
+  /** Market price of the blocked material when co-investment was suspended. */
+  coInvestMaterialBlockedPriceCents?: number;
+  /** Accessible stock of the blocked material when co-investment was suspended. */
+  coInvestMaterialBlockedAvailUnits?: number;
   roadPlan?: {
     pathTiles: { x: number; y: number }[];
     neededTiles: { x: number; y: number }[];
@@ -786,6 +796,13 @@ export interface SectorLossCloseState {
   reason: string;
   /** Turn until which reopening the same sector in this city is blocked (exclusive). */
   cooldownUntilTurn: number;
+}
+
+export interface CityBootstrapSupport {
+  turnsLeft: number;
+  allowanceCentsPerTurn: number;
+  prevEssentialSupplyEnabled?: boolean;
+  prevEssentialSupplySharePct?: number;
 }
 
 export interface City {
@@ -903,6 +920,54 @@ export interface City {
   pendingDemolishes?: Partial<Record<CityBuildingType, number>>;
   neutralArmy?: NeutralCityArmy;
   construction: CityConstructionProject | null;
+  /** Temporary founding support: cash allowance and policy bootstrap state. */
+  bootstrapSupport?: CityBootstrapSupport;
+}
+
+export interface FoundCityPopSource {
+  cityId: string;
+  workers: number;
+  specialists: number;
+  elites: number;
+  walletShare: {
+    workers?: { num: number; den: number };
+    specialists?: { num: number; den: number };
+    elites?: { num: number; den: number };
+  };
+}
+
+export interface FoundCityRoadEdge {
+  a: [number, number];
+  b: [number, number];
+}
+
+export interface FoundCityProject {
+  id: string;
+  faction: number;
+  x: number;
+  y: number;
+  entryId: string;
+  anchorCityId: string;
+  turnsDone: number;
+  turnsTotal: number;
+  popRequired: number;
+  popSources: FoundCityPopSource[];
+  cost: ResourceCost;
+  /** Road construction cost included in the project budget (credits/materials). */
+  roadCost?: ResourceCost;
+  /** Pre-planned road edges connecting the new city to the supplier network and starter assets. */
+  roadEdges?: FoundCityRoadEdge[];
+  supplyCost: ResourceCost;
+  requiredMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  reservedMaterials: Partial<Record<PhysicalResourceKey, number>>;
+  reservedByOwner: ReservedMaterialsByOwner;
+  reservedSupplies: Partial<Record<PhysicalResourceKey, number>>;
+  supplyReservedByOwner: ReservedMaterialsByOwner;
+  procurementCredits: number;
+  supplyProcurementCredits: number;
+  supplyCityId: string;
+  /** Turn when the project was started; used for deterministic naming previews. */
+  createdTurn?: number;
 }
 
 export interface Village {
@@ -1379,6 +1444,8 @@ export interface LogisticsSnapshot {
   disconnectedCount: number;
 }
 
+export type AiDifficulty = 'relaxed' | 'standard' | 'hard';
+
 export interface PlanetConfig {
   seed: number;
   size: 0 | 1 | 2;
@@ -1389,6 +1456,8 @@ export interface PlanetConfig {
   debugLogEnabled?: boolean;
   noEnemies?: boolean;
   noNeutrals?: boolean;
+  /** Optional AI economic profile scaling; absent means 'standard'. */
+  aiDifficulty?: AiDifficulty;
 }
 
 export interface PlayerSlot {
@@ -1424,6 +1493,30 @@ export interface LootRegion {
   maxLoot: number;
   regenPerTurn: number;
   hasVillage: boolean;
+}
+
+export interface AiDecisionOption {
+  id: string;
+  kind: string;
+  utility?: number;
+  summary?: string;
+}
+
+export interface AiDecisionRejection {
+  id: string;
+  reason: string;
+}
+
+export interface AiDecisionRecord {
+  turn: number;
+  faction: number;
+  profile: string;
+  needId: string | null;
+  options: AiDecisionOption[];
+  chosen: string | null;
+  rejected: AiDecisionRejection[];
+  budgets: Record<string, number>;
+  note?: string;
 }
 
 export interface GameState {
@@ -1487,6 +1580,14 @@ export interface GameState {
   banditGangs?: BanditGang[];
   lootRegions?: LootRegion[];
   debugLog?: DebugEconomyLog;
+  /** Bounded structural journal of economic AI decisions (debug/audit). */
+  aiDecisionJournal?: AiDecisionRecord[];
+  /** Active staged new-city founding projects. */
+  foundCityProjects?: FoundCityProject[];
+  /** Monotonic counter for generated city ids (city-<n>). */
+  nextCityId?: number;
+  /** Monotonic counter for found-city project ids (fp-<n>). */
+  nextFoundCityProjectId?: number;
   log: string[];
   winner: number | null;
 }
@@ -1809,6 +1910,8 @@ export interface DebugActionEvent {
 export interface DebugEconomyLog {
   turnEntries: DebugTurnLogEntry[];
   actionEvents: DebugActionEvent[];
+  /** Bounded structural journal copy of AI economic decisions for debug exports. */
+  aiDecisions?: AiDecisionRecord[];
   nextEntryId: number;
   nextEventId: number;
   droppedTurns: number;
@@ -1840,8 +1943,10 @@ export type GameAction =
       projectId?: string;
     }
   | { type: 'BUILD_ROAD'; x: number; y: number; tier: RoadTier; material?: BuildMaterial; connectTo?: [number, number][] }
-  | { type: 'BUILD_ROAD_PATH'; path: [number, number][]; tier: RoadTier; material?: BuildMaterial }
+  | { type: 'BUILD_ROAD_PATH'; path: [number, number][]; tier: RoadTier; material?: BuildMaterial; owner?: OwnerKey }
   | { type: 'BUILD_CITY'; cityId: string; building: CityBuildingType; material?: BuildMaterial }
+  | { type: 'FOUND_CITY'; x: number; y: number; entryId?: string }
+  | { type: 'CANCEL_FOUND_CITY'; projectId: string }
   | { type: 'TOGGLE_PAUSE_CITY_BUILDING'; cityId: string; building: CityBuildingType; delta: -1 | 1 }
   | { type: 'SET_CITY_BUILDING_RATE'; cityId: string; building: CityBuildingType; delta: -10 | 10 }
   | { type: 'CANCEL_DEMOLISH_CITY_BUILDING'; cityId: string; building: CityBuildingType }

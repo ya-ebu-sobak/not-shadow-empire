@@ -2472,6 +2472,7 @@ export function buildDebugLogJson(state: GameState): string {
       seed: state.config.seed,
       turn: state.turn,
       exportedAt: new Date().toISOString(),
+      aiDecisionJournal: state.aiDecisionJournal ?? [],
       // Authoritative PropertyAsset diagnostics (integer cents; legacy float wallets are retained only for compatibility).
       moneyAudit: {
         lastMoneyDriftCents: state.lastMoneyDriftCents ?? 0,

@@ -1,4 +1,4 @@
-import {
+﻿import {
   ARTISANAL_AMMO_CREDITS_PER_10,
   ARTISANAL_AMMO_STEEL_PER_UNIT,
   ARTISANAL_AMMO_STEP,
@@ -177,6 +177,19 @@ import {
   splitBuilderWageCents,
 } from './wages';
 import { isPoliceAsset } from './security';
+import {
+  applyProcurementCost,
+  ensurePrivateMarketFields,
+  findRegionCityForTile,
+  payBuilderWages,
+  refundProjectWithWages,
+  reserveProjectMaterialsInSectorCity,
+  validateBuildRoad,
+} from './commands/economy/shared';
+import type { CommandResult, CommandContext, EconomicCommandAction } from './commands/types';
+import { executeEconomicCommand, isEconomicCommand } from './commands/economy';
+
+export { validateBuildRoad } from './commands/economy/shared';
 import type {
   AssetSector,
   BuildMaterial,
@@ -300,6 +313,38 @@ function handleRemovedUnits(state: GameState, removedIds: Set<number>): void {
   syncHqInvariants(state);
 }
 
+function attachOptionalFoundCityFields(state: GameState): void {
+  if (state.foundCityProjects === undefined) {
+    Object.defineProperty(state, 'foundCityProjects', {
+      value: [],
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (state.nextCityId === undefined) {
+    let max = 1;
+    for (const c of state.cities ?? []) {
+      const m = /^(?:city|cap|neu)-(\d+)$/.exec(c.id);
+      if (m) max = Math.max(max, Number(m[1]) + 1);
+    }
+    Object.defineProperty(state, 'nextCityId', {
+      value: max,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (state.nextFoundCityProjectId === undefined) {
+    Object.defineProperty(state, 'nextFoundCityProjectId', {
+      value: 1,
+      enumerable: false,
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+
 export function createSetupState(prevConfig?: PlanetConfig): GameState {
   const config: PlanetConfig = prevConfig ?? {
     seed: Math.floor(Math.random() * 1_000_000_000),
@@ -320,7 +365,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     color: FACTION_COLORS[i],
   }));
 
-  return {
+  const setupState: GameState = {
     version: STATE_VERSION,
     phase: 'setup',
     config,
@@ -365,6 +410,8 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     log: ['Настройте параметры планеты и нажмите «Начать колонизацию».'],
     winner: null,
   };
+  attachOptionalFoundCityFields(setupState);
+  return setupState;
 }
 
 export function startGameState(state: GameState): GameState {
@@ -484,37 +531,10 @@ export function startGameState(state: GameState): GameState {
   ensureLootRegionsAndGangs(next);
   spawnInitialRaiders(next);
   syncHqInvariants(next);
+  attachOptionalFoundCityFields(next);
   return next;
 }
 
-export function validateBuildRoad(
-  state: GameState,
-  tile: HexTile,
-  tier: RoadTier,
-  faction: number,
-  allowEngineerFrontier = false,
-  material: BuildMaterial = 'steel'
-): { ok: boolean; reason?: string } {
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) {
-    return { ok: false, reason: 'Непроходимый рельеф' };
-  }
-  if (tile.road >= tier) {
-    return { ok: false, reason: 'Дорога этого или выше уровня уже есть' };
-  }
-  if (tile.roadProject && (tile.roadProject.targetRoad ?? 0) >= tier) {
-    return { ok: false, reason: 'Дорога уже строится' };
-  }
-  if (tile.owner !== faction) {
-    return { ok: false, reason: 'Дороги можно строить только на своей территории' };
-  }
-  void allowEngineerFrontier;
-  const spec = getRoadBuildSpec(tier, tier === 1 ? material : 'steel');
-  const creditsNeed = spec.cost.derived?.credits ?? 0;
-  if (getWalletBalanceCents(state, { kind: 'state', faction }) + 1e-6 < toCents(creditsNeed)) {
-    return { ok: false, reason: 'Недостаточно кредитов для дороги' };
-  }
-  return { ok: true };
-}
 
 export function computeVisibility(state: GameState, viewerFaction: number): Set<string> {
   const vis = new Set<string>();
@@ -603,448 +623,6 @@ function checkVictoryCondition(state: GameState): void {
   } else if (aliveAny.length === 0 && aliveWithCities.length === 0) {
     state.winner = null;
   }
-}
-
-function findRegionCityForTile(
-  state: GameState,
-  faction: number,
-  x: number,
-  y: number,
-  preferredCityId?: string
-) {
-  if (preferredCityId) {
-    const pref = state.cities.find((c) => c.id === preferredCityId && c.owner === faction);
-    if (pref) return pref;
-  }
-  const tile = state.tiles[y * state.width + x];
-  if (tile?.regionCityId) {
-    const reg = state.cities.find((c) => c.id === tile.regionCityId && c.owner === faction);
-    if (reg) return reg;
-  }
-  const owned = state.cities.filter((c) => c.owner === faction);
-  if (owned.length === 0) return null;
-  return owned.reduce((best, c) =>
-    hexDistance(x, y, c.x, c.y, state.width) < hexDistance(x, y, best.x, best.y, state.width) ? c : best
-  );
-}
-
-function payBuilderWages(
-  state: GameState,
-  faction: number,
-  x: number,
-  y: number,
-  credits: number,
-  preferredCityId?: string,
-  reason = 'builder_wages'
-): string | undefined {
-  const city = findRegionCityForTile(state, faction, x, y, preferredCityId);
-  if (!city) return undefined;
-  const amountCents = toCents(credits);
-  if (amountCents > 0) {
-    ensureStateMoneyCents(state);
-    state.lastTransferLedger ??= [];
-    transferBuilderWages(
-      state,
-      city,
-      { kind: 'state', faction },
-      amountCents,
-      reason,
-      { capToAvailable: true, ledger: state.lastTransferLedger }
-    );
-  }
-  return city.id;
-}
-
-function ensurePrivateMarketFields(state: GameState): void {
-  if (!state.privateStockpiles) {
-    state.privateStockpiles = state.players.map(() => createEmptyPrivateStockpile());
-  }
-  if (!state.autoProcurePrivate) {
-    state.autoProcurePrivate = state.players.map(() => true);
-  }
-  if (!state.autoProcureEnergy) {
-    state.autoProcureEnergy = state.players.map(() => true);
-  }
-  if (!state.autoProcureLogistics) {
-    state.autoProcureLogistics = state.players.map(() => true);
-  }
-  if (!state.autoTradeRules) {
-    state.autoTradeRules = state.players.map((p) => createDefaultAutoTradeRules(p?.isAI));
-  }
-  for (let i = 0; i < state.players.length; i++) {
-    if (!state.privateStockpiles[i]) state.privateStockpiles[i] = createEmptyPrivateStockpile();
-    if (state.autoProcurePrivate[i] === undefined) state.autoProcurePrivate[i] = true;
-    if (state.autoProcureEnergy[i] === undefined) state.autoProcureEnergy[i] = true;
-    if (state.autoProcureLogistics[i] === undefined) state.autoProcureLogistics[i] = true;
-    if (!state.autoTradeRules[i]) {
-      state.autoTradeRules[i] = createDefaultAutoTradeRules(state.players[i]?.isAI);
-    }
-  }
-}
-
-function applyProcurementCost(
-  state: GameState,
-  faction: number,
-  cost: ResourceCost,
-  x: number,
-  y: number,
-  preferredCityId?: string
-): ReturnType<typeof resolveCostWithProcurement> | null {
-  ensurePrivateMarketFields(state);
-  const ownedCities = state.cities.filter((c) => c.owner === faction);
-  for (const c of ownedCities) ensureCityStocks(c);
-  syncFactionStockpilesFromCities(state, faction);
-
-  const privStock = getPrivateStockpile(state, faction);
-  const autoProc = isAutoProcureEnabled(state, faction);
-  const anchorCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
-  const proc = resolveCostWithProcurement(state.stockpiles[faction], privStock, cost, autoProc, anchorCity);
-  if (!proc.affordable) return null;
-
-  const orderedCities = [...ownedCities].sort((a, b) => {
-    if (anchorCity && a.id === anchorCity.id) return -1;
-    if (anchorCity && b.id === anchorCity.id) return 1;
-    const ra = anchorCity ? findLogisticsRoute(state, [a.x, a.y], [anchorCity.x, anchorCity.y], faction) : null;
-    const rb = anchorCity ? findLogisticsRoute(state, [b.x, b.y], [anchorCity.x, anchorCity.y], faction) : null;
-    if (ra && !rb) return -1;
-    if (!ra && rb) return 1;
-    if (ra && rb && ra.turns !== rb.turns) return ra.turns - rb.turns;
-    return hexDistance(x, y, a.x, a.y, state.width) - hexDistance(x, y, b.x, b.y, state.width);
-  });
-
-  interface PlannedSlice {
-    city: City;
-    resource: PhysicalResourceKey;
-    sellerKey: OwnerKey;
-    units: number;
-    priceCents: number;
-    costCents: number;
-  }
-  const statePlan: PlannedSlice[] = [];
-  const privatePlan: PlannedSlice[] = [];
-
-  const planFromKeys = (
-    target: PlannedSlice[],
-    city: City,
-    resource: PhysicalResourceKey,
-    remaining: number,
-    keys: OwnerKey[]
-  ): number => {
-    const priceCents = getCityMarketPriceCents(city, resource);
-    for (const sellerKey of keys) {
-      if (remaining <= 0) break;
-      const avail = getWarehouseQty(city, resource, sellerKey);
-      const take = Math.min(avail, remaining);
-      if (take <= 0) continue;
-      target.push({
-        city,
-        resource,
-        sellerKey,
-        units: take,
-        priceCents,
-        costCents: calcCostCents(take, priceCents),
-      });
-      remaining -= take;
-    }
-    return remaining;
-  };
-
-  const publicMatMap = extractPhysicalCostMap(proc.stateCost);
-  for (const r of PHYSICAL_RESOURCE_KEYS) {
-    let remUnits = toStockUnits(publicMatMap[r] ?? 0);
-    if (remUnits <= 0) continue;
-    for (const c of orderedCities) {
-      if (remUnits <= 0) break;
-      remUnits = planFromKeys(statePlan, c, r, remUnits, ['state']);
-    }
-    if (remUnits > 0) return null;
-  }
-
-  const privateMatMap = extractPhysicalCostMap(proc.privateCost);
-  for (const r of PHYSICAL_RESOURCE_KEYS) {
-    let remUnits = toStockUnits(privateMatMap[r] ?? 0);
-    if (remUnits <= 0) continue;
-    for (const c of orderedCities) {
-      if (remUnits <= 0) break;
-      const privateKeys = PRIVATE_OWNER_ORDER.filter(
-        (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state }).includes(k)
-      );
-      remUnits = planFromKeys(privatePlan, c, r, remUnits, privateKeys);
-    }
-    if (remUnits > 0) return null;
-  }
-
-  const baseCredits = cost.derived?.credits ?? 0;
-  const baseCents = toCents(baseCredits);
-  const plannedPrivateCents = privatePlan.reduce((sum, slice) => sum + slice.costCents, 0);
-  const totalCents = baseCents + plannedPrivateCents;
-  ensureStateMoneyCents(state);
-  if (getWalletBalanceCents(state, { kind: 'state', faction }) < totalCents) {
-    return null;
-  }
-
-  state.lastTransferLedger ??= [];
-  const stateWallet: WalletRef = { kind: 'state', faction };
-
-  // State-owned materials are consumed through internal settlements (treasury -> treasury, no money moves).
-  for (const slice of statePlan) {
-    tradeStockAtomic(state, {
-      cityId: slice.city.id,
-      resource: slice.resource,
-      qtyUnitsFixed: slice.units,
-      sellerKey: 'state',
-      buyerWallet: stateWallet,
-      consume: true,
-      unitPriceCents: slice.priceCents,
-      reason: `b2g_procure_state:${slice.resource}`,
-      ledger: state.lastTransferLedger,
-    });
-  }
-
-  let actualPrivateBuyCents = 0;
-  for (const slice of privatePlan) {
-    const res = tradeStockAtomic(state, {
-      cityId: slice.city.id,
-      resource: slice.resource,
-      qtyUnitsFixed: slice.units,
-      sellerKey: slice.sellerKey,
-      buyerWallet: stateWallet,
-      consume: true,
-      unitPriceCents: slice.priceCents,
-      reason: 'b2g_procure',
-      ledger: state.lastTransferLedger,
-    });
-    if (res.movedUnits <= 0) continue;
-    actualPrivateBuyCents += res.paidCents;
-    const paidCredits = fromCents(res.paidCents);
-    slice.city.privateEco.lastStateSalesRevenue = Number(
-      ((slice.city.privateEco.lastStateSalesRevenue ?? 0) + paidCredits).toFixed(2)
-    );
-    const movedDisplay = fromStockUnits(res.movedUnits);
-    recordCityMarketTrade(slice.city, slice.resource, 'private', 'sell', movedDisplay, paidCredits);
-    recordCityMarketTrade(slice.city, slice.resource, 'public', 'buy', movedDisplay, paidCredits);
-  }
-
-  // Note: baseCredits are transferred separately by the caller via payBuilderWages()
-  // so every cent moves strictly from treasury to citizens (no silent destruction/creation).
-  syncFactionStockpilesFromCities(state, faction);
-  return {
-    ...proc,
-    procurementCredits: fromCents(actualPrivateBuyCents),
-    totalStateCredits: fromCents(baseCents + actualPrivateBuyCents),
-  };
-}
-
-function reserveProjectMaterialsInSectorCity(
-  state: GameState,
-  faction: number,
-  cost: ResourceCost,
-  x: number,
-  y: number,
-  preferredCityId?: string,
-  onSite = false
-): {
-  ok: boolean;
-  supplyCityId?: string;
-  requiredMaterials: Partial<Record<PhysicalResourceKey, number>>;
-  reservedMaterials: Partial<Record<PhysicalResourceKey, number>>;
-  reservedByOwner: ReservedMaterialsByOwner;
-  deliveredMaterials: Partial<Record<PhysicalResourceKey, number>>;
-  procurementCredits: number;
-} {
-  ensurePrivateMarketFields(state);
-  ensureStateMoneyCents(state);
-  const supplyCity = findRegionCityForTile(state, faction, x, y, preferredCityId);
-  if (supplyCity) ensureCityStocks(supplyCity);
-  const baseCredits = cost.derived?.credits ?? 0;
-  const baseCents = toCents(baseCredits);
-  if (getWalletBalanceCents(state, { kind: 'state', faction }) < baseCents) {
-    return {
-      ok: false,
-      requiredMaterials: {},
-      reservedMaterials: {},
-      reservedByOwner: {},
-      deliveredMaterials: {},
-      procurementCredits: 0,
-    };
-  }
-
-  const reqMap = extractPhysicalCostMap(cost);
-  const reserved: Partial<Record<PhysicalResourceKey, number>> = {};
-  const reservedByOwner: ReservedMaterialsByOwner = {};
-  let procurementCents = 0;
-  const autoProc = isAutoProcureEnabled(state, faction);
-  state.lastTransferLedger ??= [];
-  const stateWallet: WalletRef = { kind: 'state', faction };
-
-  const recordReserve = (r: PhysicalResourceKey, ownerKey: OwnerKey, displayQty: number) => {
-    if (displayQty <= 0) return;
-    reserved[r] = Number(((reserved[r] ?? 0) + displayQty).toFixed(2));
-    if (!reservedByOwner[r]) reservedByOwner[r] = {};
-    reservedByOwner[r]![ownerKey] = Number(((reservedByOwner[r]![ownerKey] ?? 0) + displayQty).toFixed(2));
-  };
-
-  if (supplyCity) {
-    for (const r of PHYSICAL_RESOURCE_KEYS) {
-      const req = reqMap[r] ?? 0;
-      if (req <= 0.001) continue;
-      let remainingUnits = toStockUnits(req);
-      const priceCents = getCityMarketPriceCents(supplyCity, r);
-
-      const stateTake = Math.min(getWarehouseQty(supplyCity, r, 'state'), remainingUnits);
-      if (stateTake > 0) {
-        const res = tradeStockAtomic(state, {
-          cityId: supplyCity.id,
-          resource: r,
-          qtyUnitsFixed: stateTake,
-          sellerKey: 'state',
-          buyerWallet: stateWallet,
-          consume: true,
-          unitPriceCents: priceCents,
-          reason: `b2g_project_reserve:${r}:state`,
-          ledger: state.lastTransferLedger,
-        });
-        if (res.movedUnits > 0) {
-          recordReserve(r, 'state', fromStockUnits(res.movedUnits));
-          remainingUnits -= res.movedUnits;
-        }
-      }
-
-      if (remainingUnits > 0 && autoProc) {
-        const privateKeys = PRIVATE_OWNER_ORDER.filter(
-          (k): k is SocialClassKey => getLiveOwnerKeys(supplyCity, { includeState: false, state }).includes(k)
-        );
-        for (const sellerKey of privateKeys) {
-          if (remainingUnits <= 0) break;
-          const avail = getWarehouseQty(supplyCity, r, sellerKey);
-          if (avail <= 0) continue;
-          const budget = Math.max(
-            0,
-            getWalletBalanceCents(state, stateWallet) - baseCents - procurementCents
-          );
-          if (budget <= 0) break;
-          const res = tradeStockAtomic(state, {
-            cityId: supplyCity.id,
-            resource: r,
-            qtyUnitsFixed: Math.min(avail, remainingUnits),
-            sellerKey,
-            buyerWallet: stateWallet,
-            consume: true,
-            unitPriceCents: priceCents,
-            reason: `b2g_project_procure:${r}:${sellerKey}`,
-            ledger: state.lastTransferLedger,
-            maxBuyerSpendCents: budget,
-          });
-          if (res.movedUnits <= 0) continue;
-          remainingUnits -= res.movedUnits;
-          procurementCents += res.paidCents;
-          recordReserve(r, sellerKey, fromStockUnits(res.movedUnits));
-          const paidCredits = fromCents(res.paidCents);
-          if (paidCredits > 0) {
-            supplyCity.privateEco.lastStateSalesRevenue = Number(
-              ((supplyCity.privateEco.lastStateSalesRevenue ?? 0) + paidCredits).toFixed(2)
-            );
-            recordCityMarketTrade(supplyCity, r, 'private', 'sell', fromStockUnits(res.movedUnits), paidCredits);
-            recordCityMarketTrade(supplyCity, r, 'public', 'buy', fromStockUnits(res.movedUnits), paidCredits);
-          }
-        }
-      }
-    }
-  }
-
-  // Note: baseCredits are transferred separately by the caller via payBuilderWages()
-  const delivered: Partial<Record<PhysicalResourceKey, number>> = onSite ? { ...reserved } : {};
-  syncFactionStockpilesFromCities(state, faction);
-  return {
-    ok: true,
-    supplyCityId: supplyCity?.id,
-    requiredMaterials: reqMap,
-    reservedMaterials: reserved,
-    reservedByOwner,
-    deliveredMaterials: delivered,
-    procurementCredits: fromCents(procurementCents),
-  };
-}
-
-function refundProjectWithWages(
-  state: GameState,
-  faction: number,
-  cost: ResourceCost,
-  turnsDone: number,
-  turnsTotal: number,
-  x: number,
-  y: number,
-  regionCityId?: string,
-  opts?: {
-    projectId?: string;
-    reservedMaterials?: Partial<Record<PhysicalResourceKey, number>>;
-    reservedByOwner?: ReservedMaterialsByOwner;
-    ownerKey?: OwnerKey;
-  }
-): void {
-  const city =
-    findRegionCityForTile(state, faction, x, y, regionCityId) ??
-    state.cities.find((c) => c.owner === faction);
-  const unspentShare = turnsDone <= 0 ? 1 : Math.max(0, 1 - turnsDone / Math.max(1, turnsTotal));
-
-  // Cancel any in-transit cargo shipments for this project and refund prepaid credits + cargo to source
-  if (opts?.projectId && state.cargoShipments?.length) {
-    const kept = [];
-    for (const s of state.cargoShipments) {
-      if (s.faction === faction && s.targetProjectId === opts.projectId) {
-        refundAndCancelCargoShipment(state, s, city ?? undefined);
-      } else {
-        kept.push(s);
-      }
-    }
-    state.cargoShipments = kept;
-  }
-
-  const defaultOwner: OwnerKey = opts?.ownerKey ?? 'state';
-  const matSource = opts?.reservedMaterials ?? extractPhysicalCostMap(cost);
-  if (city) {
-    ensureCityStocks(city);
-    const perOwner: ReservedMaterialsByOwner = {};
-    if (opts?.reservedByOwner && Object.keys(opts.reservedByOwner).length > 0) {
-      for (const [r, byOwner] of Object.entries(opts.reservedByOwner) as Array<
-        [PhysicalResourceKey, Partial<Record<OwnerKey, number>>]
-      >) {
-        perOwner[r] = { ...(byOwner ?? {}) };
-      }
-    } else {
-      for (const r of PHYSICAL_RESOURCE_KEYS) {
-        const qty = matSource[r] ?? 0;
-        if (qty > 0.001) perOwner[r] = { [defaultOwner]: qty };
-      }
-    }
-    for (const [r, byOwner] of Object.entries(perOwner) as Array<
-      [PhysicalResourceKey, Partial<Record<OwnerKey, number>>]
-    >) {
-      for (const [ownerKey, qty] of Object.entries(byOwner ?? {}) as Array<[OwnerKey, number]>) {
-        const amt = Number(((qty ?? 0) * unspentShare).toFixed(2));
-        if (amt <= 0.01) continue;
-        const units = toStockUnits(amt);
-        if (units > 0) addResourceToCityWarehouse(state, city, ownerKey, r, units, true);
-      }
-    }
-  }
-
-  const credits = cost.derived?.credits ?? 0;
-  if (credits > 0 && city) {
-    ensureStateMoneyCents(state);
-    state.lastTransferLedger ??= [];
-    const totalRefund = toCents(credits * unspentShare);
-    const { workersCents, specialistsCents } = splitBuilderWageCents(totalRefund);
-    refundBuilderWages(
-      state,
-      city,
-      { kind: 'state', faction },
-      { paidCents: totalRefund, workersPaidCents: workersCents, specialistsPaidCents: specialistsCents },
-      'project_refund_wages',
-      { ledger: state.lastTransferLedger }
-    );
-  }
-  syncFactionStockpilesFromCities(state, faction);
 }
 
 function applyResolvedBattle(
@@ -2187,129 +1765,12 @@ function advanceUnitMoveQueue(next: GameState, unit: Unit): boolean {
   return movedAny;
 }
 
-function runBasicAI(state: GameState, faction: number): void {
+function runBasicMilitaryAI(state: GameState, faction: number): void {
   const sp = state.stockpiles[faction];
   const ownedCities = state.cities.filter((c) => c.owner === faction);
   if (ownedCities.length === 0) return;
 
-  // 1. Economic asset opening via PropertyAssets (conservation-safe transfers)
-  const depositSector = (t: HexTile): AssetSector =>
-    t.deposit!.type === 'iron'
-      ? 'iron'
-      : t.deposit!.type === 'water'
-        ? 'water'
-        : t.deposit!.type === 'coal'
-          ? 'coal'
-          : t.deposit!.type === 'oil'
-            ? 'oil'
-            : t.deposit!.type === 'rare'
-              ? 'rare'
-              : 'uranium';
-
-  const queueAiRoadPlan = (roadPlan?: ReturnType<typeof findAutoRoadPlan>) => {
-    if (!roadPlan || roadPlan.neededTiles.length === 0) return;
-    for (const roadTile of roadPlan.neededTiles) {
-      if (roadTile.roadProject || roadTile.owner !== faction) continue;
-      const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
-      const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-      const resolvedRoad = getRoadBuildSpec(1, 'steel');
-      const roadRes = reserveProjectMaterialsInSectorCity(
-        state,
-        faction,
-        resolvedRoad.cost,
-        roadTile.x,
-        roadTile.y,
-        roadTile.regionCityId ?? undefined,
-        false
-      );
-      if (!roadRes.ok) break;
-      const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
-      const roadRegionId = payBuilderWages(
-        state,
-        faction,
-        roadTile.x,
-        roadTile.y,
-        roadCredits,
-        roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined,
-        'road_wages'
-      );
-      roadTile.roadProject = {
-        id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + state.turn,
-        faction,
-        kind: 'road',
-        targetRoad: 1,
-        material: resolvedRoad.material,
-        regionCityId: roadRegionId,
-        supplyCityId: roadRes.supplyCityId ?? roadRegionId,
-        turnsDone: 0,
-        turnsTotal: resolvedRoad.buildTurns,
-        materialsTotal: computeCostMaterialWeight(resolvedRoad.cost),
-        materialsDelivered: 0,
-        requiredMaterials: roadRes.requiredMaterials,
-        reservedMaterials: roadRes.reservedMaterials,
-        reservedByOwner: roadRes.reservedByOwner,
-        ownerKey: 'state',
-        deliveredMaterials: roadRes.deliveredMaterials,
-        cost: resolvedRoad.cost,
-        roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
-      };
-    }
-  };
-
-  const hasSectorAtTile = (t: HexTile, sector: AssetSector): boolean => {
-    const tk = hexKey(t.x, t.y);
-    return state.assets.some((a) => a.hexId === tk && a.sector === sector && a.units > 0);
-  };
-
-  const getOwnerCityForTile = (t: HexTile): City | undefined =>
-    ownedCities.find((c) => c.id === t.regionCityId) ?? ownedCities[0];
-
-  const depositCandidates = state.tiles
-    .filter((t) => t.owner === faction && t.deposit && t.deposit.reserves > 0 && !hasSectorAtTile(t, depositSector(t)))
-    .map((t) => {
-      const city = getOwnerCityForTile(t);
-      const dist = city ? hexDistance(city.x, city.y, t.x, t.y, state.width) : 999;
-      return { tile: t, city, dist };
-    })
-    .filter((c): c is { tile: HexTile; city: City; dist: number } => Boolean(c.city))
-    .sort((a, b) => a.dist - b.dist);
-
-  let openedResource = false;
-  for (const cand of depositCandidates) {
-    const res = openHexAssetForOwner(state, cand.city, cand.tile, depositSector(cand.tile), 'state');
-    if (res.ok && !res.waitingForDelivery) {
-      queueAiRoadPlan(res.roadPlan);
-      reclaimTerritory(state);
-      openedResource = true;
-      break;
-    }
-    if (res.ok) {
-      openedResource = true;
-      break;
-    }
-  }
-  if (!openedResource) {
-    const forestCandidates = state.tiles
-      .filter((t) => t.owner === faction && t.terrain === 2 && (t.forestTimber ?? 0) > 0 && !hasSectorAtTile(t, 'charcoal_kiln') && !hasSectorAtTile(t, 'wood_power'))
-      .map((t) => {
-        const city = getOwnerCityForTile(t);
-        const dist = city ? hexDistance(city.x, city.y, t.x, t.y, state.width) : 999;
-        return { tile: t, city, dist };
-      })
-      .filter((c): c is { tile: HexTile; city: City; dist: number } => Boolean(c.city))
-      .sort((a, b) => a.dist - b.dist);
-    for (const cand of forestCandidates) {
-      if (shouldBlockNewCharcoalKilnOpen(state, cand.city)) continue;
-      const res = openHexAssetForOwner(state, cand.city, cand.tile, 'charcoal_kiln', 'state');
-      if (res.ok && !res.waitingForDelivery) {
-        queueAiRoadPlan(res.roadPlan);
-        reclaimTerritory(state);
-        break;
-      }
-      if (res.ok) break;
-    }
-  }
-
+  // Military AI only: economic investment decisions live in the catalog planner.
   // 2. Maintain reserves for infantry/tank
   const latestModels = getLatestFactionModels(state, faction);
   const infModel = latestModels.find((m) => m.chassis === 'inf');
@@ -2493,6 +1954,8 @@ const ECONOMIC_ACTION_TYPES = new Set<GameAction['type']>([
   'BUILD_ROAD',
   'BUILD_ROAD_PATH',
   'BUILD_CITY',
+  'FOUND_CITY',
+  'CANCEL_FOUND_CITY',
   'TOGGLE_PAUSE_CITY_BUILDING',
   'SET_CITY_BUILDING_RATE',
   'CANCEL_DEMOLISH_CITY_BUILDING',
@@ -2526,6 +1989,10 @@ function describeEconomicAction(action: GameAction): string {
       return `Трасса дороги (${action.path.length} гекс., ур. ${action.tier})`;
     case 'BUILD_CITY':
       return `Городская стройка: ${CITY_BUILDING_DEFS[action.building]?.name ?? action.building}`;
+    case 'FOUND_CITY':
+      return `Основание города [${action.x},${action.y}]`;
+    case 'CANCEL_FOUND_CITY':
+      return `Отмена основания города ${action.projectId}`;
     case 'CANCEL_CITY_PROJECT':
       return 'Отмена городской стройки';
     case 'REFIT_UNIT':
@@ -2576,10 +2043,11 @@ export function gameReducer(
   onBeforeTurnLedgerReset?: (ledger: MoneyTransferRecord[], driftCents: number) => void
 ): GameState {
   if (action.type === 'CLEAR_DEBUG_LOG') {
-    if (!state.debugLog) return state;
+    if (!state.debugLog && !(state.aiDecisionJournal?.length)) return state;
     return {
       ...state,
-      debugLog: createEmptyDebugLog(),
+      ...(state.debugLog ? { debugLog: createEmptyDebugLog() } : {}),
+      aiDecisionJournal: [],
     };
   }
   const track =
@@ -2644,362 +2112,34 @@ function gameReducerCore(
       return createSetupState(state.config);
     }
     case 'CANCEL_HEX_PROJECT': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile) return state;
-      if (action.projectKind === 'building') {
-        const idx = action.projectId
-          ? tile.buildingProjects.findIndex(
-              (p) => p.id === action.projectId && p.faction === faction && !p.fundedByPool
-            )
-          : tile.buildingProjects.findIndex((p) => p.faction === faction && !p.fundedByPool);
-        if (idx >= 0) {
-          const proj = tile.buildingProjects[idx];
-          refundProjectWithWages(
-            next,
-            faction,
-            proj.cost,
-            proj.turnsDone,
-            proj.turnsTotal,
-            tile.x,
-            tile.y,
-            proj.supplyCityId ?? proj.regionCityId ?? tile.regionCityId ?? undefined,
-            { projectId: proj.id, reservedMaterials: proj.reservedMaterials, reservedByOwner: proj.reservedByOwner, ownerKey: proj.ownerKey }
-          );
-          tile.buildingProjects.splice(idx, 1);
-          next.log.push(`Стройка объекта отменена (${tile.x}, ${tile.y})`);
-        }
-      } else if (
-        action.projectKind === 'road' &&
-        tile.roadProject?.faction === faction &&
-        !tile.roadProject.fundedByPool
-      ) {
-        const rp = tile.roadProject;
-        refundProjectWithWages(
-          next,
-          faction,
-          rp.cost,
-          rp.turnsDone,
-          rp.turnsTotal,
-          tile.x,
-          tile.y,
-          rp.supplyCityId ?? rp.regionCityId ?? tile.regionCityId ?? undefined,
-          { projectId: rp.id, reservedMaterials: rp.reservedMaterials, reservedByOwner: rp.reservedByOwner, ownerKey: rp.ownerKey }
-        );
-        tile.roadProject = null;
-        next.log.push(`Прокладка дороги отменена (${tile.x}, ${tile.y})`);
-      }
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'BUILD_ROAD': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile) return state;
-      const prefMat: BuildMaterial = action.material ?? 'steel';
-      const check = validateBuildRoad(next, tile, action.tier, faction, false, prefMat);
-      if (!check.ok) return state;
-      if (tile.roadProject && !tile.roadProject.fundedByPool) {
-        refundProjectWithWages(
-          next,
-          faction,
-          tile.roadProject.cost,
-          tile.roadProject.turnsDone,
-          tile.roadProject.turnsTotal,
-          tile.x,
-          tile.y,
-          tile.roadProject.supplyCityId ?? tile.roadProject.regionCityId ?? tile.regionCityId ?? undefined,
-          { projectId: tile.roadProject.id, reservedMaterials: tile.roadProject.reservedMaterials, reservedByOwner: tile.roadProject.reservedByOwner, ownerKey: tile.roadProject.ownerKey }
-        );
-      }
-      const roadRegionCity = findRegionCityForTile(next, faction, tile.x, tile.y, tile.regionCityId ?? undefined);
-      const resolved = resolveRoadMaterial(
-        next.stockpiles[faction],
-        action.tier,
-        prefMat,
-        getPrivateStockpile(next, faction),
-        isAutoProcureEnabled(next, faction),
-        getBuilderWageMultiplier(roadRegionCity)
-      );
-      const meta = ROAD_META[action.tier];
-      const rRes = reserveProjectMaterialsInSectorCity(
-        next,
-        faction,
-        resolved.cost,
-        tile.x,
-        tile.y,
-        tile.regionCityId ?? undefined,
-        false
-      );
-      if (!rRes.ok) return state;
-      const roadCredits = resolved.cost.derived?.credits ?? 0;
-      const rRegionId = payBuilderWages(
-        next,
-        faction,
-        tile.x,
-        tile.y,
-        roadCredits,
-        rRes.supplyCityId ?? tile.regionCityId ?? undefined,
-        'road_wages'
-      );
-      tile.roadProject = {
-        id: `r-${tile.x}-${tile.y}-${next.turn}`,
-        faction,
-        kind: 'road',
-        targetRoad: action.tier,
-        material: resolved.material,
-        regionCityId: rRegionId,
-        supplyCityId: rRes.supplyCityId ?? rRegionId,
-        turnsDone: 0,
-        turnsTotal: resolved.buildTurns,
-        materialsTotal: computeCostMaterialWeight(resolved.cost),
-        materialsDelivered: 0,
-        requiredMaterials: rRes.requiredMaterials,
-        reservedMaterials: rRes.reservedMaterials,
-        reservedByOwner: rRes.reservedByOwner,
-        ownerKey: 'state',
-        deliveredMaterials: rRes.deliveredMaterials,
-        cost: resolved.cost,
-        roadConnectTo: action.connectTo,
-      };
-      const wageNote = roadCredits > 0 ? ` · з/п жителям +${roadCredits}` : '';
-      next.log.push(`Заложена ${meta.name} (${tile.x}, ${tile.y}) · ${resolved.buildTurns} ход.${wageNote}`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'BUILD_ROAD_PATH': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const meta = ROAD_META[action.tier];
-      const prefMat: BuildMaterial = action.material ?? 'steel';
-      let queuedCount = 0;
-      let totalRoadCredits = 0;
-      const getPlannedEdgeTier = (a: HexTile, b: HexTile): number => {
-        let best = 0;
-        if (a.roadProject?.roadConnectTo?.some(([px, py]) => px === b.x && py === b.y)) {
-          best = Math.max(best, a.roadProject.targetRoad ?? 0);
-        }
-        if (b.roadProject?.roadConnectTo?.some(([px, py]) => px === a.x && py === a.y)) {
-          best = Math.max(best, b.roadProject.targetRoad ?? 0);
-        }
-        return best;
-      };
-      for (let i = 1; i < action.path.length; i++) {
-        const [px, py] = action.path[i - 1];
-        const [rx, ry] = action.path[i];
-        const prevTile = next.tiles[py * next.width + px];
-        const tile = next.tiles[ry * next.width + rx];
-        if (!prevTile || !tile) break;
-        if (getRoadEdgeTier(next.roadEdges, px, py, rx, ry) >= action.tier) continue;
-        if (getPlannedEdgeTier(prevTile, tile) >= action.tier) continue;
-        if (TERRAIN_MOVE_COST[tile.terrain] > 9 || TERRAIN_MOVE_COST[prevTile.terrain] > 9) break;
-        if (tile.owner !== faction || prevTile.owner !== faction) break;
-        if (!canClaimOrControl(tile, faction, next)) break;
-        const hostTile = !tile.roadProject?.fundedByPool
-          ? tile
-          : !prevTile.roadProject?.fundedByPool
-            ? prevTile
-            : null;
-        if (!hostTile) continue;
-        const otherTile = hostTile === tile ? prevTile : tile;
-        const roadRegionCity = findRegionCityForTile(next, faction, hostTile.x, hostTile.y, hostTile.regionCityId ?? undefined);
-        const resolved = resolveRoadMaterial(
-          next.stockpiles[faction],
-          action.tier,
-          prefMat,
-          getPrivateStockpile(next, faction),
-          isAutoProcureEnabled(next, faction),
-          getBuilderWageMultiplier(roadRegionCity)
-        );
-        ensureStateMoneyCents(next);
-        if (getWalletBalanceCents(next, { kind: 'state', faction }) < toCents(resolved.cost.derived?.credits ?? 0)) {
-          break;
-        }
-        if (hostTile.roadProject && !hostTile.roadProject.fundedByPool && (hostTile.roadProject.targetRoad ?? 0) < action.tier) {
-          refundProjectWithWages(
-            next,
-            faction,
-            hostTile.roadProject.cost,
-            hostTile.roadProject.turnsDone,
-            hostTile.roadProject.turnsTotal,
-            hostTile.x,
-            hostTile.y,
-            hostTile.roadProject.supplyCityId ?? hostTile.roadProject.regionCityId ?? hostTile.regionCityId ?? undefined,
-            { projectId: hostTile.roadProject.id, reservedMaterials: hostTile.roadProject.reservedMaterials, reservedByOwner: hostTile.roadProject.reservedByOwner, ownerKey: hostTile.roadProject.ownerKey }
-          );
-          hostTile.roadProject = null;
-        }
-        const rRes = reserveProjectMaterialsInSectorCity(
-          next,
-          faction,
-          resolved.cost,
-          hostTile.x,
-          hostTile.y,
-          hostTile.regionCityId ?? undefined,
-          false
-        );
-        if (!rRes.ok) break;
-        const roadCredits = resolved.cost.derived?.credits ?? 0;
-        const rRegionId = payBuilderWages(
-          next,
-          faction,
-          hostTile.x,
-          hostTile.y,
-          roadCredits,
-          rRes.supplyCityId ?? hostTile.regionCityId ?? undefined,
-          'road_wages'
-        );
-        if (hostTile.roadProject && !hostTile.roadProject.fundedByPool && (hostTile.roadProject.targetRoad ?? 0) >= action.tier) {
-          // Merge additional paid connecting edge into existing project on this tile
-          if (!hostTile.roadProject.roadConnectTo) hostTile.roadProject.roadConnectTo = [];
-          if (!hostTile.roadProject.roadConnectTo.some(([cx, cy]) => cx === otherTile.x && cy === otherTile.y)) {
-            hostTile.roadProject.roadConnectTo.push([otherTile.x, otherTile.y]);
-          }
-          hostTile.roadProject.cost = addResourceCosts(hostTile.roadProject.cost, resolved.cost);
-          hostTile.roadProject.materialsTotal += computeCostMaterialWeight(resolved.cost);
-          hostTile.roadProject.turnsDone = 0;
-          if (!hostTile.roadProject.requiredMaterials) hostTile.roadProject.requiredMaterials = {};
-          if (!hostTile.roadProject.reservedMaterials) hostTile.roadProject.reservedMaterials = {};
-          for (const [mk, mv] of Object.entries(rRes.requiredMaterials) as [PhysicalResourceKey, number][]) {
-            hostTile.roadProject.requiredMaterials[mk] = Number(((hostTile.roadProject.requiredMaterials[mk] ?? 0) + mv).toFixed(2));
-          }
-          for (const [mk, mv] of Object.entries(rRes.reservedMaterials) as [PhysicalResourceKey, number][]) {
-            hostTile.roadProject.reservedMaterials[mk] = Number(((hostTile.roadProject.reservedMaterials[mk] ?? 0) + mv).toFixed(2));
-          }
-          if (!hostTile.roadProject.reservedByOwner) hostTile.roadProject.reservedByOwner = {};
-          for (const [mk, byOwner] of Object.entries(rRes.reservedByOwner) as Array<[PhysicalResourceKey, Partial<Record<OwnerKey, number>>]>) {
-            const dst = hostTile.roadProject.reservedByOwner[mk] ?? (hostTile.roadProject.reservedByOwner[mk] = {});
-            for (const [okey, qty] of Object.entries(byOwner ?? {}) as Array<[OwnerKey, number]>) {
-              dst[okey] = Number(((dst[okey] ?? 0) + (qty ?? 0)).toFixed(2));
-            }
-          }
-          hostTile.roadProject.materialsDelivered = Object.values(hostTile.roadProject.deliveredMaterials ?? {}).reduce(
-            (s, v) => s + (v ?? 0),
-            0
-          );
-        } else {
-          hostTile.roadProject = {
-            id: `r-${hostTile.x}-${hostTile.y}-${next.turn}`,
-            faction,
-            kind: 'road',
-            targetRoad: action.tier,
-            material: resolved.material,
-            regionCityId: rRegionId,
-            supplyCityId: rRes.supplyCityId ?? rRegionId,
-            turnsDone: 0,
-            turnsTotal: resolved.buildTurns,
-            materialsTotal: computeCostMaterialWeight(resolved.cost),
-            materialsDelivered: 0,
-            requiredMaterials: rRes.requiredMaterials,
-            reservedMaterials: rRes.reservedMaterials,
-            reservedByOwner: rRes.reservedByOwner,
-            ownerKey: 'state',
-            deliveredMaterials: rRes.deliveredMaterials,
-            cost: resolved.cost,
-            roadConnectTo: [[otherTile.x, otherTile.y]],
-          };
-        }
-        totalRoadCredits += roadCredits;
-        queuedCount++;
-      }
-      if (queuedCount === 0) return state;
-      const wageNote = totalRoadCredits > 0 ? ` · з/п жителям +${totalRoadCredits}` : '';
-      next.log.push(`Заложена ${meta.name}: ${queuedCount} уч. (${meta.buildTurns} ход.)${wageNote}`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'BUILD_CITY': {
-      // Legacy city construction disabled; all construction goes through PropertyAsset actions.
-      return state;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
+    }
+    case 'FOUND_CITY': {
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
+    }
+    case 'CANCEL_FOUND_CITY': {
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_PAUSE_CITY_BUILDING': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      const total = city.buildings[action.building] ?? 0;
-      if (total <= 0) return state;
-      if (!city.pausedBuildings) city.pausedBuildings = {};
-      if (!city.buildingRates) city.buildingRates = {};
-      const curPaused = city.pausedBuildings[action.building] ?? 0;
-      const nextPaused = Math.max(0, Math.min(total, curPaused + action.delta));
-      city.pausedBuildings[action.building] = nextPaused;
-      if (nextPaused < total && (city.buildingRates[action.building] ?? 100) <= 0) {
-        city.buildingRates[action.building] = 100;
-      }
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'SET_CITY_BUILDING_RATE': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      const total = city.buildings[action.building] ?? 0;
-      if (total <= 0) return state;
-      if (!city.pausedBuildings) city.pausedBuildings = {};
-      if (!city.buildingRates) city.buildingRates = {};
-      const curPaused = Math.min(total, city.pausedBuildings[action.building] ?? 0);
-      if (total === 1) {
-        if (curPaused >= 1 && action.delta > 0) {
-          city.pausedBuildings[action.building] = 0;
-          city.buildingRates[action.building] = 10;
-        } else if (curPaused === 0) {
-          const curPct = city.buildingRates[action.building] ?? 100;
-          const nextPct = Math.max(0, Math.min(100, curPct + action.delta));
-          if (nextPct <= 0) {
-            city.pausedBuildings[action.building] = 1;
-            city.buildingRates[action.building] = 0;
-          } else {
-            city.buildingRates[action.building] = nextPct;
-          }
-        }
-      } else {
-        const curPct = city.buildingRates[action.building] ?? 100;
-        const nextPct = Math.max(10, Math.min(100, curPct + action.delta));
-        city.buildingRates[action.building] = nextPct;
-      }
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'CANCEL_DEMOLISH_CITY_BUILDING': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      const pending = city.pendingDemolishes?.[action.building] ?? 0;
-      if (pending <= 0) return state;
-      city.pendingDemolishes![action.building] = pending - 1;
-      next.log.push(
-        `${city.name}: снос «${CITY_BUILDING_DEFS[action.building].name}» отменён`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'CANCEL_CITY_PROJECT': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== faction || !city.construction || city.construction.fundedByPrivate) {
-        return state;
-      }
-      refundProjectWithWages(
-        next,
-        faction,
-        city.construction.cost,
-        city.construction.turnsDone,
-        city.construction.turnsTotal,
-        city.x,
-        city.y,
-        city.construction.supplyCityId ?? city.id,
-        {
-          projectId: city.construction.id,
-          reservedMaterials: city.construction.reservedMaterials,
-          reservedByOwner: city.construction.reservedByOwner,
-          ownerKey: city.construction.ownerKey,
-        }
-      );
-      city.construction = null;
-      next.log.push(`${city.name}: строительство отменено`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'DESIGN_MODEL': {
       const next = structuredClone(state);
@@ -3528,624 +2668,67 @@ function gameReducerCore(
       return { ...state, lastBattleReport: null };
     }
     case 'UPDATE_REGION_POLICY': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      ensureCityWageRates(city);
-      const { publicWage: _ignoredLegacyWage, ...policyPatch } = action.patch;
-      void _ignoredLegacyWage;
-      if (policyPatch.subsidyPerTurn !== undefined) {
-        if (!Number.isFinite(policyPatch.subsidyPerTurn)) return state;
-        policyPatch.subsidyPerTurn = Math.max(0, Math.min(100, Math.round(policyPatch.subsidyPerTurn)));
-      }
-      if (policyPatch.publicWorkerWageMarket === false && policyPatch.publicWorkerWageCents === undefined) {
-        policyPatch.publicWorkerWageCents = city.workerWageCents;
-      } else if (policyPatch.publicWorkerWageMarket === true) {
-        policyPatch.publicWorkerWageCents = city.workerWageCents;
-      } else if (policyPatch.publicWorkerWageCents !== undefined) {
-        if (!Number.isFinite(policyPatch.publicWorkerWageCents)) return state;
-        policyPatch.publicWorkerWageCents = clampWorkerWageCents(policyPatch.publicWorkerWageCents);
-      }
-      if (policyPatch.publicSpecialistWageMarket === false && policyPatch.publicSpecialistWageCents === undefined) {
-        policyPatch.publicSpecialistWageCents = city.specialistWageCents;
-      } else if (policyPatch.publicSpecialistWageMarket === true) {
-        policyPatch.publicSpecialistWageCents = city.specialistWageCents;
-      } else if (policyPatch.publicSpecialistWageCents !== undefined) {
-        if (!Number.isFinite(policyPatch.publicSpecialistWageCents)) return state;
-        policyPatch.publicSpecialistWageCents = clampSpecialistWageCents(policyPatch.publicSpecialistWageCents);
-      }
-      if (policyPatch.incomeTaxRate !== undefined) {
-        if (!Number.isFinite(policyPatch.incomeTaxRate)) return state;
-        policyPatch.incomeTaxRate = Math.max(0, Math.min(20, Math.round(policyPatch.incomeTaxRate)));
-      }
-      if (policyPatch.salesTaxRate !== undefined) {
-        if (!Number.isFinite(policyPatch.salesTaxRate)) return state;
-        policyPatch.salesTaxRate = Math.max(0, Math.min(25, Math.round(policyPatch.salesTaxRate)));
-      }
-      if (policyPatch.stateEssentialSupplyEnabled !== undefined) {
-        policyPatch.stateEssentialSupplyEnabled = Boolean(policyPatch.stateEssentialSupplyEnabled);
-      }
-      if (policyPatch.stateEssentialSupplySharePct !== undefined) {
-        if (!Number.isFinite(policyPatch.stateEssentialSupplySharePct)) return state;
-        policyPatch.stateEssentialSupplySharePct = Math.max(
-          0,
-          Math.min(100, Math.round(policyPatch.stateEssentialSupplySharePct))
-        );
-      }
-      city.policy = { ...city.policy, ...policyPatch };
-      if (policyPatch.incomeTaxRate !== undefined) {
-        const classes = ensureCityClasses(city);
-        for (const ck of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
-          if (classes[ck]) classes[ck].taxRate = policyPatch.incomeTaxRate;
-        }
-      }
-      ensureCityWageRates(city);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'SUBSIDIZE_REGION': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== faction || action.amount <= 0) return state;
-      ensureStateMoneyCents(next);
-      const amountCents = toCents(action.amount);
-      if (amountCents <= 0 || getWalletBalanceCents(next, { kind: 'state', faction }) < amountCents) {
-        return state;
-      }
-      next.lastTransferLedger ??= [];
-      const paidCents = transfer(
-        next,
-        { kind: 'state', faction },
-        { kind: 'citizens', cityId: city.id },
-        amountCents,
-        'subsidy_region',
-        { capToAvailable: true, ledger: next.lastTransferLedger }
-      );
-      if (paidCents <= 0) return state;
-      city.privateEco.privateConfidence = Math.min(95, city.privateEco.privateConfidence + 3);
-      syncFactionStockpilesFromCities(next, faction);
-      next.log.push(`${city.name}: выплачена субсидия гражданам +${fromCents(paidCents).toFixed(1)} Кред`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'SET_CITY_OVERFLOW_MODE': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      ensureCityStocks(city);
-      city.overflowMode = action.mode;
-      next.log.push(
-        `${city.name}: режим переполнения склада — ${action.mode === 'sell' ? 'Автосбыт излишков' : 'Блокировка приёма'}`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'UPDATE_CITY_AUTO_ORDERS': {
-      const next = structuredClone(state);
-      const city = next.cities.find((c) => c.id === action.cityId);
-      if (!city || city.owner !== next.currentFaction) return state;
-      ensureCityStocks(city);
-      const prev = city.autoOrderConfig ?? { enabled: true, criticalTurns: 3, normalTurns: 2 };
-      city.autoOrderConfig = {
-        enabled: action.patch.enabled ?? prev.enabled,
-        criticalTurns: Math.max(1, Math.min(8, Math.round(action.patch.criticalTurns ?? prev.criticalTurns))),
-        normalTurns: Math.max(1, Math.min(8, Math.round(action.patch.normalTurns ?? prev.normalTurns))),
-      };
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_AUTO_PROCURE': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      next.autoProcurePrivate[faction] = !next.autoProcurePrivate[faction];
-      next.log.push(
-        next.autoProcurePrivate[faction]
-          ? 'Автозакупка дефицита на частном рынке включена'
-          : 'Автозакупка дефицита на частном рынке отключена'
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_AUTO_PROCURE_ENERGY': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      next.autoProcureEnergy![faction] = !next.autoProcureEnergy![faction];
-      next.log.push(
-        next.autoProcureEnergy![faction]
-          ? 'Автозакупка частной энергии государством включена'
-          : 'Автозакупка частной энергии государством отключена'
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_AUTO_PROCURE_LOGISTICS': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      next.autoProcureLogistics![faction] = !next.autoProcureLogistics![faction];
-      next.log.push(
-        next.autoProcureLogistics![faction]
-          ? 'Автозакупка частной логистики государством включена'
-          : 'Автозакупка частной логистики государством отключена'
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'UPDATE_STATE_AUTO_INVEST': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      if (!next.stateAutoInvest) {
-        next.stateAutoInvest = next.players.map((p) => createDefaultStateAutoInvestConfig(p?.isAI));
-      }
-      const prev =
-        next.stateAutoInvest[faction] ??
-        createDefaultStateAutoInvestConfig(next.players[faction]?.isAI);
-      const pct = action.patch.treasurySharePct ?? prev.treasurySharePct;
-      next.stateAutoInvest[faction] = {
-        ...prev,
-        enabled: action.patch.enabled ?? prev.enabled,
-        treasurySharePct: Number.isFinite(pct)
-          ? Math.max(0, Math.min(100, Math.round(pct)))
-          : DEFAULT_AUTO_INVEST_SHARE_PCT,
-      };
-      next.log.push(
-        next.stateAutoInvest[faction].enabled
-          ? `Автоинвест государства включён (${next.stateAutoInvest[faction].treasurySharePct}% казны каждые 3 хода)`
-          : 'Автоинвест государства отключён'
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'UPDATE_AUTO_TRADE_RULE': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      const rules = next.autoTradeRules![faction];
-      const prev = rules[action.resource] ?? { sellBalancePct: 0, sellAboveStock: null };
-      const rawBal = action.patch.sellBalancePct ?? prev.sellBalancePct;
-      const sellBalancePct = Number.isFinite(rawBal) ? Math.max(0, Math.min(100, Math.round(rawBal))) : 0;
-      const rawStock =
-        action.patch.sellAboveStock !== undefined ? action.patch.sellAboveStock : prev.sellAboveStock;
-      const sellAboveStock =
-        rawStock === null || rawStock === undefined || !Number.isFinite(rawStock)
-          ? null
-          : Math.max(0, Math.round(rawStock));
-      if (sellBalancePct === 0 && sellAboveStock === null) {
-        delete rules[action.resource];
-      } else {
-        rules[action.resource] = { sellBalancePct, sellAboveStock };
-      }
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'APPLY_AUTO_TRADE_ALL': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      const faction = next.currentFaction;
-      const rules = next.autoTradeRules![faction];
-      const sellBalancePct = Number.isFinite(action.rule.sellBalancePct)
-        ? Math.max(0, Math.min(100, Math.round(action.rule.sellBalancePct)))
-        : 0;
-      const sellAboveStock =
-        action.rule.sellAboveStock === null ||
-        action.rule.sellAboveStock === undefined ||
-        !Number.isFinite(action.rule.sellAboveStock)
-          ? null
-          : Math.max(0, Math.round(action.rule.sellAboveStock));
-      for (const k of TRADABLE_RESOURCE_KEYS) {
-        if (sellBalancePct === 0 && sellAboveStock === null) {
-          delete rules[k];
-        } else {
-          rules[k] = { sellBalancePct, sellAboveStock };
-        }
-      }
-      next.log.push(
-        sellBalancePct === 0 && sellAboveStock === null
-          ? 'Продажа из госсклада сброшена'
-          : `Продажа из госсклада (для всех ресурсов): ${sellBalancePct}% баланса${
-              sellAboveStock !== null ? `, склад > ${sellAboveStock}` : ''
-            }`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'MARKET_TRADE_RESOURCE': {
-      const next = structuredClone(state);
-      ensurePrivateMarketFields(next);
-      ensureStateMoneyCents(next);
-      const faction = next.currentFaction;
-      if (action.amount <= 0) return state;
-      const ownedCities = next.cities.filter((c) => c.owner === faction);
-      if (ownedCities.length === 0) return state;
-      for (const c of ownedCities) ensureCityStocks(c);
-      syncFactionStockpilesFromCities(next, faction);
-
-      const resKey = action.resource as PhysicalResourceKey;
-      const prefCity = action.cityId
-        ? ownedCities.find((c) => c.id === action.cityId)
-        : undefined;
-      if (action.cityId && !prefCity) return state;
-
-      const targetCities = prefCity
-        ? [prefCity]
-        : [...ownedCities].sort((a, b) => Number(b.isCapital) - Number(a.isCapital) || b.pop - a.pop);
-      next.lastTransferLedger ??= [];
-      const stateWallet: WalletRef = { kind: 'state', faction };
-      let remainingUnits = toStockUnits(action.amount);
-
-      if (action.direction === 'buy') {
-        let totalUnits = 0;
-        let totalCents = 0;
-        for (const c of targetCities) {
-          if (remainingUnits <= 0) break;
-          const priceCents = getCityMarketPriceCents(c, resKey);
-          const stateFreeUnits = getWarehouseFreeUnits(next, c, 'state', resKey);
-          if (stateFreeUnits <= 0) continue;
-          const affordableUnits = maxAffordableStockUnits(getWalletBalanceCents(next, stateWallet), priceCents);
-          const askUnits = Math.min(remainingUnits, stateFreeUnits, affordableUnits);
-          if (askUnits <= 0) continue;
-          const privateKeys = PRIVATE_OWNER_ORDER.filter(
-            (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state: next }).includes(k)
-          );
-          if (privateKeys.length === 0) continue;
-          const trade = tradeStockAcrossOwners(next, {
-            cityId: c.id,
-            resource: resKey,
-            qtyUnitsFixed: askUnits,
-            buyerWallet: stateWallet,
-            buyerKey: 'state',
-            consume: false,
-            unitPriceCents: priceCents,
-            reason: 'market_buy',
-            ledger: next.lastTransferLedger,
-            sellerOrder: privateKeys,
-          });
-          if (trade.movedUnits <= 0) continue;
-          for (const slice of trade.slices) {
-            const sliceDisplay = fromStockUnits(slice.movedUnits);
-            const sliceCredits = fromCents(slice.paidCents);
-            recordCityMarketTrade(c, resKey, 'public', 'buy', sliceDisplay, sliceCredits);
-            recordCityMarketTrade(c, resKey, 'private', 'sell', sliceDisplay, sliceCredits);
-            c.privateEco.lastStateSalesRevenue = Number(
-              ((c.privateEco.lastStateSalesRevenue ?? 0) + sliceCredits).toFixed(2)
-            );
-          }
-          totalUnits += trade.movedUnits;
-          totalCents += trade.paidCents;
-          remainingUnits -= trade.movedUnits;
-        }
-        if (totalUnits <= 0) return state;
-        syncFactionStockpilesFromCities(next, faction);
-        const totalQty = fromStockUnits(totalUnits);
-        const totalCredits = fromCents(totalCents);
-        const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
-        next.log.push(
-          `Госзакупка${prefCity ? ` (${prefCity.name})` : ''}: +${totalQty.toFixed(1)} за ${totalCredits.toFixed(1)} Кр (${avgPrice.toFixed(2)} Кр/ед)`
-        );
-        next.log = next.log.slice(-10);
-        return next;
-      } else {
-        let totalUnits = 0;
-        let totalCents = 0;
-        for (const c of targetCities) {
-          if (remainingUnits <= 0) break;
-          const priceCents = getCityMarketPriceCents(c, resKey);
-          const stateAvailUnits = getWarehouseQty(c, resKey, 'state');
-          const privateFreeUnits = getWarehouseFreeUnits(next, c, 'workers', resKey);
-          const askUnits = Math.min(remainingUnits, stateAvailUnits, privateFreeUnits);
-          if (askUnits <= 0) continue;
-          const buyers = PRIVATE_OWNER_ORDER.filter(
-            (k): k is SocialClassKey => getLiveOwnerKeys(c, { includeState: false, state: next }).includes(k)
-          );
-          let cityRemaining = askUnits;
-          for (const buyerKey of buyers) {
-            if (cityRemaining <= 0) break;
-            const buyerWallet: WalletRef = { kind: 'investPool', cityId: c.id, classKey: buyerKey };
-            if (getWalletBalanceCents(next, buyerWallet) <= 0) continue;
-            const res = tradeStockAtomic(next, {
-              cityId: c.id,
-              resource: resKey,
-              qtyUnitsFixed: cityRemaining,
-              sellerKey: 'state',
-              buyerWallet,
-              buyerKey,
-              consume: false,
-              unitPriceCents: priceCents,
-              reason: 'market_sell',
-              ledger: next.lastTransferLedger,
-            });
-            if (res.movedUnits <= 0) continue;
-            cityRemaining -= res.movedUnits;
-            totalUnits += res.movedUnits;
-            totalCents += res.paidCents;
-            remainingUnits -= res.movedUnits;
-            const movedDisplay = fromStockUnits(res.movedUnits);
-            const paidCredits = fromCents(res.paidCents);
-            recordCityMarketTrade(c, resKey, 'public', 'sell', movedDisplay, paidCredits);
-            recordCityMarketTrade(c, resKey, 'private', 'buy', movedDisplay, paidCredits);
-          }
-        }
-        if (totalUnits <= 0) return state;
-        syncFactionStockpilesFromCities(next, faction);
-        const totalQty = fromStockUnits(totalUnits);
-        const totalCredits = fromCents(totalCents);
-        const avgPrice = totalQty > 0 ? totalCredits / totalQty : 0;
-        next.log.push(
-          `Продажа частн. рынку${prefCity ? ` (${prefCity.name})` : ''}: −${totalQty.toFixed(1)} за +${totalCredits.toFixed(1)} Кр (${avgPrice.toFixed(2)} Кр/ед)`
-        );
-        next.log = next.log.slice(-10);
-        return next;
-      }
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'CANCEL_CARGO_SHIPMENT': {
-      const next = structuredClone(state);
-      const faction = next.currentFaction;
-      const shipments = next.cargoShipments ?? [];
-      const idx = shipments.findIndex((s) => s.id === action.shipmentId && s.faction === faction);
-      if (idx < 0) return state;
-      const target = shipments[idx];
-      const assetOrderId = target.purpose === 'construction' && target.targetProjectId?.startsWith('asset-order-')
-        ? target.targetProjectId
-        : undefined;
-      let refundedCredits = 0;
-      let returnedAmount = 0;
-      if (assetOrderId) {
-        returnedAmount = cancelPendingAssetSteelOrder(next, assetOrderId, 'Заказ межгородской стали отменён');
-      } else {
-        const refund = refundAndCancelCargoShipment(next, target);
-        refundedCredits = refund.refundedCredits;
-        returnedAmount = refund.returnedAmount;
-        next.cargoShipments = shipments.filter((_, i) => i !== idx);
-      }
-      syncFactionStockpilesFromCities(next, faction);
-      const refundNote = refundedCredits > 0.01 ? `, возврат ${refundedCredits.toFixed(1)} Кр` : '';
-      next.log.push(
-        `Рейс отменён: возвращено ${returnedAmount.toFixed(1)} ед. ${target.resource}${refundNote}`
-      );
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'OPEN_HEX_ASSET': {
-      const next = structuredClone(state);
-      const tile = next.tiles[action.y * next.width + action.x];
-      if (!tile) {
-        next.lastAssetOpenError = 'Гекс не найден';
-        next.log.push('Не удалось открыть актив: гекс не найден');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (tile.owner !== next.currentFaction) {
-        next.lastAssetOpenError = 'Гекс вне вашей территории';
-        next.log.push('Не удалось открыть актив: гекс вне вашей территории');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      const city =
-        next.cities.find(
-          (c) => c.x === action.x && c.y === action.y && c.owner === next.currentFaction
-        ) ??
-        next.cities.find((c) => c.id === tile.regionCityId && c.owner === next.currentFaction) ??
-        next.cities.find((c) => c.owner === next.currentFaction);
-      if (!city) {
-        next.lastAssetOpenError = 'Нет города-владельца';
-        next.log.push('Не удалось открыть актив: нет города-владельца');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      const res = openHexAssetForOwner(next, city, tile, action.sector, 'state', action.resource);
-      if (!res.ok) {
-        next.lastAssetOpenError = res.reason ?? 'Не удалось открыть актив';
-        next.log.push(res.reason ?? 'Не удалось открыть актив');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      next.lastAssetOpenError = null;
-      if (res.waitingForDelivery) {
-        syncFactionStockpilesFromCities(next, next.currentFaction);
-        next.log.push(res.reason ?? `Заказана сталь из других городов: открытие актива ${action.sector} ожидает доставку.`);
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      syncFactionStockpilesFromCities(next, next.currentFaction);
-      const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
-      const hitechNote = res.materials?.hitech ? `, −${res.materials.hitech} электроники` : '';
-      const roadPlan = res.roadPlan;
-      let roadProjectsQueued = 0;
-      let roadProjectsBlocked = false;
-      if (roadPlan && roadPlan.neededTiles.length > 0) {
-        const faction = next.currentFaction;
-        for (const roadTile of roadPlan.neededTiles) {
-          if (roadTile.roadProject) continue;
-          const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
-          const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-          const resolvedRoad = getRoadBuildSpec(1, 'steel');
-          const roadRes = reserveProjectMaterialsInSectorCity(next, faction, resolvedRoad.cost, roadTile.x, roadTile.y, roadTile.regionCityId ?? undefined, false);
-          if (!roadRes.ok) {
-            roadProjectsBlocked = true;
-            break;
-          }
-          const roadCredits = resolvedRoad.cost.derived?.credits ?? 0;
-          const roadRegionId = payBuilderWages(next, faction, roadTile.x, roadTile.y, roadCredits, roadRes.supplyCityId ?? roadTile.regionCityId ?? undefined, 'road_wages');
-          roadTile.roadProject = {
-            id: 'r-' + roadTile.x + '-' + roadTile.y + '-' + next.turn,
-            faction, kind: 'road', targetRoad: 1, material: resolvedRoad.material,
-            regionCityId: roadRegionId, supplyCityId: roadRes.supplyCityId ?? roadRegionId,
-            turnsDone: 0, turnsTotal: resolvedRoad.buildTurns,
-            materialsTotal: computeCostMaterialWeight(resolvedRoad.cost), materialsDelivered: 0,
-            requiredMaterials: roadRes.requiredMaterials, reservedMaterials: roadRes.reservedMaterials,
-            reservedByOwner: roadRes.reservedByOwner, ownerKey: 'state',
-            deliveredMaterials: roadRes.deliveredMaterials, cost: resolvedRoad.cost,
-            roadConnectTo: towardAsset ? [[towardAsset.x, towardAsset.y]] : undefined,
-          };
-          roadProjectsQueued++;
-        }
-        syncFactionStockpilesFromCities(next, faction);
-      }
-      const roadNote = roadProjectsQueued > 0 ? `; автодорога: ${roadProjectsQueued} гекс.` : '';
-      const roadWarning = roadProjectsBlocked
-        ? '; автодорога проложена частично: не хватило кредитов для следующего участка'
-        : '';
-      next.log.push(`Открыт актив: ${action.sector} (${action.x}, ${action.y}), стартовый пакет ${res.asset?.units ?? 0} ед.${steelNote}${hitechNote}${roadNote}${roadWarning}`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'EXPAND_ASSET': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
-      if (!asset) {
-        next.log.push('Не удалось расширить актив: актив не найден.');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (!ownerCity) {
-        next.log.push('Не удалось расширить актив: город-владелец не найден.');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (ownerCity.owner !== next.currentFaction) {
-        next.log.push(ownerCity.owner < 0
-          ? 'Нельзя расширить актив нейтрального города: сначала захватите город.'
-          : 'Нельзя расширить актив: город принадлежит другой фракции.');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      const res = expandAssetForOwner(next, action.assetId, action.units, 'state');
-      if (!res.ok) {
-        next.log.push(res.reason ?? 'Не удалось расширить актив');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (res.staged) {
-        syncFactionStockpilesFromCities(next, next.currentFaction);
-        const pct = Math.round((res.progressBps ?? 0) / 100);
-        const waitLabel =
-          res.waitReason === 'steel'
-            ? 'ждёт сталь'
-            : res.waitReason === 'hitech'
-              ? 'ждёт электронику'
-              : res.waitReason === 'in_transit'
-                ? 'в пути'
-                : res.waitReason === 'paused'
-                  ? 'на паузе'
-                  : 'ждёт бюджет';
-        next.log.push(`Заказано расширение актива ${action.assetId} (+${action.units} ед.): ${pct}%, ${waitLabel}${res.costCents ? ` (−${fromCents(res.costCents).toFixed(2)} Кр)` : ''}.`);
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (res.waitingForDelivery) {
-        syncFactionStockpilesFromCities(next, next.currentFaction);
-        next.log.push(res.reason ?? `Заказана сталь из других городов: расширение актива ${action.assetId} ожидает доставку.`);
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      syncFactionStockpilesFromCities(next, next.currentFaction);
-      const added = res.addedUnits ?? 0;
-      const steelNote = res.materials?.steel ? `, −${res.materials.steel} стали` : '';
-      const hitechNote = res.materials?.hitech ? `, −${res.materials.hitech} электроники` : '';
-      next.log.push(`Расширен актив ${action.assetId}: +${added} ед. (−${fromCents(res.costCents ?? 0).toFixed(2)} Кр → 75% раб. / 25% спец.${steelNote}${hitechNote})`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'BUY_ASSET_SHARES': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      const fromOwner = action.fromOwner ?? 'elites';
-      const res = tradeAssetEquity(next, action.assetId, fromOwner, 'state', action.amountCents);
-      if (!res.ok) {
-        next.log.push(res.reason ?? 'Не удалось выкупить долю');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (asset) asset.lastFundingSource = 'treasury';
-      next.log.push(`Выкуплена доля в ${action.assetId}: ${fromCents(res.transferredCents ?? 0).toFixed(2)} Кр`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'SELL_ASSET_SHARES': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      const ownerCity = asset ? next.cities.find((c) => c.id === asset.cityId) : null;
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      const toOwner = action.toOwner ?? 'elites';
-      const res = tradeAssetEquity(next, action.assetId, 'state', toOwner, action.amountCents);
-      if (!res.ok) {
-        next.log.push(res.reason ?? 'Не удалось продать долю');
-        next.log = next.log.slice(-10);
-        return next;
-      }
-      if (asset) asset.lastFundingSource = `investPool:${toOwner}`;
-      next.log.push(`Продана доля в ${action.assetId}: ${fromCents(res.transferredCents ?? 0).toFixed(2)} Кр`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'SET_ASSET_STATE_LOAD': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      if (!asset) return state;
-      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      const res = setAssetStateLoadPct(next, action.assetId, action.stateLoadPct);
-      if (!res.ok) return state;
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_PAUSE_ASSET': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      if (!asset) return state;
-      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      asset.paused = !asset.paused;
-      asset.autoPaused = false;
-      asset.autoPausedReason = undefined;
-      asset.autoResumeReadyTurns = 0;
-      if (asset.paused) {
-        asset.lastOutput = 0;
-        asset.lastWorkersAllocated = 0;
-        asset.lastPublicWorkersAllocated = 0;
-        asset.lastPrivateWorkersAllocated = 0;
-        asset.lastEnergyAllocated = 0;
-      } else {
-        asset.idleTurns = 0;
-      }
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'TOGGLE_PAUSE_ASSET_CONSTRUCTION': {
-      const next = structuredClone(state);
-      const res = togglePauseAssetConstruction(next, action.constructionId, next.currentFaction);
-      if (!res.ok) {
-        next.log.push(res.reason ?? 'Не удалось изменить статус стройки');
-        next.log = next.log.slice(-10);
-      }
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'CANCEL_ASSET_CONSTRUCTION': {
-      const next = structuredClone(state);
-      const res = cancelAssetConstruction(next, action.constructionId, next.currentFaction);
-      if (!res.ok) {
-        next.log.push(res.reason ?? 'Не удалось отменить стройку');
-      }
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'CLOSE_ASSET': {
-      const next = structuredClone(state);
-      const asset = next.assets.find((a) => a.id === action.assetId);
-      if (!asset) return state;
-      const ownerCity = next.cities.find((c) => c.id === asset.cityId);
-      if (!ownerCity || ownerCity.owner !== next.currentFaction) return state;
-      for (const order of [...(next.pendingAssetOrders ?? [])]) {
-        if (order.kind === 'expand' && order.assetId === action.assetId) {
-          cancelPendingAssetSteelOrder(next, order.id, 'Расширение отменено: актив закрыт');
-        }
-      }
-      if (!closeAssetAndLiquidate(next, action.assetId)) return state;
-      next.log.push(`Актив ${action.assetId} закрыт, остаток средств возвращён владельцам`);
-      next.log = next.log.slice(-10);
-      return next;
+      return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;
     }
     case 'END_TURN': {
       const next = structuredClone(state);
@@ -4205,7 +2788,7 @@ function gameReducerCore(
             const aiStocksBefore = captureFactionPhysicalStocks(next, aiFaction);
             const aiOwnershipBefore = captureWorldCityOwnership(next);
             const aiLedgerStartIdx = next.lastTransferLedger?.length ?? 0;
-            runBasicAI(next, aiFaction);
+            runBasicMilitaryAI(next, aiFaction);
             recordActionEventIfChanged(
               next,
               aiFaction,
@@ -4217,7 +2800,7 @@ function gameReducerCore(
               aiLedgerStartIdx
             );
           } else {
-            runBasicAI(next, aiFaction);
+            runBasicMilitaryAI(next, aiFaction);
           }
           finalizeFinishedFactionTurn(next, aiFaction);
           advanceFactionAndRaiders();

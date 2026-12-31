@@ -48,6 +48,7 @@ import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '.
 import { getBuilderWageMultiplier } from '../game/wages';
 import { getWarehouseTotal } from '../game/warehouse';
 import { validateBuildRoad } from '../game/reducer';
+import { evaluateFoundCity } from '../game/foundCityEvaluation';
 import type {
   AssetSector,
   BuildMaterial,
@@ -74,6 +75,7 @@ interface HexContextMenuProps {
   onBuildCity?: (cityId: string, building: CityBuildingType, material?: BuildMaterial) => void;
   onCancelCityProject?: (cityId: string) => void;
   onStartRoadDrag: (x: number, y: number, tier: RoadTier, material?: BuildMaterial) => void;
+  onOpenFoundCity?: (x: number, y: number, entryId?: string) => void;
 }
 
 const HEX_BUILDING_ASSET_SECTOR: Partial<Record<HexBuildingType, AssetSector>> = {
@@ -151,6 +153,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   onBuildCity,
   onCancelCityProject,
   onStartRoadDrag,
+  onOpenFoundCity,
 }) => {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const pendingOpenRef = useRef(false);
@@ -256,6 +259,11 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     if (city) return a.cityId === city.id && (a.hexId === null || a.hexId === currentHexId);
     return a.hexId === currentHexId;
   });
+  const hasHexConstructions = (state.assetConstructions ?? []).some((c) => {
+    if (c.kind !== 'open') return false;
+    if (city) return c.cityId === city.id && (c.hexId === null || c.hexId === currentHexId);
+    return c.hexId === currentHexId;
+  });
 
   const getAssetOpenStatus = (
     building: HexBuildingType,
@@ -339,7 +347,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       };
     }
     const creditsOk = Boolean(wallet) && creditsHaveCents >= openCost.totalCents;
-    if (!creditsOk) {
+    if (!wallet) {
       return {
         ok: false,
         reason: `Недостаточно кредитов (${formatCreditsFromCents(creditsHaveCents)} / ${formatCreditsFromCents(openCost.totalCents)})`,
@@ -351,8 +359,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       };
     }
     return {
-      ok: materials.ok,
-      reason: materials.reason,
+      ok: true,
+      reason: materials.ok ? undefined : materials.reason,
       openCost,
       materials,
       creditsHaveCents,
@@ -516,7 +524,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       ? Number.POSITIVE_INFINITY
       : getAssetHardCap(existing);
     const belowCap = existing.units < cap;
-    const ok = belowCap && creditsOk && materials.ok;
+    const ok = belowCap;
     const reason = !belowCap
       ? existing.sector === 'recycler'
         ? `Достигнут лимит утилизатора (${existing.units}/${cap})`
@@ -616,7 +624,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       city.y
     );
     const creditsOk = Boolean(wallet) && creditsHaveCents >= openCost.totalCents;
-    const ok = site.valid && creditsOk && materials.ok;
+    const ok = site.valid && Boolean(wallet);
     const reason = !site.valid
       ? site.reason
       : !creditsOk
@@ -746,7 +754,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       const creditsHave = wallet ? getWalletBalanceCents(state, wallet) : 0;
       const steelHave = Math.trunc(getWarehouseTotal(city, 'steel', 'state'));
       const hitechHave = Math.trunc(getWarehouseTotal(city, 'hitech', 'state'));
-      const ok = site.valid && Boolean(wallet) && creditsHave >= cost.totalCents && materials.ok;
+      const ok = site.valid && Boolean(wallet);
       const reason = !site.valid
         ? site.reason
         : !wallet || creditsHave < cost.totalCents
@@ -1121,7 +1129,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         )}
 
         {/* Existing Property Assets on Hex / City */}
-        {showControls && hasHexAssets && (
+        {showControls && (hasHexAssets || hasHexConstructions) && (
           <PropertyAssetsPanel
             state={state}
             tile={tile}
@@ -1291,6 +1299,71 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
           <div className="space-y-2 pt-1 border-t border-[#2A3441]">
             {CITY_ECON_CITY_BUILDINGS.map(renderCityBuildingRow)}
             {renderGroupedList(visibleEntries, false)}
+          </div>
+        )}
+
+        {/* Found city entry point */}
+        {state.phase === 'play' && isOwned && !hasCity && !village && (
+          <div className="px-1 pt-1 border-t border-[#2A3441]">
+            {(() => {
+              const preview = evaluateFoundCity(state, faction, x, y);
+              const projects = (state.foundCityProjects ?? []).filter((p) => p.faction === faction);
+              return (
+                <div className="space-y-1.5">
+                  {onOpenFoundCity && (
+                    <button
+                      type="button"
+                      disabled={!preview.ok}
+                      title={preview.reason ?? 'Основать новый город'}
+                      onClick={() => {
+                        if (!preview.ok) {
+                          setActionError(preview.reason ?? 'Основание невозможно');
+                          return;
+                        }
+                        setActionError(null);
+                        onOpenFoundCity(x, y, preview.entryId);
+                        onClose();
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded border border-[#E08A3C]/60 bg-[#E08A3C]/10 hover:bg-[#E08A3C]/20 disabled:opacity-50 text-left transition-colors"
+                    >
+                      <div className="text-[#E6EDF3] font-medium">Основать город</div>
+                      <div className="text-[10px] text-[#8B98A8]">
+                        {preview.ok
+                          ? `${preview.turnsTotal} х. · ${preview.population.required} чел. · сейчас ${(preview.costs.totalTreasuryNowCents / 100).toFixed(2)} Кр`
+                          : preview.reason}
+                      </div>
+                    </button>
+                  )}
+                  {projects.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] font-semibold text-[#F59E0B]">
+                        Активные основания ({projects.length})
+                      </div>
+                      {projects.map((p) => (
+                        <div
+                          key={p.id}
+                          className="px-2 py-1 rounded border border-[#2A3441] bg-[#141A21] flex items-center justify-between gap-2 text-[10.5px]"
+                        >
+                          <span className="text-[#CBD5E1]">
+                            [{p.x},{p.y}] · {p.turnsDone}/{p.turnsTotal} х.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatch({ type: 'CANCEL_FOUND_CITY', projectId: p.id });
+                              onClose();
+                            }}
+                            className="text-[#8B98A8] hover:text-[#EF4444]"
+                          >
+                            Отменить
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
 

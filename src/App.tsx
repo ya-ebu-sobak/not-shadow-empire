@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Compass, Download, RotateCcw, Route, X } from 'lucide-react';
+import { Building2, ChevronDown, ChevronUp, Compass, Download, RotateCcw, Route, X } from 'lucide-react';
 import { ArtisanalAmmoModal } from './components/ArtisanalAmmoModal';
 import { BattleReportModal } from './components/BattleReportModal';
 import { CombatPreviewTooltip } from './components/CombatPreviewTooltip';
@@ -8,6 +8,7 @@ import { EconomyLogModal } from './components/EconomyLogModal';
 import { HexContextMenu } from './components/HexContextMenu';
 import { HexInspector } from './components/HexInspector';
 import { HexMapCanvas } from './components/HexMapCanvas';
+import { FoundCityPreviewPanel } from './components/FoundCityPreviewPanel';
 import { ModelDesignPanel } from './components/ModelDesignPanel';
 import { PlanetSetupPanel } from './components/PlanetSetupPanel';
 import { ReservesPanel } from './components/ReservesPanel';
@@ -36,6 +37,8 @@ import {
   toStockUnits,
 } from './game/warehouse';
 import { ensureCityClasses } from './game/money';
+import { normalizeAiDecisionRecords } from './game/ai/journal';
+import { normalizeCityIdCounter, normalizeNextFoundCityProjectId } from './game/cityInit';
 import { computeCombatPreview, computeDetection } from './game/combat';
 import { createStarterModelsForFaction, getUnitModel, roundToStep } from './game/design';
 import {
@@ -63,6 +66,7 @@ import {
   type UnitMoveArrow,
 } from './game/movement';
 import { computeResourceFlowBreakdowns, getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
+import { evaluateFoundCity } from './game/foundCityEvaluation';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
 import {
   computeUnitReach,
@@ -208,7 +212,7 @@ function migrateProjectKeyed<T extends {
   return { ...proj, ownerKey, reservedByOwner };
 }
 
-function normalizeGameState(parsed: GameState): GameState {
+export function normalizeGameState(parsed: GameState): GameState {
   const count = parsed.players?.length ?? parsed.stockpiles?.length ?? 2;
   const starterStock = createStarterStockpile();
   const emptyPriv = createEmptyPrivateStockpile();
@@ -381,6 +385,41 @@ function normalizeGameState(parsed: GameState): GameState {
         if (nextCity.construction) {
           nextCity.construction = migrateProjectKeyed(nextCity.construction, nextCity);
         }
+        if (nextCity.bootstrapSupport) {
+          const bs = nextCity.bootstrapSupport;
+          const turnsLeft = Number.isFinite(bs.turnsLeft) ? Math.floor(bs.turnsLeft) : 0;
+          const allowance = Number.isFinite(bs.allowanceCentsPerTurn)
+            ? Math.max(0, Math.trunc(bs.allowanceCentsPerTurn))
+            : 0;
+          if (turnsLeft <= 0) {
+            if (bs.prevEssentialSupplyEnabled !== undefined) {
+              nextCity.policy.stateEssentialSupplyEnabled = Boolean(bs.prevEssentialSupplyEnabled);
+            }
+            if (bs.prevEssentialSupplySharePct !== undefined) {
+              nextCity.policy.stateEssentialSupplySharePct = Math.max(
+                0,
+                Math.min(100, Number(bs.prevEssentialSupplySharePct) || 0)
+              );
+            }
+            delete nextCity.bootstrapSupport;
+          } else {
+            nextCity.bootstrapSupport = {
+              turnsLeft,
+              allowanceCentsPerTurn: allowance,
+              ...(bs.prevEssentialSupplyEnabled !== undefined
+                ? { prevEssentialSupplyEnabled: Boolean(bs.prevEssentialSupplyEnabled) }
+                : {}),
+              ...(bs.prevEssentialSupplySharePct !== undefined
+                ? {
+                    prevEssentialSupplySharePct: Math.max(
+                      0,
+                      Math.min(100, Number(bs.prevEssentialSupplySharePct) || 0)
+                    ),
+                  }
+                : {}),
+            };
+          }
+        }
         return nextCity;
       })
     : parsed.cities;
@@ -518,12 +557,77 @@ function normalizeGameState(parsed: GameState): GameState {
         lastRunTurn: Number.isFinite(c.lastRunTurn) ? c.lastRunTurn : undefined,
       };
     }),
-    config: {
-      ...parsed.config,
-      debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
-      noEnemies: Boolean(parsed.config?.noEnemies),
-      noNeutrals: Boolean(parsed.config?.noNeutrals),
-    },
+    foundCityProjects: Array.isArray(parsed.foundCityProjects)
+      ? parsed.foundCityProjects
+          .filter(
+            (p) =>
+              p &&
+              typeof p.id === 'string' &&
+              Number.isFinite(p.x) &&
+              Number.isFinite(p.y) &&
+              Number.isFinite(p.faction) &&
+              typeof p.entryId === 'string'
+          )
+          .map((p) => ({
+            ...p,
+            turnsDone: Math.max(0, Math.floor(Number(p.turnsDone) || 0)),
+            turnsTotal: Math.max(1, Math.floor(Number(p.turnsTotal) || 1)),
+            popRequired: Math.max(0, Math.floor(Number(p.popRequired) || 0)),
+            popSources: Array.isArray(p.popSources) ? p.popSources : [],
+            cost: p.cost ?? {},
+            ...(p.roadCost ? { roadCost: p.roadCost } : {}),
+            ...(Array.isArray(p.roadEdges)
+              ? {
+                  roadEdges: p.roadEdges.filter(
+                    (e: unknown): e is { a: [number, number]; b: [number, number] } =>
+                      Boolean(
+                        e &&
+                          Array.isArray((e as { a?: unknown }).a) &&
+                          Array.isArray((e as { b?: unknown }).b) &&
+                          ((e as { a: unknown[] }).a).length === 2 &&
+                          ((e as { b: unknown[] }).b).length === 2
+                      )
+                  ),
+                }
+              : {}),
+            supplyCost: p.supplyCost ?? {},
+            requiredMaterials: p.requiredMaterials ?? {},
+            reservedMaterials: p.reservedMaterials ?? {},
+            reservedByOwner: p.reservedByOwner ?? {},
+            reservedSupplies: p.reservedSupplies ?? {},
+            supplyReservedByOwner: p.supplyReservedByOwner ?? {},
+            procurementCredits: Number(p.procurementCredits) || 0,
+            supplyProcurementCredits: Number(p.supplyProcurementCredits) || 0,
+            supplyCityId:
+              typeof p.supplyCityId === 'string'
+                ? p.supplyCityId
+                : typeof p.anchorCityId === 'string'
+                  ? p.anchorCityId
+                  : '',
+            anchorCityId: typeof p.anchorCityId === 'string' ? p.anchorCityId : '',
+          }))
+      : [],
+    nextCityId: Number.isInteger(parsed.nextCityId) ? parsed.nextCityId : undefined,
+    nextFoundCityProjectId: Number.isInteger(parsed.nextFoundCityProjectId)
+      ? parsed.nextFoundCityProjectId
+      : undefined,
+    config: (() => {
+      const config = {
+        ...parsed.config,
+        debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
+        noEnemies: Boolean(parsed.config?.noEnemies),
+        noNeutrals: Boolean(parsed.config?.noNeutrals),
+      } as GameState['config'];
+      if (
+        config.aiDifficulty !== undefined &&
+        config.aiDifficulty !== 'relaxed' &&
+        config.aiDifficulty !== 'standard' &&
+        config.aiDifficulty !== 'hard'
+      ) {
+        delete config.aiDifficulty;
+      }
+      return config;
+    })(),
     debugLog: parsed.debugLog
       ? {
           turnEntries: Array.isArray(parsed.debugLog.turnEntries)
@@ -532,12 +636,22 @@ function normalizeGameState(parsed: GameState): GameState {
           actionEvents: Array.isArray(parsed.debugLog.actionEvents)
             ? parsed.debugLog.actionEvents
             : [],
+          ...(Array.isArray(parsed.debugLog.aiDecisions)
+            ? { aiDecisions: normalizeAiDecisionRecords(parsed.debugLog.aiDecisions) }
+            : {}),
           nextEntryId: parsed.debugLog.nextEntryId ?? 1,
           nextEventId: parsed.debugLog.nextEventId ?? 1,
           droppedTurns: parsed.debugLog.droppedTurns ?? 0,
           droppedEvents: parsed.debugLog.droppedEvents ?? 0,
         }
       : undefined,
+    ...(Array.isArray(parsed.aiDecisionJournal) || Array.isArray(parsed.debugLog?.aiDecisions)
+      ? {
+          aiDecisionJournal: normalizeAiDecisionRecords(
+            parsed.aiDecisionJournal ?? parsed.debugLog?.aiDecisions
+          ),
+        }
+      : {}),
   };
 
   // Older saves without any per-city stocks stored faction stockpiles separately: migrate once.
@@ -585,6 +699,8 @@ function normalizeGameState(parsed: GameState): GameState {
       `Миграция склада: города=${legacyCitiesMigrated}, единиц=${legacyStockUnitsMigrated}, грузы=${legacyShipmentsMigrated}, заказы=${legacyOrdersMigrated}`,
     ].slice(-10);
   }
+  normalizeCityIdCounter(normalized);
+  normalizeNextFoundCityProjectId(normalized);
   syncFactionStockpilesFromCities(normalized);
   ensureRaiderModels(normalized);
   ensureLootRegionsAndGangs(normalized);
@@ -641,6 +757,16 @@ export default function App() {
     anchor: [number, number];
     material?: BuildMaterial;
   } | null>(null);
+  const [foundCityMode, setFoundCityMode] = useState<{
+    active: boolean;
+    entryId?: string;
+  } | null>(null);
+  const [foundCityPreview, setFoundCityPreview] = useState<{
+    x: number;
+    y: number;
+    entryId: string;
+  } | null>(null);
+  const [foundCityError, setFoundCityError] = useState<string | null>(null);
   const [hoveredHex, setHoveredHex] = useState<[number, number] | null>(null);
   const handleHexHover = useCallback((hex: [number, number] | null) => {
     setHoveredHex((prev) => {
@@ -695,6 +821,8 @@ export default function App() {
       if (e.key === 'Escape') {
         const hadOverlay = Boolean(
           roadTool ||
+            foundCityMode ||
+            foundCityPreview ||
             contextMenu ||
             economyOpen ||
             economyLogOpen ||
@@ -704,6 +832,9 @@ export default function App() {
             battleReportOpen
         );
         setRoadTool(null);
+        setFoundCityMode(null);
+        setFoundCityPreview(null);
+        setFoundCityError(null);
         setContextMenu(null);
         setEconomyOpen(false);
         setEconomyLogOpen(false);
@@ -752,7 +883,7 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [state.phase, state.winner, roadTool, contextMenu, economyOpen, economyLogOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
+  }, [state.phase, state.winner, roadTool, foundCityMode, foundCityPreview, contextMenu, economyOpen, economyLogOpen, reservesOpen, designOpen, artisanalAmmoOpen, battleReportOpen, godMode]);
 
   const dispatch = (action: GameAction) => {
     if (action.type === 'END_TURN' || action.type === 'START_GAME' || action.type === 'RESET_TO_SETUP') {
@@ -991,10 +1122,60 @@ export default function App() {
     return count;
   }, [roadPreviewPath, roadTool, state.roadEdges]);
 
+  const foundCityHighlight = useMemo(() => {
+    if (!foundCityMode || state.phase !== 'play' || !canAct) return null;
+    const ok = new Set<string>();
+    const warn = new Set<string>();
+    const faction = state.currentFaction;
+    const entryId = foundCityMode.entryId ?? 'default';
+    for (const tile of state.tiles) {
+      if (tile.owner !== faction) continue;
+      const key = hexKey(tile.x, tile.y);
+      if (
+        state.cities.some((c) => c.x === tile.x && c.y === tile.y) ||
+        state.villages.some((v) => v.x === tile.x && v.y === tile.y) ||
+        state.assets.some((a) => a.hexId === key && (a.units ?? 0) > 0)
+      ) {
+        continue;
+      }
+      const preview = evaluateFoundCity(state, faction, tile.x, tile.y, entryId);
+      if (preview.ok) ok.add(key);
+      else warn.add(key);
+    }
+    return { ok, warn };
+  }, [foundCityMode, state, canAct]);
+
+  const openFoundCityPreview = (x: number, y: number, entryId = 'default') => {
+    setFoundCityMode({ active: true, entryId });
+    setFoundCityPreview({ x, y, entryId });
+    setFoundCityError(null);
+    setSelectedHex([x, y]);
+  };
+
+  const closeFoundCityMode = () => {
+    setFoundCityMode(null);
+    setFoundCityPreview(null);
+    setFoundCityError(null);
+  };
+
   // LMB: selection (single, Shift+LMB multi-toggle, or committing road segment when roadTool is active)
   const handleHexLeftClick = (x: number, y: number, shiftKey = false) => {
     if (state.phase !== 'play') return;
     setContextMenu(null);
+
+    if (foundCityMode && canAct) {
+      const tile = state.tiles[y * state.width + x];
+      if (tile && tile.owner === state.currentFaction) {
+        setFoundCityPreview({
+          x,
+          y,
+          entryId: foundCityMode.entryId ?? 'default',
+        });
+        setFoundCityError(null);
+      }
+      setSelectedHex([x, y]);
+      return;
+    }
 
     if (roadTool && canAct) {
       const path = findRoadPath(
@@ -1086,6 +1267,11 @@ export default function App() {
   // RMB: Move/Attack selected unit(s) OR open context build menu on empty hex (or cancel roadTool)
   const handleHexRightClick = (x: number, y: number, clientX: number, clientY: number, shiftKey = false) => {
     if (state.phase !== 'play') return;
+
+    if (foundCityMode) {
+      closeFoundCityMode();
+      return;
+    }
 
     if (roadTool) {
       setRoadTool(null);
@@ -1405,7 +1591,8 @@ export default function App() {
             targets={targets}
             moveArrows={moveArrows}
             roadPreviewPath={roadPreviewPath}
-            disableBoxSelect={Boolean(roadTool)}
+            foundCityHighlight={foundCityHighlight}
+            disableBoxSelect={Boolean(roadTool || foundCityMode)}
             focusHex={focusHex}
             onHexClick={handleHexLeftClick}
             onBoxSelect={handleBoxSelect}
@@ -1497,6 +1684,26 @@ export default function App() {
             </div>
           )}
 
+          {/* Found City Placement Mode Banner */}
+          {foundCityMode && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#182028]/95 border border-[#22C55E] rounded-lg px-3.5 py-2 flex items-center gap-3 text-xs shadow-xl">
+              <Building2 className="w-4 h-4 text-[#22C55E] shrink-0" />
+              <div>
+                <span className="font-semibold text-[#E6EDF3]">Основание города</span>
+                <span className="text-[#8B98A8] ml-2">
+                  ЛКМ по своей клетке — предпросмотр · ПКМ / Esc — выход
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={closeFoundCityMode}
+                className="p-1 rounded text-[#8B98A8] hover:text-[#E6EDF3]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Road Dragging Floating Mode Banner */}
           {roadTool && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-[#182028]/95 border border-[#E08A3C] rounded-lg px-3.5 py-2 flex items-center gap-3 text-xs shadow-xl">
@@ -1549,6 +1756,7 @@ export default function App() {
             }}
             onDispatch={dispatch}
             onStartRoadDrag={handleStartRoadDrag}
+            onOpenFoundCity={openFoundCityPreview}
           />
         )}
       </main>
@@ -1568,8 +1776,39 @@ export default function App() {
             dispatch({ type: 'CANCEL_CITY_PROJECT', cityId })
           }
           onStartRoadDrag={handleStartRoadDrag}
+          onOpenFoundCity={openFoundCityPreview}
         />
       )}
+
+      {foundCityPreview && state.phase === 'play' && (() => {
+        const preview = evaluateFoundCity(
+          state,
+          state.currentFaction,
+          foundCityPreview.x,
+          foundCityPreview.y,
+          foundCityPreview.entryId
+        );
+        return (
+          <FoundCityPreviewPanel
+            preview={preview}
+            error={foundCityError}
+            onClose={closeFoundCityMode}
+            onConfirm={() => {
+              if (!preview.ok) {
+                setFoundCityError(preview.reason ?? 'Основание невозможно');
+                return;
+              }
+              dispatch({
+                type: 'FOUND_CITY',
+                x: foundCityPreview.x,
+                y: foundCityPreview.y,
+                entryId: foundCityPreview.entryId,
+              });
+              closeFoundCityMode();
+            }}
+          />
+        );
+      })()}
 
       {/* Economy Ledger Modal */}
       {state.phase === 'play' && (

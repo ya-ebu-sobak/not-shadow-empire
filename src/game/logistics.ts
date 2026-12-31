@@ -1,3 +1,5 @@
+import { ASSET_ENTRIES } from './catalog/assets';
+import { createCityRecord, peekNextCityId } from './cityInit';
 import {
   CITY_LOGISTICS_STORAGE_CAP,
   CRITICAL_RESOURCES,
@@ -111,21 +113,13 @@ export function getCityPublicCapacity(
 ): number {
   const assets = state.assets ?? [];
   if (assets.length > 0) {
-    let whUnits = 0;
-    let termUnits = 0;
-    let depotUnits = 0;
+    let storageBonus = 0;
     for (const a of assets) {
       if (a.cityId !== city.id || a.units <= 0 || a.paused || a.autoPaused) continue;
-      if (a.sector === 'warehouse') whUnits += a.units;
-      else if (a.sector === 'city_logistics') termUnits += a.units;
-      else if (a.sector === 'depot') depotUnits += a.units;
+      storageBonus += a.units * (ASSET_ENTRIES[a.sector].io.outputsPerUnit.storage ?? 0);
     }
     return Math.round(
-      WAREHOUSE_BASE_PUBLIC_CAP +
-        (city.isCapital ? WAREHOUSE_CAPITAL_BONUS : 0) +
-        whUnits * (WAREHOUSE_BUILDING_CAP / 10) +
-        termUnits * (CITY_LOGISTICS_STORAGE_CAP / 10) +
-        depotUnits * (DEPOT_STORAGE_CAP / 10)
+      WAREHOUSE_BASE_PUBLIC_CAP + (city.isCapital ? WAREHOUSE_CAPITAL_BONUS : 0) + storageBonus
     );
   }
 
@@ -645,9 +639,11 @@ export function findLogisticsRoute(
     if ((state.assets?.length ?? 0) > 0) {
       let units = 0;
       for (const a of state.assets!) {
-        if (a.cityId === c.id && a.sector === 'city_logistics' && a.units > 0 && !a.paused && !a.autoPaused) {
-          units += a.units;
-        }
+        if (a.cityId !== c.id || a.units <= 0 || a.paused || a.autoPaused) continue;
+        const speedAffectsTravel = ASSET_ENTRIES[a.sector].effects.some(
+          (e) => e.id === 'logisticsHub' && e.params?.travelSpeed === true
+        );
+        if (speedAffectsTravel) units += a.units;
       }
       return units / 10;
     }
@@ -1994,6 +1990,311 @@ export function assignRegions(state: GameState): void {
   }
 }
 
+export interface RegionTransfer {
+  fromCityId: string | null;
+  toCityId: string;
+  tiles: Array<[number, number]>;
+}
+
+export interface RegionReassignResult {
+  transfers: RegionTransfer[];
+  warnings: string[];
+}
+
+function tileHasAnyInvestment(state: GameState, tile: HexTile, city: City): boolean {
+  const key = hexKey(tile.x, tile.y);
+  if (
+    (state.assets ?? []).some(
+      (a) => a.cityId === city.id && a.hexId === key && (a.units ?? 0) > 0
+    )
+  ) {
+    return true;
+  }
+  if (tile.buildings.length > 0) return true;
+  if (tile.buildingProjects.length > 0) return true;
+  if (tile.roadProject) return true;
+  if (tile.localStock) {
+    for (const v of Object.values(tile.localStock)) {
+      if ((v ?? 0) > 0.001) return true;
+    }
+  }
+  if (state.cities.some((c) => c.x === tile.x && c.y === tile.y)) return true;
+  if (state.villages.some((v) => v.x === tile.x && v.y === tile.y)) return true;
+  return false;
+}
+
+/**
+ * Tiles an existing city must never lose silently during region reassignment:
+ * city center, 7-hex core, region tiles with investments, and a minCore top-up
+ * from the city's old region.
+ */
+export function computeProtectedRegionTilesForCity(
+  state: GameState,
+  city: City
+): Set<number> {
+  const protectedSet = new Set<number>();
+  const faction = city.owner;
+  const width = state.width;
+  const height = state.height;
+
+  for (let i = 0; i < state.tiles.length; i++) {
+    const tile = state.tiles[i];
+    if (tile.owner !== faction) continue;
+    const d = hexDistance(tile.x, tile.y, city.x, city.y, width);
+    if (d <= 1) {
+      protectedSet.add(i);
+      continue;
+    }
+    if (tile.regionCityId === city.id && tileHasAnyInvestment(state, tile, city)) {
+      protectedSet.add(i);
+    }
+  }
+
+  // Guarantee a minimum protected core from the city's old region.
+  const oldRegion = state.tiles
+    .map((tile, index) => ({ tile, index }))
+    .filter(({ tile }) => tile.owner === faction && tile.regionCityId === city.id);
+  const minCore = Math.min(7, oldRegion.length);
+  if (protectedSet.size < minCore) {
+    const candidates = oldRegion
+      .filter(({ index }) => !protectedSet.has(index))
+      .sort(
+        (a, b) =>
+          hexDistance(a.tile.x, a.tile.y, city.x, city.y, width) -
+            hexDistance(b.tile.x, b.tile.y, city.x, city.y, width) ||
+          a.index - b.index
+      );
+    for (const { index } of candidates) {
+      if (protectedSet.size >= minCore) break;
+      protectedSet.add(index);
+    }
+  }
+  void height;
+  return protectedSet;
+}
+
+export function reassignRegionsWithProtection(
+  state: GameState,
+  newCityId: string,
+  opts?: { preview?: boolean }
+): RegionReassignResult {
+  const newCity = state.cities.find((c) => c.id === newCityId);
+  if (!newCity) return { transfers: [], warnings: ['Город для переразметки не найден'] };
+  const faction = newCity.owner;
+  const factionCities = state.cities.filter((c) => c.owner === faction);
+  const width = state.width;
+  const warnings: string[] = [];
+
+  const oldRegionByIndex = new Map<number, string | null>();
+  for (let i = 0; i < state.tiles.length; i++) {
+    const tile = state.tiles[i];
+    if (tile.owner === faction) oldRegionByIndex.set(i, tile.regionCityId ?? null);
+  }
+
+  // Snapshot protection before resetting regions.
+  const protectedByTile = new Map<number, string>();
+  for (const city of factionCities) {
+    const set = computeProtectedRegionTilesForCity(state, city);
+    for (const idx of set) {
+      if (!protectedByTile.has(idx)) protectedByTile.set(idx, city.id);
+    }
+  }
+
+  // Reset only this faction's tile regions.
+  for (const tile of state.tiles) {
+    if (tile.owner === faction) tile.regionCityId = null;
+  }
+
+  const regionCounts = new Map<string, number>();
+  const regionLimits = new Map<string, number>();
+  for (const city of factionCities) {
+    regionLimits.set(
+      city.id,
+      Math.max(10, Math.min(20, 10 + Math.floor((city.pop - 5000) / 1000)))
+    );
+  }
+
+  // Assign protected tiles to their owning city first (counts toward region limit).
+  for (const [idx, cityId] of Array.from(protectedByTile.entries()).sort((a, b) => a[0] - b[0])) {
+    const tile = state.tiles[idx];
+    if (!tile || tile.owner !== faction) continue;
+    tile.regionCityId = cityId;
+    regionCounts.set(cityId, (regionCounts.get(cityId) ?? 0) + 1);
+  }
+
+  // Ensure city centers are always assigned to themselves.
+  for (const city of factionCities) {
+    const idx = city.y * width + city.x;
+    const tile = state.tiles[idx];
+    if (tile && tile.owner === faction && tile.regionCityId !== city.id) {
+      if (tile.regionCityId) {
+        const prev = regionCounts.get(tile.regionCityId) ?? 0;
+        regionCounts.set(tile.regionCityId, Math.max(0, prev - 1));
+      }
+      tile.regionCityId = city.id;
+      regionCounts.set(city.id, (regionCounts.get(city.id) ?? 0) + 1);
+    }
+  }
+
+  const assigned = new Set<number>();
+  for (let i = 0; i < state.tiles.length; i++) {
+    if (state.tiles[i].owner === faction && state.tiles[i].regionCityId) assigned.add(i);
+  }
+
+  const candidates: { index: number; cityId: string; distance: number; capitalBias: number }[] = [];
+  for (let index = 0; index < state.tiles.length; index++) {
+    const tile = state.tiles[index];
+    if (tile.owner !== faction || assigned.has(index)) continue;
+    for (const city of factionCities) {
+      candidates.push({
+        index,
+        cityId: city.id,
+        distance: hexDistance(tile.x, tile.y, city.x, city.y, width),
+        capitalBias: city.isCapital ? -0.15 : 0,
+      });
+    }
+  }
+  candidates.sort(
+    (a, b) =>
+      a.distance + a.capitalBias - (b.distance + b.capitalBias) ||
+      a.index - b.index ||
+      a.cityId.localeCompare(b.cityId)
+  );
+  for (const candidate of candidates) {
+    if (assigned.has(candidate.index)) continue;
+    const count = regionCounts.get(candidate.cityId) ?? 0;
+    if (count >= (regionLimits.get(candidate.cityId) ?? 10)) continue;
+    const tile = state.tiles[candidate.index];
+    tile.regionCityId = candidate.cityId;
+    assigned.add(candidate.index);
+    regionCounts.set(candidate.cityId, count + 1);
+  }
+
+  // Build deterministic transfers diff for faction tiles.
+  const oldRegionCounts = new Map<string, number>();
+  const newRegionCounts = new Map<string, number>();
+  const transfersMap = new Map<string, RegionTransfer>();
+  const protectedLost = new Set<string>();
+  for (let i = 0; i < state.tiles.length; i++) {
+    const tile = state.tiles[i];
+    if (tile.owner !== faction) continue;
+    const oldId = oldRegionByIndex.get(i) ?? null;
+    const newId = tile.regionCityId ?? null;
+    if (oldId) oldRegionCounts.set(oldId, (oldRegionCounts.get(oldId) ?? 0) + 1);
+    if (newId) newRegionCounts.set(newId, (newRegionCounts.get(newId) ?? 0) + 1);
+    if (oldId !== newId) {
+      const protectedOwner = protectedByTile.get(i);
+      if (protectedOwner && protectedOwner !== newId) protectedLost.add(protectedOwner);
+      if (newId) {
+        const key = `${oldId ?? '∅'}→${newId}`;
+        let group = transfersMap.get(key);
+        if (!group) {
+          group = { fromCityId: oldId, toCityId: newId, tiles: [] };
+          transfersMap.set(key, group);
+        }
+        group.tiles.push([tile.x, tile.y]);
+      } else if (oldId) {
+        warnings.push(
+          `Клетка (${tile.x}, ${tile.y}) вышла из региона ${oldId} без нового назначения`
+        );
+      }
+    }
+  }
+  const transfers = Array.from(transfersMap.values()).sort((a, b) => {
+    const fa = a.fromCityId ?? '';
+    const fb = b.fromCityId ?? '';
+    return fa.localeCompare(fb) || a.toCityId.localeCompare(b.toCityId);
+  });
+  for (const group of transfers) {
+    const fromCity = group.fromCityId
+      ? state.cities.find((c) => c.id === group.fromCityId)
+      : null;
+    if (fromCity && fromCity.id !== newCityId) {
+      const coords = group.tiles
+        .slice(0, 8)
+        .map(([tx, ty]) => `(${tx},${ty})`)
+        .join(', ');
+      warnings.push(
+        `${fromCity.name} теряет ${group.tiles.length} гекс. в пользу ${
+          state.cities.find((c) => c.id === group.toCityId)?.name ?? group.toCityId
+        }: ${coords}${group.tiles.length > 8 ? '…' : ''}`
+      );
+    }
+  }
+  for (const city of factionCities) {
+    if (city.id === newCityId) continue;
+    const oldCount = oldRegionCounts.get(city.id) ?? 0;
+    const newCount = newRegionCounts.get(city.id) ?? 0;
+    if (newCount < oldCount && oldCount > 0) {
+      const lostPct = ((oldCount - newCount) / oldCount) * 100;
+      if (lostPct > 50) {
+        warnings.push(`${city.name}: потеряно более 50% региона (${oldCount}→${newCount})`);
+      }
+    }
+    if (protectedLost.has(city.id)) {
+      warnings.push(`${city.name}: защищённые клетки были переназначены (ошибка защиты)`);
+    }
+  }
+  let informativeTransfers = 0;
+  for (const [idx, oldId] of oldRegionByIndex.entries()) {
+    const tile = state.tiles[idx];
+    if (!tile || (tile.regionCityId ?? null) === oldId) continue;
+    const hasRuins =
+      tile.ruins &&
+      (tile.ruins.maxTotal > 0 ||
+        (tile.ruins.creditsCents ?? 0) > 0 ||
+        (tile.ruins.credits ?? 0) > 0 ||
+        (tile.ruins.steel ?? 0) > 0);
+    if (hasRuins || tile.terrain === 2 || tile.road > 0) informativeTransfers++;
+  }
+  if (informativeTransfers > 0) {
+    warnings.push(
+      `Передано клеток с руинами/лесом/дорогами: ${informativeTransfers}`
+    );
+  }
+  void opts;
+  return { transfers, warnings };
+}
+
+export function previewFoundCityRegions(
+  state: GameState,
+  faction: number,
+  x: number,
+  y: number,
+  pop: number,
+  opts?: { cityId?: string }
+): {
+  transfers: RegionTransfer[];
+  warnings: string[];
+  newCityRegionTiles: Array<[number, number]>;
+} {
+  const clone = structuredClone(state);
+  const cityId = opts?.cityId ?? peekNextCityId(clone);
+  const existing = clone.cities.find((c) => c.id === cityId);
+  if (!existing) {
+    const draft = createCityRecord({
+      id: cityId,
+      name: '',
+      x,
+      y,
+      owner: faction,
+      isCapital: false,
+      pop,
+    });
+    clone.cities.push(draft);
+  }
+  const res = reassignRegionsWithProtection(clone, cityId, { preview: true });
+  const newCityRegionTiles: Array<[number, number]> = [];
+  for (const tile of clone.tiles) {
+    if (tile.regionCityId === cityId) newCityRegionTiles.push([tile.x, tile.y]);
+  }
+  return {
+    transfers: res.transfers,
+    warnings: res.warnings,
+    newCityRegionTiles,
+  };
+}
+
 export function getUnitHeadcount(
   state: Pick<GameState, 'models'>,
   unit: Unit
@@ -2261,193 +2562,8 @@ export function reclaimTerritory(state: GameState): void {
   assignRegions(state);
 }
 
-export interface AutoRoadPlan {
-  pathTiles: HexTile[];
-  neededTiles: HexTile[];
-  cost: ResourceCost;
-  /** True when the target is already road-connected or a road path to the city network exists. */
-  connected?: boolean;
-}
-
-export function findAutoRoadPlan(
-  state: GameState,
-  x: number,
-  y: number,
-  faction: number,
-  material: BuildMaterial = 'steel'
-): AutoRoadPlan {
-  const { width, height, tiles, cities } = state;
-  const target = tiles[y * width + x];
-  if (!target || TERRAIN_MOVE_COST[target.terrain] > 9) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
-  }
-  if (target.owner !== faction) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
-  }
-
-  const ownedCityKeys = new Set(
-    cities.filter((c) => c.owner === faction).map((c) => hexKey(c.x, c.y))
-  );
-  const targetKey = hexKey(x, y);
-  const hasExplicitConnection = (t: HexTile): boolean =>
-    getNeighbors(t.x, t.y, width, height).some(
-      ([nx, ny]) =>
-        tiles[ny * width + nx]?.owner === faction &&
-        getRoadEdgeTier(state.roadEdges, t.x, t.y, nx, ny) >= 1
-    );
-  const hasPlannedConnection = (a: HexTile, b: HexTile): boolean => {
-    const ap = a.roadProject?.roadConnectTo;
-    const bp = b.roadProject?.roadConnectTo;
-    if (ap?.some(([px, py]) => px === b.x && py === b.y)) return true;
-    if (bp?.some(([px, py]) => px === a.x && py === a.y)) return true;
-    return false;
-  };
-  if (ownedCityKeys.has(targetKey)) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: true };
-  }
-
-  const chainSet = new Set<string>();
-  const bfsQueue: [number, number][] = [];
-
-  for (const c of cities) {
-    if (c.owner !== faction) continue;
-    const ck = hexKey(c.x, c.y);
-    if (!chainSet.has(ck)) {
-      chainSet.add(ck);
-      bfsQueue.push([c.x, c.y]);
-    }
-  }
-  if ((state.assets ?? []).length > 0) {
-    for (const a of state.assets) {
-      if (!a.hexId || a.units <= 0 || a.paused || a.autoPaused) continue;
-      if (SECTOR_DEFS[a.sector].lisGenPerUnit <= 0) continue;
-      const [ax, ay] = a.hexId.split(',').map(Number);
-      const t = tiles[ay * width + ax];
-      if (!t || t.owner !== faction) continue;
-      if (!chainSet.has(a.hexId)) {
-        chainSet.add(a.hexId);
-        bfsQueue.push([ax, ay]);
-      }
-    }
-  } else {
-    for (const t of tiles) {
-      if (
-        t.owner === faction &&
-        t.buildings.some((b) => getHexBuildingRate(b) > 0 && HEX_BUILDING_DEFS[b.type].lisGen)
-      ) {
-        const tk = hexKey(t.x, t.y);
-        if (!chainSet.has(tk)) {
-          chainSet.add(tk);
-          bfsQueue.push([t.x, t.y]);
-        }
-      }
-    }
-  }
-
-  while (bfsQueue.length > 0) {
-    const [cx, cy] = bfsQueue.shift()!;
-    const ct = tiles[cy * width + cx];
-    for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
-      const nk = hexKey(nx, ny);
-      if (chainSet.has(nk)) continue;
-      const nt = tiles[ny * width + nx];
-      if (!nt || nt.owner !== faction) continue;
-      if (
-        getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
-        hasPlannedConnection(ct, nt)
-      ) {
-        chainSet.add(nk);
-        bfsQueue.push([nx, ny]);
-      }
-    }
-  }
-
-  if (chainSet.has(targetKey)) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: true };
-  }
-
-  if (chainSet.size === 0) {
-    for (const t of tiles) {
-      if (t.owner === faction && (ownedCityKeys.has(hexKey(t.x, t.y)) || hasExplicitConnection(t))) {
-        chainSet.add(hexKey(t.x, t.y));
-      }
-    }
-  }
-  if (chainSet.size === 0) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
-  }
-
-  const distMap = new Map<string, number>([[targetKey, 0]]);
-  const prev = new Map<string, [number, number] | null>([[targetKey, null]]);
-  const queue: [number, number, number][] = [[x, y, 0]];
-  let reached: [number, number] | null = null;
-
-  while (queue.length > 0) {
-    queue.sort((a, b) => a[2] - b[2]);
-    const [cx, cy, cost] = queue.shift()!;
-    const ck = hexKey(cx, cy);
-    if ((distMap.get(ck) ?? Infinity) < cost - 0.0001) continue;
-
-    if (chainSet.has(ck)) {
-      reached = [cx, cy];
-      break;
-    }
-
-    const ct = tiles[cy * width + cx];
-    for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
-      const nt = tiles[ny * width + nx];
-      if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
-      if (nt.owner !== faction) continue;
-
-      const hasEdgeOrProj =
-        getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
-        hasPlannedConnection(ct, nt);
-      const stepCost = hasEdgeOrProj
-        ? 0.05
-        : nt.terrain === 4
-          ? 1.4
-          : 1.0;
-
-      const nk = hexKey(nx, ny);
-      const nextCost = cost + stepCost;
-      if (nextCost < (distMap.get(nk) ?? Infinity)) {
-        distMap.set(nk, nextCost);
-        prev.set(nk, [cx, cy]);
-        queue.push([nx, ny, nextCost]);
-      }
-    }
-  }
-
-  if (!reached) {
-    return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
-  }
-
-  const pathTiles: HexTile[] = [];
-  let cur: [number, number] | null = reached;
-  while (cur) {
-    pathTiles.push(tiles[cur[1] * width + cur[0]]);
-    cur = prev.get(hexKey(cur[0], cur[1])) ?? null;
-  }
-
-  const neededTiles: HexTile[] = [];
-  for (let i = 1; i < pathTiles.length; i++) {
-    const prevTile = pathTiles[i - 1];
-    const t = pathTiles[i];
-    if (
-      getRoadEdgeTier(state.roadEdges, prevTile.x, prevTile.y, t.x, t.y) < 1 &&
-      !hasPlannedConnection(prevTile, t)
-    ) {
-      neededTiles.push(t);
-    }
-  }
-  const roadSpec = getRoadBuildSpec(1, material);
-  const cost =
-    neededTiles.length > 0
-      ? multiplyResourceCost(roadSpec.cost, neededTiles.length)
-      : {};
-
-  return { pathTiles, neededTiles, cost, connected: true };
-}
+export type { AutoRoadPlan } from './roadNetwork';
+export { findRoadConnectionPlan, findAutoRoadPlan, computeRoadNetworkHexSet, isSiteRoadReachable } from './roadNetwork';
 
 export function extractPhysicalCostMap(cost: ResourceCost): Partial<Record<PhysicalResourceKey, number>> {
   const res: Partial<Record<PhysicalResourceKey, number>> = {};
