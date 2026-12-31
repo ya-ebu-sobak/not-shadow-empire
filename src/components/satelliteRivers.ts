@@ -82,6 +82,7 @@ const TERRAIN_ELEV_PROXY: Record<TerrainType, number> = {
   5: 0.28, // Desert
   6: 0.88, // Legacy ridge saves render as mountains
   7: 0.70, // Glacier
+  8: 0.34, // Ruins
 };
 
 function hashSeed(n: number, salt: number): number {

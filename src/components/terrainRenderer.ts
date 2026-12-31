@@ -255,7 +255,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const invR15 = 1 / (R * 1.5);
   const invHW = 1 / HW;
   const halfRefW = refW * 0.5;
-  const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 54, 10];
+  const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 54, 10, 2.2];
   const tileTerrain = new Uint8Array(width * height);
   for (let i = 0; i < tileTerrain.length; i++) tileTerrain[i] = tiles[i]?.terrain ?? 0;
 
@@ -346,9 +346,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
 
   // Smoothed fields: [amp, R, G, B, mountainShare, hillOrMountainShare, desertShare]
-  const typeColorR = [0, 119, 68, 132, 112, 206, 112, 188];
-  const typeColorG = [0, 139, 86, 143, 103, 174, 103, 204];
-  const typeColorB = [0, 86, 57, 91, 100, 116, 100, 210];
+  const typeColorR = [0, 119, 68, 132, 112, 206, 112, 188, 112];
+  const typeColorG = [0, 139, 86, 143, 103, 174, 103, 204, 110];
+  const typeColorB = [0, 86, 57, 91, 100, 116, 100, 210, 104];
   const STEP = 8;
   const CH = 7;
   const fw = Math.ceil(refW / STEP) + 2;
@@ -707,7 +707,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const shDiff = (shadow[i] - hi) * inv3;
         if (shDiff > 0) light *= 1 - (shDiff > 1 ? 1 : shDiff) * 0.3;
         light *= 0.95 + noise(xr * inv3, yr3, 11) * 0.1;
-        if (MT[i] < 0.25 && terrainType !== 7) {
+        if (MT[i] < 0.25 && terrainType !== 7 && terrainType !== 8) {
           const d = DW[i] * pxToRef;
           const beach = 4 + noise(xr * (1 / 35), yr35, 14) * 9;
           if (d < beach) {

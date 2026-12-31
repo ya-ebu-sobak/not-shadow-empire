@@ -231,6 +231,8 @@ export function terrainDominanceRank(t: TerrainType): number {
       return 5; // Snow-capped impassable ridges
     case 7:
       return 6; // Glacier
+    case 8:
+      return 7; // Ruins overlay
     default:
       return 99; // Water handled by coastline pass
   }

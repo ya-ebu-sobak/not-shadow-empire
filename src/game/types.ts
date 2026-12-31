@@ -1,4 +1,4 @@
-export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7; // 6 is a legacy save value rendered and handled as Mountains
+export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8; // 6 is legacy Mountains, 8 is Ruins overlay
 
 export type RawResourceType =
   | 'iron'
@@ -400,11 +400,17 @@ export interface HexTile {
   x: number;
   y: number;
   terrain: TerrainType;
+  /** Underlying default terrain restored when ruins drop to/below RUINS_TERRAIN_THRESHOLD (5,000). */
+  baseTerrain?: TerrainType;
   owner: number; // -1 neutral, 0..3 faction index
   regionCityId: string | null; // Nearest regional capital city ID for owned hexes
   road: RoadTier;
   deposit: ResourceDeposit | null;
   ruins: RuinsDeposit | null;
+  /** Tile coordinates [cx, cy] of the ruin cluster center (saved during planet generation). */
+  ruinClusterCenter?: [number, number];
+  /** Precomputed normalized direction vector from this hex toward its ruin cluster center. */
+  ruinClusterDir?: { dx: number; dy: number };
   forestTimber?: number;
   forestMaxTimber?: number;
   buildings: HexBuilding[];
@@ -1458,6 +1464,10 @@ export interface PlanetConfig {
   noNeutrals?: boolean;
   /** Optional AI economic profile scaling; absent means 'standard'. */
   aiDifficulty?: AiDifficulty;
+  /** Pre-fall planet population (750,000 .. 1,000,000,000,000). */
+  preFallPopulation?: number;
+  /** Randomize pre-fall population logarithmically and hide population/ruins/road counts during setup. */
+  randomizePreFallPopulation?: boolean;
 }
 
 export interface PlayerSlot {

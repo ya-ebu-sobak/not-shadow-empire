@@ -18,6 +18,7 @@ import {
   compareExpandVsOpen,
   expansionRangeCostCents,
   getAssetHardCap,
+  getRecyclerRadius,
   hexOpenTotalCostCents,
   sortSectorsForUi,
   unitCostCents,
@@ -35,6 +36,7 @@ import {
   evaluateAssetSite,
   formatAssetSectorFlow,
   getAssetOperationalIssues,
+  getRecyclerAdjacencyBonus,
   getReserveRatioForAsset,
   getTotalForestTimberInRadius,
   getWoodAssetRadius,
@@ -594,6 +596,21 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   )}
                 </div>
               </div>
+
+              {asset.sector === 'recycler' && asset.hexId && (() => {
+                const rTile = state.tiles.find((t) => hexKey(t.x, t.y) === asset.hexId);
+                if (!rTile) return null;
+                const rad = getRecyclerRadius(asset.units);
+                const bonusPct = Math.round(getRecyclerAdjacencyBonus(state, rTile) * 100);
+                return (
+                  <div className="flex items-center justify-between text-[10.5px] font-mono-tabular text-[#8B98A8] px-0.5">
+                    <span>Радиус добычи: {rad} гекс.</span>
+                    <span className={bonusPct > 0 ? 'text-[#86EFAC]' : 'text-[#64748B]'}>
+                      Бонус от соседних руин: +{bonusPct}%
+                    </span>
+                  </div>
+                );
+              })()}
 
               {issues.length > 0 && (
                 <div

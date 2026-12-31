@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/game/economyAudit.test.ts src/game/catalog.test.ts src/game/phase0Characterization.test.ts src/game/commandsParity.test.ts src/game/aiRuntime.test.ts src/game/phase3a.test.ts src/game/phase3b.test.ts src/game/phase15FoundCity.test.ts src/game/phase4.test.ts src/game/phase5.test.ts"
+    "test": "tsx --test src/game/economyAudit.test.ts src/game/catalog.test.ts src/game/phase0Characterization.test.ts src/game/commandsParity.test.ts src/game/aiRuntime.test.ts src/game/phase3a.test.ts src/game/phase3b.test.ts src/game/phase15FoundCity.test.ts src/game/phase4.test.ts src/game/phase5.test.ts src/game/ruinsRework.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

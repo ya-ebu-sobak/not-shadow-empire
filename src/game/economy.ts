@@ -1,4 +1,4 @@
-﻿import {
+import {
   BASE_CITY_HOUSING_CAP,
   BASE_PRIVATE_WAGE,
   CITY_BUILDING_DEFS,
@@ -58,6 +58,7 @@
   getStockpilePhysicalValue,
   makeEmptyStockpile,
   multiplyResourceCost,
+  syncTileRuinsTerrain,
 } from './constants';
 import {
   findRoadPath,
@@ -5945,6 +5946,7 @@ function runNeutralCityEconomy(state: GameState, _enableDebugLog = true): void {
     original.localStock = simulated.localStock;
     original.deposit = simulated.deposit;
     original.ruins = simulated.ruins;
+    syncTileRuinsTerrain(original);
   }
   if (sim.roadEdges) {
     if (!state.roadEdges) state.roadEdges = {};

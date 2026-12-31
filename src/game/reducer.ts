@@ -1,4 +1,4 @@
-﻿import {
+import {
   ARTISANAL_AMMO_CREDITS_PER_10,
   ARTISANAL_AMMO_STEEL_PER_UNIT,
   ARTISANAL_AMMO_STEP,
@@ -34,6 +34,9 @@
   getRoadBuildSpec,
   getStockpilePhysicalValue,
   getHalfResourceCost,
+  PRE_FALL_POP_DEFAULT,
+  clampPreFallPopulation,
+  rollLogPreFallPopulation,
 } from './constants';
 import {
   type DetectionInfo,
@@ -346,7 +349,7 @@ function attachOptionalFoundCityFields(state: GameState): void {
 }
 
 export function createSetupState(prevConfig?: PlanetConfig): GameState {
-  const config: PlanetConfig = prevConfig ?? {
+  const baseConfig: PlanetConfig = prevConfig ?? {
     seed: Math.floor(Math.random() * 1_000_000_000),
     size: 1,
     water: 1,
@@ -356,6 +359,19 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     debugLogEnabled: false,
     noEnemies: false,
     noNeutrals: false,
+    preFallPopulation: PRE_FALL_POP_DEFAULT,
+    randomizePreFallPopulation: false,
+  };
+  const randomizePreFall = Boolean(baseConfig.randomizePreFallPopulation);
+  const config: PlanetConfig = {
+    ...baseConfig,
+    randomizePreFallPopulation: randomizePreFall,
+    preFallPopulation:
+      baseConfig.preFallPopulation !== undefined
+        ? clampPreFallPopulation(baseConfig.preFallPopulation)
+        : randomizePreFall
+          ? rollLogPreFallPopulation(Math.random)
+          : PRE_FALL_POP_DEFAULT,
   };
   const world = generatePlanetWorld(config);
   const players = Array.from({ length: config.players }, (_, i) => ({
@@ -2096,14 +2112,32 @@ function gameReducerCore(
   }
   switch (action.type) {
     case 'UPDATE_CONFIG': {
-      const nextConfig = { ...state.config, ...action.patch };
+      const nextConfig: PlanetConfig = { ...state.config, ...action.patch };
+      if (action.patch.preFallPopulation !== undefined) {
+        nextConfig.preFallPopulation = clampPreFallPopulation(action.patch.preFallPopulation);
+      }
+      if (
+        action.patch.randomizePreFallPopulation === true &&
+        !state.config.randomizePreFallPopulation
+      ) {
+        nextConfig.preFallPopulation = rollLogPreFallPopulation(Math.random);
+      } else if (
+        action.patch.randomizePreFallPopulation === false &&
+        nextConfig.preFallPopulation === undefined
+      ) {
+        nextConfig.preFallPopulation = PRE_FALL_POP_DEFAULT;
+      }
       return createSetupState(nextConfig);
     }
     case 'RANDOMIZE_SEED': {
-      return createSetupState({
+      const nextConfig: PlanetConfig = {
         ...state.config,
         seed: Math.floor(Math.random() * 1_000_000_000),
-      });
+      };
+      if (nextConfig.randomizePreFallPopulation) {
+        nextConfig.preFallPopulation = rollLogPreFallPopulation(Math.random);
+      }
+      return createSetupState(nextConfig);
     }
     case 'START_GAME': {
       return startGameState(state);

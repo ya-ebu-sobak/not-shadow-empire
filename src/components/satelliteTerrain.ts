@@ -41,7 +41,7 @@ interface GradeSpec {
  * natural palette, medium contrast, and proportional feature scale so the map
  * reads as a single printed wargame atlas rather than a collage.
  */
-const TERRAIN_GRADES: Record<Exclude<TerrainType, 0 | 6>, GradeSpec> = {
+const TERRAIN_GRADES: Record<Exclude<TerrainType, 0 | 6 | 8>, GradeSpec> = {
   // 1: Plains / Grassland — calm muted sage-olive & dry straw steppe
   1: {
     filter: 'brightness(0.76) saturate(0.84) contrast(1.04)',
@@ -742,7 +742,7 @@ export class SatelliteTerrainCache {
       this.scheduleNotify(this.pendingCount === 0);
     };
 
-    const loadOne = (terrain: Exclude<TerrainType, 0 | 6>, url: string) => {
+    const loadOne = (terrain: Exclude<TerrainType, 0 | 6 | 8>, url: string) => {
       const img = new Image();
       img.decoding = 'async';
       img.onload = () => {
@@ -781,7 +781,7 @@ export class SatelliteTerrainCache {
 
     for (const [key, url] of entries) {
       if (url) {
-        loadOne(Number(key) as Exclude<TerrainType, 0 | 6>, url);
+        loadOne(Number(key) as Exclude<TerrainType, 0 | 6 | 8>, url);
       } else {
         finishOne();
       }

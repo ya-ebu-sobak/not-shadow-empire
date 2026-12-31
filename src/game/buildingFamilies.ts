@@ -449,30 +449,6 @@ function addCount(
  * (e.g. setup phase or legacy saves) tile.buildings / city.buildings are used
  * as a fallback.
  */
-/** Remaining ruin fraction below which ruin map artwork disappears entirely. */
-const RUIN_MIN_VISIBLE_RATIO = 0.1;
-
-function ruinMapAmount(ruins: NonNullable<GameState['tiles'][number]['ruins']>): number {
-  const total = Number(
-    (
-      (ruins.credits ?? 0) +
-      (ruins.steel ?? 0) +
-      (ruins.iron ?? 0) +
-      (ruins.fuel ?? 0) +
-      (ruins.rare ?? 0) +
-      (ruins.water ?? 0) +
-      (ruins.food ?? 0) +
-      (ruins.hitech ?? 0)
-    ).toFixed(1)
-  );
-  if (total <= 0) return 0;
-  const ratio = total / Math.max(1, ruins.maxTotal);
-  if (ratio < RUIN_MIN_VISIBLE_RATIO) return 0;
-  // Convert the remaining ruin fraction into the same display-count scale as
-  // building units so the shared micro-hex layout shrinks it proportionally.
-  return BUILDING_LAYER_SETTINGS.densityCap * Math.min(1, ratio);
-}
-
 export function computeHexBuildingFamilyCounts(state: GameState): Map<string, BuildingFamilyCounts> {
   const result = new Map<string, BuildingFamilyCounts>();
   const assets = state.assets ?? [];
@@ -515,23 +491,20 @@ export function computeHexBuildingFamilyCounts(state: GameState): Map<string, Bu
     }
   }
 
-  // Ruins occupy the same micro-hex family grid as constructed buildings and
-  // fade out proportionally as recyclers extract their reserves.
-  for (const tile of state.tiles) {
-    if (!tile.ruins) continue;
-    const amount = ruinMapAmount(tile.ruins);
-    if (amount <= 0) continue;
-    addCount(result, hexKey(tile.x, tile.y), 'ruin', amount);
-  }
-
   return result;
 }
 
-export function buildingCountsSignature(counts: BuildingFamilyCounts): string {
+export function buildingCountsSignature(
+  counts: BuildingFamilyCounts,
+  clusterDir?: { dx: number; dy: number }
+): string {
   const parts: string[] = [];
   for (const family of BUILDING_FAMILY_ORDER) {
     const n = counts[family];
     if (n && n > 0) parts.push(`${family}=${Math.round(n * 100) / 100}`);
+  }
+  if (clusterDir && (Math.abs(clusterDir.dx) > 1e-4 || Math.abs(clusterDir.dy) > 1e-4)) {
+    parts.push(`@d=${Math.round(clusterDir.dx * 1000)}:${Math.round(clusterDir.dy * 1000)}`);
   }
   return parts.join(',');
 }
@@ -580,7 +553,8 @@ export function computeOverflowTier(total: number): number {
  */
 export function computeHexBuildingLayout(
   counts: BuildingFamilyCounts,
-  signature?: string
+  signature?: string,
+  clusterDir?: { dx: number; dy: number }
 ): HexBuildingLayout | null {
   const entries: { family: BuildingFamily; count: number; order: number }[] = [];
   let total = 0;
@@ -596,10 +570,22 @@ export function computeHexBuildingLayout(
 
   const K = computeOccupiedCellCount(total);
   entries.sort((a, b) => b.count - a.count || a.order - b.order);
-  const active = entries.slice(0, K);
+  const hasRuinEntry = entries.some((e) => e.family === 'ruin');
+  const hasAssetEntry = entries.some((e) => e.family !== 'ruin');
+
+  // When assets and ruins share a hex, keep assets in the center core and let
+  // ruins wrap around them (always keeping the ruin entry eligible even when small).
+  let active = entries.slice(0, K);
+  if (hasRuinEntry && hasAssetEntry) {
+    const ruinItem = entries.find((e) => e.family === 'ruin')!;
+    const assetItems = entries.filter((e) => e.family !== 'ruin').slice(0, Math.max(1, K - 1));
+    active = [...assetItems, ruinItem];
+    if (active.length > K) active = active.slice(0, K);
+  }
   const m = active.length;
 
-  const ideal = active.map((e) => (e.count / total) * K);
+  const activeTotal = active.reduce((s, e) => s + e.count, 0);
+  const ideal = active.map((e) => (e.count / Math.max(1e-9, activeTotal)) * K);
   const alloc = ideal.map((q) => Math.max(1, Math.floor(q)));
   let sum = alloc.reduce((s, n) => s + n, 0);
 
@@ -636,25 +622,102 @@ export function computeHexBuildingLayout(
     sum++;
   }
 
-  const path = BUILDING_CELL_PATHS[K];
   const families: BuildingFamilyAllocation[] = [];
   const cellOwners: (BuildingFamily | 'empty')[] = new Array(37).fill('empty');
-  let cursor = 0;
-  for (let i = 0; i < m; i++) {
-    const cellIds = [...path.slice(cursor, cursor + alloc[i])];
-    cursor += alloc[i];
-    families.push({
-      family: active[i].family,
-      count: active[i].count,
-      cellIds,
-    });
-    for (const id of cellIds) {
-      if (id >= 0 && id < 37) cellOwners[id] = active[i].family;
+
+  const dirLen = clusterDir ? Math.hypot(clusterDir.dx, clusterDir.dy) : 0;
+  const hasDir = hasRuinEntry && dirLen > 1e-4;
+  const ndx = hasDir && clusterDir ? clusterDir.dx / dirLen : 0;
+  const ndy = hasDir && clusterDir ? clusterDir.dy / dirLen : 0;
+
+  if (hasRuinEntry && (hasAssetEntry || hasDir)) {
+    const usedCells = new Set<number>();
+    const assetIndices: number[] = [];
+    let assetCellTotal = 0;
+    let ruinIndex = -1;
+    for (let i = 0; i < m; i++) {
+      if (active[i].family === 'ruin') {
+        ruinIndex = i;
+      } else {
+        assetIndices.push(i);
+        assetCellTotal += alloc[i];
+      }
+    }
+
+    // Place assets first in a centered core around micro-hex 18.
+    const assetPath = assetCellTotal > 0 ? BUILDING_CELL_PATHS[assetCellTotal] : [];
+    let cursor = 0;
+    for (const idx of assetIndices) {
+      const cellIds = [...assetPath.slice(cursor, cursor + alloc[idx])];
+      cursor += alloc[idx];
+      families.push({
+        family: active[idx].family,
+        count: active[idx].count,
+        cellIds,
+      });
+      for (const id of cellIds) {
+        if (id >= 0 && id < 37) {
+          cellOwners[id] = active[idx].family;
+          usedCells.add(id);
+        }
+      }
+    }
+
+    // Place ruins in the remaining cells around the asset core, biased toward
+    // the precomputed cluster center vector on outer cluster tiles.
+    if (ruinIndex >= 0) {
+      const ruinNeed = alloc[ruinIndex];
+      const candidates: MicroHexCell[] = [];
+      for (const cell of MICRO_HEX_CELLS_BY_ID) {
+        if (!usedCells.has(cell.id)) candidates.push(cell);
+      }
+      if (hasDir) {
+        candidates.sort((a, b) => {
+          const dotA = a.cx * ndx + a.cy * ndy;
+          const dotB = b.cx * ndx + b.cy * ndy;
+          if (Math.abs(dotB - dotA) > 1e-4) return dotB - dotA;
+          const perpA = Math.abs(-a.cx * ndy + a.cy * ndx);
+          const perpB = Math.abs(-b.cx * ndy + b.cy * ndx);
+          if (Math.abs(perpA - perpB) > 1e-4) return perpA - perpB;
+          return a.cx * a.cx + a.cy * a.cy - (b.cx * b.cx + b.cy * b.cy);
+        });
+      } else {
+        const orderIndex = new Map<number, number>();
+        const fullSpiral = BUILDING_CELL_PATHS[37];
+        for (let i = 0; i < fullSpiral.length; i++) orderIndex.set(fullSpiral[i], i);
+        candidates.sort(
+          (a, b) => (orderIndex.get(a.id) ?? 99) - (orderIndex.get(b.id) ?? 99)
+        );
+      }
+      const ruinCellIds = candidates.slice(0, ruinNeed).map((c) => c.id);
+      families.push({
+        family: 'ruin',
+        count: active[ruinIndex].count,
+        cellIds: ruinCellIds,
+      });
+      for (const id of ruinCellIds) {
+        if (id >= 0 && id < 37) cellOwners[id] = 'ruin';
+      }
+    }
+  } else {
+    const path = BUILDING_CELL_PATHS[K];
+    let cursor = 0;
+    for (let i = 0; i < m; i++) {
+      const cellIds = [...path.slice(cursor, cursor + alloc[i])];
+      cursor += alloc[i];
+      families.push({
+        family: active[i].family,
+        count: active[i].count,
+        cellIds,
+      });
+      for (const id of cellIds) {
+        if (id >= 0 && id < 37) cellOwners[id] = active[i].family;
+      }
     }
   }
 
   return {
-    signature: signature ?? buildingCountsSignature(counts),
+    signature: signature ?? buildingCountsSignature(counts, clusterDir),
     total,
     occupiedCells: K,
     overflowTier: computeOverflowTier(total),

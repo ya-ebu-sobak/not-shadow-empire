@@ -3,10 +3,21 @@ import { Dices, Play, Upload } from 'lucide-react';
 import {
   CLIMATE_LABELS,
   MAP_SIZE_LABELS,
+  PRE_FALL_POP_DEFAULT,
+  PRE_FALL_POP_MAX,
+  PRE_FALL_POP_MIN,
   RUGGED_LABELS,
   WATER_LABELS,
+  clampPreFallPopulation,
 } from '../game/constants';
 import type { GameAction, GameState, PlanetConfig } from '../game/types';
+
+function formatPopulation(n: number): string {
+  if (n >= 1_000_000_000_000) return `${(n / 1_000_000_000_000).toFixed(2)} трлн`;
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)} млрд`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} млн`;
+  return `${Math.round(n / 1_000)} тыс.`;
+}
 
 interface PlanetSetupPanelProps {
   state: GameState;
@@ -24,14 +35,36 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
   onImportJson,
 }) => {
   const cfg = state.config;
+  const isPopRandomized = Boolean(cfg.randomizePreFallPopulation);
+  const currentPreFallPop = cfg.preFallPopulation ?? PRE_FALL_POP_DEFAULT;
+  const [popInput, setPopInput] = React.useState<string>(() => String(currentPreFallPop));
+
+  React.useEffect(() => {
+    setPopInput(String(cfg.preFallPopulation ?? PRE_FALL_POP_DEFAULT));
+  }, [cfg.preFallPopulation]);
 
   const update = <K extends keyof PlanetConfig>(key: K, val: PlanetConfig[K]) => {
     onDispatch({ type: 'UPDATE_CONFIG', patch: { [key]: val } });
   };
 
+  const commitPopInput = () => {
+    if (isPopRandomized) return;
+    const cleaned = popInput.replace(/[\s_,]/g, '');
+    const parsed = Number(cleaned);
+    if (!Number.isFinite(parsed)) {
+      setPopInput(String(currentPreFallPop));
+      return;
+    }
+    const clamped = clampPreFallPopulation(parsed);
+    setPopInput(String(clamped));
+    if (clamped !== currentPreFallPop) {
+      update('preFallPopulation', clamped);
+    }
+  };
+
   const depositCounts = state.tiles.reduce<Record<string, number>>((acc, t) => {
     if (t.deposit) acc[t.deposit.type] = (acc[t.deposit.type] ?? 0) + 1;
-    if (t.terrain === 2) acc.forest = (acc.forest ?? 0) + 1;
+    if ((t.baseTerrain ?? t.terrain) === 2) acc.forest = (acc.forest ?? 0) + 1;
     if (t.ruins) acc.ruins = (acc.ruins ?? 0) + 1;
     return acc;
   }, {});
@@ -139,6 +172,43 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
           </select>
         </label>
 
+        <div className="bg-[#141A21] border border-[#2A3441] rounded p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="text-[#8B98A8]">Население до падения</span>
+            <span className="font-mono-tabular text-[11px] text-[#E6EDF3]">
+              {isPopRandomized ? 'Скрыто' : formatPopulation(currentPreFallPop)}
+            </span>
+          </div>
+          <input
+            type={isPopRandomized ? 'text' : 'number'}
+            min={PRE_FALL_POP_MIN}
+            max={PRE_FALL_POP_MAX}
+            step={50_000}
+            disabled={isPopRandomized}
+            value={isPopRandomized ? '???' : popInput}
+            onChange={(e) => setPopInput(e.target.value)}
+            onBlur={commitPopInput}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.currentTarget.blur();
+              }
+            }}
+            className="w-full bg-[#182028] border border-[#2A3441] rounded px-3 py-1.5 text-xs font-mono-tabular text-[#E6EDF3] disabled:text-[#8B98A8] disabled:opacity-70"
+          />
+          <div className="text-[10.5px] font-mono-tabular text-[#64748B]">
+            От 750 тыс. до 1 трлн
+          </div>
+          <label className="flex items-center gap-2 pt-0.5 cursor-pointer text-xs">
+            <input
+              type="checkbox"
+              checked={isPopRandomized}
+              onChange={(e) => update('randomizePreFallPopulation', e.target.checked)}
+              className="accent-[#E08A3C]"
+            />
+            <span className="text-[#E6EDF3]">Рандомизировать</span>
+          </label>
+        </div>
+
         <label className="flex items-start gap-2.5 bg-[#141A21] border border-[#2A3441] rounded px-3 py-2.5 cursor-pointer hover:border-[#8B98A8] transition-colors">
           <input
             type="checkbox"
@@ -196,7 +266,11 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
           <div>Нефть (CH): {depositCounts.oil ?? 0}</div>
           <div>Редкозем. (La): {depositCounts.rare ?? 0}</div>
           <div>Уран (U): {depositCounts.uranium ?? 0}</div>
-          <div>Руины (РН): {depositCounts.ruins ?? 0}</div>
+          {!isPopRandomized && <div>Руины (РН): {depositCounts.ruins ?? 0}</div>}
+          {!isPopRandomized && <div>Дороги (гран.): {Object.keys(state.roadEdges ?? {}).length}</div>}
+          {!isPopRandomized && (
+            <div>Нас. до падения: {formatPopulation(currentPreFallPop)}</div>
+          )}
           <div>Реки (гран.): {state.riverEdges.length}</div>
           <div>Городов: {state.cities.length}</div>
           <div>Деревень: {state.villages.length}</div>

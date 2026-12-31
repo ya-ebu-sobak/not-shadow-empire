@@ -28,6 +28,11 @@ import {
   syncForestLayerCache,
   type ForestLayerCache,
 } from './forestLayerRenderer';
+import {
+  drawRuinLayer,
+  syncRuinLayerCache,
+  type RuinLayerCache,
+} from './ruinLayerRenderer';
 import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from './satelliteRivers';
 import {
   buildingCountsSignature,
@@ -229,6 +234,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const terrainWorkerKeyRef = useRef<string | null>(null);
   const terrainWorkerFailedRef = useRef(false);
   const forestCacheRef = useRef<ForestLayerCache | null>(null);
+  const ruinsCacheRef = useRef<RuinLayerCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
   const buildingLayoutCacheRef = useRef<
     Map<string, { signature: string; layout: HexBuildingLayout }>
@@ -345,18 +351,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   // Per-hex building layout is cached and only recomputed when a hex's building counts change.
   const buildingLayouts = useMemo(() => {
     const countsByHex = computeHexBuildingFamilyCounts(state);
+    const tileByKey = new Map<string, typeof state.tiles[number]>();
+    for (const t of state.tiles) tileByKey.set(hexKey(t.x, t.y), t);
     const cache = buildingLayoutCacheRef.current;
     const layouts = new Map<string, HexBuildingLayout>();
     const seen = new Set<string>();
     for (const [key, counts] of countsByHex) {
-      const signature = buildingCountsSignature(counts);
+      const clusterDir = tileByKey.get(key)?.ruinClusterDir;
+      const signature = buildingCountsSignature(counts, clusterDir);
       const cached = cache.get(key);
       if (cached && cached.signature === signature) {
         layouts.set(key, cached.layout);
         seen.add(key);
         continue;
       }
-      const layout = computeHexBuildingLayout(counts, signature);
+      const layout = computeHexBuildingLayout(counts, signature, clusterDir);
       if (layout) {
         cache.set(key, { signature, layout });
         layouts.set(key, layout);
@@ -561,6 +570,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
     const forestCache = syncForestLayerCache(forestCacheRef.current, state, terrainHash);
     forestCacheRef.current = forestCache;
+    const ruinsCache = syncRuinLayerCache(ruinsCacheRef.current, state);
+    ruinsCacheRef.current = ruinsCache;
 
     // Keep the previous raster visible while a replacement is being baked.
     if (terrainCache) {
@@ -679,8 +690,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
     }
 
-    // Forest canopy overlaps rivers; draw the grid above both for legibility.
+    // Forest canopy and ruins terrain overlap rivers; draw the grid above them for legibility.
     drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
+    drawRuinLayer(ctx, ruinsCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
 
     if (hasVisGrid) {
       ctx.strokeStyle =
@@ -956,9 +968,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
-        const bx = isResourcesLayer ? cx : cx - 12;
-        const by = isResourcesLayer ? cy - 3 : cy - 11;
-        const rad = isResourcesLayer ? 9.4 : 6.4;
+        const bx = isResourcesLayer ? cx + 11 : cx + 12;
+        const by = isResourcesLayer ? cy - 11 : cy - 11;
+        const rad = isResourcesLayer ? 8.2 : 6.4;
 
         drawResourceIcon(ctx, tile.deposit.type, bx, by, rad, depleted, meta.color);
 

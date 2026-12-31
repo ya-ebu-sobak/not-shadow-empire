@@ -66,6 +66,7 @@ export interface ForestLayerCache {
   terrainHash: number;
   forestMask: Uint8Array;
   forestPct: Uint8Array;
+  ruinBlockMask: Uint8Array;
   points: ScatterPoint[];
   crowns: HTMLCanvasElement[];
   chunkCols: number;
@@ -270,6 +271,15 @@ function buildForestPct(state: GameState): Uint8Array {
   return pct;
 }
 
+function buildRuinBlockMask(state: GameState): Uint8Array {
+  const mask = new Uint8Array(state.width * state.height);
+  for (let i = 0; i < state.tiles.length; i++) {
+    const t = state.tiles[i];
+    if (t.terrain === 8 || Boolean(t.ruins)) mask[i] = 1;
+  }
+  return mask;
+}
+
 function nearestTileForestFrac(
   cache: ForestLayerCache,
   x: number,
@@ -303,6 +313,8 @@ function nearestTileForestFrac(
   }
 
   if (bestIdx < 0) return 0;
+  // Never bleed forest edge trees onto ruin tiles.
+  if (cache.ruinBlockMask[bestIdx]) return 0;
   // Return 0 strictly when nearest hex is depleted forest or non-forest with no active forest reserve.
   if (cache.forestMask[bestIdx]) {
     return cache.forestPct[bestIdx] / FOREST_PCT_STEPS;
@@ -380,7 +392,10 @@ function computeChunkSignature(cache: ForestLayerCache, col: number, row: number
     for (let c = cMin; c <= cMax; c++) {
       const wrappedCol = ((c % cache.width) + cache.width) % cache.width;
       const idx = r * cache.width + wrappedCol;
-      hash = Math.imul(hash ^ (cache.forestMask[idx] | (cache.forestPct[idx] << 1)), 16777619);
+      hash = Math.imul(
+        hash ^ (cache.forestMask[idx] | (cache.forestPct[idx] << 1) | (cache.ruinBlockMask[idx] << 6)),
+        16777619
+      );
     }
   }
   return hash >>> 0;
@@ -532,19 +547,26 @@ export function syncForestLayerCache(
     if (prev.terrainHash === terrainHash) {
       if (prev.tilesRef === state.tiles) return prev;
       let pctChanged = false;
+      let blockChanged = false;
       for (let i = 0; i < state.tiles.length; i++) {
-        if (prev.forestPct[i] !== tileForestPct(state.tiles[i])) {
+        const t = state.tiles[i];
+        if (prev.forestPct[i] !== tileForestPct(t)) {
           pctChanged = true;
-          break;
         }
+        const blocked = t.terrain === 8 || Boolean(t.ruins) ? 1 : 0;
+        if (prev.ruinBlockMask[i] !== blocked) {
+          blockChanged = true;
+        }
+        if (pctChanged && blockChanged) break;
       }
-      if (!pctChanged) {
+      if (!pctChanged && !blockChanged) {
         return { ...prev, tilesRef: state.tiles };
       }
       return {
         ...prev,
         tilesRef: state.tiles,
-        forestPct: buildForestPct(state),
+        forestPct: pctChanged ? buildForestPct(state) : prev.forestPct,
+        ruinBlockMask: blockChanged ? buildRuinBlockMask(state) : prev.ruinBlockMask,
       };
     }
     return {
@@ -553,6 +575,7 @@ export function syncForestLayerCache(
       terrainHash,
       forestMask: buildForestMask(state),
       forestPct: buildForestPct(state),
+      ruinBlockMask: buildRuinBlockMask(state),
     };
   }
 
@@ -582,6 +605,7 @@ export function syncForestLayerCache(
     terrainHash,
     forestMask: buildForestMask(state),
     forestPct: buildForestPct(state),
+    ruinBlockMask: buildRuinBlockMask(state),
     points,
     crowns: getCrownTextures(),
     chunkCols,

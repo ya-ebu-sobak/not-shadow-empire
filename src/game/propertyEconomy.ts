@@ -102,11 +102,14 @@ import {
   getPhysicalResourceCategory,
   getPhysicalResourceName,
   getPhysicalResourceShort,
+  getRecyclerAdjacencyBonusFromCount,
+  getRecyclerRadius,
   getRoadBuildSpec,
   getSectorServiceKey,
   getSectorStaffingMix,
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
+  syncTileRuinsTerrain,
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
@@ -1356,6 +1359,22 @@ export function getTreasuryPropertyFlowForecast(
       deposit: tile.deposit ? { ...tile.deposit } : tile.deposit,
       ruins: tile.ruins ? { ...tile.ruins } : tile.ruins,
     };
+    if (a.sector === 'recycler') {
+      const r = getRecyclerRadius(a.units);
+      if (r > 0) {
+        for (const rt of simTiles) {
+          if (rt.x === x && rt.y === y) continue;
+          if (!rt.ruins) continue;
+          if (hexDistance(x, y, rt.x, rt.y, state.width) <= r) {
+            const rIdx = rt.y * state.width + rt.x;
+            simTiles[rIdx] = {
+              ...rt,
+              ruins: rt.ruins ? { ...rt.ruins } : rt.ruins,
+            };
+          }
+        }
+      }
+    }
   }
 
   const simTreasuryCents = Array.isArray(state.treasuryCents)
@@ -4103,6 +4122,190 @@ export function computeRecyclerExtraction(
   return { produced, depleted, creditsOutCents, creditsDepletedCents, totalDepleted };
 }
 
+/**
+ * Returns all tiles within `radius` hexes of `centerTile` that currently hold > 0 ruin reserves.
+ * Ordered deterministically: own hex first, then closer distance, then richest remaining, then y/x.
+ */
+export function getActiveRuinsTilesInRadius(
+  state: Pick<GameState, 'width' | 'height' | 'tiles'>,
+  centerTile: HexTile | undefined,
+  radius: number
+): HexTile[] {
+  if (!centerTile) return [];
+  const r = Math.max(0, Math.floor(radius));
+  const out: HexTile[] = [];
+  for (const t of state.tiles) {
+    if (getRuinsRemaining(t) <= 0) continue;
+    const d = hexDistance(centerTile.x, centerTile.y, t.x, t.y, state.width);
+    if (d <= r) out.push(t);
+  }
+  out.sort((a, b) => {
+    const aSelf = a.x === centerTile.x && a.y === centerTile.y ? 0 : 1;
+    const bSelf = b.x === centerTile.x && b.y === centerTile.y ? 0 : 1;
+    if (aSelf !== bSelf) return aSelf - bSelf;
+    const da = hexDistance(centerTile.x, centerTile.y, a.x, a.y, state.width);
+    const db = hexDistance(centerTile.x, centerTile.y, b.x, b.y, state.width);
+    if (da !== db) return da - db;
+    const diff = getRuinsRemaining(b) - getRuinsRemaining(a);
+    if (Math.abs(diff) > 1e-6) return diff;
+    return a.y - b.y || a.x - b.x;
+  });
+  return out;
+}
+
+/** Count immediate neighbors (distance === 1) that currently contain active ruin reserves (> 0). */
+export function countAdjacentActiveRuins(
+  state: Pick<GameState, 'width' | 'height' | 'tiles'>,
+  centerTile: HexTile | undefined
+): number {
+  if (!centerTile) return 0;
+  let count = 0;
+  for (const [nx, ny] of getNeighbors(centerTile.x, centerTile.y, state.width, state.height)) {
+    const nt = state.tiles[ny * state.width + nx];
+    if (getRuinsRemaining(nt) > 0) count++;
+  }
+  return count;
+}
+
+/** Dynamic recycler productivity bonus from adjacent active ruins (+10% each, max +60%; auto-resets as neighbors empty). */
+export function getRecyclerAdjacencyBonus(
+  state: Pick<GameState, 'width' | 'height' | 'tiles'>,
+  centerTile: HexTile | undefined
+): number {
+  return getRecyclerAdjacencyBonusFromCount(countAdjacentActiveRuins(state, centerTile));
+}
+
+export interface RecyclerRadiusTileDepletion {
+  tile: HexTile;
+  depleted: Partial<Record<PhysicalResourceKey, number>>;
+  creditsDepletedCents: number;
+}
+
+/**
+ * Computes recycler extraction across an ordered list of candidate ruin tiles within radius.
+ * Never extracts more than each tile's actual remaining stock.
+ */
+export function computeRecyclerExtractionInRadius(
+  tiles: readonly HexTile[],
+  effUnits: number,
+  factors?: Partial<Record<PhysicalResourceKey, number>>
+): {
+  produced: Partial<Record<PhysicalResourceKey, number>>;
+  depleted: Partial<Record<PhysicalResourceKey, number>>;
+  perTile: RecyclerRadiusTileDepletion[];
+  creditsOutCents: number;
+  creditsDepletedCents: number;
+  totalDepleted: number;
+  hasAnyFuel: boolean;
+} {
+  const produced: Partial<Record<PhysicalResourceKey, number>> = {};
+  const depleted: Partial<Record<PhysicalResourceKey, number>> = {};
+  const perTileMap = new Map<HexTile, RecyclerRadiusTileDepletion>();
+  const ensureEntry = (t: HexTile): RecyclerRadiusTileDepletion => {
+    let e = perTileMap.get(t);
+    if (!e) {
+      e = { tile: t, depleted: {}, creditsDepletedCents: 0 };
+      perTileMap.set(t, e);
+    }
+    return e;
+  };
+  let totalDepleted = 0;
+  let hasAnyFuel = false;
+  for (const t of tiles) {
+    if ((t.ruins?.fuel ?? 0) > 0) {
+      hasAnyFuel = true;
+      break;
+    }
+  }
+  if (effUnits <= 0 || tiles.length === 0) {
+    return {
+      produced,
+      depleted,
+      perTile: [],
+      creditsOutCents: 0,
+      creditsDepletedCents: 0,
+      totalDepleted: 0,
+      hasAnyFuel,
+    };
+  }
+
+  for (const rk of RECYCLER_PHYSICAL_KEYS) {
+    const factor = factors ? Math.max(0.1, Math.min(1, factors[rk] ?? 1)) : 1;
+    let remWantOut = Math.max(0, RECYCLER_OUTPUT_PER_UNIT[rk] * effUnits * factor);
+    const depPerOut = Math.max(0, RECYCLER_RUIN_DEPLETION_PER_OUTPUT[rk]);
+    if (remWantOut <= 0) continue;
+
+    for (const t of tiles) {
+      const r = t.ruins;
+      if (!r) continue;
+      const avail = Math.max(0, r[rk] ?? 0);
+      if (avail <= 0) continue;
+      if (depPerOut > 0) {
+        const dep = Math.min(avail, remWantOut * depPerOut);
+        const out = dep / depPerOut;
+        if (out > 0) {
+          produced[rk] = (produced[rk] ?? 0) + out;
+          remWantOut = Math.max(0, remWantOut - out);
+        }
+        if (dep > 0) {
+          depleted[rk] = (depleted[rk] ?? 0) + dep;
+          const entry = ensureEntry(t);
+          entry.depleted[rk] = (entry.depleted[rk] ?? 0) + dep;
+          totalDepleted += dep;
+        }
+        if (remWantOut <= 1e-9) break;
+      } else {
+        produced[rk] = (produced[rk] ?? 0) + remWantOut;
+        remWantOut = 0;
+        break;
+      }
+    }
+  }
+
+  let remWantCredCents = Math.max(0, Math.round(RECYCLER_OUTPUT_PER_UNIT.credits * 100 * effUnits));
+  const credDepFactor = Math.max(0, RECYCLER_RUIN_DEPLETION_PER_OUTPUT.credits);
+  let creditsDepletedCents = 0;
+  let creditsOutCents = 0;
+  if (remWantCredCents > 0) {
+    for (const t of tiles) {
+      const r = t.ruins;
+      if (!r) continue;
+      const prevCreditsCents = Math.max(
+        0,
+        Math.trunc(r.creditsCents ?? Math.round((r.credits ?? 0) * 100))
+      );
+      if (prevCreditsCents <= 0) continue;
+      if (credDepFactor > 0) {
+        const depC = Math.min(prevCreditsCents, Math.round(remWantCredCents * credDepFactor));
+        const outC = Math.min(prevCreditsCents, Math.round(depC / credDepFactor));
+        if (depC > 0) {
+          creditsDepletedCents += depC;
+          creditsOutCents += outC;
+          remWantCredCents = Math.max(0, remWantCredCents - outC);
+          const entry = ensureEntry(t);
+          entry.creditsDepletedCents += depC;
+          totalDepleted += depC / 100;
+        }
+      } else {
+        const outC = Math.min(prevCreditsCents, remWantCredCents);
+        creditsOutCents += outC;
+        remWantCredCents = Math.max(0, remWantCredCents - outC);
+      }
+      if (remWantCredCents <= 0) break;
+    }
+  }
+
+  return {
+    produced,
+    depleted,
+    perTile: Array.from(perTileMap.values()),
+    creditsOutCents,
+    creditsDepletedCents,
+    totalDepleted,
+    hasAnyFuel,
+  };
+}
+
 /** Harvesting radius for forest-consuming assets (wood_power / charcoal_kiln): 0 at lv 1-9, 1 at lv 10-19, etc. */
 export function getWoodAssetRadius(units: number): number {
   return Math.max(0, Math.floor(Math.max(0, Math.trunc(units)) / 10));
@@ -6556,9 +6759,11 @@ export function runCityPropertyTurn(
 
     if (a.sector === 'recycler') {
       const tile = getTileByHexId(state, a.hexId);
-      const hasRuinFuel = Boolean(tile?.ruins && (tile.ruins.fuel ?? 0) > 0);
-      const hasRuinWater = Boolean(tile?.ruins && (tile.ruins.water ?? 0) > 0);
-      const hasRuinFood = Boolean(tile?.ruins && (tile.ruins.food ?? 0) > 0);
+      const recRadius = getRecyclerRadius(a.units);
+      const recTiles = getActiveRuinsTilesInRadius(state, tile, recRadius);
+      const hasRuinFuel = recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0);
+      const hasRuinWater = recTiles.some((t) => (t.ruins?.water ?? 0) > 0);
+      const hasRuinFood = recTiles.some((t) => (t.ruins?.food ?? 0) > 0);
       const anyVitalLow =
         heatDef ||
         (hasRuinWater && waterLowOrDef) ||
@@ -7511,33 +7716,45 @@ export function runCityPropertyTurn(
     if (a.sector === 'heating_plant') {
       const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
       if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
-    } else if (a.sector === 'recycler' && tile?.ruins) {
-      // Recycler produces heat like a heating plant on all civ tiers only while ruins retain fuel.
-      // Fuel extraction and depletion rates remain unchanged.
-      if ((tile.ruins.fuel ?? 0) > 0) {
+    } else if (a.sector === 'recycler' && tile) {
+      // Re-query live ruins in radius and live adjacency bonus immediately before extraction so
+      // overlapping recyclers never double-spend the same remainder and depleted neighbors drop the bonus immediately.
+      const recRadius = getRecyclerRadius(a.units);
+      const recTiles = getActiveRuinsTilesInRadius(state, tile, recRadius);
+      const adjBonus = getRecyclerAdjacencyBonus(state, tile);
+      const hasFuelInRadius = recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0);
+      // Recycler produces heat like a heating plant on all civ tiers only while ruins in range retain fuel.
+      if (hasFuelInRadius) {
         const heatCap = (def.heatOutputPerUnit ?? 0) * a.units * laborRatio * enRatio;
         if (heatCap > 0) assetHeatCapacity.set(a.id, heatCap);
       }
-      const effUnits = a.units * laborRatio * enRatio * lisEff;
-      const ext = computeRecyclerExtraction(tile.ruins, effUnits, openingRecyclerFactors);
+      const effUnits = a.units * laborRatio * enRatio * lisEff * (1 + adjBonus);
+      const ext = computeRecyclerExtractionInRadius(recTiles, effUnits, openingRecyclerFactors);
       output = ext.totalDepleted;
       if (output > 0 || Object.keys(ext.produced).length > 0 || ext.creditsOutCents > 0) {
-        const prevCreditsCents = Math.max(
-          0,
-          Math.trunc(tile.ruins.creditsCents ?? Math.round((tile.ruins.credits ?? 0) * 100))
-        );
-        for (const rk of RECYCLER_PHYSICAL_KEYS) {
-          const dep = ext.depleted[rk] ?? 0;
-          if (dep > 0) {
-            tile.ruins[rk] = Math.max(0, (tile.ruins[rk] ?? 0) - dep);
+        for (const tileDep of ext.perTile) {
+          const targetTile = tileDep.tile;
+          if (!targetTile.ruins) continue;
+          const prevCreditsCents = Math.max(
+            0,
+            Math.trunc(targetTile.ruins.creditsCents ?? Math.round((targetTile.ruins.credits ?? 0) * 100))
+          );
+          for (const rk of RECYCLER_PHYSICAL_KEYS) {
+            const dep = tileDep.depleted[rk] ?? 0;
+            if (dep > 0) {
+              targetTile.ruins[rk] = Math.max(0, (targetTile.ruins[rk] ?? 0) - dep);
+            }
           }
+          if (tileDep.creditsDepletedCents > 0) {
+            targetTile.ruins.creditsCents = Math.max(0, prevCreditsCents - tileDep.creditsDepletedCents);
+            targetTile.ruins.credits = fromCents(targetTile.ruins.creditsCents);
+          }
+          // Revert Ruins terrain (8) back to baseTerrain once remaining resources drop to <= 5,000.
+          syncTileRuinsTerrain(targetTile);
         }
-        if (ext.creditsDepletedCents > 0) {
-          tile.ruins.creditsCents = Math.max(0, prevCreditsCents - ext.creditsDepletedCents);
-          tile.ruins.credits = fromCents(tile.ruins.creditsCents);
-        }
-        const prodPct = Math.round(laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * lisEff * 100);
-        const recDetail = `${city.name} · ${a.units} ед.${prodPct < 100 ? ` · КПД ${prodPct}%` : ''}`;
+        const prodPct = Math.round(laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * lisEff * (1 + adjBonus) * 100);
+        const bonusTag = adjBonus > 0 ? ` · +${Math.round(adjBonus * 100)}% руины` : '';
+        const recDetail = `${city.name} · ${a.units} ед.${bonusTag}${prodPct < 100 ? ` · КПД ${prodPct}%` : ''}`;
         const addR = (rk: PhysicalResourceKey, val: number) => {
           if (val <= 0) return;
           summary.produced[rk] = (summary.produced[rk] ?? 0) + val;
@@ -13438,11 +13655,17 @@ export function computeCityFullDemandBalance(
 
     if (a.sector === 'heating_plant') {
       supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
-    } else if (a.sector === 'recycler' && tile?.ruins) {
-      if ((tile.ruins.fuel ?? 0) > 0) {
+    } else if (a.sector === 'recycler' && tile) {
+      const recTiles = getActiveRuinsTilesInRadius(state, tile, getRecyclerRadius(a.units));
+      const adjBonus = getRecyclerAdjacencyBonus(state, tile);
+      if (recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0)) {
         supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
       }
-      const ext = computeRecyclerExtraction(tile.ruins, a.units, computeRecyclerOutputFactors(city));
+      const ext = computeRecyclerExtractionInRadius(
+        recTiles,
+        a.units * (1 + adjBonus),
+        computeRecyclerOutputFactors(city)
+      );
       for (const rk of RECYCLER_PHYSICAL_KEYS) {
         const val = ext.produced[rk] ?? 0;
         if (val > 0) supply[rk] = (supply[rk] ?? 0) + val;
@@ -14417,12 +14640,15 @@ export function computeAssetTurnFlows(
   if (units > 0 && !paused) {
     if (asset.sector === 'heating_plant') {
       heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
-    } else if (asset.sector === 'recycler' && tile?.ruins) {
-      if ((tile.ruins.fuel ?? 0) > 0) {
+    } else if (asset.sector === 'recycler' && tile) {
+      const recTiles = getActiveRuinsTilesInRadius(state, tile, getRecyclerRadius(units));
+      const adjBonus = getRecyclerAdjacencyBonus(state, tile);
+      if (recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0)) {
         heatProd = (def.heatOutputPerUnit ?? 0) * units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1);
       }
-      const effUnits = units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * lisEff;
-      const ext = computeRecyclerExtraction(tile.ruins, effUnits, computeRecyclerOutputFactors(city));
+      const effUnits =
+        units * laborRatio * (def.energyNeedPerUnit > 0 ? energyRatio : 1) * lisEff * (1 + adjBonus);
+      const ext = computeRecyclerExtractionInRadius(recTiles, effUnits, computeRecyclerOutputFactors(city));
       for (const rk of RECYCLER_PHYSICAL_KEYS) {
         const val = ext.produced[rk] ?? 0;
         if (val > 0.005) produced[rk] = (produced[rk] ?? 0) + val;

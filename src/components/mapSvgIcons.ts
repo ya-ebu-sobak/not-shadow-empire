@@ -385,11 +385,6 @@ const RESOURCE_COAL: IconShape[] = [
   },
   {
     kind: 'path',
-    d: 'M3.4 17.6Q6 15.5 8.5 17T14 16.5T20.3 16.8L20 20H3Z',
-    fill: '#ffc61c',
-  },
-  {
-    kind: 'path',
     d: 'M8 11l4 3-1 2.5M12 14l6-4',
     fill: 'none',
     stroke: '#6d747c',

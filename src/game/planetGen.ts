@@ -2,10 +2,14 @@ import {
   FOREST_BASE_TIMBER,
   FOREST_INTERIOR_MAX_MULT,
   MAP_SIZES,
+  PRE_FALL_DEPOSIT_MAX_REDUCTION,
   RICHNESS_RESERVES_MULT,
+  RUINS_TERRAIN_ID,
   TERRAIN_FERTILITY,
   TERRAIN_MOVE_COST,
-  WORKFORCE_PARTICIPATION,
+  clampPreFallPopulation,
+  preFallPopulationFactor,
+  syncTileRuinsTerrain,
 } from './constants';
 import { createCityRecord } from './cityInit';
 import {
@@ -15,11 +19,14 @@ import {
   generateVillageName,
   getCommonNeighbors,
   getNeighbors,
+  hexCenter,
   hexDistance,
   hexKey,
   riverEdgeKey,
   setRoadEdgeTier,
   tileHasRiver,
+  wrapDeltaX,
+  wrapWorldWidth,
   wrapX,
 } from './hexMath';
 import type {
@@ -45,10 +52,28 @@ export interface GeneratedWorld {
   capitals: [number, number][];
 }
 
-function rollInitialCityPopulation(owner: number, isCapital: boolean, r: () => number): number {
-  if (isCapital) return Math.round(30000 + r() * 30000);
-  if (owner === -1) return Math.round(30000 + r() * 60000);
-  return Math.round(30000 + r() * 15000);
+function rollInitialCityPopulation(
+  owner: number,
+  isCapital: boolean,
+  r: () => number,
+  preFallT: number
+): number {
+  const t = Math.max(0, Math.min(1, preFallT));
+  const jitter = r();
+  if (isCapital) {
+    // Smoothly grows from ~18k-30k at min pre-fall pop to ~95k-118k (strictly capped at 120k) at max.
+    const minPop = 18_000 + t * 77_000;
+    const span = 12_000 + t * 11_000;
+    return Math.min(120_000, Math.round(minPop + jitter * span));
+  }
+  if (owner === -1) {
+    const minPop = 16_000 + t * 64_000;
+    const span = 18_000 + t * 32_000;
+    return Math.round(minPop + jitter * span);
+  }
+  const minPop = 16_000 + t * 64_000;
+  const span = 12_000 + t * 22_000;
+  return Math.min(120_000, Math.round(minPop + jitter * span));
 }
 
 function makeInitialCity(
@@ -89,9 +114,13 @@ function makeDeposit(
   return { type, richness, difficulty, reserves, maxReserves: reserves };
 }
 
-function makeRuins(r: () => number, tier: 'capital' | 'city' | 'wild'): RuinsDeposit {
-  // Ruins are a major early-game salvage source; multiply every tier's stock by 10.
-  const mult = (tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9) * 10;
+function makeRuins(
+  r: () => number,
+  tier: 'capital' | 'city' | 'wild',
+  densityMult = 1
+): RuinsDeposit {
+  const baseMult = tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9;
+  const mult = baseMult * 10 * Math.max(0.25, densityMult);
   const credits = Math.round((380 + r() * 400) * mult);
   const steel = Math.round((300 + r() * 340) * mult);
   const iron = Math.round(steel * 1.5);
@@ -230,6 +259,12 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   const southY = Math.min(height - 4, height - polarRows - 2);
   const r = createRng(config.seed);
   const scale = (width * height) / 330;
+  const effectivePreFallPop = clampPreFallPopulation(config.preFallPopulation);
+  const preFallT = preFallPopulationFactor(effectivePreFallPop);
+  // Separate deterministic RNG streams for ruin clusters and inter-cluster roads so
+  // base terrain, capitals, and names remain stable for the same seed.
+  const ruinsRng = createRng((config.seed ^ 0x6b2f91d3) >>> 0);
+  const roadsRng = createRng((config.seed ^ 0x2c8a47e5) >>> 0);
 
   // Pick seeded-random capital positions, keeping factions reasonably far apart.
   const capitalCandidates: [number, number][] = [];
@@ -424,14 +459,16 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
   // Generate hex-edge rivers flowing downhill toward coastlines
   const riverEdges = generateRiverEdges(width, height, terrains, elev, config.water, r);
 
-  // Build tiles array
+  // Build tiles array (store baseTerrain on every tile so depleted ruins can revert cleanly)
   const tiles: HexTile[] = [];
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
+      const baseTerrain = terrains[y * width + x];
       tiles.push({
         x,
         y,
-        terrain: terrains[y * width + x],
+        terrain: baseTerrain,
+        baseTerrain,
         owner: -1,
         regionCityId: null,
         road: 0,
@@ -483,7 +520,7 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
 
     // Preserve the existing seeded RNG sequence: name first, then population, then city setup.
     const cityName = generateCityName(r, idx, true);
-    const cityPop = rollInitialCityPopulation(idx, true, r);
+    const cityPop = rollInitialCityPopulation(idx, true, r, preFallT);
 
     // Spawn exactly 1 best starter farm within the capital's starting 1-hex border (no duplicates).
     const farmYield = (fx: number, fy: number) => {
@@ -517,14 +554,18 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
 
   neutralSpots.forEach(([nx, ny], idx) => {
     citySet.add(hexKey(nx, ny));
-    tiles[ny * width + nx].ruins = makeRuins(r, 'city');
-    tiles[ny * width + nx].road = 1;
+    const nTile = tiles[ny * width + nx];
+    if ((nTile.baseTerrain ?? nTile.terrain) === 2) nTile.baseTerrain = 1;
+    if (nTile.terrain === 2) nTile.terrain = 1;
+    nTile.ruins = makeRuins(r, 'city');
+    nTile.road = 1;
     const cityName = generateCityName(r, idx, false);
-    const cityPop = rollInitialCityPopulation(-1, false, r);
+    const cityPop = rollInitialCityPopulation(-1, false, r, preFallT);
     cities.push(makeInitialCity(`neu-${idx}`, cityName, nx, ny, -1, false, cityPop, r));
   });
 
   // Free Villages outside faction control (sources of labor migration and private trade)
+  const villagePopMult = 0.45 + preFallT * 1.15;
   const computeVillagePop = (tile: HexTile) => {
     // Terrain base range: Plains highest (50k-75k reachable), harsher terrains lower (5k-7k floor)
     let minBase = 5000;
@@ -547,8 +588,8 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     const onRiver = tileHasRiver(riverSet, tile.x, tile.y, width, height);
     const riverMult = onRiver ? 1.12 : 1.0;
 
-    const rawPop = (minBase + r() * (maxBase - minBase)) * climateMult * riverMult;
-    const minClamp = 5000 + Math.round(r() * 1500);
+    const rawPop = (minBase + r() * (maxBase - minBase)) * climateMult * riverMult * villagePopMult;
+    const minClamp = Math.round((3000 + preFallT * 4500) + r() * 1500);
     const pop = Math.max(minClamp, Math.min(72000, Math.round(rawPop)));
     const maxPop = Math.min(75000, Math.max(pop, Math.round(pop * (1.15 + r() * 0.15))));
     return { pop, maxPop };
@@ -628,131 +669,529 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     }
   }
 
-  // Scatter ancient Ruins across the map (with at least 1 within dist 2..5 of each capital)
-  const canPlaceWildRuins = (x: number, y: number) => {
-    const t = tiles[y * width + x];
-    const k = hexKey(x, y);
-    return (
-      t.terrain !== 0 &&
-      t.terrain !== 4 &&
-      t.terrain !== 7 &&
-      t.buildings.length === 0 &&
-      !t.ruins &&
-      !t.deposit &&
-      !citySet.has(k) &&
-      !villageSet.has(k)
-    );
+  // Build ruin clusters scaled with a steep convex curve of pre-fall population so ruins
+  // remain modest at tens of millions (e.g. 75M) and only approach full coverage near 1 trillion.
+  interface RuinClusterDef {
+    id: number;
+    cx: number;
+    cy: number;
+    radius: number;
+    tier: 'capital' | 'city' | 'wild';
+    isCity: boolean;
+  }
+
+  const clearForestForRuins = (tile: HexTile) => {
+    if ((tile.baseTerrain ?? tile.terrain) === 2) {
+      tile.baseTerrain = 1;
+    }
+    if (tile.terrain === 2) {
+      tile.terrain = 1;
+    }
+    tile.forestTimber = undefined;
+    tile.forestMaxTimber = undefined;
   };
 
+  const canCarryRuins = (tile: HexTile) => {
+    const bt = tile.baseTerrain ?? tile.terrain;
+    if (tile.buildings.some((b) => b.type === 'farm')) return false;
+    return bt !== 0 && bt !== 4 && bt !== 6 && bt !== 7;
+  };
+
+  const ruinsT = Math.pow(preFallT, 3);
+  const ruinClusters: RuinClusterDef[] = [];
+  const tileClusterId = new Int16Array(width * height).fill(-1);
+  const clusterRadiusBase = 1 + Math.pow(ruinsT, 1.35) * 4.8;
+  const wrapW = wrapWorldWidth(width);
+
+  const assignRuinCluster = (tile: HexTile, cl: RuinClusterDef) => {
+    const idx = tile.y * width + tile.x;
+    tileClusterId[idx] = cl.id;
+    tile.ruinClusterCenter = [cl.cx, cl.cy];
+    if (tile.x === cl.cx && tile.y === cl.cy) {
+      tile.ruinClusterDir = { dx: 0, dy: 0 };
+    } else {
+      const [txPx, tyPx] = hexCenter(tile.x, tile.y);
+      const [cxPx, cyPx] = hexCenter(cl.cx, cl.cy);
+      const dxPx = wrapDeltaX(cxPx - txPx, wrapW);
+      const dyPx = cyPx - tyPx;
+      const len = Math.hypot(dxPx, dyPx) || 1;
+      tile.ruinClusterDir = {
+        dx: Number((dxPx / len).toFixed(4)),
+        dy: Number((dyPx / len).toFixed(4)),
+      };
+    }
+  };
+
+  // Capitals always sit at a ruin cluster center.
   for (const [cx, cy] of activeCaps) {
-    const nearSpots: [number, number][] = [];
+    const radius = Math.max(
+      1,
+      Math.round(clusterRadiusBase + (ruinsT > 0.1 ? ruinsRng() * 1.1 : ruinsRng() * 0.45))
+    );
+    const id = ruinClusters.length;
+    ruinClusters.push({ id, cx, cy, radius, tier: 'capital', isCity: true });
+  }
+
+  // Some neutral cities also expand into ruin clusters (higher fraction near 1 trillion).
+  const neutralClusterProb = 0.35 + ruinsT * 0.6;
+  for (const [nx, ny] of neutralSpots) {
+    if (ruinsRng() <= neutralClusterProb || ruinsT >= 0.72) {
+      const radius = Math.max(
+        1,
+        Math.round(clusterRadiusBase * (0.75 + ruinsRng() * 0.45))
+      );
+      const id = ruinClusters.length;
+      ruinClusters.push({ id, cx: nx, cy: ny, radius, tier: 'city', isCity: true });
+    }
+  }
+
+  // Additional wild ruin clusters remain rare at low/mid population and surge near 1 trillion.
+  const targetWildClusters =
+    ruinsT < 0.04
+      ? 0
+      : Math.max(1, Math.round((Math.pow(ruinsT, 2.2) * 11 + ruinsT * 3.0) * scale));
+  const minWildSpacing = ruinsT > 0.65 ? 2 : ruinsT > 0.3 ? 3 : 4;
+  let wcAttempts = 0;
+  while (
+    ruinClusters.filter((cl) => !cl.isCity).length < targetWildClusters &&
+    wcAttempts++ < 600
+  ) {
+    const wx = Math.floor(ruinsRng() * width);
+    const wy = Math.floor(ruinsRng() * height);
+    const tile = tiles[wy * width + wx];
+    if (!canCarryRuins(tile) || villageSet.has(hexKey(wx, wy))) continue;
+    if (
+      ruinClusters.some(
+        (cl) => hexDistance(cl.cx, cl.cy, wx, wy, width) < minWildSpacing
+      )
+    ) {
+      continue;
+    }
+    const radius = Math.max(
+      1,
+      Math.round(clusterRadiusBase * (0.65 + ruinsRng() * 0.55))
+    );
+    ruinClusters.push({
+      id: ruinClusters.length,
+      cx: wx,
+      cy: wy,
+      radius,
+      tier: 'wild',
+      isCity: false,
+    });
+  }
+
+  // Always claim each cluster's center tile first.
+  for (const cl of ruinClusters) {
+    const centerTile = tiles[cl.cy * width + cl.cx];
+    if (centerTile && canCarryRuins(centerTile)) {
+      assignRuinCluster(centerTile, cl);
+    }
+  }
+
+  // Uniformly distribute surrounding ruins around each cluster center across 6 angular sectors
+  // instead of filling complete concentric hex rings.
+  const sectorOrder = [0, 1, 2, 3, 4, 5];
+  for (const cl of ruinClusters) {
+    const maxSearchR = Math.max(1, Math.min(7, Math.floor(cl.radius + 0.4 + ruinsT * 0.8)));
+    const [cxPx, cyPx] = hexCenter(cl.cx, cl.cy);
+    const buckets: { tile: HexTile; d: number; score: number }[][] = [[], [], [], [], [], []];
+
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        const d = hexDistance(cx, cy, x, y, width);
-        if (d >= 2 && d <= 5 && canPlaceWildRuins(x, y)) {
-          nearSpots.push([x, y]);
-        }
+        const d = hexDistance(x, y, cl.cx, cl.cy, width);
+        if (d < 1 || d > maxSearchR) continue;
+        const idx = y * width + x;
+        if (tileClusterId[idx] >= 0) continue;
+        const tile = tiles[idx];
+        if (!canCarryRuins(tile)) continue;
+        if (villageSet.has(hexKey(x, y)) && ruinsT < 0.85) continue;
+
+        const [txPx, tyPx] = hexCenter(x, y);
+        const dxPx = wrapDeltaX(txPx - cxPx, wrapW);
+        const dyPx = tyPx - cyPx;
+        const angle = (Math.atan2(dyPx, dxPx) + Math.PI * 2) % (Math.PI * 2);
+        const sector = Math.min(5, Math.floor((angle / (Math.PI * 2)) * 6));
+        const jitter = (1.6 - ruinsT * 0.9) * ruinsRng();
+        buckets[sector].push({ tile, d, score: d + jitter });
       }
     }
-    if (nearSpots.length > 0) {
-      const [rx, ry] = nearSpots[Math.floor(r() * nearSpots.length)];
-      tiles[ry * width + rx].ruins = makeRuins(r, 'wild');
+
+    const totalCandidates = buckets.reduce((sum, b) => sum + b.length, 0);
+    if (totalCandidates === 0) continue;
+
+    for (const bucket of buckets) {
+      bucket.sort((a, b) => a.score - b.score);
+    }
+
+    // Shuffle sector iteration order per cluster so sparse clusters point in random directions.
+    for (let i = sectorOrder.length - 1; i > 0; i--) {
+      const j = Math.floor(ruinsRng() * (i + 1));
+      [sectorOrder[i], sectorOrder[j]] = [sectorOrder[j], sectorOrder[i]];
+    }
+
+    // Fraction of candidate shell around the center filled by ruins:
+    // sparse and scattered at low/mid population (~14-24%), saturating toward 100% only near 1 trillion.
+    const tierScale = cl.tier === 'capital' ? 1.0 : cl.tier === 'city' ? 0.82 : 0.72;
+    const baseFillFrac = 0.14 + Math.pow(ruinsT, 0.95) * 0.86;
+    const desiredCount = Math.min(
+      totalCandidates,
+      Math.max(
+        cl.tier === 'capital' ? 1 : 0,
+        Math.round(totalCandidates * Math.min(1, baseFillFrac * tierScale))
+      )
+    );
+
+    let picked = 0;
+    let round = 0;
+    while (picked < desiredCount) {
+      let progressed = false;
+      for (const s of sectorOrder) {
+        const bucket = buckets[s];
+        if (round < bucket.length && picked < desiredCount) {
+          assignRuinCluster(bucket[round].tile, cl);
+          picked++;
+          progressed = true;
+        }
+      }
+      if (!progressed) break;
+      round++;
     }
   }
 
-  const targetWildRuins = Math.max(5, Math.round(8 * scale));
-  let rPlaced = 0;
-  let rAttempts = 0;
-  while (rPlaced < targetWildRuins && rAttempts++ < 450) {
-    const x = Math.floor(r() * width);
-    const y = Math.floor(r() * height);
-    if (!canPlaceWildRuins(x, y)) continue;
-    tiles[y * width + x].ruins = makeRuins(r, 'wild');
-    rPlaced++;
+  // At near-maximum pre-fall population (approaching 1 trillion), fill remaining passable pockets
+  // so ruins span nearly the entire map.
+  if (ruinsT > 0.76 && ruinClusters.length > 0) {
+    const fillChance = Math.min(0.98, Math.pow((ruinsT - 0.76) / 0.24, 1.3));
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (tileClusterId[idx] >= 0) continue;
+        const tile = tiles[idx];
+        if (!canCarryRuins(tile)) continue;
+        if (villageSet.has(hexKey(x, y)) && ruinsT < 0.94) continue;
+        if (ruinsRng() > fillChance) continue;
+        let nearest = ruinClusters[0];
+        let minD = hexDistance(x, y, nearest.cx, nearest.cy, width);
+        for (let i = 1; i < ruinClusters.length; i++) {
+          const d = hexDistance(x, y, ruinClusters[i].cx, ruinClusters[i].cy, width);
+          if (d < minD) {
+            minD = d;
+            nearest = ruinClusters[i];
+          }
+        }
+        assignRuinCluster(tile, nearest);
+      }
+    }
   }
 
-  // Procedural deposit placement for 6 mineral/fluid deposits (Timber comes from Forest terrain!)
-  const canPlaceDeposit = (x: number, y: number) => {
+  // Populate ruin reserves scaled by cluster proximity & neighbor count (rich interior, sparser edges).
+  for (let i = 0; i < tiles.length; i++) {
+    const cid = tileClusterId[i];
+    if (cid < 0) continue;
+    const tile = tiles[i];
+    const cl = ruinClusters[cid];
+    if (!cl) continue;
+    const dist = hexDistance(tile.x, tile.y, cl.cx, cl.cy, width);
+    const centerProx = 1 - Math.min(1, dist / Math.max(1, cl.radius + 1.0));
+    let adjRuins = 0;
+    for (const [nx, ny] of getNeighbors(tile.x, tile.y, width, height)) {
+      if (tileClusterId[ny * width + nx] >= 0) adjRuins++;
+    }
+    const isCenterCity = citySet.has(hexKey(tile.x, tile.y));
+    const densityMult = isCenterCity
+      ? 0.95 + centerProx * 0.9 + (adjRuins / 6) * 0.85 + ruinsT * 0.5
+      : 0.25 + centerProx * 1.1 + (adjRuins / 6) * 1.2 + ruinsT * 0.4;
+    tile.ruins = makeRuins(ruinsRng, cl.tier, densityMult);
+    clearForestForRuins(tile);
+    syncTileRuinsTerrain(tile);
+  }
+
+  // Ensure every capital retains ruins and every existing city ruin hex has cluster metadata & no forest.
+  for (const city of cities) {
+    const cTile = tiles[city.y * width + city.x];
+    if (!cTile) continue;
+    if (city.isCapital && !cTile.ruins) {
+      cTile.ruins = makeRuins(ruinsRng, 'capital', 1 + ruinsT * 0.6);
+    }
+    if (cTile.ruins) {
+      if (!cTile.ruinClusterCenter) cTile.ruinClusterCenter = [city.x, city.y];
+      if (!cTile.ruinClusterDir) cTile.ruinClusterDir = { dx: 0, dy: 0 };
+      clearForestForRuins(cTile);
+      syncTileRuinsTerrain(cTile);
+    }
+  }
+
+  // Procedural deposit placement for 6 mineral/fluid deposits (Timber comes from Forest terrain!).
+  // Increasing pre-fall population proportionally reduces ALL deposit counts including water (up to -70% at max).
+  const depositScaleMult = 1 - PRE_FALL_DEPOSIT_MAX_REDUCTION * preFallT;
+  const canPlaceDeposit = (x: number, y: number, allowRuins = false) => {
     const t = tiles[y * width + x];
+    const bt = t.baseTerrain ?? t.terrain;
     const k = hexKey(x, y);
     return (
-      t.terrain !== 0 &&
-      t.terrain !== 4 &&
-      t.terrain !== 7 &&
+      bt !== 0 &&
+      bt !== 4 &&
+      bt !== 6 &&
+      bt !== 7 &&
       !t.deposit &&
-      !t.ruins &&
+      (allowRuins || !t.ruins) &&
       t.buildings.length === 0 &&
       !citySet.has(k) &&
       !villageSet.has(k)
     );
   };
 
-  // Keep guaranteed starter water deposits; mineral deposits are placed uniformly at random.
+  // Water target respects the exact same pre-fall reduction multiplier (starter water counts toward it).
+  const scaledSpawnCount = (base: number) =>
+    Math.max(1, Math.round(base * scale * depositScaleMult));
+  const waterTotalTarget = Math.max(1, Math.round(8 * scale * depositScaleMult));
+  let waterPlaced = 0;
+
+  // Keep guaranteed starter water deposits near capitals while respecting the reduced water budget.
   const starterWaterIndex = 1;
   for (const [cx, cy] of activeCaps) {
+    if (waterPlaced >= waterTotalTarget && preFallT > 0.7) break;
     const ring: [number, number][] = [];
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const d = hexDistance(cx, cy, x, y, width);
-        if (d >= 1 && d <= 3 && canPlaceDeposit(x, y)) ring.push([x, y]);
+        if (d >= 1 && d <= 3 && canPlaceDeposit(x, y, false)) ring.push([x, y]);
+      }
+    }
+    // Fallback onto ruins tiles when dense clusters fill the capital ring.
+    if (ring.length === 0) {
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const d = hexDistance(cx, cy, x, y, width);
+          if (d >= 1 && d <= 3 && canPlaceDeposit(x, y, true)) ring.push([x, y]);
+        }
       }
     }
     for (let i = ring.length - 1; i > 0; i--) {
       const j = Math.floor(r() * (i + 1));
       [ring[i], ring[j]] = [ring[j], ring[i]];
     }
-    const waterSpot = ring[starterWaterIndex];
+    const waterSpot = ring[Math.min(starterWaterIndex, ring.length - 1)];
     if (waterSpot) {
       const tile = tiles[waterSpot[1] * width + waterSpot[0]];
-      tile.deposit = makeDeposit('water', tile.terrain, r, 2);
+      tile.deposit = makeDeposit('water', tile.baseTerrain ?? tile.terrain, r, 2);
+      waterPlaced++;
     }
   }
 
-  const spawnCount = (base: number) => Math.max(1, Math.round(base * scale));
   const specs: { type: RawResourceType; target: number }[] = [
-    { type: 'water', target: Math.max(2, Math.round(8 * scale)) },
-    { type: 'iron', target: spawnCount(4) },
-    { type: 'coal', target: spawnCount(3.5) },
-    { type: 'oil', target: spawnCount(3) },
-    { type: 'rare', target: spawnCount(2) },
-    { type: 'uranium', target: spawnCount(1.5) },
+    { type: 'water', target: Math.max(0, waterTotalTarget - waterPlaced) },
+    { type: 'iron', target: scaledSpawnCount(4) },
+    { type: 'coal', target: scaledSpawnCount(3.5) },
+    { type: 'oil', target: scaledSpawnCount(3) },
+    { type: 'rare', target: scaledSpawnCount(2) },
+    { type: 'uranium', target: scaledSpawnCount(1.5) },
   ];
 
   for (const spec of specs) {
     let placed = 0;
     let attempts = 0;
-    while (placed < spec.target && attempts++ < 450) {
+    while (placed < spec.target && attempts++ < 650) {
       const x = Math.floor(r() * width);
       const y = Math.floor(r() * height);
-      if (!canPlaceDeposit(x, y)) continue;
+      const allowRuins = attempts > 220 || preFallT > 0.65;
+      if (!canPlaceDeposit(x, y, allowRuins)) continue;
       const tile = tiles[y * width + x];
+      const bt = tile.baseTerrain ?? tile.terrain;
 
       // Water keeps its existing terrain preference; all other deposits are terrain-agnostic.
       if (spec.type === 'water') {
         const nearWater = getNeighbors(x, y, width, height).some(
-          ([nx, ny]) => tiles[ny * width + nx].terrain === 0
+          ([nx, ny]) => (tiles[ny * width + nx].baseTerrain ?? tiles[ny * width + nx].terrain) === 0
         );
         const weight = nearWater
           ? 6
-          : tile.terrain === 1 ? 2.2
-          : tile.terrain === 2 ? 2.5
-          : tile.terrain === 5 ? 0.8 : 0.4;
+          : bt === 1 ? 2.2
+          : bt === 2 ? 2.5
+          : bt === 5 ? 0.8 : 0.4;
         if (r() >= weight / 7) continue;
       }
 
-      tile.deposit = makeDeposit(spec.type, tile.terrain, r);
+      tile.deposit = makeDeposit(spec.type, bt, r);
       placed++;
     }
   }
 
-  // Initialize finite forest timber reserves on every forest tile (edge: ~5k, interior 6 neighbors: up to 3x = 15k, avg ~10k).
+  // Simulate ruined mining/extraction stations on some resource deposits.
+  // Mechanically identical to ordinary ruins (and clears any forest on the hex).
+  const depositRuinsTiles: HexTile[] = [];
+  const miningRuinProb = 0.22 + ruinsT * 0.35;
+  for (const tile of tiles) {
+    if (!tile.deposit || tile.ruins) continue;
+    if (!canCarryRuins(tile)) continue;
+    const k = hexKey(tile.x, tile.y);
+    if (citySet.has(k) || villageSet.has(k)) continue;
+    if (ruinsRng() >= miningRuinProb) continue;
+    tile.ruins = makeRuins(ruinsRng, 'wild', 0.55 + ruinsRng() * 0.75);
+    tile.ruinClusterCenter = [tile.x, tile.y];
+    tile.ruinClusterDir = { dx: 0, dy: 0 };
+    clearForestForRuins(tile);
+    syncTileRuinsTerrain(tile);
+    depositRuinsTiles.push(tile);
+  }
+
+  // Spawn ancient broken dirt roads directly between cluster centers (and cities outside clusters),
+  // plus random spur roads from ruined mining deposits to nearby centers.
+  if (preFallT >= 0.08) {
+    interface RoadNode {
+      id: string;
+      x: number;
+      y: number;
+      clusterId: number;
+    }
+    const nodes: RoadNode[] = [];
+    const seenNodeCluster = new Set<number>();
+    for (const cl of ruinClusters) {
+      nodes.push({ id: `cl-${cl.id}`, x: cl.cx, y: cl.cy, clusterId: cl.id });
+      seenNodeCluster.add(cl.id);
+    }
+    for (const city of cities) {
+      const cid = tileClusterId[city.y * width + city.x];
+      if (cid >= 0 && seenNodeCluster.has(cid)) continue;
+      nodes.push({ id: `city-${city.id}`, x: city.x, y: city.y, clusterId: cid });
+    }
+
+    const maxRoadDist = Math.round(6 + preFallT * 14);
+    const maxLinks = Math.max(1, Math.round((0.45 + ruinsT * 1.4) * nodes.length));
+    const pairs: { a: RoadNode; b: RoadNode; dist: number }[] = [];
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i];
+        const b = nodes[j];
+        if (a.x === b.x && a.y === b.y) continue;
+        const d = hexDistance(a.x, a.y, b.x, b.y, width);
+        if (d < 2 || d > maxRoadDist) continue;
+        pairs.push({ a, b, dist: d });
+      }
+    }
+    pairs.sort((p1, p2) => p1.dist - p2.dist);
+
+    const isPassableForRoad = (x: number, y: number) => {
+      const t = tiles[y * width + x];
+      const bt = t.baseTerrain ?? t.terrain;
+      return bt !== 0 && bt !== 4 && bt !== 6 && bt !== 7;
+    };
+
+    // Weighted shortest path directly between centers, preferring existing roads
+    // so routes merge naturally into a coherent highway network.
+    const findCenterRoadPath = (
+      start: [number, number],
+      goal: [number, number],
+      maxCost: number
+    ): [number, number][] | null => {
+      const startK = hexKey(start[0], start[1]);
+      const goalK = hexKey(goal[0], goal[1]);
+      const dist = new Map<string, number>([[startK, 0]]);
+      const prev = new Map<string, [number, number] | null>([[startK, null]]);
+      const open: { x: number; y: number; cost: number }[] = [
+        { x: start[0], y: start[1], cost: 0 },
+      ];
+      while (open.length > 0) {
+        let bestIdx = 0;
+        for (let i = 1; i < open.length; i++) {
+          if (open[i].cost < open[bestIdx].cost) bestIdx = i;
+        }
+        const cur = open.splice(bestIdx, 1)[0];
+        const ck = hexKey(cur.x, cur.y);
+        if (cur.cost > (dist.get(ck) ?? Infinity)) continue;
+        if (ck === goalK) {
+          const path: [number, number][] = [];
+          let p: [number, number] | null = [cur.x, cur.y];
+          while (p) {
+            path.push(p);
+            p = prev.get(hexKey(p[0], p[1])) ?? null;
+          }
+          return path.reverse();
+        }
+        if (cur.cost >= maxCost) continue;
+        for (const [nx, ny] of getNeighbors(cur.x, cur.y, width, height)) {
+          if (!isPassableForRoad(nx, ny)) continue;
+          const existingTier = roadEdges[riverEdgeKey(cur.x, cur.y, nx, ny)] ?? 0;
+          const stepCost = existingTier > 0 ? 0.55 : tiles[ny * width + nx].ruins ? 0.95 : 1.05;
+          const nc = cur.cost + stepCost;
+          if (nc > maxCost) continue;
+          const nk = hexKey(nx, ny);
+          if (nc < (dist.get(nk) ?? Infinity)) {
+            dist.set(nk, nc);
+            prev.set(nk, [cur.x, cur.y]);
+            open.push({ x: nx, y: ny, cost: nc });
+          }
+        }
+      }
+      return null;
+    };
+
+    const layBrokenRoad = (path: [number, number][], breakProb: number): boolean => {
+      let placedEdge = false;
+      for (let i = 0; i < path.length - 1; i++) {
+        const [ax, ay] = path[i];
+        const [bx, by] = path[i + 1];
+        if (path.length >= 4 && roadsRng() < breakProb) continue;
+        const delta = setRoadEdgeTier(roadEdges, ax, ay, bx, by, 1);
+        if (delta > 0 || (roadEdges[riverEdgeKey(ax, ay, bx, by)] ?? 0) >= 1) {
+          tiles[ay * width + ax].road = Math.max(tiles[ay * width + ax].road, 1) as RoadTier;
+          tiles[by * width + bx].road = Math.max(tiles[by * width + bx].road, 1) as RoadTier;
+          placedEdge = true;
+        }
+      }
+      return placedEdge;
+    };
+
+    const breakProb = Math.max(0.14, 0.32 - ruinsT * 0.14);
+    let linksBuilt = 0;
+    for (const pair of pairs) {
+      if (linksBuilt >= maxLinks) break;
+      const path = findCenterRoadPath(
+        [pair.a.x, pair.a.y],
+        [pair.b.x, pair.b.y],
+        maxRoadDist * 1.4
+      );
+      if (!path || path.length < 2) continue;
+      if (layBrokenRoad(path, breakProb)) linksBuilt++;
+    }
+
+    // Random spur roads connecting ruined mining stations to nearby cluster/city centers.
+    const miningRoadProb = 0.55 + ruinsT * 0.3;
+    for (const depTile of depositRuinsTiles) {
+      if (roadsRng() >= miningRoadProb) continue;
+      let nearestNode: RoadNode | null = null;
+      let bestD = Infinity;
+      for (const node of nodes) {
+        if (node.x === depTile.x && node.y === depTile.y) continue;
+        const d = hexDistance(depTile.x, depTile.y, node.x, node.y, width);
+        if (d >= 1 && d <= maxRoadDist && d < bestD) {
+          bestD = d;
+          nearestNode = node;
+        }
+      }
+      if (!nearestNode) continue;
+      const path = findCenterRoadPath(
+        [depTile.x, depTile.y],
+        [nearestNode.x, nearestNode.y],
+        maxRoadDist * 1.35
+      );
+      if (path && path.length >= 2) {
+        layBrokenRoad(path, breakProb * 0.9);
+      }
+    }
+  }
+
+  // Initialize finite forest timber reserves on every non-ruin forest tile
+  // (edge: ~5k, interior 6 neighbors: up to 3x = 15k, avg ~10k).
   // Uses a separate deterministic RNG so existing seeded world generation is preserved.
   const forestRng = createRng((config.seed ^ 0x4f1e3a7) >>> 0);
   for (const tile of tiles) {
-    if (tile.terrain !== 2) continue;
+    if ((tile.baseTerrain ?? tile.terrain) !== 2 || tile.ruins) continue;
     let adjForests = 0;
     for (const [nx, ny] of getNeighbors(tile.x, tile.y, width, height)) {
-      if (tiles[ny * width + nx]?.terrain === 2) adjForests++;
+      const nt = tiles[ny * width + nx];
+      if ((nt?.baseTerrain ?? nt?.terrain) === 2 && !nt.ruins) adjForests++;
     }
     const mult = 1 + (adjForests / 6) * (FOREST_INTERIOR_MAX_MULT - 1);
     const maxTimber = Math.round(FOREST_BASE_TIMBER * mult * (0.9 + forestRng() * 0.2));

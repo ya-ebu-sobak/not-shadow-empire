@@ -1,4 +1,4 @@
-﻿import type {
+import type {
   AssetPriority,
   AssetSector,
   AutoTradeRule,
@@ -351,6 +351,7 @@ export const TERRAIN_NAMES: Record<TerrainType, string> = {
   5: 'Пустыня',
   6: 'Горы',
   7: 'Ледник',
+  8: 'Руины',
 };
 
 export const TERRAIN_COLORS: Record<TerrainType, string> = {
@@ -362,6 +363,7 @@ export const TERRAIN_COLORS: Record<TerrainType, string> = {
   5: '#A89472', // Desert — muted sand & dusty ochre
   6: '#78746A', // Legacy ridge saves use the mountain palette
   7: '#AAB8C2', // Glacier — muted overcast ice plateau
+  8: '#6E6C66', // Ruins — weathered concrete & slate rubble
 };
 
 export const TERRAIN_MOVE_COST: Record<TerrainType, number> = {
@@ -373,6 +375,7 @@ export const TERRAIN_MOVE_COST: Record<TerrainType, number> = {
   5: 1,
   6: 99,
   7: 2,
+  8: 2,
 };
 
 export const TERRAIN_DEFENSE: Record<TerrainType, number> = {
@@ -384,6 +387,7 @@ export const TERRAIN_DEFENSE: Record<TerrainType, number> = {
   5: 1,
   6: 1.65,
   7: 1.15,
+  8: 1.45,
 };
 
 export const TERRAIN_FERTILITY: Record<TerrainType, number> = {
@@ -395,6 +399,7 @@ export const TERRAIN_FERTILITY: Record<TerrainType, number> = {
   5: 0.3,
   6: 0,
   7: 0,
+  8: 0,
 };
 
 export const RAW_RESOURCE_LIST: RawResourceType[] = [
@@ -1552,6 +1557,7 @@ export const TERRAIN_CONCEAL_MULT: Record<TerrainType, number> = {
   5: 0.75,
   6: 1.4,
   7: 0.9,
+  8: 1.5,
 };
 
 export const TERRAIN_ENTRENCH_BASE: Record<TerrainType, number> = {
@@ -1563,6 +1569,7 @@ export const TERRAIN_ENTRENCH_BASE: Record<TerrainType, number> = {
   5: 1,
   6: 2,
   7: 1,
+  8: 4,
 };
 
 export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
@@ -1579,6 +1586,129 @@ export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
 export const ASSET_UNITS_PER_LEGACY_LV1 = 10;
 export const MAX_ASSET_UNITS = 1000;
 export const RECYCLER_MAX_UNITS = 50;
+/** Recycler extraction radius grows by +1 hex per 25 asset units (0 at 1..24, 1 at 25..49, 2 at 50). */
+export const RECYCLER_RADIUS_UNITS_STEP = 25;
+/** Recycler productivity bonus per adjacent hex containing active ruins (+10% each, capped at +60%). */
+export const RECYCLER_ADJ_RUINS_BONUS_PER_HEX = 0.1;
+export const RECYCLER_ADJ_RUINS_BONUS_MAX = 0.6;
+/** Terrain type overlay for hexes with more than RUINS_TERRAIN_THRESHOLD total ruin resources. */
+export const RUINS_TERRAIN_ID: TerrainType = 8;
+export const RUINS_TERRAIN_THRESHOLD = 5000;
+/** Pre-fall planet population bounds and logarithmic default. */
+export const PRE_FALL_POP_MIN = 750_000;
+export const PRE_FALL_POP_MAX = 1_000_000_000_000;
+export const PRE_FALL_POP_DEFAULT = 50_000_000;
+/** Maximum deposit spawn reduction fraction at PRE_FALL_POP_MAX (70%). */
+export const PRE_FALL_DEPOSIT_MAX_REDUCTION = 0.7;
+
+export function clampPreFallPopulation(pop: number | undefined): number {
+  if (typeof pop !== 'number' || !Number.isFinite(pop)) return PRE_FALL_POP_DEFAULT;
+  return Math.round(Math.max(PRE_FALL_POP_MIN, Math.min(PRE_FALL_POP_MAX, pop)));
+}
+
+/** Logarithmic normalized factor t in [0, 1] across [750k, 1T]. */
+export function preFallPopulationFactor(pop: number | undefined): number {
+  const clamped = clampPreFallPopulation(pop);
+  const logMin = Math.log(PRE_FALL_POP_MIN);
+  const logMax = Math.log(PRE_FALL_POP_MAX);
+  return Math.max(0, Math.min(1, (Math.log(clamped) - logMin) / (logMax - logMin)));
+}
+
+/**
+ * Sample a pre-fall population across [750k, 1T], heavily skewed toward lower values.
+ * Uses a truncated exponential distribution in log-space (lambda = 5.6) so probability
+ * density decreases strictly with population while ~75% of planets fall at or below 25M
+ * and rare high-population worlds up to 1T remain reachable.
+ */
+export const PRE_FALL_POP_RANDOM_LAMBDA = 5.6;
+
+export function rollLogPreFallPopulation(r: () => number): number {
+  const logMin = Math.log(PRE_FALL_POP_MIN);
+  const logMax = Math.log(PRE_FALL_POP_MAX);
+  const sample = Math.max(0, Math.min(0.999999999, r()));
+  const cdfMax = 1 - Math.exp(-PRE_FALL_POP_RANDOM_LAMBDA);
+  const u = -Math.log(1 - sample * cdfMax) / PRE_FALL_POP_RANDOM_LAMBDA;
+  return clampPreFallPopulation(Math.round(Math.exp(logMin + u * (logMax - logMin))));
+}
+
+export function computeRuinsDepositTotal(
+  ruins:
+    | {
+        credits?: number;
+        creditsCents?: number;
+        steel?: number;
+        iron?: number;
+        fuel?: number;
+        rare?: number;
+        water?: number;
+        food?: number;
+        hitech?: number;
+      }
+    | null
+    | undefined
+): number {
+  if (!ruins) return 0;
+  const credits =
+    typeof ruins.creditsCents === 'number'
+      ? Math.max(0, ruins.creditsCents) / 100
+      : Math.max(0, ruins.credits ?? 0);
+  return (
+    credits +
+    Math.max(0, ruins.steel ?? 0) +
+    Math.max(0, ruins.iron ?? 0) +
+    Math.max(0, ruins.fuel ?? 0) +
+    Math.max(0, ruins.rare ?? 0) +
+    Math.max(0, ruins.water ?? 0) +
+    Math.max(0, ruins.food ?? 0) +
+    Math.max(0, ruins.hitech ?? 0)
+  );
+}
+
+/**
+ * Synchronizes tile.terrain with the 5,000-unit Ruins terrain threshold.
+ * Returns true when tile.terrain actually changed.
+ */
+export function syncTileRuinsTerrain(tile: {
+  terrain: TerrainType;
+  baseTerrain?: TerrainType;
+  ruins: Parameters<typeof computeRuinsDepositTotal>[0];
+}): boolean {
+  const total = computeRuinsDepositTotal(tile.ruins);
+  if (total > RUINS_TERRAIN_THRESHOLD) {
+    if (tile.terrain !== RUINS_TERRAIN_ID) {
+      if (tile.baseTerrain === undefined) {
+        tile.baseTerrain = tile.terrain;
+      }
+      tile.terrain = RUINS_TERRAIN_ID;
+      return true;
+    }
+    if (tile.baseTerrain === undefined) {
+      tile.baseTerrain = 1;
+    }
+    return false;
+  }
+  if (tile.terrain === RUINS_TERRAIN_ID) {
+    tile.terrain =
+      tile.baseTerrain !== undefined && tile.baseTerrain !== RUINS_TERRAIN_ID
+        ? tile.baseTerrain
+        : 1;
+    return true;
+  }
+  return false;
+}
+
+export function getRecyclerRadius(units: number): number {
+  return Math.max(0, Math.floor(Math.max(0, Math.trunc(units)) / RECYCLER_RADIUS_UNITS_STEP));
+}
+
+export function getRecyclerAdjacencyBonusFromCount(adjacentActiveRuinsCount: number): number {
+  const count = Math.max(0, Math.trunc(adjacentActiveRuinsCount));
+  return Math.min(
+    RECYCLER_ADJ_RUINS_BONUS_MAX,
+    Math.round(count * RECYCLER_ADJ_RUINS_BONUS_PER_HEX * 10000) / 10000
+  );
+}
+
 export const ASSET_EXPAND_COOLDOWN_TURNS = 3;
 export const STEEL_MILL_MIN_UNITS = 5;
 export const SCALE_GROWTH_RATE = 0.5;

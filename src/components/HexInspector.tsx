@@ -424,7 +424,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
       <div className="p-4 border-b border-[#2A3441]">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-[#E6EDF3]">
-            {city ? city.name : village ? `Деревня ${village.name}` : TERRAIN_NAMES[tile.terrain]}
+            {city
+              ? city.name
+              : village
+                ? `Деревня ${village.name}`
+                : tile.terrain === 8 && tile.baseTerrain !== undefined
+                  ? `${TERRAIN_NAMES[tile.terrain]} (${TERRAIN_NAMES[tile.baseTerrain]})`
+                  : TERRAIN_NAMES[tile.terrain]}
           </h2>
           <span className="font-mono-tabular text-xs text-[#8B98A8]">
             [{hx}, {hy}]
@@ -464,7 +470,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               <span className="text-[#38BDF8]">Берег моря</span>
             </>
           )}
-          {ruinsRem > 0 && (
+          {ruinsRem > 0 && (city || village || tile.terrain !== 8) && (
             <>
               <span>·</span>
               <span className="text-[#D97706]">Руины</span>
