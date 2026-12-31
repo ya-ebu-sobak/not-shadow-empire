@@ -3,6 +3,7 @@ import { LocateFixed, Minus, Plus } from 'lucide-react';
 import {
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
+  HEX_BUILDING_TO_SECTOR,
   HQ_MAX_ATTACHED,
   RAW_RESOURCE_META,
   getFactionColor,
@@ -10,6 +11,8 @@ import {
   isRaiderOwner,
 } from '../game/constants';
 import {
+  drawConstructionIcon,
+  drawCutOffIcon,
   drawNatoUnitCounter,
   drawNatoUnknownCounter,
   drawResourceIcon,
@@ -30,11 +33,14 @@ import {
   buildingCountsSignature,
   computeHexBuildingFamilyCounts,
   computeHexBuildingLayout,
+  getBuildingFamilyForSector,
+  type BuildingFamily,
   type HexBuildingLayout,
 } from '../game/buildingFamilies';
 import {
   drawBuildingLayerFills,
   drawBuildingLayerLabels,
+  getBuildingLod,
 } from './buildingLayerRenderer';
 import { drawRoadLayer } from './roadLayerRenderer';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
@@ -450,6 +456,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     ctx.fillRect(0, 0, cv.width, cv.height);
 
     const cam = camRef.current;
+    const closeCityLod = getBuildingLod(HEX_SIZE * SQRT3 * cam.z) === 'close';
     ctx.setTransform(dp * cam.z, 0, 0, dp * cam.z, dp * cam.x, dp * cam.y);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'medium';
@@ -973,53 +980,28 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 3.5 Ruins Markers (Static diamond markers across all layers — no blinking ring)
-    for (const tile of state.tiles) {
-      const rem = ruinsTotal(tile.ruins);
-      if (rem <= 0 || !tile.ruins) continue;
-      const k = hexKey(tile.x, tile.y);
-      if (!visible.has(k)) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const isCityHex = cityKeys.has(k);
-      const isRes = layer === 'resources';
-      const sz = isRes && !isCityHex ? 12 : 8;
-
-      const ratio = rem / Math.max(1, tile.ruins.maxTotal);
-      const isHalfOrMore = ratio >= 0.5;
-
-      for (const shiftX of shifts) {
-        const cx = baseCx + shiftX;
-        if (cx < visMinWx || cx > visMaxWx) continue;
-
-        const rx = isCityHex ? cx - 13 : isRes ? cx : cx + 11;
-        const ry = isCityHex ? cy - 13 : isRes ? cy - 2 : cy - 11;
-
-        ctx.save();
-        ctx.fillStyle = isHalfOrMore ? '#1C1917' : '#161412';
-        ctx.strokeStyle = isHalfOrMore ? '#FACC15' : '#92702A';
-        ctx.lineWidth = isRes ? 2 : 1.4;
-        ctx.beginPath();
-        ctx.moveTo(rx, ry - sz);
-        ctx.lineTo(rx + sz, ry);
-        ctx.lineTo(rx, ry + sz);
-        ctx.lineTo(rx - sz, ry);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = isHalfOrMore ? '#FACC15' : '#A1824A';
-        ctx.font = isRes && !isCityHex
-          ? '700 8.5px "JetBrains Mono", monospace'
-          : '700 7px "JetBrains Mono", monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('R', rx, ry + 0.5);
-
-        if (isRes && !isCityHex) {
+    // Ruins are drawn as micro-hex cells on every layer; the resources layer
+    // keeps the numeric remainder label instead of the removed R diamond.
+    if (layer === 'resources') {
+      for (const tile of state.tiles) {
+        const rem = ruinsTotal(tile.ruins);
+        if (rem <= 0 || !tile.ruins) continue;
+        const k = hexKey(tile.x, tile.y);
+        if (!visible.has(k) || cityKeys.has(k)) continue;
+        const [baseCx, cy] = hexCenter(tile.x, tile.y);
+        const ratio = rem / Math.max(1, tile.ruins.maxTotal);
+        const isHalfOrMore = ratio >= 0.5;
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.save();
           ctx.fillStyle = isHalfOrMore ? '#FDE047' : '#A1824A';
           ctx.font = '600 8px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
           ctx.fillText(`R ${Math.round(rem)}`, cx, cy + 16);
+          ctx.restore();
         }
-        ctx.restore();
       }
     }
 
@@ -1043,7 +1025,9 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
         visibleProjs.slice(0, 4).forEach((bp, idx) => {
           if (!bp.buildingType) return;
-          const def = HEX_BUILDING_DEFS[bp.buildingType];
+          const sector = HEX_BUILDING_TO_SECTOR[bp.buildingType];
+          const family: BuildingFamily =
+            getBuildingFamilyForSector(sector, bp.resource) ?? 'log';
           const isPrivProj = bp.ownership === 'private';
           const stalled =
             !bp.fundedByPool &&
@@ -1052,40 +1036,41 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
             bp.materialsDelivered < bp.materialsTotal;
           const matPct =
             bp.materialsTotal > 0 ? Math.min(1, bp.materialsDelivered / bp.materialsTotal) : 1;
+          const projectColor =
+            bp.faction >= 0 ? FACTION_COLORS[bp.faction] : '#94A3B8';
 
+          const iconSize = 18;
+          const cellW = 21;
+          const cellH = 21;
           const cols = visibleProjs.length > 1 ? 2 : 1;
           const col = idx % cols;
           const row = Math.floor(idx / cols);
           const bx = onCity
             ? visibleProjs.length === 1
-              ? cx - 26
-              : cx - 34 + col * 19
+              ? cx - 25
+              : cx - 34 + col * cellW
             : visibleProjs.length === 1
-              ? cx - 10
-              : cx - 20 + col * 21;
+              ? cx - 9
+              : cx - 20 + col * cellW;
           const by = onCity
-            ? cy - 22 + row * 14
-            : (hasBuildings ? cy - 18 : cy + 3) - row * 14;
+            ? cy - 24 - row * cellH
+            : (hasBuildings ? cy - 18 : cy + 2) - row * cellH;
 
           ctx.save();
-          ctx.fillStyle = 'rgba(15, 20, 25, 0.85)';
-          ctx.strokeStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#F59E0B';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([3, 2]);
-          ctx.fillRect(bx, by, 20, 12);
-          ctx.strokeRect(bx, by, 20, 12);
-          ctx.setLineDash([]);
-
-          ctx.fillStyle = stalled ? '#FCA5A5' : isPrivProj ? '#FEF08A' : '#FDE68A';
-          ctx.font = '700 7.5px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(bp.kind === 'upgrade' ? `↑${bp.targetLevel}` : def.short, bx + 10, by + 5.5);
+          drawConstructionIcon(
+            ctx,
+            family,
+            bx + iconSize / 2,
+            by + iconSize / 2,
+            iconSize,
+            projectColor,
+            stalled
+          );
 
           ctx.fillStyle = '#1E293B';
-          ctx.fillRect(bx + 1, by + 10, 18, 2);
+          ctx.fillRect(bx + 1, by + iconSize + 1, 16, 2);
           ctx.fillStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#22C55E';
-          ctx.fillRect(bx + 1, by + 10, Math.round(18 * matPct), 2);
+          ctx.fillRect(bx + 1, by + iconSize + 1, Math.round(16 * matPct), 2);
           ctx.restore();
         });
       }
@@ -1251,7 +1236,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 6. Cities (simple cartographic staff-map symbols)
+    // 6. Cities (faction-coloured SVG map markers)
+    const cutOffHexKeys = new Set<string>();
     for (const city of state.cities) {
       const k = hexKey(city.x, city.y);
       const isVis = city.owner === viewerFaction || city.owner < 0 || visible.has(k);
@@ -1261,24 +1247,23 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         layer === 'logistics' &&
         city.owner === viewerFaction &&
         Boolean(logistics.unreachableCities?.includes(city.id));
+      const isCityHovered = hoveredHex !== null && hoveredHex[0] === city.x && hoveredHex[1] === city.y;
+      const isCitySelected =
+        selectedHex !== null && selectedHex[0] === city.x && selectedHex[1] === city.y;
+      const hideCityIcon = closeCityLod || isCityHovered || isCitySelected;
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
         ctx.save();
-        drawStaffCityIcon(ctx, cx, cy, color, city.isCapital);
+        if (!hideCityIcon) {
+          drawStaffCityIcon(ctx, cx, cy, color, city.isCapital);
+        }
 
         if (isUnreachableCity) {
-          ctx.fillStyle = '#EF4444';
-          ctx.beginPath();
-          ctx.arc(cx + 11, cy - 11, 5.5, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.fillStyle = '#FFFFFF';
-          ctx.font = 'bold 8px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText('!', cx + 11, cy - 10.5);
+          cutOffHexKeys.add(k);
+          drawCutOffIcon(ctx, cx + 12, cy - 12, color, 18);
         }
 
         ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
@@ -1304,6 +1289,46 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         ctx.fillText(populationLabel, cx, cy + 30);
 
         ctx.restore();
+      }
+    }
+
+    // 6.2 Under-construction cities (staged found-city projects)
+    for (const project of state.foundCityProjects ?? []) {
+      const k = hexKey(project.x, project.y);
+      const isVis = project.faction === viewerFaction || visible.has(k);
+      const [baseCx, cy] = hexCenter(project.x, project.y);
+      const color = isVis && project.faction >= 0 ? FACTION_COLORS[project.faction] : '#64748B';
+      for (const shiftX of shifts) {
+        const cx = baseCx + shiftX;
+        if (cx < visMinWx || cx > visMaxWx) continue;
+        ctx.save();
+        drawStaffCityIcon(ctx, cx, cy, color, false, 'building');
+        ctx.restore();
+      }
+    }
+
+    // 6.3 Cut-off status icons for assets without logistics
+    if (layer === 'logistics') {
+      const cityById = new Map(state.cities.map((c) => [c.id, c]));
+      for (const asset of state.assets ?? []) {
+        if (asset.units <= 0) continue;
+        const city = cityById.get(asset.cityId);
+        if (!city || city.owner !== viewerFaction) continue;
+        const k = asset.hexId ?? hexKey(city.x, city.y);
+        if (cutOffHexKeys.has(k) || !visible.has(k)) continue;
+        const logi = logistics.hexes[k];
+        if (logi && logi.inSupply && !logi.supplyRouteCut) continue;
+        cutOffHexKeys.add(k);
+        const [ax, ay] = k.split(',').map(Number);
+        const [baseCx, cy] = hexCenter(ax, ay);
+        const color = FACTION_COLORS[city.owner];
+        for (const shiftX of shifts) {
+          const cx = baseCx + shiftX;
+          if (cx < visMinWx || cx > visMaxWx) continue;
+          ctx.save();
+          drawCutOffIcon(ctx, cx + 12, cy - 12, color, 18);
+          ctx.restore();
+        }
       }
     }
 

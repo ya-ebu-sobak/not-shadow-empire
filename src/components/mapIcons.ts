@@ -1,4 +1,22 @@
+import type { BuildingFamily } from '../game/buildingFamilies';
 import type { RawResourceType, TerrainType, UnitType } from '../game/types';
+import {
+  CAPITAL_ICON_SHAPES,
+  CITY_BUILDING_ICON_SHAPES,
+  CITY_ICON_SHAPES,
+  CITY_ICON_VIEWBOX,
+  CONSTRUCTION_ICON_VIEWBOX,
+  CONSTRUCTION_SHAPES,
+  CUT_OFF_ICON_SHAPES,
+  CUT_OFF_ICON_VIEWBOX,
+  RESOURCE_ICON_VIEWBOX,
+  RESOURCE_SHAPES,
+  UNIT_GLYPH_SHAPES,
+  UNIT_GLYPH_VIEWBOX,
+  drawIconShapes,
+  drawSquareIcon,
+  grayscaleHexColor,
+} from './mapSvgIcons';
 
 /** Fast deterministic hash in [0, 1) for stable per-hex terrain detail variation. */
 export function tileHash(x: number, y: number, salt = 0): number {
@@ -636,6 +654,8 @@ export function drawCoastalShorelineApron(
 
 /**
  * Draws a compact, crisp resource pictogram centered at (x, y) with radius ~r.
+ * Paths come verbatim from icons/resource-*.svg; depleted deposits are shown
+ * in grayscale without the former circular badge backing.
  */
 export function drawResourceIcon(
   ctx: CanvasRenderingContext2D,
@@ -644,243 +664,76 @@ export function drawResourceIcon(
   y: number,
   r: number,
   depleted: boolean,
-  fallbackColor: string
+  _fallbackColor: string
 ): void {
+  const shapes = RESOURCE_SHAPES[type];
+  if (!shapes) return;
   ctx.save();
-  ctx.translate(x, y);
-
-  // Dark tactical badge backing
-  const badgeR = r * 1.15;
-  ctx.fillStyle = 'rgba(10, 14, 18, 0.92)';
-  ctx.strokeStyle = depleted ? '#475569' : type === 'coal' ? '#94A3B8' : fallbackColor;
-  ctx.lineWidth = 1.25;
-  ctx.beginPath();
-  ctx.arc(0, 0, badgeR, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  const s = r * 0.78;
-  const col = depleted ? '#64748B' : fallbackColor;
-
-  if (type === 'iron') {
-    // Iron ingot bar (two-tone bevelled trapezoid)
-    ctx.fillStyle = depleted ? '#475569' : '#CBD5E1';
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.85, s * 0.52);
-    ctx.lineTo(-s * 0.52, -s * 0.48);
-    ctx.lineTo(s * 0.52, -s * 0.48);
-    ctx.lineTo(s * 0.85, s * 0.52);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = depleted ? '#334155' : '#64748B';
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.85, s * 0.52);
-    ctx.lineTo(-s * 0.45, -s * 0.08);
-    ctx.lineTo(s * 0.45, -s * 0.08);
-    ctx.lineTo(s * 0.85, s * 0.52);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = depleted ? '#334155' : '#0F1419';
-    ctx.lineWidth = 0.6;
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.52, -s * 0.48);
-    ctx.lineTo(s * 0.52, -s * 0.48);
-    ctx.lineTo(s * 0.85, s * 0.52);
-    ctx.lineTo(-s * 0.85, s * 0.52);
-    ctx.closePath();
-    ctx.stroke();
-  } else if (type === 'water') {
-    // Crisp water droplet
-    ctx.fillStyle = col;
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.92);
-    ctx.bezierCurveTo(s * 0.82, -s * 0.05, s * 0.82, s * 0.85, 0, s * 0.85);
-    ctx.bezierCurveTo(-s * 0.82, s * 0.85, -s * 0.82, -s * 0.05, 0, -s * 0.92);
-    ctx.closePath();
-    ctx.fill();
-
-    if (!depleted) {
-      ctx.fillStyle = 'rgba(224, 242, 254, 0.75)';
-      ctx.beginPath();
-      ctx.ellipse(-s * 0.24, s * 0.22, s * 0.15, s * 0.32, -0.35, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (type === 'coal') {
-    // Faceted dark coal rock with bright specular facets
-    ctx.fillStyle = depleted ? '#475569' : '#334155';
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.75, s * 0.18);
-    ctx.lineTo(-s * 0.25, -s * 0.72);
-    ctx.lineTo(s * 0.58, -s * 0.42);
-    ctx.lineTo(s * 0.78, s * 0.35);
-    ctx.lineTo(s * 0.08, s * 0.76);
-    ctx.lineTo(-s * 0.65, s * 0.55);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = depleted ? '#64748B' : '#CBD5E1';
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.25, -s * 0.72);
-    ctx.lineTo(s * 0.58, -s * 0.42);
-    ctx.lineTo(s * 0.02, -s * 0.02);
-    ctx.lineTo(-s * 0.75, s * 0.18);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = depleted ? '#64748B' : '#E2E8F0';
-    ctx.lineWidth = 0.55;
-    ctx.beginPath();
-    ctx.moveTo(-s * 0.25, -s * 0.72);
-    ctx.lineTo(s * 0.58, -s * 0.42);
-    ctx.lineTo(s * 0.78, s * 0.35);
-    ctx.stroke();
-  } else if (type === 'oil') {
-    // Oil barrel / crude drop with amber sheen
-    ctx.fillStyle = depleted ? '#475569' : '#F59E0B';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.92);
-    ctx.bezierCurveTo(s * 0.78, -s * 0.05, s * 0.78, s * 0.85, 0, s * 0.85);
-    ctx.bezierCurveTo(-s * 0.78, s * 0.85, -s * 0.78, -s * 0.05, 0, -s * 0.92);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = depleted ? '#1E293B' : '#18140E';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.55);
-    ctx.bezierCurveTo(s * 0.48, 0, s * 0.48, s * 0.62, 0, s * 0.62);
-    ctx.bezierCurveTo(-s * 0.48, s * 0.62, -s * 0.48, 0, 0, -s * 0.55);
-    ctx.closePath();
-    ctx.fill();
-
-    if (!depleted) {
-      ctx.fillStyle = '#FCD34D';
-      ctx.beginPath();
-      ctx.ellipse(-s * 0.16, s * 0.22, s * 0.12, s * 0.25, -0.35, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (type === 'rare') {
-    // Sharp violet crystal diamond
-    ctx.fillStyle = depleted ? '#475569' : '#A855F7';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.9);
-    ctx.lineTo(s * 0.72, -s * 0.1);
-    ctx.lineTo(0, s * 0.9);
-    ctx.lineTo(-s * 0.72, -s * 0.1);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = depleted ? '#64748B' : '#E9D5FF';
-    ctx.beginPath();
-    ctx.moveTo(0, -s * 0.9);
-    ctx.lineTo(0, -s * 0.08);
-    ctx.lineTo(-s * 0.72, -s * 0.1);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = depleted ? '#334155' : '#6B21A8';
-    ctx.beginPath();
-    ctx.moveTo(0, s * 0.9);
-    ctx.lineTo(s * 0.72, -s * 0.1);
-    ctx.lineTo(0, -s * 0.08);
-    ctx.closePath();
-    ctx.fill();
-  } else if (type === 'uranium') {
-    // Crisp radiation trefoil
-    ctx.fillStyle = col;
-    for (let i = 0; i < 3; i++) {
-      const a0 = -Math.PI / 2 + i * ((Math.PI * 2) / 3) - 0.52;
-      const a1 = a0 + 1.04;
-      ctx.beginPath();
-      ctx.arc(0, 0, s * 0.88, a0, a1);
-      ctx.arc(0, 0, s * 0.28, a1, a0, true);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.beginPath();
-    ctx.arc(0, 0, s * 0.18, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
+  drawSquareIcon(ctx, shapes, RESOURCE_ICON_VIEWBOX, x, y, r * 2, {
+    recolor: depleted ? grayscaleHexColor : undefined,
+  });
   ctx.restore();
 }
 
 /**
- * Simple cartographic staff-map city symbol.
- * Capitals: square bastion frame with sharp 5-pointed star.
- * Cities: clean double-ring cartographic dot.
+ * Faction-coloured city / capital / under-construction city marker sourced
+ * from icons/city.svg, icons/capital.svg and icons/city-building.svg.
  */
+export type StaffCityVariant = 'city' | 'capital' | 'building';
+
 export function drawStaffCityIcon(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   color: string,
-  isCapital: boolean
+  isCapital: boolean,
+  variant?: StaffCityVariant
+): void {
+  const mode = variant ?? (isCapital ? 'capital' : 'city');
+  const shapes =
+    mode === 'building'
+      ? CITY_BUILDING_ICON_SHAPES
+      : mode === 'capital'
+        ? CAPITAL_ICON_SHAPES
+        : CITY_ICON_SHAPES;
+  ctx.save();
+  drawSquareIcon(ctx, shapes, CITY_ICON_VIEWBOX, cx, cy, 24, {
+    currentColor: color,
+  });
+  ctx.restore();
+}
+
+/** Cut-off status badge sourced from icons/cut-off.svg. */
+export function drawCutOffIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  color: string,
+  size = 18
 ): void {
   ctx.save();
-  if (isCapital) {
-    // Outer dark halo square
-    ctx.fillStyle = '#0A0E12';
-    ctx.fillRect(cx - 10.5, cy - 10.5, 21, 21);
+  drawSquareIcon(ctx, CUT_OFF_ICON_SHAPES, CUT_OFF_ICON_VIEWBOX, cx, cy, size, {
+    currentColor: color,
+  });
+  ctx.restore();
+}
 
-    // Crisp faction border frame
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(cx - 9, cy - 9, 18, 18);
-
-    // Thin inner staff frame
-    ctx.strokeStyle = 'rgba(230, 237, 243, 0.25)';
-    ctx.lineWidth = 0.8;
-    ctx.strokeRect(cx - 6.8, cy - 6.8, 13.6, 13.6);
-
-    // Sharp 5-pointed capital star
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    const outer = 6.2;
-    const inner = 2.6;
-    for (let i = 0; i < 10; i++) {
-      const ang = -Math.PI / 2 + (i * Math.PI) / 5;
-      const rad = i % 2 === 0 ? outer : inner;
-      const px = cx + Math.cos(ang) * rad;
-      const py = cy + Math.sin(ang) * rad;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.closePath();
-    ctx.fill();
-
-    // Bright center pin
-    ctx.fillStyle = '#F8FAFC';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 1.3, 0, Math.PI * 2);
-    ctx.fill();
-  } else {
-    // Outer dark backing
-    ctx.fillStyle = '#0A0E12';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 9.5, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Faction ring
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 8, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // Solid inner dot
-    ctx.fillStyle = color;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Crisp staff center dot
-    ctx.fillStyle = '#0A0E12';
-    ctx.beginPath();
-    ctx.arc(cx, cy, 1.3, 0, Math.PI * 2);
-    ctx.fill();
-  }
+/** Under-construction asset badge sourced from icons/construction-*.svg. */
+export function drawConstructionIcon(
+  ctx: CanvasRenderingContext2D,
+  family: BuildingFamily,
+  cx: number,
+  cy: number,
+  size: number,
+  color: string,
+  stalled = false
+): void {
+  const shapes = CONSTRUCTION_SHAPES[family];
+  if (!shapes) return;
+  ctx.save();
+  drawSquareIcon(ctx, shapes, CONSTRUCTION_ICON_VIEWBOX, cx, cy, size, {
+    currentColor: stalled ? '#EF4444' : color,
+  });
   ctx.restore();
 }
 
@@ -975,7 +828,7 @@ export function drawNatoUnitCounter(
     ctx.closePath();
     ctx.clip();
 
-    drawNatoSymbolGlyph(ctx, type, 5.4, 4.1, 3.85, 2.0, 1.75, '#EAEFF4');
+    drawNatoSymbolGlyph(ctx, type, 5.4, 4.1, '#EAEFF4');
     ctx.restore();
   } else {
     // Classic NATO rectangular staff-map counter — ~30% smaller (16.8 x 11.2 px)
@@ -1034,7 +887,7 @@ export function drawNatoUnitCounter(
       ctx.fillRect(-hw - 0.8, -hh - 2.0, 5.8, 1.2);
     }
 
-    drawNatoSymbolGlyph(ctx, type, hw - 0.65, hh - 0.65, 4.95, 2.55, 1.9, '#EEF2F6');
+    drawNatoSymbolGlyph(ctx, type, hw - 0.65, hh - 0.65, '#EEF2F6');
   }
 
   ctx.restore();
@@ -1045,44 +898,21 @@ function drawNatoSymbolGlyph(
   type: UnitType,
   spanX: number,
   spanY: number,
-  tankRx: number,
-  tankRy: number,
-  artR: number,
   color: string
 ): void {
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.lineCap = 'butt';
-  ctx.lineJoin = 'miter';
-
-  if (type === 'inf') {
-    // Authentic APP-6C Infantry: sharp corner-to-corner saltire (X)
-    ctx.lineWidth = 1.0;
-    ctx.beginPath();
-    ctx.moveTo(-spanX, -spanY);
-    ctx.lineTo(spanX, spanY);
-    ctx.moveTo(-spanX, spanY);
-    ctx.lineTo(spanX, -spanY);
-    ctx.stroke();
-  } else if (type === 'tank') {
-    // Authentic APP-6C Armor: crisp horizontal lozenge / oval tracks
-    ctx.lineWidth = 1.05;
-    ctx.beginPath();
-    ctx.roundRect(-tankRx, -tankRy, tankRx * 2, tankRy * 2, tankRy);
-    ctx.stroke();
-  } else if (type === 'art') {
-    // Authentic APP-6C Artillery: crisp solid center dot
-    ctx.beginPath();
-    ctx.arc(0, 0, artR, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (type === 'recon') {
-    // Authentic APP-6C Reconnaissance: crisp single diagonal slash
-    ctx.lineWidth = 1.05;
-    ctx.beginPath();
-    ctx.moveTo(-spanX, spanY);
-    ctx.lineTo(spanX, -spanY);
-    ctx.stroke();
-  }
+  const shapes = UNIT_GLYPH_SHAPES[type];
+  if (!shapes) return;
+  // The unit SVGs use a 36x24 viewBox with branch paths spanning x=1..35,
+  // y=1..23. Fit that exact artwork to the existing glyph area.
+  const k = Math.min(spanX / 17, spanY / 11);
+  ctx.save();
+  ctx.scale(k, k);
+  ctx.translate(
+    -(UNIT_GLYPH_VIEWBOX.x + UNIT_GLYPH_VIEWBOX.width / 2),
+    -(UNIT_GLYPH_VIEWBOX.y + UNIT_GLYPH_VIEWBOX.height / 2)
+  );
+  drawIconShapes(ctx, shapes, { currentColor: color });
+  ctx.restore();
 }
 
 /**

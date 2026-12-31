@@ -11,6 +11,11 @@ import {
   type HexBuildingLayout,
 } from '../game/buildingFamilies';
 import { HEX_SIZE, hexCenter, hexKey } from '../game/hexMath';
+import {
+  BUILDING_FAMILY_SHAPES,
+  BUILDING_ICON_VIEWBOX,
+  drawSquareIcon,
+} from './mapSvgIcons';
 
 export type BuildingLod = 'far' | 'medium' | 'close';
 
@@ -339,51 +344,8 @@ function getPattern(
 }
 
 // ---------------------------------------------------------------------------
-// Icons (grid -8..8, white stroke 1.5, round caps/joins)
+// Icons (filled vector paths sourced from icons/building-*.svg)
 // ---------------------------------------------------------------------------
-
-const ICON_SVG_PATHS: Record<Exclude<BuildingFamily, 'wood' | 'log'>, string> = {
-  farm:
-    'M0 8V-8 M0 4L-3.5 1 M0 4L3.5 1 M0 0L-3.5 -3 M0 0L3.5 -3 M0 -4L-3.5 -7 M0 -4L3.5 -7',
-  water: 'M0 -8C5 -1 6 2 6 3.5A6 6 0 0 1 -6 3.5C-6 2 -5 -1 0 -8Z',
-  mine: 'M-6 7L4 -3 M-3 -7Q5 -7 8 1 M6 7L-4 -3 M3 -7Q-5 -7 -8 1',
-  power: 'M2 -8L-5 1L-1 1L-3 8L5 -2L1 -2Z',
-  factory: 'M-7 7V0L-2 -3V0L3 -3V0L7 -3V7Z M4 -3V-8H7V-3',
-  home: 'M-7 1L0 -6L7 1 M-5 -1V7H5V-1 M-1.5 7V3H1.5V7',
-  ruin: 'M-7 7V-2L-4 -4V0H0V-6L3 -3V-1L7 -3V7Z',
-};
-
-const ICON_SVG_LOG_BODY = 'M-8 -4H2V4H-8Z M2 -1H5.5L8 2V4H2';
-
-function addIconCircle(path: Path2D, cx: number, cy: number, r: number): void {
-  path.moveTo(cx + r, cy);
-  path.arc(cx, cy, r, 0, Math.PI * 2);
-}
-
-function buildIconPaths(): Record<BuildingFamily, Path2D> {
-  const wood = new Path2D();
-  addIconCircle(wood, -3.6, 3.5, 3);
-  addIconCircle(wood, 3.6, 3.5, 3);
-  addIconCircle(wood, 0, -2.6, 3);
-
-  const log = new Path2D(ICON_SVG_LOG_BODY);
-  addIconCircle(log, -4.5, 6, 1.6);
-  addIconCircle(log, 4.5, 6, 1.6);
-
-  return {
-    farm: new Path2D(ICON_SVG_PATHS.farm),
-    wood,
-    mine: new Path2D(ICON_SVG_PATHS.mine),
-    water: new Path2D(ICON_SVG_PATHS.water),
-    power: new Path2D(ICON_SVG_PATHS.power),
-    factory: new Path2D(ICON_SVG_PATHS.factory),
-    home: new Path2D(ICON_SVG_PATHS.home),
-    log,
-    ruin: new Path2D(ICON_SVG_PATHS.ruin),
-  };
-}
-
-let iconPaths: Record<BuildingFamily, Path2D> | null = null;
 
 export function drawBuildingFamilyIcon(
   ctx: CanvasRenderingContext2D,
@@ -392,17 +354,12 @@ export function drawBuildingFamilyIcon(
   cy: number,
   sizePx: number
 ): void {
-  if (!iconPaths) iconPaths = buildIconPaths();
-  const path = iconPaths[family];
-  const k = sizePx / 16;
+  const shapes = BUILDING_FAMILY_SHAPES[family];
+  if (!shapes) return;
   ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(k, k);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.5;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.stroke(path);
+  drawSquareIcon(ctx, shapes, BUILDING_ICON_VIEWBOX, cx, cy, sizePx, {
+    currentColor: '#f1ead8',
+  });
   ctx.restore();
 }
 

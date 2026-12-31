@@ -163,7 +163,7 @@ export const BUILDING_FAMILY_META: Record<BuildingFamily, BuildingFamilyMeta> = 
   ruin: {
     id: 'ruin',
     label: 'Утилизация руин',
-    baseColor: '#857a70',
+    baseColor: '#b9b09c',
     pattern: {
       kind: 'dashes',
       step: 7,
@@ -449,6 +449,30 @@ function addCount(
  * (e.g. setup phase or legacy saves) tile.buildings / city.buildings are used
  * as a fallback.
  */
+/** Remaining ruin fraction below which ruin map artwork disappears entirely. */
+const RUIN_MIN_VISIBLE_RATIO = 0.1;
+
+function ruinMapAmount(ruins: NonNullable<GameState['tiles'][number]['ruins']>): number {
+  const total = Number(
+    (
+      (ruins.credits ?? 0) +
+      (ruins.steel ?? 0) +
+      (ruins.iron ?? 0) +
+      (ruins.fuel ?? 0) +
+      (ruins.rare ?? 0) +
+      (ruins.water ?? 0) +
+      (ruins.food ?? 0) +
+      (ruins.hitech ?? 0)
+    ).toFixed(1)
+  );
+  if (total <= 0) return 0;
+  const ratio = total / Math.max(1, ruins.maxTotal);
+  if (ratio < RUIN_MIN_VISIBLE_RATIO) return 0;
+  // Convert the remaining ruin fraction into the same display-count scale as
+  // building units so the shared micro-hex layout shrinks it proportionally.
+  return BUILDING_LAYER_SETTINGS.densityCap * Math.min(1, ratio);
+}
+
 export function computeHexBuildingFamilyCounts(state: GameState): Map<string, BuildingFamilyCounts> {
   const result = new Map<string, BuildingFamilyCounts>();
   const assets = state.assets ?? [];
@@ -465,32 +489,41 @@ export function computeHexBuildingFamilyCounts(state: GameState): Map<string, Bu
       const family = getBuildingFamilyForSector(asset.sector, asset.resource);
       addCount(result, key, family, asset.units);
     }
-    return result;
+  } else {
+    // Legacy fallback when the property-asset registry is not populated yet.
+    for (const tile of state.tiles) {
+      if (!tile.buildings || tile.buildings.length === 0) continue;
+      const key = hexKey(tile.x, tile.y);
+      for (const b of tile.buildings) {
+        const sector = HEX_BUILDING_TO_SECTOR[b.type];
+        const starter = sector ? SECTOR_DEFS[sector]?.starterUnits ?? 10 : 10;
+        const family = sector ? getBuildingFamilyForSector(sector, b.resource) : null;
+        addCount(result, key, family, Math.max(1, b.level ?? 1) * starter);
+      }
+    }
+    for (const city of state.cities) {
+      const buildings = city.buildings ?? ({} as Record<string, number>);
+      const key = hexKey(city.x, city.y);
+      for (const [bKey, count] of Object.entries(buildings)) {
+        const cnt = Math.max(0, Math.trunc(count ?? 0));
+        if (cnt <= 0) continue;
+        const sector = CITY_BUILDING_TO_SECTOR[bKey as keyof typeof CITY_BUILDING_TO_SECTOR];
+        if (!sector) continue;
+        const starter = SECTOR_DEFS[sector]?.starterUnits ?? 10;
+        addCount(result, key, getBuildingFamilyForSector(sector), cnt * starter);
+      }
+    }
   }
 
-  // Legacy fallback when the property-asset registry is not populated yet.
+  // Ruins occupy the same micro-hex family grid as constructed buildings and
+  // fade out proportionally as recyclers extract their reserves.
   for (const tile of state.tiles) {
-    if (!tile.buildings || tile.buildings.length === 0) continue;
-    const key = hexKey(tile.x, tile.y);
-    for (const b of tile.buildings) {
-      const sector = HEX_BUILDING_TO_SECTOR[b.type];
-      const starter = sector ? SECTOR_DEFS[sector]?.starterUnits ?? 10 : 10;
-      const family = sector ? getBuildingFamilyForSector(sector, b.resource) : null;
-      addCount(result, key, family, Math.max(1, b.level ?? 1) * starter);
-    }
+    if (!tile.ruins) continue;
+    const amount = ruinMapAmount(tile.ruins);
+    if (amount <= 0) continue;
+    addCount(result, hexKey(tile.x, tile.y), 'ruin', amount);
   }
-  for (const city of state.cities) {
-    const buildings = city.buildings ?? ({} as Record<string, number>);
-    const key = hexKey(city.x, city.y);
-    for (const [bKey, count] of Object.entries(buildings)) {
-      const cnt = Math.max(0, Math.trunc(count ?? 0));
-      if (cnt <= 0) continue;
-      const sector = CITY_BUILDING_TO_SECTOR[bKey as keyof typeof CITY_BUILDING_TO_SECTOR];
-      if (!sector) continue;
-      const starter = SECTOR_DEFS[sector]?.starterUnits ?? 10;
-      addCount(result, key, getBuildingFamilyForSector(sector), cnt * starter);
-    }
-  }
+
   return result;
 }
 
