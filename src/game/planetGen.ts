@@ -120,7 +120,7 @@ function makeRuins(
   densityMult = 1
 ): RuinsDeposit {
   const baseMult = tier === 'capital' ? 1.25 : tier === 'city' ? 1.0 : 0.9;
-  const mult = baseMult * 10 * Math.max(0.25, densityMult);
+  const mult = baseMult * 10 * Math.max(0.04, densityMult);
   const credits = Math.round((380 + r() * 400) * mult);
   const steel = Math.round((300 + r() * 340) * mult);
   const iron = Math.round(steel * 1.5);
@@ -789,13 +789,18 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
     }
   }
 
-  // Uniformly distribute surrounding ruins around each cluster center across 6 angular sectors
-  // instead of filling complete concentric hex rings.
+  // Small pre-fall population keeps cities as a single ruined hex.
+  // Once population grows past the threshold, clusters surround their center with
+  // a ring of low-reserve ruins instead of sticking out into a single neighbor hex.
+  const SURROUND_POP_THRESHOLD = 0.16;
   const sectorOrder = [0, 1, 2, 3, 4, 5];
   for (const cl of ruinClusters) {
+    if (preFallT < SURROUND_POP_THRESHOLD) continue;
+
     const maxSearchR = Math.max(1, Math.min(7, Math.floor(cl.radius + 0.4 + ruinsT * 0.8)));
     const [cxPx, cyPx] = hexCenter(cl.cx, cl.cy);
-    const buckets: { tile: HexTile; d: number; score: number }[][] = [[], [], [], [], [], []];
+    const ring1: { tile: HexTile; score: number }[] = [];
+    const outerBuckets: { tile: HexTile; d: number; score: number }[][] = [[], [], [], [], [], []];
 
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
@@ -807,48 +812,66 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
         if (!canCarryRuins(tile)) continue;
         if (villageSet.has(hexKey(x, y)) && ruinsT < 0.85) continue;
 
-        const [txPx, tyPx] = hexCenter(x, y);
-        const dxPx = wrapDeltaX(txPx - cxPx, wrapW);
-        const dyPx = tyPx - cyPx;
-        const angle = (Math.atan2(dyPx, dxPx) + Math.PI * 2) % (Math.PI * 2);
-        const sector = Math.min(5, Math.floor((angle / (Math.PI * 2)) * 6));
-        const jitter = (1.6 - ruinsT * 0.9) * ruinsRng();
-        buckets[sector].push({ tile, d, score: d + jitter });
+        if (d === 1) {
+          ring1.push({ tile, score: ruinsRng() });
+        } else {
+          const [txPx, tyPx] = hexCenter(x, y);
+          const dxPx = wrapDeltaX(txPx - cxPx, wrapW);
+          const dyPx = tyPx - cyPx;
+          const angle = (Math.atan2(dyPx, dxPx) + Math.PI * 2) % (Math.PI * 2);
+          const sector = Math.min(5, Math.floor((angle / (Math.PI * 2)) * 6));
+          const jitter = (1.6 - ruinsT * 0.9) * ruinsRng();
+          outerBuckets[sector].push({ tile, d, score: d + jitter });
+        }
       }
     }
 
-    const totalCandidates = buckets.reduce((sum, b) => sum + b.length, 0);
-    if (totalCandidates === 0) continue;
+    // Ring 1: surround the central hex rather than picking just 1 neighbor.
+    if (ring1.length > 0) {
+      ring1.sort((a, b) => a.score - b.score);
+      const tierRing1Frac =
+        cl.tier === 'capital'
+          ? Math.min(1, 0.72 + preFallT * 0.45)
+          : cl.tier === 'city'
+            ? Math.min(1, 0.58 + preFallT * 0.55)
+            : Math.min(1, 0.52 + preFallT * 0.55);
+      const minSurround = cl.tier === 'capital' ? 4 : 3;
+      const ring1Count = Math.min(
+        ring1.length,
+        Math.max(Math.min(ring1.length, minSurround), Math.round(ring1.length * tierRing1Frac))
+      );
+      for (let i = 0; i < ring1Count; i++) {
+        assignRuinCluster(ring1[i].tile, cl);
+      }
+    }
 
-    for (const bucket of buckets) {
+    // Outer rings (d >= 2): scatter across 6 shuffled angular sectors scaled by ruinsT.
+    const outerTotal = outerBuckets.reduce((sum, b) => sum + b.length, 0);
+    if (outerTotal === 0) continue;
+
+    for (const bucket of outerBuckets) {
       bucket.sort((a, b) => a.score - b.score);
     }
 
-    // Shuffle sector iteration order per cluster so sparse clusters point in random directions.
     for (let i = sectorOrder.length - 1; i > 0; i--) {
       const j = Math.floor(ruinsRng() * (i + 1));
       [sectorOrder[i], sectorOrder[j]] = [sectorOrder[j], sectorOrder[i]];
     }
 
-    // Fraction of candidate shell around the center filled by ruins:
-    // sparse and scattered at low/mid population (~14-24%), saturating toward 100% only near 1 trillion.
     const tierScale = cl.tier === 'capital' ? 1.0 : cl.tier === 'city' ? 0.82 : 0.72;
-    const baseFillFrac = 0.14 + Math.pow(ruinsT, 0.95) * 0.86;
-    const desiredCount = Math.min(
-      totalCandidates,
-      Math.max(
-        cl.tier === 'capital' ? 1 : 0,
-        Math.round(totalCandidates * Math.min(1, baseFillFrac * tierScale))
-      )
+    const baseOuterFrac = 0.08 + Math.pow(ruinsT, 0.92) * 0.92;
+    const desiredOuter = Math.min(
+      outerTotal,
+      Math.round(outerTotal * Math.min(1, baseOuterFrac * tierScale))
     );
 
     let picked = 0;
     let round = 0;
-    while (picked < desiredCount) {
+    while (picked < desiredOuter) {
       let progressed = false;
       for (const s of sectorOrder) {
-        const bucket = buckets[s];
-        if (round < bucket.length && picked < desiredCount) {
+        const bucket = outerBuckets[s];
+        if (round < bucket.length && picked < desiredOuter) {
           assignRuinCluster(bucket[round].tile, cl);
           picked++;
           progressed = true;
@@ -899,9 +922,18 @@ export function generatePlanetWorld(config: PlanetConfig): GeneratedWorld {
       if (tileClusterId[ny * width + nx] >= 0) adjRuins++;
     }
     const isCenterCity = citySet.has(hexKey(tile.x, tile.y));
-    const densityMult = isCenterCity
-      ? 0.95 + centerProx * 0.9 + (adjRuins / 6) * 0.85 + ruinsT * 0.5
-      : 0.25 + centerProx * 1.1 + (adjRuins / 6) * 1.2 + ruinsT * 0.4;
+    let densityMult: number;
+    if (isCenterCity) {
+      densityMult = 0.95 + centerProx * 0.9 + (adjRuins / 6) * 0.85 + ruinsT * 0.5;
+    } else {
+      // Surrounding hexes start as genuine low-reserve outskirts (<5000) and densify smoothly with ruinsT.
+      const edgeFactor = Math.pow(centerProx, 1.2) * (0.35 + (adjRuins / 6) * 0.65);
+      const rawMult = 0.05 + ruinsT * 0.85 + edgeFactor * (0.14 + ruinsT * 1.15);
+      const isOuterEdge = dist >= Math.max(1, cl.radius) && ruinsT < 0.35;
+      densityMult = isOuterEdge
+        ? Math.min(0.2, rawMult) * (0.55 + ruinsRng() * 0.7)
+        : rawMult * (0.75 + ruinsRng() * 0.5);
+    }
     tile.ruins = makeRuins(ruinsRng, cl.tier, densityMult);
     clearForestForRuins(tile);
     syncTileRuinsTerrain(tile);

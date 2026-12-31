@@ -639,7 +639,9 @@ function computeOutputUrgencyMap(
     }
   }
   // A missing downstream link whose inputs are already produced locally is worth completing.
-  const presentSectors = new Set(cityView.assets.map((a) => a.sector));
+  const presentSectors = new Set(
+    cityView.assets.filter((a) => a.units > 0 && !a.paused).map((a) => a.sector)
+  );
   const existingOutputs = new Set<string>();
   for (const sector of presentSectors) {
     for (const key of entryOutputKeys(sector)) existingOutputs.add(key);
@@ -660,9 +662,14 @@ function computeOutputUrgencyMap(
     const activeEntry = ASSET_ENTRIES[sector];
     if (!activeEntry) continue;
     const ins = entryInputKeys(sector);
+    const isRawAnchor = ins.length >= 2 && ins.every((key) => rawKeys.has(key));
     if (ins.length > 0) {
       for (const key of ins) {
         if (!rawKeys.has(key)) continue;
+        if (isRawAnchor && !existingOutputs.has(key)) {
+          neededRawInputs.add(key);
+          continue;
+        }
         if (!resourceShortageSignal(city, cityView, key).shortage) continue;
         neededRawInputs.add(key);
       }
@@ -676,8 +683,7 @@ function computeOutputUrgencyMap(
     for (const outKey of entryOutputKeys(entry.id)) boostOutput(outKey, 1.4);
     for (const key of ins) {
       if (existingOutputs.has(key)) continue;
-      const sig = resourceShortageSignal(city, cityView, key);
-      if (sig.shortage || sig.lowCover) neededRawInputs.add(key);
+      neededRawInputs.add(key);
     }
   }
   for (const rawKey of neededRawInputs) {
@@ -784,6 +790,9 @@ function preflightCommon(
   const cooldown = city.sectorLossClose?.[sector];
   const turn = state.turn ?? 1;
   if (cooldown && turn < cooldown.cooldownUntilTurn) return 'loss_close_cooldown';
+  if (owner !== 'state' && (city.privateSectorCooldownUntil?.[sector] ?? 0) > turn) {
+    return 'private_cooldown';
+  }
   if (owner === 'state' && city.owner < 0) return 'neutral_no_state';
   return undefined;
 }
@@ -845,6 +854,7 @@ export function enumerateCatalogOptions(
       entrySectorDefExists(sector) &&
       entry.outputResource &&
       activeAssets.some((a) => {
+        if (a.paused) return false;
         const existingEntry = ASSET_ENTRIES[a.sector];
         return existingEntry?.outputResource === entry.outputResource;
       })
@@ -995,6 +1005,10 @@ export function enumerateCatalogOptions(
     for (const ob of owners) {
       if (ob.budgetCents <= 0) continue;
       if (ob.owner === 'state' && isNeutral) continue;
+      if (ob.owner !== 'state' && (city.privateSectorCooldownUntil?.[sector] ?? 0) > turn) {
+        reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'private_cooldown');
+        continue;
+      }
       const staged = ob.owner !== 'state' && ob.budgetCents < cost;
       const firstInstallment = Math.ceil((cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000);
       if (!staged && ob.budgetCents < cost) continue;
@@ -1566,8 +1580,9 @@ export function planCityEconomy(
   const openedSectors = new Set<string>();
   const chosenRoadTargets = new Set<string>();
   let cityOpenCount = 0;
-  const optionTier = (option: PlannerOption): number => {
+  const baseOptionTier = (option: PlannerOption): number => {
     if (option.kind === 'close' || option.kind === 'pause') return 4;
+    if (option.kind === 'road') return 3;
     if (option.kind === 'expand' && option.sector && option.needId) {
       const e = ASSET_ENTRIES[option.sector];
       if (e && e.io.energyProdPerUnit > 0) {
@@ -1586,6 +1601,20 @@ export function planCityEconomy(
       if (price / base > 1.4) return 0;
     }
     return 2;
+  };
+  const requiredRoadTierById = new Map<string, number>();
+  for (const option of enumerated.options) {
+    if (!option.requiresOptionId) continue;
+    const t = baseOptionTier(option);
+    const prev = requiredRoadTierById.get(option.requiresOptionId);
+    if (prev === undefined || t < prev) requiredRoadTierById.set(option.requiresOptionId, t);
+  }
+  const optionTier = (option: PlannerOption): number => {
+    if (option.kind === 'road') {
+      const reqTier = requiredRoadTierById.get(option.id);
+      return reqTier !== undefined ? reqTier : 3;
+    }
+    return baseOptionTier(option);
   };
   const orderedOptions = [...enumerated.options].sort((a, b) => {
     const tierDiff = optionTier(a) - optionTier(b);

@@ -2,6 +2,7 @@ import {
   ARMY_SECURITY_CAPACITY_PER_UNIT,
   OUTPOST_SECURITY_CAPACITY_PER_UNIT,
   POLICE_CAPACITY_PER_UNIT,
+  PRIVATE_STEEL_ROUNDING_TOLERANCE,
   SECURITY_TARGET_BY_CIV_TIER,
 } from './constants';
 export { POLICE_CAPACITY_PER_UNIT };
@@ -283,7 +284,13 @@ export function classifyPoliceMaterialShortage(params: {
     ? computeStateSteelPurchasable(stateSteel, stateSteelReserve, params.stateSaleEnabled)
     : Math.max(0, Number(params.stateSteelPurchasable.toFixed(2)));
   const localSteelAvail = Math.max(0, params.privateSteel) + stateSteelPurchasable;
-  const missingSteel = Math.max(0, Number((params.requiredSteel - localSteelAvail).toFixed(2)));
+  const rawMissingSteel = Math.max(0, Number((params.requiredSteel - localSteelAvail).toFixed(2)));
+  const roundingToleranceMet =
+    rawMissingSteel > 1e-6 &&
+    rawMissingSteel <= PRIVATE_STEEL_ROUNDING_TOLERANCE + 1e-6 &&
+    params.requiredSteel >= 1 &&
+    params.privateSteel > 0;
+  const missingSteel = roundingToleranceMet ? 0 : rawMissingSteel;
   const missingHitech = Math.max(0, Number((params.requiredHitech - Math.max(0, params.privateHitech)).toFixed(2)));
 
   let cause: PoliceMaterialShortageCause;
@@ -301,7 +308,7 @@ export function classifyPoliceMaterialShortage(params: {
     cause = 'state_steel_locked';
   } else if (params.remoteSteel > 0 && localSteelAvail + params.remoteSteel >= params.requiredSteel - 1e-6) {
     cause = 'remote_steel_only';
-  } else if (params.privateSteel > 0 && params.privateSteel < params.requiredSteel - 1e-6) {
+  } else if (missingSteel > 1e-6 && params.privateSteel > 0 && params.privateSteel < params.requiredSteel - 1e-6) {
     cause = 'private_partial_steel';
   } else if (stateSteel > 0 && stateSteelPurchasable <= 1e-6 && stateSteel <= stateSteelReserve + 1e-6) {
     cause = 'state_steel_below_reserve';

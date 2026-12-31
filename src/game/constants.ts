@@ -1731,6 +1731,13 @@ export const STEEL_RAW_DEFICIT_TURNS_COVER = 4;
 export const STEEL_BUILD_DEMAND_HISTORY_TURNS = 5;
 /** Tolerance (steel units/turn) for comparing sustainable steel_mill inflow with average build demand. */
 export const STEEL_FLOW_DEFICIT_EPSILON = 0.05;
+/**
+ * Micro steel rounding tolerance (display units) allowed when a private asset
+ * opening/expansion misses required steel by hundredth-unit rounding dust (0.03–0.1).
+ * Never dips below state steel reserves or bypasses disabled state sale flags.
+ */
+export const PRIVATE_STEEL_ROUNDING_TOLERANCE = 0.1;
+export const PRIVATE_STEEL_ROUNDING_TOLERANCE_UNITS = 10; // toStockUnits(0.1)
 /** Minimal forecast steel build demand (units/turn) used to score a missing steel chain before history exists. */
 export const STEEL_CHAIN_FORECAST_MIN_DEMAND = 1;
 /** Price fraction of PRICE_MAX_MULT ceiling considered a severe goods deficit (bypasses steel_chain_priority). */

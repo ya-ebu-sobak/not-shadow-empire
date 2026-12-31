@@ -1,3 +1,4 @@
+import { RUINS_TERRAIN_THRESHOLD } from '../game/constants';
 import { ruinsTotal } from '../game/economy';
 import {
   createRng,
@@ -10,20 +11,20 @@ import {
 import type { GameState, HexTile } from '../game/types';
 
 /**
- * Dense ruined urban block renderer:
+ * Organic ruined urban block renderer using a forest-like continuous density field:
  *  - Deterministic axis-aligned BSP city blocks & lots generated once per map
- *    from `state.config.seed` (zero Math.random()).
- *  - Every building fits strictly inside a single pointy-top hex (radius HEX_SIZE - 0.8)
- *    with horizontal cylindrical wrap handled seamlessly at the seam.
- *  - Flat #868683 apron under visible buildings + bridges between adjacent ruin hexes.
- *  - Buildings disappear one by one as ruins are dismantled (no 10% threshold).
+ *    from `state.config.seed` across the seamless world cylinder (no hard hex clipping).
+ *  - Smooth radial density field weighted by each tile's remaining ruin ratio,
+ *    modulated multiplicatively by periodic value noise so edges dissolve organically
+ *    into adjacent terrain and strictly vanish to zero when ruins are dismantled.
+ *  - Layered soft ash/concrete ground pools drawn strictly under visible buildings
+ *    (batched single paths so overlaps never double-darken, no rectangular square aprons
+ *    and no orphaned bridge strokes).
+ *  - Crumbling wall/rubble rendering near sparse outskirts; walls leave genuine open
+ *    breaches so the underlying ground shows through.
+ *  - Low-reserve ruin hexes (< RUINS_TERRAIN_THRESHOLD) render proportionally sparser.
  *  - Ruins never overlap onto water hexes or stylized terrain coastlines.
- *  - Cached in chunked offscreen canvases rebuilt lazily when ruins/water change.
  */
-
-const HEX_INSET_RADIUS = HEX_SIZE - 0.8;
-const HEX_HALF_WIDTH_K = 0.866;
-const HEX_SLOPE_INV = 1.732;
 
 const BLOCK_SPLIT_ALWAYS = 18;
 const BLOCK_SPLIT_MAYBE = 12;
@@ -40,11 +41,29 @@ const BUILDING_MAX_DEFAULT = 6;
 const BUILDING_MAX_LARGE = 8;
 const BUILDING_LARGE_PROB = 0.35;
 
-const APRON_PAD = 2;
-const APRON_COLOR = '#868683';
+// Seam inset matches LOT_HALF_GAP so the gap across x=0 / x=wrapW equals LOT_GAP (0.6).
+const SEAM_INSET = LOT_HALF_GAP;
+
+// Forest-like continuous density field parameters.
+const INFLUENCE_R = HEX_SIZE * 1.45;
+const INFLUENCE_R2 = INFLUENCE_R * INFLUENCE_R;
+const EDGE_NOISE_CELL_WORLD = HEX_SIZE * 0.52;
+const RUIN_CUTOFF = 0.16;
+const RUIN_FULL_D = 0.82;
+const RUIN_INV_SPAN = 1 / (RUIN_FULL_D - RUIN_CUTOFF);
+
+// Visual palette and dimensions.
+const HALO_COLOR = 'rgba(114, 111, 104, 0.34)';
+const GROUND_COLOR = 'rgba(134, 134, 131, 0.72)';
+const GROUND_MIN_KEEP_PROB = 0.28;
+const HALO_EXTRA_PAD = 1.9;
+const GROUND_EXTRA_PAD = 1.35;
+const MAX_GROUND_EXTENT = BUILDING_MAX_LARGE * 0.65 + HALO_EXTRA_PAD + 2;
+
 const SHADOW_OFFSET = 0.6;
 const SHADOW_COLOR = 'rgba(10,10,12,.42)';
 const WALL_COLOR = '#cfcfc9';
+const WALL_WEATHERED_COLOR = '#a9a79f';
 const FLOOR_COLOR = '#484846';
 const WALL_INSET = 0.6;
 const INNER_WALL_THRESHOLD = 4.4;
@@ -55,12 +74,6 @@ const RUBBLE_RANGE = 0.4; // 0.4 .. 0.8
 const RUBBLE_COLOR_A = '#9d9d98';
 const RUBBLE_COLOR_B = '#6d6a63';
 const RUBBLE_AREA_PER_PIECE = 3.6;
-const BRIDGE_START = 0.3;
-const BRIDGE_END = 0.7;
-const BRIDGE_WIDTH_FACTOR = 0.85;
-
-// Seam inset matches LOT_HALF_GAP so the gap across x=0 / x=wrapW equals LOT_GAP (0.6).
-const SEAM_INSET = LOT_HALF_GAP;
 
 const CHUNK_TARGET_WORLD = 256;
 const CHUNK_PIXEL_SCALE = 3;
@@ -82,20 +95,22 @@ interface Rect {
   h: number;
 }
 
-interface TempBuilding {
-  ox: number;
-  oy: number;
-  w: number;
-  h: number;
-  rank: number;
-  shapeSeed: number;
-}
-
 interface RuinChunk {
   signature: number;
   canvas: HTMLCanvasElement | null;
   innerW: number;
   innerH: number;
+}
+
+interface VisibleBuilding {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  mx: number;
+  my: number;
+  seed: number;
+  keepProb: number;
 }
 
 export interface RuinLayerCache {
@@ -105,21 +120,25 @@ export interface RuinLayerCache {
   wrapW: number;
   mapH: number;
   tilesRef: GameState['tiles'];
-  /** Packed building geometry per hex, pre-sorted by permanent rank. */
-  hexStart: Int32Array;
-  hexEnd: Int32Array;
-  bOx: Float32Array;
-  bOy: Float32Array;
+  /** Global continuous BSP building geometry stored in flat typed arrays. */
+  bX: Float32Array;
+  bY: Float32Array;
   bW: Float32Array;
   bH: Float32Array;
+  bRank: Float32Array;
+  bEdge: Float32Array;
   bSeed: Uint32Array;
+  bHexIdx: Int32Array;
+  /** Closest building index per hex center (-1 if none), used to keep a tiny core visible while ratio > 0. */
+  hexCoreBuilding: Int32Array;
+  /** Spatial chunk lookup of building indices whose centers fall inside each chunk. */
+  chunkBuildingIds: Int32Array[];
   /** Dynamic per-tile state updated when tiles change. */
   waterMask: Uint8Array;
   coastalMask: Uint8Array;
-  /** For coastal hexes, ordered indices into the hex's buildings that sit strictly on dry land. */
-  dryIndices: Map<number, Int32Array>;
+  /** For coastal hexes, closest dry building index (-1 if none). */
+  dryCoreBuilding: Map<number, number>;
   ratio: Float32Array;
-  visibleCount: Int32Array;
   /** Chunk cache. */
   chunkCols: number;
   chunkRows: number;
@@ -135,19 +154,54 @@ function isTileWater(tile: HexTile | undefined): boolean {
   return false;
 }
 
+/**
+ * Normalizes remaining ruin stock to [0, 1] using RUINS_TERRAIN_THRESHOLD (5,000) as
+ * the minimum full-density reference so low-reserve outskirt hexes render naturally sparser
+ * than dense urban cores, while depleted hexes hit strictly 0.
+ */
 function tileRuinRatio(tile: HexTile | undefined): number {
   if (!tile || !tile.ruins || isTileWater(tile)) return 0;
   const total = ruinsTotal(tile.ruins);
   if (total <= 0) return 0;
-  const max = Math.max(1, tile.ruins.maxTotal ?? 0);
-  return total >= max ? 1 : total / max;
+  const refMax = Math.max(RUINS_TERRAIN_THRESHOLD, tile.ruins.maxTotal ?? 0);
+  return total >= refMax ? 1 : total / refMax;
 }
 
-function pointInPointyHex(dx: number, dy: number, r: number): boolean {
-  const adx = dx < 0 ? -dx : dx;
-  if (adx > r * HEX_HALF_WIDTH_K) return false;
-  const ady = dy < 0 ? -dy : dy;
-  return ady <= r - adx / HEX_SLOPE_INV;
+function hashNoiseCell(ix: number, iy: number, periodX: number, seed: number): number {
+  const px = ((ix % periodX) + periodX) % periodX;
+  let h =
+    Math.imul(px, 374761393) ^
+    Math.imul(iy, 668265263) ^
+    Math.imul(seed | 0, 1442695041);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+function makeWorldNoise(
+  seed: number,
+  cellWorld: number,
+  wrapW: number
+): (x: number, y: number) => number {
+  const periodX = Math.max(1, Math.round(wrapW / Math.max(1e-6, cellWorld)));
+  const cellX = wrapW / periodX;
+  const cellY = cellWorld;
+  const fade = (t: number) => t * t * (3 - 2 * t);
+  const mix = (a: number, b: number, t: number) => a + (b - a) * t;
+
+  return (wx: number, wy: number): number => {
+    const x = wx / cellX;
+    const y = wy / cellY;
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = fade(x - ix);
+    const fy = fade(y - iy);
+    const n00 = hashNoiseCell(ix, iy, periodX, seed);
+    const n10 = hashNoiseCell(ix + 1, iy, periodX, seed);
+    const n01 = hashNoiseCell(ix, iy + 1, periodX, seed);
+    const n11 = hashNoiseCell(ix + 1, iy + 1, periodX, seed);
+    return mix(mix(n00, n10, fx), mix(n01, n11, fx), fy);
+  };
 }
 
 function findNearestHexWrapped(
@@ -156,7 +210,7 @@ function findNearestHexWrapped(
   width: number,
   height: number,
   wrapW: number
-): { col: number; row: number; cx: number; cy: number; idx: number } | null {
+): { col: number; row: number; cx: number; cy: number; idx: number; dist2: number } | null {
   const colStep = HEX_SIZE * SQRT3;
   const rowStep = HEX_SIZE * 1.5;
   const approxRow = Math.round((y - HEX_SIZE) / rowStep);
@@ -192,74 +246,51 @@ function findNearestHexWrapped(
   }
 
   if (bestCol < 0) return null;
-  return { col: bestCol, row: bestRow, cx: bestCx, cy: bestCy, idx: bestRow * width + bestCol };
-}
-
-function rectFitsInHex(
-  rx: number,
-  ry: number,
-  rw: number,
-  rh: number,
-  cx: number,
-  cy: number,
-  wrapW: number,
-  radius: number
-): boolean {
-  const dx0 = wrapDeltaX(rx - cx, wrapW);
-  const dx1 = wrapDeltaX(rx + rw - cx, wrapW);
-  // Reject degenerate wrap if rect somehow spanned half the world
-  if (Math.abs(dx1 - dx0 - rw) > 1e-3) {
-    // Still check each corner directly via wrapDeltaX if right near the half-wrap line
-    const corners: [number, number][] = [
-      [dx0, ry - cy],
-      [dx1, ry - cy],
-      [dx0, ry + rh - cy],
-      [dx1, ry + rh - cy],
-    ];
-    for (let i = 0; i < 4; i++) {
-      if (!pointInPointyHex(corners[i][0], corners[i][1], radius)) return false;
-    }
-    return true;
-  }
-  const dy0 = ry - cy;
-  const dy1 = ry + rh - cy;
-  return (
-    pointInPointyHex(dx0, dy0, radius) &&
-    pointInPointyHex(dx1, dy0, radius) &&
-    pointInPointyHex(dx0, dy1, radius) &&
-    pointInPointyHex(dx1, dy1, radius)
-  );
+  return {
+    col: bestCol,
+    row: bestRow,
+    cx: bestCx,
+    cy: bestCy,
+    idx: bestRow * width + bestCol,
+    dist2: bestDist2,
+  };
 }
 
 /**
- * Generates the entire city block & lot BSP layout once per map seed.
- * All coordinates are stored relative to each hex's canonical center (cx, cy),
- * so rendering wrapped copies across the seam requires only adding shiftX.
+ * Generates the global continuous city block & lot BSP layout once per map seed.
+ * Lots flow smoothly across hex borders (no hard hex clipping).
  */
 function generateMapBuildings(
   seed: number,
   width: number,
   height: number,
   wrapW: number,
-  mapH: number
+  mapH: number,
+  chunkCols: number,
+  chunkRows: number,
+  chunkW: number,
+  chunkH: number
 ): {
-  hexStart: Int32Array;
-  hexEnd: Int32Array;
-  bOx: Float32Array;
-  bOy: Float32Array;
+  bX: Float32Array;
+  bY: Float32Array;
   bW: Float32Array;
   bH: Float32Array;
+  bRank: Float32Array;
+  bEdge: Float32Array;
   bSeed: Uint32Array;
+  bHexIdx: Int32Array;
+  hexCoreBuilding: Int32Array;
+  chunkBuildingIds: Int32Array[];
 } {
   const tileCount = width * height;
-  const perHex: TempBuilding[][] = Array.from({ length: tileCount }, () => []);
   const rng = createRng((seed ^ 0x52a1b3c7) >>> 0);
+  const edgeNoise = makeWorldNoise((seed ^ 0x3b719f2d) >>> 0, EDGE_NOISE_CELL_WORLD, wrapW);
 
   const rootW = Math.max(0, wrapW - SEAM_INSET * 2);
   const blockStack: Rect[] = rootW >= MIN_SIDE ? [{ x: SEAM_INSET, y: 0, w: rootW, h: mapH }] : [];
   const blocks: Rect[] = [];
 
-  // Phase 1: BSP divide the whole map rectangle into straight city blocks separated by streets.
+  // Phase 1: BSP divide the world rectangle into straight city blocks separated by streets.
   while (blockStack.length > 0) {
     const rect = blockStack.pop()!;
     const horiz = rect.w >= rect.h;
@@ -296,7 +327,20 @@ function generateMapBuildings(
     }
   }
 
-  // Phase 2: Subdivide each block into building lots with 0.6 gap until they fit inside one hex.
+  // Phase 2: Subdivide each block into continuous building lots with 0.6 gap.
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const ws: number[] = [];
+  const hs: number[] = [];
+  const ranks: number[] = [];
+  const edges: number[] = [];
+  const seeds: number[] = [];
+  const hexIdxs: number[] = [];
+
+  const hexCoreBuilding = new Int32Array(tileCount).fill(-1);
+  const hexCoreDist2 = new Float32Array(tileCount).fill(Infinity);
+  const chunkBuckets: number[][] = Array.from({ length: chunkCols * chunkRows }, () => []);
+
   const lotStack: Rect[] = [];
   for (let i = 0; i < blocks.length; i++) {
     lotStack.push(blocks[i]);
@@ -304,23 +348,32 @@ function generateMapBuildings(
       const lot = lotStack.pop()!;
       if (lot.w < MIN_SIDE || lot.h < MIN_SIDE) continue;
 
-      const centerX = lot.x + lot.w * 0.5;
-      const centerY = lot.y + lot.h * 0.5;
-      const nearest = findNearestHexWrapped(centerX, centerY, width, height, wrapW);
-      const inside =
-        nearest !== null &&
-        rectFitsInHex(lot.x, lot.y, lot.w, lot.h, nearest.cx, nearest.cy, wrapW, HEX_INSET_RADIUS);
+      const maxSide = rng() < BUILDING_LARGE_PROB ? BUILDING_MAX_LARGE : BUILDING_MAX_DEFAULT;
+      if (lot.w <= maxSide && lot.h <= maxSide) {
+        const mx = lot.x + lot.w * 0.5;
+        const my = lot.y + lot.h * 0.5;
+        const nearest = findNearestHexWrapped(mx, my, width, height, wrapW);
+        if (!nearest) continue;
 
-      if (inside && nearest !== null) {
-        const maxSide = rng() < BUILDING_LARGE_PROB ? BUILDING_MAX_LARGE : BUILDING_MAX_DEFAULT;
-        if (lot.w <= maxSide && lot.h <= maxSide) {
-          const ox = wrapDeltaX(centerX - nearest.cx, wrapW) - lot.w * 0.5;
-          const oy = lot.y - nearest.cy;
-          const rank = rng();
-          const shapeSeed = ((rng() * 0xffffffff) >>> 0) || 1;
-          perHex[nearest.idx].push({ ox, oy, w: lot.w, h: lot.h, rank, shapeSeed });
-          continue;
+        const bi = xs.length;
+        xs.push(lot.x);
+        ys.push(lot.y);
+        ws.push(lot.w);
+        hs.push(lot.h);
+        ranks.push(rng());
+        edges.push(edgeNoise(mx, my));
+        seeds.push(((rng() * 0xffffffff) >>> 0) || 1);
+        hexIdxs.push(nearest.idx);
+
+        if (nearest.dist2 < hexCoreDist2[nearest.idx]) {
+          hexCoreDist2[nearest.idx] = nearest.dist2;
+          hexCoreBuilding[nearest.idx] = bi;
         }
+
+        const cCol = Math.min(chunkCols - 1, Math.max(0, Math.floor(mx / chunkW)));
+        const cRow = Math.min(chunkRows - 1, Math.max(0, Math.floor(my / chunkH)));
+        chunkBuckets[cRow * chunkCols + cCol].push(bi);
+        continue;
       }
 
       const horiz = lot.w >= lot.h;
@@ -346,44 +399,22 @@ function generateMapBuildings(
     }
   }
 
-  // Phase 3: Sort buildings inside each hex by permanent rank and pack into flat typed arrays.
-  const hexStart = new Int32Array(tileCount);
-  const hexEnd = new Int32Array(tileCount);
-  let total = 0;
-  for (let i = 0; i < tileCount; i++) {
-    total += perHex[i].length;
-  }
-
-  const bOx = new Float32Array(total);
-  const bOy = new Float32Array(total);
-  const bW = new Float32Array(total);
-  const bH = new Float32Array(total);
-  const bSeed = new Uint32Array(total);
-
-  let cursor = 0;
-  for (let i = 0; i < tileCount; i++) {
-    const list = perHex[i];
-    if (list.length > 1) {
-      list.sort((a, b) => a.rank - b.rank);
-    }
-    hexStart[i] = cursor;
-    for (let j = 0; j < list.length; j++) {
-      const b = list[j];
-      bOx[cursor] = b.ox;
-      bOy[cursor] = b.oy;
-      bW[cursor] = b.w;
-      bH[cursor] = b.h;
-      bSeed[cursor] = b.shapeSeed;
-      cursor++;
-    }
-    hexEnd[i] = cursor;
-  }
-
-  return { hexStart, hexEnd, bOx, bOy, bW, bH, bSeed };
+  return {
+    bX: Float32Array.from(xs),
+    bY: Float32Array.from(ys),
+    bW: Float32Array.from(ws),
+    bH: Float32Array.from(hs),
+    bRank: Float32Array.from(ranks),
+    bEdge: Float32Array.from(edges),
+    bSeed: Uint32Array.from(seeds),
+    bHexIdx: Int32Array.from(hexIdxs),
+    hexCoreBuilding,
+    chunkBuildingIds: chunkBuckets.map((arr) => Int32Array.from(arr)),
+  };
 }
 
 /**
- * Matches terrainRenderer.ts's exact deterministic shoreline warp so ruin aprons
+ * Matches terrainRenderer.ts's exact deterministic shoreline warp so ruin grounds
  * and buildings never bleed onto rendered coastal water.
  */
 function createWaterSampler(
@@ -474,7 +505,6 @@ function buildingTouchesWater(
   h: number,
   isWaterAt: (xw: number, yw: number) => boolean
 ): boolean {
-  // Check 3x3 points across building footprint + outer shadow corner.
   const mx = x + w * 0.5;
   const my = y + h * 0.5;
   const x1 = x + w;
@@ -524,89 +554,156 @@ function computeWaterAndCoastalMasks(
   return { waterMask, coastalMask };
 }
 
-function getDryIndicesForHex(
+function findDryCoreBuildingForHex(
   cache: Pick<
     RuinLayerCache,
-    'seed' | 'width' | 'height' | 'wrapW' | 'hexStart' | 'hexEnd' | 'bOx' | 'bOy' | 'bW' | 'bH' | 'waterMask' | 'coastalMask' | 'dryIndices'
+    | 'width'
+    | 'height'
+    | 'wrapW'
+    | 'chunkCols'
+    | 'chunkRows'
+    | 'chunkW'
+    | 'chunkH'
+    | 'chunkBuildingIds'
+    | 'bX'
+    | 'bY'
+    | 'bW'
+    | 'bH'
+    | 'bHexIdx'
   >,
   idx: number,
   isWaterAt: (xw: number, yw: number) => boolean
-): Int32Array | null {
-  if (!cache.coastalMask[idx]) return null;
-  const existing = cache.dryIndices.get(idx);
-  if (existing) return existing;
-
+): number {
   const col = idx % cache.width;
   const row = (idx / cache.width) | 0;
   const cx = HEX_SIZE * SQRT3 * (col + 0.5 * (row & 1)) + HEX_SIZE;
   const cy = HEX_SIZE * 1.5 * row + HEX_SIZE;
 
-  const start = cache.hexStart[idx];
-  const end = cache.hexEnd[idx];
-  const kept: number[] = [];
-  for (let bi = start; bi < end; bi++) {
-    if (
-      !buildingTouchesWater(
-        cx + cache.bOx[bi],
-        cy + cache.bOy[bi],
-        cache.bW[bi],
-        cache.bH[bi],
-        isWaterAt
-      )
-    ) {
-      kept.push(bi);
+  const cCenter = Math.min(cache.chunkCols - 1, Math.max(0, Math.floor(cx / cache.chunkW)));
+  const rCenter = Math.min(cache.chunkRows - 1, Math.max(0, Math.floor(cy / cache.chunkH)));
+
+  let bestBi = -1;
+  let bestD2 = Infinity;
+
+  for (let dr = -1; dr <= 1; dr++) {
+    const rr = rCenter + dr;
+    if (rr < 0 || rr >= cache.chunkRows) continue;
+    for (let dc = -1; dc <= 1; dc++) {
+      const cc = ((cCenter + dc) % cache.chunkCols + cache.chunkCols) % cache.chunkCols;
+      const ids = cache.chunkBuildingIds[rr * cache.chunkCols + cc];
+      for (let i = 0; i < ids.length; i++) {
+        const bi = ids[i];
+        if (cache.bHexIdx[bi] !== idx) continue;
+        const bx = cache.bX[bi];
+        const by = cache.bY[bi];
+        const bw = cache.bW[bi];
+        const bh = cache.bH[bi];
+        const mx = bx + bw * 0.5;
+        const my = by + bh * 0.5;
+        const dx = wrapDeltaX(mx - cx, cache.wrapW);
+        const dy = my - cy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 >= bestD2) continue;
+        if (buildingTouchesWater(bx, by, bw, bh, isWaterAt)) continue;
+        bestD2 = d2;
+        bestBi = bi;
+      }
     }
   }
-  const arr = Int32Array.from(kept);
-  cache.dryIndices.set(idx, arr);
-  return arr;
+
+  return bestBi;
 }
 
-function computeVisibleBuildingCount(
-  totalCandidates: number,
-  ratio: number
+/**
+ * Forest-like continuous density kernel weighted by each hex's remaining ruin ratio.
+ * Returns 0 when no active ruin hexes lie within INFLUENCE_R.
+ */
+function sampleRuinDensity(
+  ratio: Float32Array,
+  width: number,
+  height: number,
+  wrapW: number,
+  x: number,
+  y: number
 ): number {
-  if (ratio <= 0 || totalCandidates <= 0) return 0;
-  return Math.max(1, Math.round(totalCandidates * ratio));
+  const colStep = HEX_SIZE * SQRT3;
+  const rowStep = HEX_SIZE * 1.5;
+  const halfW = wrapW * 0.5;
+  const approxRow = Math.round((y - HEX_SIZE) / rowStep);
+  let sum = 0;
+
+  for (let r = approxRow - 2; r <= approxRow + 2; r++) {
+    if (r < 0 || r >= height) continue;
+    const rowShift = (r & 1) * 0.5 * colStep;
+    const cy = rowStep * r + HEX_SIZE;
+    const dy = y - cy;
+    const dy2 = dy * dy;
+    const approxCol = Math.round((x - HEX_SIZE - rowShift) / colStep);
+
+    for (let dc = -2; dc <= 2; dc++) {
+      const wrappedCol = ((approxCol + dc) % width + width) % width;
+      const w = ratio[r * width + wrappedCol];
+      if (w <= 0) continue;
+
+      const cx = colStep * (wrappedCol + 0.5 * (r & 1)) + HEX_SIZE;
+      let dx = x - cx;
+      if (dx > halfW) dx -= wrapW;
+      else if (dx < -halfW) dx += wrapW;
+      const t = (dx * dx + dy2) / INFLUENCE_R2;
+      if (t < 1) {
+        const falloff = 1 - t;
+        sum += w * falloff * falloff;
+      }
+    }
+  }
+
+  return sum;
 }
 
 function buildDynamicState(
   state: GameState,
   geom: Pick<
     RuinLayerCache,
-    'seed' | 'width' | 'height' | 'wrapW' | 'hexStart' | 'hexEnd' | 'bOx' | 'bOy' | 'bW' | 'bH'
+    | 'seed'
+    | 'width'
+    | 'height'
+    | 'wrapW'
+    | 'chunkCols'
+    | 'chunkRows'
+    | 'chunkW'
+    | 'chunkH'
+    | 'chunkBuildingIds'
+    | 'bX'
+    | 'bY'
+    | 'bW'
+    | 'bH'
+    | 'bHexIdx'
   >
 ): {
   waterMask: Uint8Array;
   coastalMask: Uint8Array;
-  dryIndices: Map<number, Int32Array>;
+  dryCoreBuilding: Map<number, number>;
   ratio: Float32Array;
-  visibleCount: Int32Array;
 } {
   const n = state.width * state.height;
   const { waterMask, coastalMask } = computeWaterAndCoastalMasks(state);
-  const dryIndices = new Map<number, Int32Array>();
+  const dryCoreBuilding = new Map<number, number>();
   const ratio = new Float32Array(n);
-  const visibleCount = new Int32Array(n);
   let isWaterAt: ((xw: number, yw: number) => boolean) | null = null;
 
-  const helper = { ...geom, waterMask, coastalMask, dryIndices };
   for (let i = 0; i < n; i++) {
     const r = tileRuinRatio(state.tiles[i]);
     if (r <= 0) continue;
     ratio[i] = r;
-    let candidateCount = geom.hexEnd[i] - geom.hexStart[i];
     if (coastalMask[i]) {
       if (!isWaterAt) {
         isWaterAt = createWaterSampler(geom.seed, geom.width, geom.height, geom.wrapW, waterMask);
       }
-      const dry = getDryIndicesForHex(helper, i, isWaterAt);
-      if (dry) candidateCount = dry.length;
+      dryCoreBuilding.set(i, findDryCoreBuildingForHex(geom, i, isWaterAt));
     }
-    visibleCount[i] = computeVisibleBuildingCount(candidateCount, r);
   }
 
-  return { waterMask, coastalMask, dryIndices, ratio, visibleCount };
+  return { waterMask, coastalMask, dryCoreBuilding, ratio };
 }
 
 function computeChunkSignature(cache: RuinLayerCache, col: number, row: number): {
@@ -620,7 +717,7 @@ function computeChunkSignature(cache: RuinLayerCache, col: number, row: number):
   const y1 = y0 + cache.chunkH;
   const colStep = HEX_SIZE * SQRT3;
   const rowStep = HEX_SIZE * 1.5;
-  const influence = HEX_SIZE * 2.2 + APRON_PAD + CHUNK_PAD_PX / CHUNK_PIXEL_SCALE + 2;
+  const influence = INFLUENCE_R + MAX_GROUND_EXTENT + CHUNK_PAD_PX / CHUNK_PIXEL_SCALE + 2;
 
   const rMin = Math.max(0, Math.floor((y0 - influence - HEX_SIZE) / rowStep));
   const rMax = Math.min(cache.height - 1, Math.ceil((y1 + influence - HEX_SIZE) / rowStep));
@@ -640,67 +737,103 @@ function computeChunkSignature(cache: RuinLayerCache, col: number, row: number):
     for (let c = cMin; c <= cMax; c++) {
       const wrappedCol = ((c % cache.width) + cache.width) % cache.width;
       const idx = r * cache.width + wrappedCol;
-      const vc = cache.visibleCount[idx];
       const wm = cache.waterMask[idx];
       const rq = Math.round(cache.ratio[idx] * 10000);
-      if (vc > 0) {
+      if (rq > 0) {
         hasRuins = true;
         if (cache.coastalMask[idx]) hasCoastalRuin = true;
       }
-      hash = Math.imul(hash ^ (wm | (vc << 1)), 16777619);
-      hash = Math.imul(hash ^ rq, 16777619);
+      hash = Math.imul(hash ^ (wm | (rq << 1)), 16777619);
     }
   }
 
   return { signature: hash >>> 0, hasRuins, hasCoastalRuin };
 }
 
+/**
+ * Draws a single ruined building with genuine open wall breaches (no solid grey
+ * rectangular patch painted over the gap) and progressively more weathered/broken
+ * silhouettes for sparse outskirts and nearly dismantled ruins.
+ */
 function drawBuilding(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
   h: number,
-  shapeSeed: number
+  shapeSeed: number,
+  keepProb: number
 ): void {
   const rng = createRng(shapeSeed);
+  const weathered = keepProb < 0.35;
+  const wallColor = weathered ? WALL_WEATHERED_COLOR : WALL_COLOR;
 
-  // Outer walls
-  ctx.fillStyle = WALL_COLOR;
-  ctx.fillRect(x, y, w, h);
-
-  // Dark interior floor inset by 0.6
+  // Interior floor (darker, slightly softened on sparse crumbling foundations).
   const fx = x + WALL_INSET;
   const fy = y + WALL_INSET;
   const fw = Math.max(0, w - WALL_INSET * 2);
   const fh = Math.max(0, h - WALL_INSET * 2);
-  ctx.fillStyle = FLOOR_COLOR;
-  ctx.fillRect(fx, fy, fw, fh);
-
-  // One breach in a random outer wall spanning 30–65% of that wall's length
-  const side = Math.floor(rng() * 4);
-  const frac = 0.3 + rng() * 0.35;
-  const breachRoll = rng();
-  ctx.fillStyle = APRON_COLOR;
-  if (side === 0 || side === 2) {
-    const bw = w * frac;
-    const margin = w - bw >= WALL_INSET * 2 ? WALL_INSET : 0;
-    const bx = x + margin + breachRoll * Math.max(0, w - bw - margin * 2);
-    const by = side === 0 ? y : y + h - WALL_INSET;
-    ctx.fillRect(bx, by, bw, WALL_INSET);
+  if (!weathered) {
+    ctx.fillStyle = FLOOR_COLOR;
+    ctx.fillRect(fx, fy, fw, fh);
   } else {
-    const bh = h * frac;
-    const margin = h - bh >= WALL_INSET * 2 ? WALL_INSET : 0;
-    const by = y + margin + breachRoll * Math.max(0, h - bh - margin * 2);
-    const bx = side === 3 ? x : x + w - WALL_INSET;
-    ctx.fillRect(bx, by, WALL_INSET, bh);
+    ctx.fillStyle = 'rgba(72, 72, 70, 0.58)';
+    ctx.fillRect(fx, fy, fw, fh);
   }
 
-  // Optional inner partition wall when the longer side exceeds 4.4
+  // Decide which wall gets a breach (spanning 30–65% of that wall's length).
+  const side = Math.floor(rng() * 4);
+  const frac = (weathered ? 0.45 : 0.3) + rng() * 0.35;
+  const breachRoll = rng();
+
+  const drawWallHorizontal = (wx: number, wy: number, len: number, hasBreach: boolean) => {
+    if (!hasBreach) {
+      ctx.fillRect(wx, wy, len, WALL_INSET);
+      return;
+    }
+    const bw = len * frac;
+    const margin = len - bw >= WALL_INSET * 2 ? WALL_INSET : 0;
+    const bx = wx + margin + breachRoll * Math.max(0, len - bw - margin * 2);
+    const leftLen = bx - wx;
+    if (leftLen > 0.05) ctx.fillRect(wx, wy, leftLen, WALL_INSET);
+    const rightStart = bx + bw;
+    const rightLen = wx + len - rightStart;
+    if (rightLen > 0.05) ctx.fillRect(rightStart, wy, rightLen, WALL_INSET);
+  };
+
+  const drawWallVertical = (wx: number, wy: number, len: number, hasBreach: boolean) => {
+    if (!hasBreach) {
+      ctx.fillRect(wx, wy, WALL_INSET, len);
+      return;
+    }
+    const bh = len * frac;
+    const margin = len - bh >= WALL_INSET * 2 ? WALL_INSET : 0;
+    const by = wy + margin + breachRoll * Math.max(0, len - bh - margin * 2);
+    const topLen = by - wy;
+    if (topLen > 0.05) ctx.fillRect(wx, wy, WALL_INSET, topLen);
+    const botStart = by + bh;
+    const botLen = wy + len - botStart;
+    if (botLen > 0.05) ctx.fillRect(wx, botStart, WALL_INSET, botLen);
+  };
+
+  ctx.fillStyle = wallColor;
+  // On heavily weathered outer ruins, occasionally drop a second partial wall so they read as collapsed foundations.
+  const dropSide = weathered && rng() < 0.55 ? (side + 1 + Math.floor(rng() * 3)) % 4 : -1;
+
+  if (dropSide !== 0) drawWallHorizontal(x, y, w, side === 0);
+  if (dropSide !== 2) drawWallHorizontal(x, y + h - WALL_INSET, w, side === 2);
+  if (dropSide !== 3 && h > WALL_INSET * 2) {
+    drawWallVertical(x, y + WALL_INSET, h - WALL_INSET * 2, side === 3);
+  }
+  if (dropSide !== 1 && h > WALL_INSET * 2) {
+    drawWallVertical(x + w - WALL_INSET, y + WALL_INSET, h - WALL_INSET * 2, side === 1);
+  }
+
+  // Optional inner partition wall when the longer side exceeds 4.4.
   const longSide = w >= h ? w : h;
-  if (longSide > INNER_WALL_THRESHOLD && rng() < INNER_WALL_PROB) {
+  if (!weathered && longSide > INNER_WALL_THRESHOLD && rng() < INNER_WALL_PROB) {
     const pos = 0.3 + rng() * 0.4;
-    ctx.fillStyle = WALL_COLOR;
+    ctx.fillStyle = wallColor;
     if (w >= h && fw > INNER_WALL_THICKNESS) {
       const ix = fx + pos * (fw - INNER_WALL_THICKNESS);
       ctx.fillRect(ix, fy, INNER_WALL_THICKNESS, fh);
@@ -710,8 +843,11 @@ function drawBuilding(
     }
   }
 
-  // Interior rubble squares (0.4–0.8), roughly 1 per 3.6 sq units of floor
-  const rubbleCount = Math.round((fw * fh) / RUBBLE_AREA_PER_PIECE);
+  // Interior rubble squares (0.4–0.8), roughly 1 per 3.6 sq units of floor.
+  const rubbleCount = Math.max(
+    weathered ? 1 : 0,
+    Math.round((fw * fh) / RUBBLE_AREA_PER_PIECE)
+  );
   if (rubbleCount > 0 && fw > 0 && fh > 0) {
     for (let i = 0; i < rubbleCount; i++) {
       const rawSize = RUBBLE_MIN + rng() * RUBBLE_RANGE;
@@ -810,131 +946,165 @@ function buildChunk(
   const ey0 = y0 - CHUNK_PAD_PX / sy;
   const ey1 = y1 + CHUNK_PAD_PX / sy;
 
-  const colStep = HEX_SIZE * SQRT3;
-  const rowStep = HEX_SIZE * 1.5;
-  const influence = HEX_SIZE * 2.2 + APRON_PAD + 2;
+  const minX = ex0 - MAX_GROUND_EXTENT;
+  const maxX = ex1 + MAX_GROUND_EXTENT;
+  const minY = ey0 - MAX_GROUND_EXTENT;
+  const maxY = ey1 + MAX_GROUND_EXTENT;
 
-  const rMin = Math.max(0, Math.floor((ey0 - influence - HEX_SIZE) / rowStep));
-  const rMax = Math.min(cache.height - 1, Math.ceil((ey1 + influence - HEX_SIZE) / rowStep));
+  let isWaterAt: ((xw: number, yw: number) => boolean) | null = null;
+  if (hasCoastalRuin) {
+    isWaterAt = createWaterSampler(
+      cache.seed,
+      cache.width,
+      cache.height,
+      cache.wrapW,
+      cache.waterMask
+    );
+  }
 
-  const visibleBuildings: { x: number; y: number; w: number; h: number; seed: number }[] = [];
-  const bridges: { x1: number; y1: number; x2: number; y2: number; w: number }[] = [];
+  const visibleBuildings: VisibleBuilding[] = [];
 
-  for (let r = rMin; r <= rMax; r++) {
-    const rowShift = (r & 1) * 0.5 * colStep;
-    const cMin = Math.floor((ex0 - influence - HEX_SIZE - rowShift) / colStep) - 1;
-    const cMax = Math.ceil((ex1 + influence - HEX_SIZE - rowShift) / colStep) + 1;
-    const cyA = rowStep * r + HEX_SIZE;
+  // Inspect this chunk and its immediate 1-chunk ring to catch bleed across chunk seams & cylinder wrap.
+  for (let dr = -1; dr <= 1; dr++) {
+    const rr = row + dr;
+    if (rr < 0 || rr >= cache.chunkRows) continue;
+    for (let dc = -1; dc <= 1; dc++) {
+      const rawCol = col + dc;
+      const wrappedCol = ((rawCol % cache.chunkCols) + cache.chunkCols) % cache.chunkCols;
+      const wrapShiftX = (rawCol - wrappedCol) * cache.chunkW;
+      const ids = cache.chunkBuildingIds[rr * cache.chunkCols + wrappedCol];
 
-    for (let c = cMin; c <= cMax; c++) {
-      const wrappedCol = ((c % cache.width) + cache.width) % cache.width;
-      const idxA = r * cache.width + wrappedCol;
-      const ratioA = cache.ratio[idxA];
-      const countA = cache.visibleCount[idxA];
-      if (ratioA <= 0 || countA <= 0) continue;
+      for (let i = 0; i < ids.length; i++) {
+        const bi = ids[i];
+        const bx = cache.bX[bi];
+        const by = cache.bY[bi];
+        const bw = cache.bW[bi];
+        const bh = cache.bH[bi];
+        const drawX = bx + wrapShiftX;
+        const drawMx = drawX + bw * 0.5;
+        const my = by + bh * 0.5;
 
-      const drawCxA = colStep * (c + 0.5 * (r & 1)) + HEX_SIZE;
+        if (drawMx < minX || drawMx > maxX || my < minY || my > maxY) continue;
 
-      // Collect visible buildings for hex A (using dry list for coastal hexes).
-      const dry = cache.coastalMask[idxA] ? cache.dryIndices.get(idxA) : undefined;
-      if (dry) {
-        const lim = Math.min(countA, dry.length);
-        for (let i = 0; i < lim; i++) {
-          const bi = dry[i];
-          const x = drawCxA + cache.bOx[bi];
-          const y = cyA + cache.bOy[bi];
-          const w = cache.bW[bi];
-          const h = cache.bH[bi];
-          if (x + w + APRON_PAD < ex0 || x - APRON_PAD > ex1 || y + h + APRON_PAD < ey0 || y - APRON_PAD > ey1) {
-            continue;
-          }
-          visibleBuildings.push({ x, y, w, h, seed: cache.bSeed[bi] });
+        const baseHexIdx = cache.bHexIdx[bi];
+        if (cache.waterMask[baseHexIdx]) continue;
+
+        const hexRatio = cache.ratio[baseHexIdx];
+        const coreBi = cache.coastalMask[baseHexIdx]
+          ? (cache.dryCoreBuilding.get(baseHexIdx) ?? -1)
+          : cache.hexCoreBuilding[baseHexIdx];
+        const isCore = hexRatio > 0 && bi === coreBi;
+
+        const mx = bx + bw * 0.5;
+        const dens = sampleRuinDensity(
+          cache.ratio,
+          cache.width,
+          cache.height,
+          cache.wrapW,
+          mx,
+          my
+        );
+        if (dens <= 0.01 && !isCore) continue;
+
+        const d = dens * (0.72 + cache.bEdge[bi] * 0.56);
+        let keepProb = (d - RUIN_CUTOFF) * RUIN_INV_SPAN;
+        if (keepProb > 1) keepProb = 1;
+
+        if (isCore) {
+          keepProb = Math.max(keepProb, Math.min(1, hexRatio * 1.35));
+        } else if (keepProb <= 0 || cache.bRank[bi] >= keepProb) {
+          continue;
         }
-      } else {
-        const start = cache.hexStart[idxA];
-        const lim = Math.min(countA, cache.hexEnd[idxA] - start);
-        for (let i = 0; i < lim; i++) {
-          const bi = start + i;
-          const x = drawCxA + cache.bOx[bi];
-          const y = cyA + cache.bOy[bi];
-          const w = cache.bW[bi];
-          const h = cache.bH[bi];
-          if (x + w + APRON_PAD < ex0 || x - APRON_PAD > ex1 || y + h + APRON_PAD < ey0 || y - APRON_PAD > ey1) {
-            continue;
-          }
-          visibleBuildings.push({ x, y, w, h, seed: cache.bSeed[bi] });
+
+        // Prevent any building from touching stylized coastal water.
+        if (isWaterAt && (cache.coastalMask[baseHexIdx] || hasCoastalRuin)) {
+          if (buildingTouchesWater(bx, by, bw, bh, isWaterAt)) continue;
         }
-      }
 
-      // Collect bridges to neighboring ruin hexes (emit each pair once via idxA < idxB).
-      const neighbors = getNeighbors(wrappedCol, r, cache.width, cache.height);
-      const canonCxA = colStep * (wrappedCol + 0.5 * (r & 1)) + HEX_SIZE;
-      for (let k = 0; k < neighbors.length; k++) {
-        const [nc, nr] = neighbors[k];
-        const idxB = nr * cache.width + nc;
-        if (idxB <= idxA) continue;
-        const ratioB = cache.ratio[idxB];
-        if (ratioB <= 0) continue;
-
-        const canonCxB = colStep * (nc + 0.5 * (nr & 1)) + HEX_SIZE;
-        const dx = wrapDeltaX(canonCxB - canonCxA, cache.wrapW);
-        const dy = rowStep * nr + HEX_SIZE - cyA;
-        const f = ratioA < ratioB ? ratioA : ratioB;
-        bridges.push({
-          x1: drawCxA + dx * BRIDGE_START,
-          y1: cyA + dy * BRIDGE_START,
-          x2: drawCxA + dx * BRIDGE_END,
-          y2: cyA + dy * BRIDGE_END,
-          w: HEX_SIZE * BRIDGE_WIDTH_FACTOR * f,
+        visibleBuildings.push({
+          x: drawX,
+          y: by,
+          w: bw,
+          h: bh,
+          mx: drawMx,
+          my,
+          seed: cache.bSeed[bi],
+          keepProb,
         });
       }
     }
   }
 
-  ctx.setTransform(sx, 0, 0, sy, -ex0 * sx, -ey0 * sy);
-  ctx.imageSmoothingEnabled = false;
-
-  // 1) All flat background first: bridges + padded rects under every visible building.
-  if (bridges.length > 0) {
-    ctx.strokeStyle = APRON_COLOR;
-    ctx.lineCap = 'butt';
-    for (let i = 0; i < bridges.length; i++) {
-      const br = bridges[i];
-      ctx.lineWidth = br.w;
-      ctx.beginPath();
-      ctx.moveTo(br.x1, br.y1);
-      ctx.lineTo(br.x2, br.y2);
-      ctx.stroke();
-    }
+  if (visibleBuildings.length === 0) {
+    return { signature, canvas: null, innerW: 0, innerH: 0 };
   }
 
-  ctx.fillStyle = APRON_COLOR;
+  ctx.setTransform(sx, 0, 0, sy, -ex0 * sx, -ey0 * sy);
+  ctx.imageSmoothingEnabled = true;
+
+  // 1) Soft organic dusty/ash halo under every visible building (single batched path so alpha never stacks).
+  ctx.fillStyle = HALO_COLOR;
+  ctx.beginPath();
   for (let i = 0; i < visibleBuildings.length; i++) {
     const b = visibleBuildings[i];
-    ctx.fillRect(
-      b.x - APRON_PAD,
-      b.y - APRON_PAD,
-      b.w + APRON_PAD * 2,
-      b.h + APRON_PAD * 2
-    );
+    const r = Math.max(b.w, b.h) * 0.65 + HALO_EXTRA_PAD * (0.45 + 0.55 * b.keepProb);
+    ctx.moveTo(b.mx + r, b.my);
+    ctx.arc(b.mx, b.my, r, 0, Math.PI * 2);
+  }
+  ctx.fill();
+
+  // 2) Inner compacted urban ground pool only under denser areas (single batched path, no square aprons).
+  let hasGround = false;
+  ctx.beginPath();
+  for (let i = 0; i < visibleBuildings.length; i++) {
+    const b = visibleBuildings[i];
+    if (b.keepProb < GROUND_MIN_KEEP_PROB) continue;
+    const r = Math.max(b.w, b.h) * 0.56 + GROUND_EXTRA_PAD;
+    ctx.moveTo(b.mx + r, b.my);
+    ctx.arc(b.mx, b.my, r, 0, Math.PI * 2);
+    hasGround = true;
+  }
+  if (hasGround) {
+    ctx.fillStyle = GROUND_COLOR;
+    ctx.fill();
   }
 
-  // Mask water out of the background so aprons and bridges never bleed onto water.
+  // Mask water out of the organic ground pools so ash/concrete never bleeds onto coastal water.
   if (hasCoastalRuin) {
     applyWaterMaskToBackground(ctx, cache, ex0, ex1, ey0, ey1);
   }
 
-  // 2) Building shadows drawn together before walls so shadows never darken neighbor walls.
+  // 3) Exterior rubble specks around sparse crumbling edge buildings.
+  ctx.imageSmoothingEnabled = false;
+  for (let i = 0; i < visibleBuildings.length; i++) {
+    const b = visibleBuildings[i];
+    if (b.keepProb >= 0.55) continue;
+    const rng = createRng((b.seed ^ 0x9e3779b9) >>> 0);
+    const specks = b.keepProb < 0.25 ? 2 : 3;
+    const spread = Math.max(b.w, b.h) * 0.68 + 1.4;
+    for (let k = 0; k < specks; k++) {
+      const ang = rng() * Math.PI * 2;
+      const dist = Math.max(b.w, b.h) * 0.42 + rng() * (spread * 0.5);
+      const sz = 0.45 + rng() * 0.48;
+      const rx = b.mx + Math.cos(ang) * dist - sz * 0.5;
+      const ry = b.my + Math.sin(ang) * dist - sz * 0.5;
+      ctx.fillStyle = rng() < 0.5 ? RUBBLE_COLOR_A : RUBBLE_COLOR_B;
+      ctx.fillRect(rx, ry, sz, sz);
+    }
+  }
+
+  // 4) Building shadows drawn together before walls so shadows never darken neighbor walls.
   ctx.fillStyle = SHADOW_COLOR;
   for (let i = 0; i < visibleBuildings.length; i++) {
     const b = visibleBuildings[i];
-    ctx.fillRect(b.x + SHADOW_OFFSET, b.y + SHADOW_OFFSET, b.w, b.h);
+    const sh = b.keepProb < 0.35 ? SHADOW_OFFSET * 0.7 : SHADOW_OFFSET;
+    ctx.fillRect(b.x + sh, b.y + sh, b.w, b.h);
   }
 
-  // 3) All buildings drawn on top of the flat background.
+  // 5) All ruined buildings drawn cleanly on top.
   for (let i = 0; i < visibleBuildings.length; i++) {
     const b = visibleBuildings[i];
-    drawBuilding(ctx, b.x, b.y, b.w, b.h, b.seed);
+    drawBuilding(ctx, b.x, b.y, b.w, b.h, b.seed, b.keepProb);
   }
 
   return chunk;
@@ -988,27 +1158,24 @@ export function syncRuinLayerCache(
 
     if (!waterChanged) {
       const ratio = new Float32Array(n);
-      const visibleCount = new Int32Array(n);
+      const dryCoreBuilding = new Map(prev.dryCoreBuilding);
       let isWaterAt: ((xw: number, yw: number) => boolean) | null = null;
       for (let i = 0; i < n; i++) {
         const r = tileRuinRatio(state.tiles[i]);
         if (r <= 0) continue;
         ratio[i] = r;
-        let candidateCount = prev.hexEnd[i] - prev.hexStart[i];
-        if (prev.coastalMask[i]) {
+        if (prev.coastalMask[i] && !dryCoreBuilding.has(i)) {
           if (!isWaterAt) {
             isWaterAt = createWaterSampler(seed, width, height, prev.wrapW, prev.waterMask);
           }
-          const dry = getDryIndicesForHex(prev, i, isWaterAt);
-          if (dry) candidateCount = dry.length;
+          dryCoreBuilding.set(i, findDryCoreBuildingForHex(prev, i, isWaterAt));
         }
-        visibleCount[i] = computeVisibleBuildingCount(candidateCount, r);
       }
       return {
         ...prev,
         tilesRef: state.tiles,
         ratio,
-        visibleCount,
+        dryCoreBuilding,
       };
     }
 
@@ -1022,16 +1189,33 @@ export function syncRuinLayerCache(
 
   const wrapW = wrapWorldWidth(width);
   const mapH = height * HEX_SIZE * 1.5 + HEX_SIZE * 0.5;
-  const geom = generateMapBuildings(seed, width, height, wrapW, mapH);
+  const chunkCols = Math.max(1, Math.ceil(wrapW / CHUNK_TARGET_WORLD));
+  const chunkRows = Math.max(1, Math.ceil(mapH / CHUNK_TARGET_WORLD));
+  const chunkW = wrapW / chunkCols;
+  const chunkH = mapH / chunkRows;
+
+  const geom = generateMapBuildings(
+    seed,
+    width,
+    height,
+    wrapW,
+    mapH,
+    chunkCols,
+    chunkRows,
+    chunkW,
+    chunkH
+  );
   const dyn = buildDynamicState(state, {
     seed,
     width,
     height,
     wrapW,
+    chunkCols,
+    chunkRows,
+    chunkW,
+    chunkH,
     ...geom,
   });
-  const chunkCols = Math.max(1, Math.ceil(wrapW / CHUNK_TARGET_WORLD));
-  const chunkRows = Math.max(1, Math.ceil(mapH / CHUNK_TARGET_WORLD));
 
   return {
     seed,
@@ -1044,8 +1228,8 @@ export function syncRuinLayerCache(
     ...dyn,
     chunkCols,
     chunkRows,
-    chunkW: wrapW / chunkCols,
-    chunkH: mapH / chunkRows,
+    chunkW,
+    chunkH,
     chunks: new Map(),
   };
 }
@@ -1059,7 +1243,7 @@ export function drawRuinLayer(
   visMinWy: number,
   visMaxWy: number
 ): void {
-  if (shifts.length === 0 || cache.bOx.length === 0) return;
+  if (shifts.length === 0 || cache.bX.length === 0) return;
 
   ctx.save();
   ctx.imageSmoothingEnabled = true;
