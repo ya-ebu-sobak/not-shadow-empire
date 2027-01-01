@@ -3,6 +3,7 @@ import { ruinsTotal } from '../game/economy';
 import {
   createRng,
   getNeighbors,
+  hexCenter,
   HEX_SIZE,
   SQRT3,
   wrapDeltaX,
@@ -162,6 +163,15 @@ function isTileWater(tile: HexTile | undefined): boolean {
   if (tile.terrain === 0) return true;
   if (tile.terrain === 8 && tile.baseTerrain === 0) return true;
   return false;
+}
+
+function ruinClusterMetadataEquals(a: HexTile | undefined, b: HexTile | undefined): boolean {
+  const ac = a?.ruinClusterCenter;
+  const bc = b?.ruinClusterCenter;
+  if (ac?.[0] !== bc?.[0] || ac?.[1] !== bc?.[1]) return false;
+  const ad = a?.ruinClusterDir;
+  const bd = b?.ruinClusterDir;
+  return ad?.dx === bd?.dx && ad?.dy === bd?.dy;
 }
 
 /**
@@ -670,6 +680,67 @@ function sampleRuinDensity(
   return sum;
 }
 
+function sampleClusterRuinDensity(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number
+): number {
+  const tile = cache.tilesRef[baseHexIdx];
+  const center = tile?.ruinClusterCenter;
+  if (!center || center[0] < 0 || center[0] >= cache.width || center[1] < 0 || center[1] >= cache.height) {
+    return sampleRuinDensity(cache.ratio, cache.width, cache.height, cache.wrapW, x, y);
+  }
+
+  const centerIdx = center[1] * cache.width + center[0];
+  const localRatio = cache.ratio[baseHexIdx] ?? 0;
+  const centerRatio = cache.ratio[centerIdx] ?? 0;
+  const strength = Math.max(localRatio, centerRatio);
+  if (strength <= 0) return 0;
+
+  const [centerX, centerY] = hexCenter(center[0], center[1]);
+  const dx = wrapDeltaX(x - centerX, cache.wrapW);
+  const dy = y - centerY;
+  const distance = Math.hypot(dx, dy);
+  const radial = Math.exp(-distance / (HEX_SIZE * 1.9));
+  const angle = Math.atan2(dy, dx);
+  const sectorCount = 12;
+  const sectorPosition = ((angle + Math.PI) / (Math.PI * 2)) * sectorCount;
+  const sector = Math.floor(sectorPosition);
+  const sectorT = sectorPosition - sector;
+  const fade = sectorT * sectorT * (3 - 2 * sectorT);
+  const seed = (
+    cache.seed ^
+    Math.imul(center[0] + 17, 0x9e3779b1) ^
+    Math.imul(center[1] + 31, 0x85ebca6b)
+  ) >>> 0;
+  const noiseA = hashNoiseCell(sector, 0, sectorCount, seed);
+  const noiseB = hashNoiseCell(sector + 1, 0, sectorCount, seed);
+  const edgeNoise = noiseA + (noiseB - noiseA) * fade;
+  const edgeAngular = 0.68 + edgeNoise * 0.32;
+  const angularBlend = Math.min(1, distance / (HEX_SIZE * 1.1));
+  const angular = 1 - (1 - edgeAngular) * angularBlend;
+  const reserveFactor = 0.4 + 0.6 * localRatio;
+  return strength * radial * angular * reserveFactor;
+}
+
+function displaceRectTowardCluster(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  amount: number
+): { x: number; y: number } {
+  const dir = cache.tilesRef[baseHexIdx]?.ruinClusterDir;
+  if (!dir || amount <= 0) return { x, y };
+  const length = Math.hypot(dir.dx, dir.dy);
+  if (length <= 1e-4) return { x, y };
+  return {
+    x: x + (dir.dx / length) * amount,
+    y: y + (dir.dy / length) * amount,
+  };
+}
+
 function buildDynamicState(
   state: GameState,
   geom: Pick<
@@ -1004,38 +1075,45 @@ function buildChunk(
           ? (cache.dryCoreBuilding.get(baseHexIdx) ?? -1)
           : cache.hexCoreBuilding[baseHexIdx];
         const isCore = hexRatio > 0 && bi === coreBi;
+        const baseTile = cache.tilesRef[baseHexIdx];
+        const clusterCenter = baseTile?.ruinClusterCenter;
+        const isClusterCenter = clusterCenter
+          ? clusterCenter[0] === baseTile?.x && clusterCenter[1] === baseTile?.y
+          : false;
+        const keepCore = isCore && (!clusterCenter || isClusterCenter || hexRatio >= 0.5);
 
-        const mx = bx + bw * 0.5;
-        const dens = sampleRuinDensity(
-          cache.ratio,
-          cache.width,
-          cache.height,
-          cache.wrapW,
-          mx,
-          my
-        );
+        const dens = sampleClusterRuinDensity(cache, baseHexIdx, drawMx, my);
         if (dens <= 0.01 && !isCore) continue;
 
         const d = dens * (0.72 + cache.bEdge[bi] * 0.56);
         let keepProb = (d - RUIN_CUTOFF) * RUIN_INV_SPAN;
         if (keepProb > 1) keepProb = 1;
 
-        if (isCore) {
+        if (keepCore) {
           keepProb = Math.max(keepProb, Math.min(1, hexRatio * 1.35));
         } else if (keepProb <= 0 || cache.bRank[bi] >= keepProb) {
           continue;
         }
 
+        const clusterPull = keepCore ? 0 : (1 - Math.min(1, keepProb)) * HEX_SIZE * 0.5;
+        const clustered = displaceRectTowardCluster(
+          cache,
+          baseHexIdx,
+          drawX,
+          by,
+          clusterPull
+        );
+
         // Prevent any building from touching stylized coastal water.
         if (isWaterAt && (cache.coastalMask[baseHexIdx] || hasCoastalRuin)) {
-          if (buildingTouchesWater(bx, by, bw, bh, isWaterAt)) continue;
+          if (buildingTouchesWater(clustered.x, clustered.y, bw, bh, isWaterAt)) continue;
         }
 
         const moved = displaceRectFromRoadCorridor(
           cache.road,
           cache.wrapW,
-          drawX,
-          by,
+          clustered.x,
+          clustered.y,
           bw,
           bh,
           RUIN_ROAD_CLEARANCE,
@@ -1184,15 +1262,14 @@ export function syncRuinLayerCache(
 
     let waterChanged = false;
     let ruinsChanged = false;
+    let clusterChanged = false;
     const n = state.tiles.length;
 
     for (let i = 0; i < n; i++) {
       const tile = state.tiles[i];
       const wm = isTileWater(tile) ? 1 : 0;
-      if (prev.waterMask[i] !== wm) {
-        waterChanged = true;
-        break;
-      }
+      if (prev.waterMask[i] !== wm) waterChanged = true;
+      if (!ruinClusterMetadataEquals(prev.tilesRef[i], tile)) clusterChanged = true;
       const r = tileRuinRatio(tile);
       if ((prev.ratio[i] > 0) !== (r > 0) || Math.abs(prev.ratio[i] - r) > 1e-4) {
         ruinsChanged = true;
@@ -1204,7 +1281,7 @@ export function syncRuinLayerCache(
         ...prev,
         tilesRef: state.tiles,
         road,
-        chunks: roadChanged ? new Map() : prev.chunks,
+        chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1229,7 +1306,7 @@ export function syncRuinLayerCache(
         ratio,
         dryCoreBuilding,
         road,
-        chunks: roadChanged ? new Map() : prev.chunks,
+        chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1239,7 +1316,7 @@ export function syncRuinLayerCache(
       tilesRef: state.tiles,
       ...dyn,
       road,
-      chunks: roadChanged ? new Map() : prev.chunks,
+      chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
     };
   }
 

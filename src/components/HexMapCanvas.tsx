@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LocateFixed, Minus, Plus } from 'lucide-react';
 import {
   ASSET_CONSTRUCTION_PROGRESS_BPS,
+  DIFFICULTY_LABELS,
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HEX_BUILDING_TO_SECTOR,
@@ -169,6 +170,109 @@ function buildUnwrappedCenters(
     }
   }
   return centers;
+}
+
+interface ResourceMapLabelLine {
+  text: string;
+  color: string;
+  font?: string;
+}
+
+interface ResourceMapLabel {
+  anchorX: number;
+  anchorY: number;
+  lines: ResourceMapLabelLine[];
+}
+
+interface PositionedResourceMapLabel {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label: ResourceMapLabel;
+}
+
+const RESOURCE_LABEL_FONT = '600 7px "JetBrains Mono", monospace';
+const RESOURCE_LABEL_LINE_HEIGHT = 9;
+
+function drawResourceMapLabels(
+  ctx: CanvasRenderingContext2D,
+  labels: ResourceMapLabel[]
+): void {
+  const positioned: PositionedResourceMapLabel[] = labels.map((label) => {
+    let width = 0;
+    for (const line of label.lines) {
+      ctx.font = line.font ?? RESOURCE_LABEL_FONT;
+      width = Math.max(width, ctx.measureText(line.text).width);
+    }
+    return {
+      x: 0,
+      y: 0,
+      width: width + 8,
+      height: label.lines.length * RESOURCE_LABEL_LINE_HEIGHT + 4,
+      label,
+    };
+  });
+  positioned.sort((a, b) => a.label.anchorY - b.label.anchorY || a.label.anchorX - b.label.anchorX);
+
+  const placed: PositionedResourceMapLabel[] = [];
+  const overlaps = (candidate: PositionedResourceMapLabel): boolean =>
+    placed.some(
+      (other) =>
+        candidate.x < other.x + other.width + 2 &&
+        candidate.x + candidate.width + 2 > other.x &&
+        candidate.y < other.y + other.height + 2 &&
+        candidate.y + candidate.height + 2 > other.y
+    );
+
+  for (const item of positioned) {
+    const { anchorX, anchorY } = item.label;
+    const candidates: { x: number; y: number }[] = [
+      { x: anchorX - item.width / 2, y: anchorY + 12 },
+      { x: anchorX - item.width / 2, y: anchorY - 12 - item.height },
+      { x: anchorX + HEX_SIZE * 0.72, y: anchorY - item.height / 2 },
+      { x: anchorX - HEX_SIZE * 0.72 - item.width, y: anchorY - item.height / 2 },
+    ];
+    for (let ring = 1; ring <= 4; ring++) {
+      const vertical = 12 + ring * (item.height + 4);
+      const horizontal = HEX_SIZE * 0.72 + ring * (item.width * 0.35 + 4);
+      candidates.push(
+        { x: anchorX - item.width / 2, y: anchorY + vertical },
+        { x: anchorX - item.width / 2, y: anchorY - vertical - item.height },
+        { x: anchorX + horizontal, y: anchorY - item.height / 2 },
+        { x: anchorX - horizontal - item.width, y: anchorY - item.height / 2 }
+      );
+    }
+
+    const selected = candidates.find((candidate) => {
+      const candidateItem = { ...item, x: candidate.x, y: candidate.y };
+      return !overlaps(candidateItem);
+    });
+    if (!selected) continue;
+    item.x = selected.x;
+    item.y = selected.y;
+    placed.push(item);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(10, 14, 18, 0.92)';
+    ctx.fillRect(item.x, item.y, item.width, item.height);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+    ctx.lineWidth = 0.6;
+    ctx.strokeRect(item.x, item.y, item.width, item.height);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i < item.label.lines.length; i++) {
+      const line = item.label.lines[i];
+      ctx.font = line.font ?? RESOURCE_LABEL_FONT;
+      ctx.fillStyle = line.color;
+      ctx.fillText(
+        line.text,
+        item.x + 4,
+        item.y + 4 + RESOURCE_LABEL_LINE_HEIGHT * i + RESOURCE_LABEL_LINE_HEIGHT / 2
+      );
+    }
+    ctx.restore();
+  }
 }
 
 export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
@@ -977,39 +1081,63 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
       hoveredHex,
     });
 
+    const resourceLabels = new Map<string, ResourceMapLabel>();
+    const getResourceLabel = (
+      tile: GameState['tiles'][number],
+      cx: number,
+      cy: number,
+      shiftX: number
+    ): ResourceMapLabel => {
+      const key = `${tile.x},${tile.y}:${shiftX}`;
+      let label = resourceLabels.get(key);
+      if (!label) {
+        label = { anchorX: cx, anchorY: cy, lines: [] };
+        resourceLabels.set(key, label);
+      }
+      return label;
+    };
+
     // 3. Resource Deposits (compact readable vector pictograms)
     for (const tile of state.tiles) {
       if (!tile.deposit) continue;
+      const deposit = tile.deposit;
       const k = hexKey(tile.x, tile.y);
       if (!visible.has(k)) continue;
       const [baseCx, cy] = hexCenter(tile.x, tile.y);
-      const meta = RAW_RESOURCE_META[tile.deposit.type];
+      const meta = RAW_RESOURCE_META[deposit.type];
       const isResourcesLayer = layer === 'resources';
-      const depleted = tile.deposit.reserves <= 0;
+      const depleted = deposit.reserves <= 0;
 
       for (const shiftX of shifts) {
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
         const bx = isResourcesLayer ? cx + 11 : cx + 12;
-        const by = isResourcesLayer ? cy - 11 : cy - 11;
+        const by = cy - 11;
         const rad = isResourcesLayer ? 8.2 : 6.4;
 
-        drawResourceIcon(ctx, tile.deposit.type, bx, by, rad, depleted, meta.color);
+        drawResourceIcon(ctx, deposit.type, bx, by, rad, depleted, meta.color);
 
         if (isResourcesLayer) {
-          const stars = depleted ? '0' : 'I'.repeat(tile.deposit.richness);
-          const lbl = `${meta.symbol} ${stars}`;
-          ctx.save();
-          ctx.font = '600 7.5px "JetBrains Mono", monospace';
-          const tw = ctx.measureText(lbl).width + 6;
-          ctx.fillStyle = 'rgba(10, 14, 18, 0.88)';
-          ctx.fillRect(cx - tw / 2, cy + 10.5, tw, 10.5);
-          ctx.fillStyle = depleted ? '#64748B' : '#E6EDF3';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(lbl, cx, cy + 16);
-          ctx.restore();
+          const label = getResourceLabel(tile, cx, cy, shiftX);
+          const stars = depleted ? '0' : 'I'.repeat(deposit.richness);
+          const difficultyColor =
+            deposit.difficulty === 1
+              ? '#22C55E'
+              : deposit.difficulty === 3
+                ? '#F59E0B'
+                : '#E6EDF3';
+          label.lines.push(
+            {
+              text: `${meta.symbol} ${Math.round(deposit.reserves)} ост. · ${stars}`,
+              color: depleted ? '#64748B' : meta.color,
+            },
+            {
+              text: `Добыча: ${DIFFICULTY_LABELS[deposit.difficulty]}`,
+              color: difficultyColor,
+              font: '600 6.5px "Plus Jakarta Sans", sans-serif',
+            }
+          );
         }
       }
     }
@@ -1029,15 +1157,13 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         for (const shiftX of shifts) {
           const cx = baseCx + shiftX;
           if (cx < visMinWx || cx > visMaxWx) continue;
-          ctx.save();
-          ctx.fillStyle = isHalfOrMore ? '#FDE047' : '#A1824A';
-          ctx.font = '600 8px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`R ${Math.round(rem)}`, cx, cy + 16);
-          ctx.restore();
+          getResourceLabel(tile, cx, cy, shiftX).lines.push({
+            text: `R ${Math.round(rem)}`,
+            color: isHalfOrMore ? '#FDE047' : '#A1824A',
+          });
         }
       }
+      drawResourceMapLabels(ctx, Array.from(resourceLabels.values()));
     }
 
     // 4.5 Hex Building Construction / Upgrade Blueprints
