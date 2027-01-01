@@ -184,6 +184,7 @@ export interface PropertyIntentExecutor {
       lastFundingSource?: string;
       lastExpandedTurn?: number;
       bufferIdleTurns?: number;
+      coInvestCooldownUntilTurn?: number;
     },
     reason?: string
   ): void;
@@ -200,6 +201,7 @@ export interface PropertyIntentExecutor {
         | 'coInvestMaterialBlockedResource'
         | 'coInvestMaterialBlockedPriceCents'
         | 'coInvestMaterialBlockedAvailUnits'
+        | 'coInvestCooldownUntilTurn'
       >
     >
   ): void;
@@ -495,6 +497,9 @@ export function createPropertyIntentExecutor(
       if (patch.lastFundingSource !== undefined) asset.lastFundingSource = patch.lastFundingSource;
       if (patch.lastExpandedTurn !== undefined) asset.lastExpandedTurn = patch.lastExpandedTurn;
       if (patch.bufferIdleTurns !== undefined) asset.bufferIdleTurns = patch.bufferIdleTurns;
+      if (patch.coInvestCooldownUntilTurn !== undefined) {
+        asset.coInvestCooldownUntilTurn = patch.coInvestCooldownUntilTurn;
+      }
     },
     updateConstruction(constructionId, patch) {
       emit({ kind: 'updateConstruction', constructionId, patch });

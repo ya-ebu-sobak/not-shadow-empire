@@ -21,10 +21,11 @@ import {
 import { FOUND_CITY_ENTRIES, scoreFoundCitySite } from '../catalog/foundCity';
 import { DEFAULT_ROAD_TIER, getRoadEntry } from '../catalog/roads';
 import { evaluateRequirements } from '../catalog/requirements';
-import { findRoadConnectionPlan } from '../roadNetwork';
+import { findRoadConnectionPlan, isSiteRoadReachable } from '../roadNetwork';
 import { evaluateFoundCity } from '../foundCityEvaluation';
 import { NEED_DEFS, NEED_IDS, measureNeed, type NeedId, type NeedMeasure } from '../catalog/needs';
 import {
+  checkAssetMaterialCost,
   computeCityPropertyPreview,
   countActivePrivateConstructions,
   evaluateAssetSite,
@@ -95,6 +96,11 @@ export interface PlannerOption {
   roadPath?: [number, number][];
   roadTier?: RoadTier;
   roadNeededTiles?: number;
+  /** Resource site this road is built for, so the open can be prioritized next turns. */
+  targetSector?: AssetSector;
+  targetResource?: string;
+  /** Open option targets a previously planned road site or a steel-chain connected site. */
+  pendingTarget?: boolean;
 }
 
 export interface PlannerRejection {
@@ -136,7 +142,7 @@ const CLASS_RESERVE_FLOORS: Record<SocialClassKey, number> = {
   elites: 5000,
 };
 const STATE_RESERVE_FLOOR = 25000;
-const EXPAND_LOSS_STREAK_LIMIT = 2;
+const EXPAND_LOSS_STREAK_LIMIT = 1;
 const EXPAND_MIN_INPUT_RATIO = 0.5;
 const STRONG_SURPLUS_COVER_TURNS = 15;
 
@@ -458,6 +464,144 @@ function findBestPlacement(
     outputPerUnit: best.outputPerUnit,
     hardCap: best.hardCap,
   };
+}
+
+function evaluatePlacementTile(
+  state: GameState,
+  city: City,
+  sector: AssetSector,
+  tile: PlannerTileRef,
+  riverSet: Set<string>
+): { tile: PlannerTileRef; reserveRatio: number; outputPerUnit: number; hardCap: number | null; score: number } | null {
+  const entry = ASSET_ENTRIES[sector];
+  if (!entry || entry.isUrban) return null;
+  const rawTile = state.tiles[tile.y * state.width + tile.x];
+  if (!rawTile || rawTile.owner !== city.owner) return null;
+  if (rawTile.regionCityId && rawTile.regionCityId !== city.id) return null;
+  if ((state.assets ?? []).some((a) => a.hexId === tile.hexId && a.units > 0 && a.sector === sector)) {
+    return null;
+  }
+  if (entrySectorDefExists(sector)) {
+    const ev = evaluateAssetSite(state, city, sector, rawTile, riverSet);
+    if (!ev.valid) return null;
+    return {
+      tile,
+      reserveRatio: ev.reserveRatio,
+      outputPerUnit: ev.outputPerUnit,
+      hardCap: ev.hardCap,
+      score: ev.siteMult * 100 - ev.distFromCity * 12,
+    };
+  }
+  const req = evaluateRequirements(entry.placement, {
+    state,
+    city,
+    tile: rawTile,
+    riverSet,
+    techs: city.owner >= 0 ? state.research?.[city.owner] : undefined,
+  });
+  if (!req.ok) return null;
+  const dist = Math.abs(tile.x - city.x) + Math.abs(tile.y - city.y);
+  return {
+    tile,
+    reserveRatio: 1,
+    outputPerUnit: entry.outputPerUnit,
+    hardCap: entry.caps.hasHexCap ? entry.caps.maxUnits ?? null : null,
+    score: 100 - dist * 12,
+  };
+}
+
+function findConnectedPlacement(
+  state: GameState,
+  city: City,
+  sector: AssetSector,
+  riverSet: Set<string>
+): { tile: PlannerTileRef; reserveRatio: number; outputPerUnit: number; hardCap: number | null } | null {
+  if (city.owner < 0) return null;
+  let best: ReturnType<typeof evaluatePlacementTile> = null;
+  for (const rawTile of state.tiles) {
+    if (rawTile.owner !== city.owner) continue;
+    if (rawTile.regionCityId && rawTile.regionCityId !== city.id) continue;
+    if (!isSiteRoadReachable(state, city.owner, rawTile.x, rawTile.y)) continue;
+    const placement = evaluatePlacementTile(
+      state,
+      city,
+      sector,
+      { x: rawTile.x, y: rawTile.y, hexId: hexKey(rawTile.x, rawTile.y) },
+      riverSet
+    );
+    if (!placement) continue;
+    if (!best || placement.score > best.score) best = placement;
+  }
+  if (!best) return null;
+  return {
+    tile: best.tile,
+    reserveRatio: best.reserveRatio,
+    outputPerUnit: best.outputPerUnit,
+    hardCap: best.hardCap,
+  };
+}
+
+function getPendingSiteTargetForSector(
+  city: City,
+  sector: AssetSector
+): NonNullable<City['pendingSiteTargets']>[number] | null {
+  const targets = (city.pendingSiteTargets ?? [])
+    .filter((t) => t.sector === sector)
+    .sort((a, b) => b.createdTurn - a.createdTurn);
+  return targets[0] ?? null;
+}
+
+function isSteelChainWaitingDisconnected(state: GameState, city: City): boolean {
+  const reason = city.steelChainOpenBlockReason ?? '';
+  if (reason.includes('disconnected')) return true;
+  const hasSteelMill =
+    (state.assets ?? []).some(
+      (a) => a.cityId === city.id && a.sector === 'steel_mill' && a.units > 0
+    ) ||
+    (state.assetConstructions ?? []).some(
+      (c) => c.cityId === city.id && c.sector === 'steel_mill' && c.status === 'active'
+    ) ||
+    (state.pendingAssetOrders ?? []).some(
+      (o) => o.cityId === city.id && o.sector === 'steel_mill'
+    );
+  if (!hasSteelMill) return false;
+  const connectedIron = (state.assets ?? []).some(
+    (a) => a.cityId === city.id && a.sector === 'iron' && a.units > 0 && !a.paused
+  );
+  const connectedCoal = (state.assets ?? []).some(
+    (a) =>
+      a.cityId === city.id &&
+      (a.sector === 'coal' || a.sector === 'charcoal_kiln') &&
+      a.units > 0 &&
+      !a.paused
+  );
+  return !(connectedIron && connectedCoal);
+}
+
+function sectorFeedsSteelMill(sector: AssetSector): boolean {
+  const millEntry = ASSET_ENTRIES['steel_mill'];
+  if (!millEntry) return false;
+  const millInputs = new Set(Object.keys(millEntry.io.inputsPerUnit ?? {}));
+  const outputs = entryOutputKeys(sector);
+  return outputs.some((key) => millInputs.has(key));
+}
+
+function assetHasHighOutputCover(
+  city: City,
+  cityView: AgentCityView,
+  asset: PropertyAsset
+): boolean {
+  const entry = ASSET_ENTRIES[asset.sector];
+  if (!entry) return false;
+  const keys: PhysicalResourceKey[] =
+    entry.effects.some((e) => e.id === 'deepExtraction') && isPhysicalResourceKey(asset.resource)
+      ? [asset.resource as PhysicalResourceKey]
+      : entryPhysicalOutputKeysFromEntry(entry);
+  for (const key of keys) {
+    const signal = resourceShortageSignal(city, cityView, key);
+    if (signal.strongSurplus) return true;
+  }
+  return false;
 }
 
 function isPhysicalResourceKey(key: string | null | undefined): key is PhysicalResourceKey {
@@ -925,7 +1069,47 @@ export function enumerateCatalogOptions(
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'civ_tier_locked');
       continue;
     }
-    const placement = findBestPlacement(state, city, sector);
+    const pendingSiteTarget = getPendingSiteTargetForSector(city, sector);
+    const steelChainWaitingDisconnected =
+      !entry.isUrban &&
+      sectorFeedsSteelMill(sector) &&
+      isSteelChainWaitingDisconnected(state, city);
+    let placement: ReturnType<typeof findBestPlacement> | null = null;
+    let usedPlannedTarget = false;
+    const placementRiverSet = new Set(state.riverEdges ?? []);
+    if (!entry.isUrban && pendingSiteTarget) {
+      const pendingPlacement = evaluatePlacementTile(
+        state,
+        city,
+        sector,
+        {
+          x: pendingSiteTarget.x,
+          y: pendingSiteTarget.y,
+          hexId: hexKey(pendingSiteTarget.x, pendingSiteTarget.y),
+        },
+        placementRiverSet
+      );
+      if (pendingPlacement) {
+        placement = pendingPlacement;
+        usedPlannedTarget = true;
+      }
+    }
+    if (!placement && steelChainWaitingDisconnected) {
+      const connectedPlacement = findConnectedPlacement(state, city, sector, placementRiverSet);
+      if (connectedPlacement) {
+        placement = connectedPlacement;
+        usedPlannedTarget = true;
+      }
+    }
+    if (!placement) placement = findBestPlacement(state, city, sector);
+    if (
+      steelChainWaitingDisconnected &&
+      placement.tile &&
+      city.owner >= 0 &&
+      isSiteRoadReachable(state, city.owner, placement.tile.x, placement.tile.y)
+    ) {
+      usedPlannedTarget = true;
+    }
     if (!placement.tile && !entry.isUrban) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, placement.reason ?? 'no_valid_site');
       continue;
@@ -1017,6 +1201,34 @@ export function enumerateCatalogOptions(
         if (ob.budgetCents < firstInstallment || ob.freeCents < firstInstallment) continue;
       }
       const openRequiredNow = staged ? firstInstallment : cost;
+      const targetOwnerMatch = pendingSiteTarget?.owner === ob.owner;
+      const targetBoost = usedPlannedTarget ? (targetOwnerMatch ? 3 : 1.8) : 1;
+      const ownerUtility = utility * targetBoost;
+      if (siteRoadNeededTiles > 0 && placement.tile) {
+        const steelCheck = checkAssetMaterialCost(
+          city,
+          ob.owner,
+          sector,
+          estimate.starterUnits,
+          true,
+          state,
+          placement.tile.x,
+          placement.tile.y,
+          0,
+          1,
+          {
+            enforceStateSaleFlag: ob.owner !== 'state',
+            allowStateSurplusAboveReserve: true,
+            privateKeysFirst: true,
+            criticalStateSteelReserveUnits: 0,
+            preservePrivateSteel: false,
+          }
+        );
+        if (!steelCheck.ok || (steelCheck.remoteSteel ?? 0) > 0.01) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_road_open_steel');
+          continue;
+        }
+      }
       if (siteRoadNeededTiles > 0 && ob.budgetCents < siteRoadCostCents + openRequiredNow) {
         reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_road_budget');
         continue;
@@ -1034,7 +1246,7 @@ export function enumerateCatalogOptions(
           needId: needInfo.needId,
           category: category,
           tile: placement.tile,
-          utility: utility * 1.15,
+          utility: ownerUtility * 1.15,
           costCents: siteRoadCostCents,
           materialCostCents: 0,
           units: 0,
@@ -1047,6 +1259,8 @@ export function enumerateCatalogOptions(
           roadPath: siteRoadPlan.pathTiles.map((t) => [t.x, t.y] as [number, number]),
           roadTier: DEFAULT_ROAD_TIER,
           roadNeededTiles: siteRoadNeededTiles,
+          targetSector: sector,
+          targetResource: entry.outputResource ?? undefined,
         });
       }
       result.push({
@@ -1058,7 +1272,7 @@ export function enumerateCatalogOptions(
         sector,
         tile: placement.tile ?? undefined,
         resource: entry.outputResource ?? undefined,
-        utility,
+        utility: ownerUtility,
         costCents: cost,
         materialCostCents: estimate.materialCostCents,
         units: estimate.starterUnits,
@@ -1069,6 +1283,7 @@ export function enumerateCatalogOptions(
         summary: `${entry.name} (${ob.owner})`,
         entryId: sector,
         requiresOptionId: roadOptionId,
+        pendingTarget: usedPlannedTarget || undefined,
       });
     }
   }
@@ -1083,6 +1298,14 @@ export function enumerateCatalogOptions(
     }
     if (!options.startupBootstrap && isAssetInStrongSurplus(state, city, asset, cityView)) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'strong_surplus');
+      continue;
+    }
+    if (!options.startupBootstrap && assetHasHighOutputCover(city, cityView, asset)) {
+      reject(rejected, `expand:${asset.id}`, 'expand', null, 'overproduction_cover');
+      continue;
+    }
+    if (!options.startupBootstrap && (asset.lossStreak ?? 0) > 0) {
+      reject(rejected, `expand:${asset.id}`, 'expand', null, 'loss_streak');
       continue;
     }
     const assetView = cityView.assets.find((viewAsset) => viewAsset.id === asset.id) ?? asset;
@@ -1582,6 +1805,7 @@ export function planCityEconomy(
   let cityOpenCount = 0;
   const baseOptionTier = (option: PlannerOption): number => {
     if (option.kind === 'close' || option.kind === 'pause') return 4;
+    if (option.kind === 'open' && option.pendingTarget) return 0;
     if (option.kind === 'road') return 3;
     if (option.kind === 'expand' && option.sector && option.needId) {
       const e = ASSET_ENTRIES[option.sector];
@@ -1633,6 +1857,7 @@ export function planCityEconomy(
     optionsByAsset.set(option.assetId, list);
   }
   for (const option of orderedOptions) {
+    if (chosenIds.has(option.id)) continue;
     if (option.requiresOptionId && !chosenIds.has(option.requiresOptionId)) {
       reject(rejected, option.id, option.kind, option.needId ?? null, 'road_required');
       continue;
@@ -1699,6 +1924,42 @@ export function planCityEconomy(
       const targetKey = option.tile ? `${option.tile.x},${option.tile.y}` : option.id;
       if (chosenRoadTargets.has(targetKey)) {
         reject(rejected, option.id, option.kind, option.needId ?? null, 'road_already_planned');
+        continue;
+      }
+      const pairedOpen = enumerated.options
+        .filter((o) => o.kind === 'open' && o.requiresOptionId === option.id)
+        .sort((a, b) => b.utility - a.utility)[0];
+      if (pairedOpen) {
+        if (
+          openedOwners.has(pairedOpen.owner) ||
+          (pairedOpen.sector && openedSectors.has(pairedOpen.sector)) ||
+          cityOpenCount >= 1
+        ) {
+          reject(rejected, option.id, option.kind, option.needId ?? null, 'paired_open_slot_blocked');
+          continue;
+        }
+        const roadSpend = Math.min(avail, option.costCents);
+        const openAvail = Math.max(0, avail - roadSpend);
+        const openRequired = pairedOpen.staged
+          ? Math.ceil((pairedOpen.costCents * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000)
+          : pairedOpen.costCents;
+        if (openAvail < openRequired || chosen.length + 2 > 12) {
+          reject(rejected, option.id, option.kind, option.needId ?? null, 'insufficient_paired_open_budget');
+          continue;
+        }
+        chosenRoadTargets.add(targetKey);
+        chosen.push(option);
+        chosenIds.add(option.id);
+        budgets.set(option.owner, openAvail);
+        chosen.push(pairedOpen);
+        chosenIds.add(pairedOpen.id);
+        openedOwners.add(pairedOpen.owner);
+        if (pairedOpen.sector) openedSectors.add(pairedOpen.sector);
+        cityOpenCount++;
+        budgets.set(
+          pairedOpen.owner,
+          Math.max(0, openAvail - Math.min(openAvail, pairedOpen.costCents))
+        );
         continue;
       }
       chosenRoadTargets.add(targetKey);

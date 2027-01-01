@@ -53,6 +53,7 @@ import {
 import { isSiteRoadReachable } from '../../roadNetwork';
 import { hexKey } from '../../hexMath';
 import type {
+  AssetConstruction,
   AssetSector,
   City,
   EquityMap,
@@ -104,6 +105,60 @@ export interface CatalogPolicyResult {
 const CLASS_ORDER: SocialClassKey[] = ['workers', 'specialists', 'elites'];
 
 const PRIVATE_OPEN_RETRY_COOLDOWN_TURNS = 8;
+/** Short pause before retrying co-investment for the same object after a rollback. */
+const CO_INVEST_ROLLBACK_COOLDOWN_TURNS = 2;
+
+function getCityCoInvestCooldownUntil(city: City, key: string): number {
+  return Math.max(0, Math.trunc(city.coInvestCooldownUntil?.[key] ?? 0));
+}
+
+function setCityCoInvestCooldown(city: City, key: string, turn: number): void {
+  if (!city.coInvestCooldownUntil) city.coInvestCooldownUntil = {};
+  city.coInvestCooldownUntil[key] = Math.max(
+    city.coInvestCooldownUntil[key] ?? 0,
+    turn + CO_INVEST_ROLLBACK_COOLDOWN_TURNS
+  );
+}
+
+function setConstructionCoInvestCooldown(
+  exec: PropertyIntentExecutor,
+  constructionId: string,
+  turn: number
+): void {
+  exec.updateConstruction(constructionId, {
+    coInvestCooldownUntilTurn: turn + CO_INVEST_ROLLBACK_COOLDOWN_TURNS,
+  });
+}
+
+function setAssetCoInvestCooldown(
+  exec: PropertyIntentExecutor,
+  assetId: string,
+  turn: number
+): void {
+  exec.updateAsset(
+    assetId,
+    { coInvestCooldownUntilTurn: turn + CO_INVEST_ROLLBACK_COOLDOWN_TURNS },
+    'co_invest_cooldown'
+  );
+}
+
+function stagedConstructionHasMaterialsForNextStep(
+  state: GameState,
+  city: City,
+  c: AssetConstruction
+): boolean {
+  for (const resource of ['steel', 'hitech'] as const) {
+    const required = getStagedNextMilestoneMaterialUnits(
+      c,
+      resource,
+      PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS
+    );
+    if (required <= 1e-6) continue;
+    const available = getStagedAvailableMaterialUnits(state, city, c, resource);
+    if (available + 1e-6 < required) return false;
+  }
+  return true;
+}
 
 function isPrivateSectorCooldownActive(city: City, sector: AssetSector, turn: number): boolean {
   const until = city.privateSectorCooldownUntil?.[sector] ?? 0;
@@ -500,12 +555,14 @@ function startStagedPrivateConstruction(
       exec.removeConstruction(construction.id);
       return { ok: false, spentCents: 0, completed: false };
     }
+    clearPendingSiteTarget(city, sector, x, y);
     return {
       ok: true,
       spentCents: adv.paidCreditsCents + adv.paidMaterialCents,
       completed: false,
     };
   }
+  clearPendingSiteTarget(city, sector, x, y);
   return {
     ok: true,
     spentCents: adv.paidCreditsCents + adv.paidMaterialCents,
@@ -644,6 +701,8 @@ function executeOpenOption(
   let contributions: Partial<Record<SocialClassKey, number>> | null = null;
   let appliedCoInvest: Partial<Record<SocialClassKey, number>> = {};
   let hasCoInvestors = false;
+  const openCoInvestKey = `open:${owner}:${sector}`;
+  const coInvestOnCooldown = getCityCoInvestCooldownUntil(city, openCoInvestKey) > turn;
   if (owner !== 'state') {
     const leadClass = owner as SocialClassKey;
     const balance = getWalletBalanceCents(state, wallet);
@@ -651,7 +710,7 @@ function executeOpenOption(
     const leadDesired = Math.min(freeLead, Math.max(0, budgetCents));
     if (balance >= requiredFull) {
       contributions = { [leadClass]: requiredFull };
-    } else {
+    } else if (!coInvestOnCooldown) {
       const plan = planCoInvestment(
         state,
         city,
@@ -689,6 +748,7 @@ function executeOpenOption(
       const tag = `open_core:${sector}:${owner}`;
       const collected = collectCoInvestToLead(state, city, exec, leadClass, contributions, tag, opts.ledger);
       if (!collected.ok) {
+        setCityCoInvestCooldown(city, openCoInvestKey, turn);
         const stagedRes = startStagedPrivateConstruction(
           state,
           city,
@@ -711,6 +771,7 @@ function executeOpenOption(
   if (currentBalance < requiredFull) {
     if (hasCoInvestors && owner !== 'state') {
       rollbackCollected(exec, city, owner as SocialClassKey, appliedCoInvest, `open_core:${sector}:${owner}`, opts.ledger);
+      setCityCoInvestCooldown(city, openCoInvestKey, turn);
     }
     if (owner !== 'state') {
       const stagedRes = startStagedPrivateConstruction(
@@ -736,6 +797,7 @@ function executeOpenOption(
     if (paidRes.paidCents > 0) exec.refundBuilderWages(wallet, paidRes, 'planner_open_rollback', { ledger: opts.ledger });
     if (hasCoInvestors && owner !== 'state') {
       rollbackCollected(exec, city, owner as SocialClassKey, appliedCoInvest, tag, opts.ledger);
+      setCityCoInvestCooldown(city, openCoInvestKey, turn);
     }
     return fail('budget', requiredFull, true);
   }
@@ -760,6 +822,7 @@ function executeOpenOption(
     exec.refundBuilderWages(wallet, paidRes, 'planner_open_rollback', { ledger: opts.ledger });
     if (hasCoInvestors && owner !== 'state') {
       rollbackCollected(exec, city, owner as SocialClassKey, appliedCoInvest, tag, opts.ledger);
+      setCityCoInvestCooldown(city, openCoInvestKey, turn);
     }
     return fail('materials', requiredFull, true);
   }
@@ -792,7 +855,24 @@ function executeOpenOption(
   if (!created) {
     return fail('create_failed', requiredFull, true);
   }
+  clearPendingSiteTarget(city, sector, x, y);
   return { ok: true, spentCents: paidRes.paidCents, completed: true };
+}
+
+function clearPendingSiteTarget(
+  city: City,
+  sector: AssetSector,
+  x?: number,
+  y?: number
+): void {
+  if (!city.pendingSiteTargets || city.pendingSiteTargets.length === 0) return;
+  const next = city.pendingSiteTargets.filter((t) => {
+    if (t.sector !== sector) return true;
+    if (x !== undefined && y !== undefined) return t.x !== x || t.y !== y;
+    return false;
+  });
+  if (next.length > 0) city.pendingSiteTargets = next;
+  else city.pendingSiteTargets = undefined;
 }
 
 function executeRoadOption(
@@ -815,6 +895,27 @@ function executeRoadOption(
     option.reason ?? 'road_plan'
   );
   if (!res.ok) return { ok: false, spentCents: 0 };
+  if (option.targetSector && option.tile) {
+    const targets = city.pendingSiteTargets ?? (city.pendingSiteTargets = []);
+    const existingIdx = targets.findIndex(
+      (t) =>
+        t.sector === option.targetSector &&
+        t.x === option.tile!.x &&
+        t.y === option.tile!.y &&
+        t.owner === option.owner
+    );
+    const entry = {
+      sector: option.targetSector,
+      x: option.tile.x,
+      y: option.tile.y,
+      owner: option.owner,
+      resource: option.targetResource as any,
+      createdTurn: state.turn ?? 1,
+    };
+    if (existingIdx >= 0) targets[existingIdx] = entry;
+    else targets.push(entry);
+    if (targets.length > 8) targets.splice(0, targets.length - 8);
+  }
   let spentCents = 0;
   if (option.owner === 'state') {
     const treasuryAfter = city.owner >= 0 ? Math.trunc(state.treasuryCents?.[city.owner] ?? 0) : 0;
@@ -841,6 +942,9 @@ function executePrivateBufferExpansion(
   if (getAssetExpandCooldownRemaining(asset, state.turn ?? 1) > 0) {
     return { ok: false, spentCents: 0, completed: false };
   }
+  if (!opts.startupBootstrap && (asset.lossStreak ?? 0) > 0) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   if (!opts.startupBootstrap && isAssetInStrongSurplus(state, city, asset)) {
     return { ok: false, spentCents: 0, completed: false };
   }
@@ -857,11 +961,53 @@ function executePrivateBufferExpansion(
   const leadWallet = walletRefForOwner(city, owner, city.owner);
   if (!leadWallet) return { ok: false, spentCents: 0, completed: false };
 
+  const returnFailedExpandBuffer = () => {
+    const bufferCents = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
+    if (bufferCents <= 0) return 0;
+    const returned = exec.returnInvestmentBufferCents(
+      asset,
+      bufferCents,
+      'expand_rollback',
+      opts.ledger,
+      'return_buffer_expand_rollback'
+    );
+    setAssetCoInvestCooldown(exec, asset.id, state.turn ?? 1);
+    return returned;
+  };
+
   const stepCostNow = unitCostCents(sector, asset.units, reserveRatio, wageMult);
-  const matNow = computeAssetMaterialCost(sector, 1, false, asset.units, reserveRatio);
-  const matChargeNow = estimateLocalMaterialChargeCents(city, owner, matNow, state, bufRef, opts.freshOutput, materialAccess);
-  const neededForStep =
-    stepCostNow + (matChargeNow === Number.MAX_SAFE_INTEGER ? 0 : matChargeNow);
+  const matCheckNow = checkAssetMaterialCost(
+    city,
+    owner,
+    sector,
+    1,
+    false,
+    state,
+    assetX,
+    assetY,
+    asset.units,
+    reserveRatio,
+    materialAccess
+  );
+  const matChargeNow =
+    matCheckNow.ok && (matCheckNow.remoteSteel ?? 0) <= 0.01
+      ? estimateLocalMaterialChargeCents(
+          city,
+          owner,
+          matCheckNow.cost,
+          state,
+          bufRef,
+          opts.freshOutput,
+          materialAccess
+        )
+      : Number.MAX_SAFE_INTEGER;
+  if (matChargeNow === Number.MAX_SAFE_INTEGER) {
+    // Expansion cannot start because real construction materials are unavailable.
+    // Roll back any idle buffer immediately instead of freezing it until idle_timeout.
+    returnFailedExpandBuffer();
+    return { ok: false, spentCents: 0, completed: false };
+  }
+  const neededForStep = stepCostNow + matChargeNow;
   const existingBuffer = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
   const allocTarget = Math.max(0, neededForStep - existingBuffer);
   const leadFree = freeWalletCents(state, city, owner);
@@ -878,7 +1024,13 @@ function executePrivateBufferExpansion(
       deposited += paid;
     }
   }
-  if (deposited + existingBuffer < neededForStep && matChargeNow !== Number.MAX_SAFE_INTEGER) {
+  const coInvestOnCooldown =
+    (state.turn ?? 1) < Math.max(0, Math.trunc(asset.coInvestCooldownUntilTurn ?? 0));
+  if (
+    deposited + existingBuffer < neededForStep &&
+    matChargeNow !== Number.MAX_SAFE_INTEGER &&
+    !coInvestOnCooldown
+  ) {
     const shortfall = neededForStep - (deposited + existingBuffer);
     const plan = planCoInvestment(
       state,
@@ -915,9 +1067,9 @@ function executePrivateBufferExpansion(
   // Convert accumulated buffer into units at the current step price.
   let converted = 0;
   let totalSpent = 0;
+  let materialFailure = false;
   while (asset.units < cap && converted < INVEST_MAX_STEP_UNITS) {
     const stepCost = unitCostCents(sector, asset.units, reserveRatio, wageMult);
-    const mat = computeAssetMaterialCost(sector, 1, false, asset.units, reserveRatio);
     const matCheck = checkAssetMaterialCost(
       city,
       owner,
@@ -931,7 +1083,10 @@ function executePrivateBufferExpansion(
       reserveRatio,
       materialAccess
     );
-    if (!matCheck.ok || (matCheck.remoteSteel ?? 0) > 0.01) break;
+    if (!matCheck.ok || (matCheck.remoteSteel ?? 0) > 0.01) {
+      materialFailure = true;
+      break;
+    }
     const materialCharge = estimateLocalMaterialChargeCents(
       city,
       owner,
@@ -941,7 +1096,10 @@ function executePrivateBufferExpansion(
       opts.freshOutput,
       materialAccess
     );
-    if (materialCharge === Number.MAX_SAFE_INTEGER) break;
+    if (materialCharge === Number.MAX_SAFE_INTEGER) {
+      materialFailure = true;
+      break;
+    }
     if (getWalletBalanceCents(state, bufRef) < stepCost + materialCharge) break;
     const preById = asset.investmentBufferByOwnerCents
       ? { ...(asset.investmentBufferByOwnerCents as EquityMap) }
@@ -975,6 +1133,7 @@ function executePrivateBufferExpansion(
       }
     );
     if (!consumed.ok) {
+      materialFailure = true;
       exec.refundMaterialCharges(bufRef, consumed.charges, 'expand_rollback', {
         ledger: opts.ledger,
         freshOutput: opts.freshOutput,
@@ -995,6 +1154,10 @@ function executePrivateBufferExpansion(
   if (converted > 0) {
     exec.updateAsset(asset.id, { lastExpandedTurn: state.turn ?? 1, bufferIdleTurns: 0 }, 'buffer_expand');
     return { ok: true, spentCents: totalSpent, completed: true };
+  }
+  if (materialFailure) {
+    returnFailedExpandBuffer();
+    return { ok: false, spentCents: 0, completed: false };
   }
   return { ok: true, spentCents: deposited, completed: false };
 }
@@ -1222,7 +1385,17 @@ function advanceStagedWithCoInvestment(
     }
   }
 
-  if (!skipCoInvestForMaterialBlock && otherFree > 0 && remainingCost > leadDesired) {
+  const currentTurn = state.turn ?? 1;
+  const coInvestOnCooldown =
+    currentTurn < Math.max(0, Math.trunc(c.coInvestCooldownUntilTurn ?? 0));
+  const hasMaterialsForNextStep = stagedConstructionHasMaterialsForNextStep(state, city, c);
+  if (
+    !skipCoInvestForMaterialBlock &&
+    !coInvestOnCooldown &&
+    hasMaterialsForNextStep &&
+    otherFree > 0 &&
+    remainingCost > leadDesired
+  ) {
     const target = Math.min(remainingCost, leadDesired + otherFree);
     const plan = planCoInvestment(
       state,
@@ -1237,6 +1410,8 @@ function advanceStagedWithCoInvestment(
       if (collected.ok) {
         applied = collected.applied;
         collectedTotal = CLASS_ORDER.reduce((sum, ck) => sum + Math.max(0, Math.trunc(applied[ck] ?? 0)), 0);
+      } else {
+        setConstructionCoInvestCooldown(exec, c.id, currentTurn);
       }
     }
   }
@@ -1315,6 +1490,7 @@ function advanceStagedWithCoInvestment(
       spentByClass,
     });
   }
+  let rolledBackCoInvest = false;
   for (const ck of appliedKeys) {
     const amt = Math.max(0, Math.trunc(applied[ck] ?? 0));
     const spent = spentByClass[ck] ?? 0;
@@ -1327,6 +1503,10 @@ function advanceStagedWithCoInvestment(
       `co_invest_rollback:${tag}:${ck}`,
       { capToAvailable: true, ledger: opts.ledger }
     );
+    rolledBackCoInvest = true;
+  }
+  if (rolledBackCoInvest) {
+    setConstructionCoInvestCooldown(exec, c.id, currentTurn);
   }
   if (
     !adv.completed &&

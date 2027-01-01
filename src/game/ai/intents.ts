@@ -137,6 +137,7 @@ export type PropertyIntent =
       lastFundingSource?: string;
       lastExpandedTurn?: number;
       bufferIdleTurns?: number;
+      coInvestCooldownUntilTurn?: number;
       reason?: string;
     }
   | {
@@ -153,6 +154,7 @@ export type PropertyIntent =
           | 'coInvestMaterialBlockedResource'
           | 'coInvestMaterialBlockedPriceCents'
           | 'coInvestMaterialBlockedAvailUnits'
+          | 'coInvestCooldownUntilTurn'
         >
       >;
     }

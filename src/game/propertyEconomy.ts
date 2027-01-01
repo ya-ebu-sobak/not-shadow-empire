@@ -8849,6 +8849,35 @@ export function runCityPropertyTurn(
     .filter((a) => a.sector === 'housing')
     .reduce((sum, a) => sum + Math.round(a.units * getCityServicePriceCents(city, 'housing')), 0);
 
+  const getClassBaseConsumptionNeedCents = (ck: SocialClassKey): number => {
+    const cls = cityClasses[ck];
+    if (!cls) return 0;
+    const usesHousing = Boolean(CLASS_BASKET_MULT[ck].usesHousing);
+    const estimatedBase =
+      (classBaseEstimateCents[ck] ?? 0) + (usesHousing ? housingTariffEstimateCents : 0);
+    const actualBase =
+      Math.max(0, Math.trunc(cls.lastBaseConsumptionCents ?? 0)) +
+      (usesHousing ? Math.max(0, Math.trunc(cls.lastHousingPaidCents ?? 0)) : 0);
+    return Math.max(estimatedBase, actualBase);
+  };
+
+  /** Optional spending is allowed only when current income plus the wallet buffer covers base consumption. */
+  const classCanCoverBaseFromIncomeAndWallet = (
+    ck: SocialClassKey,
+    opts?: { incomeAlreadyCredited?: boolean }
+  ): boolean => {
+    const cls = cityClasses[ck];
+    if (!cls) return true;
+    const baseNeed = getClassBaseConsumptionNeedCents(ck);
+    if (baseNeed <= 0) return true;
+    const wallet = Math.max(0, Math.trunc(cls.walletCents ?? 0));
+    const currentIncome =
+      Math.max(0, Math.trunc(cls.lastWagesCents ?? 0)) +
+      Math.max(0, Math.trunc(cls.lastDividendsCents ?? 0));
+    const available = opts?.incomeAlreadyCredited ? wallet : wallet + currentIncome;
+    return available + 1e-6 >= baseNeed;
+  };
+
   // Available discretionary wallet balance above a 2-turn survival basket cushion (+ housing for specialists).
   // Used so service fees and private loss_call fallbacks draw from current income wallets first without starving essentials.
   const getClassDiscretionaryWalletCents = (ck: SocialClassKey): number => {
@@ -9570,7 +9599,10 @@ export function runCityPropertyTurn(
   for (const ck of activeClassKeys) {
     const cls = cityClasses[ck];
     if (!cls) continue;
-    if (classBaseUnaffordable[ck]) {
+    if (
+      classBaseUnaffordable[ck] ||
+      !classCanCoverBaseFromIncomeAndWallet(ck)
+    ) {
       classExtraBudgetCents[ck] = 0;
       continue;
     }
@@ -10994,7 +11026,10 @@ export function runCityPropertyTurn(
       }
     }
     const netInflow = Math.max(0, grossInflow - taxPaid);
-    if (!classBaseUnaffordable[ck]) {
+    const canCoverBaseForOptionalSpending =
+      !classBaseUnaffordable[ck] &&
+      classCanCoverBaseFromIncomeAndWallet(ck, { incomeAlreadyCredited: true });
+    if (canCoverBaseForOptionalSpending) {
       if (netInflow > 0 && !poolSaturated) {
         transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger, reserveCents);
       }

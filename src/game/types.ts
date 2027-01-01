@@ -233,6 +233,8 @@ export interface PropertyAsset {
   targetUtilization?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
   lossStreak?: number;
+  /** Short retry cooldown after a co-invest rollback for this asset's expansion. */
+  coInvestCooldownUntilTurn?: number;
   /** Turn when this asset was closed or auto-paused due to operating losses. */
   lastLossCloseTurn?: number;
   /** Concrete reason recorded when this asset was closed or auto-paused due to losses. */
@@ -702,6 +704,8 @@ export interface AssetConstruction {
   coInvestMaterialBlockedPriceCents?: number;
   /** Accessible stock of the blocked material when co-investment was suspended. */
   coInvestMaterialBlockedAvailUnits?: number;
+  /** Short retry cooldown after a co-invest rollback for this construction. */
+  coInvestCooldownUntilTurn?: number;
   roadPlan?: {
     pathTiles: { x: number; y: number }[];
     neededTiles: { x: number; y: number }[];
@@ -806,6 +810,15 @@ export interface SectorLossCloseState {
   cooldownUntilTurn: number;
 }
 
+export interface PendingSiteRoadTarget {
+  sector: AssetSector;
+  x: number;
+  y: number;
+  owner: OwnerKey;
+  resource?: RawResourceType;
+  createdTurn: number;
+}
+
 export interface CityBootstrapSupport {
   turnsLeft: number;
   allowanceCentsPerTurn: number;
@@ -847,6 +860,10 @@ export interface City {
   lastHeatingSatisfied?: number;
   /** Cooldown turn per sector after private AI closes/downsizes an unprofitable asset. */
   privateSectorCooldownUntil?: Partial<Record<AssetSector, number>>;
+  /** Resource sites for which a road was started specifically to open a mine/asset there. */
+  pendingSiteTargets?: PendingSiteRoadTarget[];
+  /** Short cooldown per investment object after a co-invest rollback. */
+  coInvestCooldownUntil?: Partial<Record<string, number>>;
   /** Recorded loss-driven sector closures (turn, reason, hard reopen cooldown). */
   sectorLossClose?: Partial<Record<AssetSector, SectorLossCloseState>>;
   /** Soft repeat-penalty memory per investment need category (AI need equalization). */

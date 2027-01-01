@@ -158,6 +158,7 @@ import { classifyPoliceMaterialShortage, isCityFoodOrWaterDeficit } from './secu
 import { planCityEconomy } from './ai/planner';
 import { getAiDecisionJournal } from './ai/journal';
 import { advanceCargoShipments, findAutoRoadPlan, reclaimTerritory, syncFactionStockpilesFromCities } from './logistics';
+import { findRoadConnectionPlan } from './roadNetwork';
 import { runRaidersTurn } from './raiders';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, setRoadEdgeTier } from './hexMath';
 import {
@@ -12089,13 +12090,15 @@ test('staged open does not repeat co_invest/co_invest_rollback every turn while 
   });
   assert.equal(sum1.driftCents, 0, 'first blocked co-invest turn must keep 0¢ drift');
   assert.equal(sumAllMoneyCents(state), moneyBefore, 'first blocked turn must conserve money');
-  assert.ok(
+  assert.equal(
     ledger1.some((t) => t.reason.startsWith(`co_invest:staged:${c.id}:`)),
-    'first blocked turn should collect co-investment before discovering steel deficit'
+    false,
+    'blocked staged open must check real materials before collecting co-investment'
   );
-  assert.ok(
+  assert.equal(
     ledger1.some((t) => t.reason.startsWith(`co_invest_rollback:staged:${c.id}:`)),
-    'first blocked turn should roll back unspent co-investment'
+    false,
+    'blocked staged open must not collect-and-rollback co-investment while steel is unavailable'
   );
   assert.equal(c.coInvestMaterialBlockedResource, 'steel', 'blocked staged open must remember steel deficit');
 
@@ -14085,5 +14088,275 @@ test('pricing ignores affordability deficit and reacts only to real private-ware
   assert.ok(
     getCityMarketPriceCents(privateEmpty.city, 'food') > baseFood,
     'real private-warehouse physical shortage must raise price'
+  );
+});
+
+test('regression: site road is not planned without realistic steel for the subsequent mine open', () => {
+  const { state, city, ironTile } = setupIronStagedOpenScenario(5101, {
+    ironStock: 0,
+    ironAvgCons: 20,
+    ironPriceMult: 1.5,
+    publicSteel: 0,
+    withWorkingMill: true,
+  });
+  const faction = state.currentFaction;
+  state.treasuryCents[faction] = 5_000_000;
+  // Partial private steel exists, but it cannot cover the full iron-mine opening step.
+  const ironSteelNeed = computeAssetMaterialCost(
+    'iron',
+    hexOpenTotalCostCents('iron', 0).starterUnits,
+    true,
+    0,
+    1
+  ).steel;
+  setPrivateStockTotal(city, 'steel', Math.max(1, Math.floor(ironSteelNeed * 0.5)));
+  syncDisplayCreditsFromCents(state);
+  const plan = planCityEconomy(state, city, {
+    profile: 'public',
+    allowStateInvestment: true,
+    turn: state.turn,
+  });
+  assert.equal(
+    plan.options.some(
+      (o) =>
+        o.kind === 'road' &&
+        o.targetSector === 'iron' &&
+        o.tile?.x === ironTile.x &&
+        o.tile?.y === ironTile.y
+    ),
+    false,
+    'road to a resource site must not be generated when steel cannot cover the follow-up mine open'
+  );
+  assert.equal(
+    plan.chosen.some((o) => o.kind === 'road' && o.targetSector === 'iron'),
+    false,
+    'road to a resource site must not be chosen without realistic steel for the mine open'
+  );
+});
+
+test('regression: steel_mill waiting disconnected redirects open to the already connected coal/iron site', () => {
+  const { state, city, ironTile } = setupIronStagedOpenScenario(5102, {
+    ironStock: 0,
+    ironAvgCons: 20,
+    ironPriceMult: 1.5,
+    publicSteel: 200,
+    withWorkingMill: true,
+  });
+  const faction = state.currentFaction;
+  state.treasuryCents[faction] = 5_000_000;
+  for (const t of state.tiles) {
+    if (t !== ironTile) t.deposit = null;
+  }
+  state.roadEdges = state.roadEdges ?? {};
+  const road = findRoadConnectionPlan(state, ironTile.x, ironTile.y, city.owner, 1);
+  assert.equal(road.connected, true, 'precondition: iron site road path must exist');
+  for (let i = 1; i < road.pathTiles.length; i++) {
+    const a = road.pathTiles[i - 1];
+    const b = road.pathTiles[i];
+    setRoadEdgeTier(state.roadEdges, a.x, a.y, b.x, b.y, 1);
+  }
+  city.steelChainOpenBlockReason = 'disconnected: steel_mill не открыт: цепочка железа/угля не подключена к логистике';
+  syncDisplayCreditsFromCents(state);
+  const plan = planCityEconomy(state, city, {
+    profile: 'public',
+    allowStateInvestment: true,
+    turn: state.turn,
+  });
+  const ironOpen = plan.chosen.find(
+    (o) => o.kind === 'open' && o.sector === 'iron' && o.owner === 'state'
+  );
+  assert.ok(ironOpen, `expected connected iron open while steel_mill waits disconnected; rejected=${plan.rejected.map((r) => `${r.id}:${r.reason}`).join(',')}`);
+  assert.equal(ironOpen!.tile?.x, ironTile.x, 'open must be redirected to the road-connected iron site x');
+  assert.equal(ironOpen!.tile?.y, ironTile.y, 'open must be redirected to the road-connected iron site y');
+  assert.equal(ironOpen!.pendingTarget, true, 'redirected connected site open must be prioritized as a pending target');
+});
+
+test('regression: failed private expansion immediately returns assetBuffer to owner investPool instead of idle timeout', () => {
+  const state = makeStartedTestState(5103);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  city.pop = 12_000;
+  city.civTier = 1;
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  setPrivateStockTotal(city, 'food', 0);
+  setPrivateStockTotal(city, 'water', 500);
+  setPrivateStockTotal(city, 'fuel', 300);
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 10_000;
+  cls.specialists.pop = 1_000;
+  cls.elites.pop = 1_000;
+  cls.workers.walletCents = 500_000;
+  cls.specialists.walletCents = 500_000;
+  cls.elites.walletCents = 500_000;
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.investPoolCents = 2_000_000;
+  syncCityLegacyMirrors(city);
+  const cityKey = hexKey(city.x, city.y);
+  const farm: PropertyAsset = {
+    id: 'buffer-rollback-farm',
+    cityId: city.id,
+    hexId: cityKey,
+    sector: 'farm',
+    units: 10,
+    hardCap: 200,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 80_000,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 80_000 },
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 200_000 },
+    lastRevenueCents: 100_000,
+    lastOperatingCostCents: 1_000,
+    lastOutput: 20,
+    lastWorkersAllocated: 10,
+    lastInputRatio: 1,
+    lastDividendCents: 40_000,
+    lastDividendPerUnitCents: 4_000,
+    lastPaybackTurns: 8,
+    lossStreak: 0,
+  };
+  state.assets = [farm];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+  const poolBefore = cls.elites.investPoolCents;
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: false,
+    ledger,
+  });
+  assert.equal(summary.driftCents, 0, 'buffer rollback must preserve 0¢ drift');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'buffer rollback must conserve money');
+  assert.equal(farm.investmentBufferCents, 0, 'failed material expansion must return buffer immediately');
+  assert.ok(cls.elites.investPoolCents > poolBefore, 'returned buffer must go back to owner investPool');
+  assert.ok(
+    ledger.some(
+      (t) =>
+        t.from === `assetBuffer:${farm.id}` &&
+        t.to.startsWith('investPool:') &&
+        t.reason.startsWith('expand_rollback:')
+    ),
+    'buffer return must be recorded as expand_rollback transfer'
+  );
+});
+
+test('regression: water expansion blocked under high demand cover and lossStreak > 0', () => {
+  const state = makeStartedTestState(5104);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  city.pop = 10_000;
+  city.civTier = 1;
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 5_000_000;
+  cls.specialists.investPoolCents = 5_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  syncCityLegacyMirrors(city);
+  setPrivateStockTotal(city, 'water', 5000);
+  setPublicStock(city, 'water', 0);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), water: 10 };
+  const waterAsset: PropertyAsset = {
+    id: 'surplus-loss-water',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'water',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    lastOutput: 10,
+    lastWorkersAllocated: 10,
+    lastInputRatio: 1,
+    lastRevenueCents: 100,
+    lastOperatingCostCents: 5_000,
+    lastDividendCents: 0,
+    lossStreak: 1,
+  };
+  state.assets = [waterAsset];
+  syncDisplayCreditsFromCents(state);
+  const plan = planCityEconomy(state, city, {
+    profile: 'public',
+    allowStateInvestment: true,
+    turn: state.turn,
+  });
+  assert.equal(
+    plan.options.some((o) => o.kind === 'expand' && o.assetId === waterAsset.id),
+    false,
+    'water expansion must not be offered under high cover/loss'
+  );
+  assert.equal(
+    plan.chosen.some((o) => o.kind === 'expand' && o.assetId === waterAsset.id),
+    false,
+    'water expansion must not be chosen under high cover/loss'
+  );
+});
+
+test('regression: optional extra consumption and savings are blocked when income plus wallet cannot cover base basket', () => {
+  const state = makeStartedTestState(5105);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  city.pop = 10_000;
+  city.civTier = 1;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 10_000;
+  cls.workers.walletCents = 0;
+  cls.workers.investPoolCents = 500_000;
+  cls.workers.spendRate = 0.5;
+  cls.specialists.pop = 0;
+  cls.specialists.walletCents = 0;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.pop = 0;
+  cls.elites.walletCents = 0;
+  cls.elites.investPoolCents = 0;
+  syncCityLegacyMirrors(city);
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  setPublicStock(city, 'food', 1000);
+  setPublicStock(city, 'water', 1000);
+  setPublicStock(city, 'goods', 1000);
+  syncDisplayCreditsFromCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+    ledger,
+  });
+  assert.equal(summary.driftCents, 0);
+  assert.equal(cls.workers.lastExtraConsumptionCents, 0, 'uncovered base basket must block extra consumption');
+  assert.equal(
+    ledger.some((t) => t.reason === 'savings:workers' || t.reason === 'reinvest:workers'),
+    false,
+    'uncovered base basket must block savings/reinvest transfers'
   );
 });
