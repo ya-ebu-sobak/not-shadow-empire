@@ -1,9 +1,8 @@
 import { createRng, HEX_SIZE, SQRT3, wrapWorldWidth } from '../game/hexMath';
 import type { GameState } from '../game/types';
 import {
-  circleIntersectsSegments,
+  displaceCircleFromRoadCorridor,
   EMPTY_ROAD_CORRIDOR,
-  getRoadSegmentsNearBounds,
   type RoadCorridorGeometry,
 } from './roadCorridor';
 
@@ -37,7 +36,8 @@ const CHUNK_TARGET_WORLD = 320;
 const CHUNK_PIXEL_SCALE = 2;
 const CHUNK_PAD_PX = 4;
 const TREE_EXTENT = 16 * RADIUS_SCALE;
-const ROAD_CORRIDOR_HALF_WIDTH = 1.6;
+const TREE_MAX_DISPLACEMENT = TREE_EXTENT * 1.5;
+const ROAD_CORRIDOR_HALF_WIDTH = 1.1;
 
 interface ScatterPoint {
   x: number;
@@ -452,12 +452,6 @@ function buildChunk(
   const maxX = ex1 + TREE_EXTENT;
   const minY = ey0 - TREE_EXTENT;
   const maxY = ey1 + TREE_EXTENT;
-  const roadSegments = getRoadSegmentsNearBounds(
-    cache.road,
-    cache.wrapW,
-    { minX, maxX, minY, maxY },
-    ROAD_CORRIDOR_HALF_WIDTH
-  );
 
   const trees: ForestTree[] = [];
   const points = cache.points;
@@ -491,13 +485,21 @@ function buildChunk(
       ? BROADLEAF_CROWN_COUNT + ((p.v * CONIFER_CROWN_COUNT) | 0)
       : (p.v * BROADLEAF_CROWN_COUNT) | 0;
 
-    const clearanceRadius =
-      Math.max(size * 0.5, 8 * RADIUS_SCALE) +
-      2 * RADIUS_SCALE +
-      ROAD_CORRIDOR_HALF_WIDTH;
+    const objectRadius = Math.max(size * 0.5, 8 * RADIUS_SCALE) + 2 * RADIUS_SCALE;
+    const sideHint = Math.floor(p.s * 1000 + p.v * 1000);
     for (let i = 0; i < copies.length; i++) {
-      if (circleIntersectsSegments(roadSegments, copies[i], p.y, clearanceRadius)) continue;
-      trees.push({ x: copies[i], y: p.y, size, crown, dens });
+      const moved = displaceCircleFromRoadCorridor(
+        cache.road,
+        cache.wrapW,
+        copies[i],
+        p.y,
+        objectRadius,
+        ROAD_CORRIDOR_HALF_WIDTH,
+        TREE_MAX_DISPLACEMENT,
+        sideHint
+      );
+      if (!moved.clear || nearestTileForestFrac(cache, moved.x, moved.y) <= 0) continue;
+      trees.push({ x: moved.x, y: moved.y, size, crown, dens });
     }
   }
 

@@ -245,20 +245,166 @@ export function rectIntersectsSegments(
   return segments.some((segment) => segmentIntersectsRect(segment, left, top, right, bottom));
 }
 
-export function rectIntersectsRoadCorridor(
+export interface RoadDisplacement {
+  x: number;
+  y: number;
+  clear: boolean;
+}
+
+function closestPointOnSegment(
+  x: number,
+  y: number,
+  segment: RoadCorridorSegment
+): { x: number; y: number } {
+  const dx = segment.x2 - segment.x1;
+  const dy = segment.y2 - segment.y1;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq <= 1e-12) return { x: segment.x1, y: segment.y1 };
+  const t = Math.max(
+    0,
+    Math.min(1, ((x - segment.x1) * dx + (y - segment.y1) * dy) / lengthSq)
+  );
+  return { x: segment.x1 + t * dx, y: segment.y1 + t * dy };
+}
+
+function segmentsForDisplacement(
+  geometry: RoadCorridorGeometry,
+  wrapW: number,
+  x: number,
+  y: number,
+  extent: number
+): readonly RoadCorridorSegment[] {
+  return getRoadSegmentsNearBounds(
+    geometry,
+    wrapW,
+    { minX: x - extent, maxX: x + extent, minY: y - extent, maxY: y + extent }
+  );
+}
+
+export function circleIntersectsRoadCorridor(
+  geometry: RoadCorridorGeometry,
+  wrapW: number,
+  x: number,
+  y: number,
+  objectRadius: number,
+  roadPadding: number
+): boolean {
+  const radius = objectRadius + roadPadding;
+  const segments = segmentsForDisplacement(geometry, wrapW, x, y, radius + 1);
+  return circleIntersectsSegments(segments, x, y, radius);
+}
+
+export function displaceCircleFromRoadCorridor(
+  geometry: RoadCorridorGeometry,
+  wrapW: number,
+  x: number,
+  y: number,
+  objectRadius: number,
+  roadPadding: number,
+  maxDistance: number,
+  sideHint = 0
+): RoadDisplacement {
+  const radius = objectRadius + roadPadding;
+  const segments = segmentsForDisplacement(
+    geometry,
+    wrapW,
+    x,
+    y,
+    maxDistance + radius + 1
+  );
+  if (segments.length === 0) return { x, y, clear: true };
+
+  let cx = x;
+  let cy = y;
+  for (let iteration = 0; iteration < 6; iteration++) {
+    let moved = false;
+    for (const segment of segments) {
+      const closest = closestPointOnSegment(cx, cy, segment);
+      const dx = cx - closest.x;
+      const dy = cy - closest.y;
+      const distance = Math.hypot(dx, dy);
+      if (distance >= radius) continue;
+
+      let nx: number;
+      let ny: number;
+      if (distance > 1e-6) {
+        nx = dx / distance;
+        ny = dy / distance;
+      } else {
+        const sx = segment.x2 - segment.x1;
+        const sy = segment.y2 - segment.y1;
+        const length = Math.hypot(sx, sy) || 1;
+        const side = sideHint % 2 === 0 ? 1 : -1;
+        nx = (-sy / length) * side;
+        ny = (sx / length) * side;
+      }
+
+      const push = radius - distance + 0.02;
+      cx += nx * push;
+      cy += ny * push;
+      moved = true;
+      if (Math.hypot(cx - x, cy - y) > maxDistance) return { x: cx, y: cy, clear: false };
+    }
+    if (!moved) return { x: cx, y: cy, clear: true };
+  }
+
+  return { x: cx, y: cy, clear: !circleIntersectsSegments(segments, cx, cy, radius) };
+}
+
+export function displaceRectFromRoadCorridor(
   geometry: RoadCorridorGeometry,
   wrapW: number,
   x: number,
   y: number,
   w: number,
   h: number,
-  padding = 0
-): boolean {
-  const segments = getRoadSegmentsNearBounds(
-    geometry,
-    wrapW,
-    { minX: x, maxX: x + w, minY: y, maxY: y + h },
-    padding
-  );
-  return rectIntersectsSegments(segments, x, y, w, h, padding);
+  roadPadding: number,
+  maxDistance: number,
+  sideHint = 0
+): RoadDisplacement {
+  const extent = maxDistance + Math.hypot(w, h) * 0.5 + roadPadding + 1;
+  const segments = segmentsForDisplacement(geometry, wrapW, x + w * 0.5, y + h * 0.5, extent);
+  if (segments.length === 0) return { x, y, clear: true };
+
+  let rx = x;
+  let ry = y;
+  for (let iteration = 0; iteration < 6; iteration++) {
+    let moved = false;
+    for (const segment of segments) {
+      if (!rectIntersectsSegments([segment], rx, ry, w, h, roadPadding)) continue;
+
+      const centerX = rx + w * 0.5;
+      const centerY = ry + h * 0.5;
+      const closest = closestPointOnSegment(centerX, centerY, segment);
+      const sx = segment.x2 - segment.x1;
+      const sy = segment.y2 - segment.y1;
+      const length = Math.hypot(sx, sy) || 1;
+      let nx = -sy / length;
+      let ny = sx / length;
+      const signedDistance = (centerX - closest.x) * nx + (centerY - closest.y) * ny;
+      const side =
+        Math.abs(signedDistance) > 1e-6
+          ? Math.sign(signedDistance)
+          : sideHint % 2 === 0
+            ? 1
+            : -1;
+      nx *= side;
+      ny *= side;
+
+      const projection = Math.abs(nx) * w * 0.5 + Math.abs(ny) * h * 0.5;
+      const currentDistance = (centerX - closest.x) * nx + (centerY - closest.y) * ny;
+      const push = Math.max(0.05, projection + roadPadding - currentDistance + 0.02);
+      rx += nx * push;
+      ry += ny * push;
+      moved = true;
+      if (Math.hypot(rx - x, ry - y) > maxDistance) return { x: rx, y: ry, clear: false };
+    }
+    if (!moved) return { x: rx, y: ry, clear: true };
+  }
+
+  return {
+    x: rx,
+    y: ry,
+    clear: !rectIntersectsSegments(segments, rx, ry, w, h, roadPadding),
+  };
 }

@@ -10,11 +10,9 @@ import {
 } from '../game/hexMath';
 import type { GameState, HexTile } from '../game/types';
 import {
-  circleIntersectsSegments,
+  circleIntersectsRoadCorridor,
+  displaceRectFromRoadCorridor,
   EMPTY_ROAD_CORRIDOR,
-  getRoadSegmentsNearBounds,
-  rectIntersectsRoadCorridor,
-  rectIntersectsSegments,
   type RoadCorridorGeometry,
 } from './roadCorridor';
 
@@ -87,8 +85,9 @@ const CHUNK_TARGET_WORLD = 256;
 const CHUNK_PIXEL_SCALE = 3;
 const CHUNK_PAD_PX = 4;
 const WATER_MASK_SCALE = 2;
-const ROAD_CORRIDOR_HALF_WIDTH = 2.8;
-const RUIN_ROAD_CLEARANCE = ROAD_CORRIDOR_HALF_WIDTH + SHADOW_OFFSET + LOT_HALF_GAP;
+const ROAD_CORRIDOR_HALF_WIDTH = 1.2;
+const RUIN_ROAD_CLEARANCE = ROAD_CORRIDOR_HALF_WIDTH + SHADOW_OFFSET;
+const RUIN_MAX_DISPLACEMENT = HEX_SIZE * 0.5;
 
 // Exact terrainRenderer.ts shoreline constants (ref R=48 coordinate space)
 const REF_R = 48;
@@ -280,8 +279,7 @@ function generateMapBuildings(
   chunkCols: number,
   chunkRows: number,
   chunkW: number,
-  chunkH: number,
-  road: RoadCorridorGeometry
+  chunkH: number
 ): {
   bX: Float32Array;
   bY: Float32Array;
@@ -367,31 +365,14 @@ function generateMapBuildings(
         const nearest = findNearestHexWrapped(mx, my, width, height, wrapW);
         if (!nearest) continue;
 
-        const rank = rng();
-        const edge = edgeNoise(mx, my);
-        const buildingSeed = ((rng() * 0xffffffff) >>> 0) || 1;
-        if (
-          rectIntersectsRoadCorridor(
-            road,
-            wrapW,
-            lot.x,
-            lot.y,
-            lot.w,
-            lot.h,
-            RUIN_ROAD_CLEARANCE
-          )
-        ) {
-          continue;
-        }
-
         const bi = xs.length;
         xs.push(lot.x);
         ys.push(lot.y);
         ws.push(lot.w);
         hs.push(lot.h);
-        ranks.push(rank);
-        edges.push(edge);
-        seeds.push(buildingSeed);
+        ranks.push(rng());
+        edges.push(edgeNoise(mx, my));
+        seeds.push(((rng() * 0xffffffff) >>> 0) || 1);
         hexIdxs.push(nearest.idx);
 
         if (nearest.dist2 < hexCoreDist2[nearest.idx]) {
@@ -975,16 +956,10 @@ function buildChunk(
   const ey0 = y0 - CHUNK_PAD_PX / sy;
   const ey1 = y1 + CHUNK_PAD_PX / sy;
 
-  const minX = ex0 - MAX_GROUND_EXTENT;
-  const maxX = ex1 + MAX_GROUND_EXTENT;
-  const minY = ey0 - MAX_GROUND_EXTENT;
-  const maxY = ey1 + MAX_GROUND_EXTENT;
-  const roadSegments = getRoadSegmentsNearBounds(
-    cache.road,
-    cache.wrapW,
-    { minX, maxX, minY, maxY },
-    RUIN_ROAD_CLEARANCE
-  );
+  const minX = ex0 - MAX_GROUND_EXTENT - RUIN_MAX_DISPLACEMENT;
+  const maxX = ex1 + MAX_GROUND_EXTENT + RUIN_MAX_DISPLACEMENT;
+  const minY = ey0 - MAX_GROUND_EXTENT - RUIN_MAX_DISPLACEMENT;
+  const maxY = ey1 + MAX_GROUND_EXTENT + RUIN_MAX_DISPLACEMENT;
 
   let isWaterAt: ((xw: number, yw: number) => boolean) | null = null;
   if (hasCoastalRuin) {
@@ -1056,26 +1031,33 @@ function buildChunk(
           if (buildingTouchesWater(bx, by, bw, bh, isWaterAt)) continue;
         }
 
+        const moved = displaceRectFromRoadCorridor(
+          cache.road,
+          cache.wrapW,
+          drawX,
+          by,
+          bw,
+          bh,
+          RUIN_ROAD_CLEARANCE,
+          RUIN_MAX_DISPLACEMENT,
+          cache.bSeed[bi]
+        );
+        if (!moved.clear) continue;
         if (
-          rectIntersectsSegments(
-            roadSegments,
-            drawX,
-            by,
-            bw,
-            bh,
-            RUIN_ROAD_CLEARANCE
-          )
+          isWaterAt &&
+          (cache.coastalMask[baseHexIdx] || hasCoastalRuin) &&
+          buildingTouchesWater(moved.x, moved.y, bw, bh, isWaterAt)
         ) {
           continue;
         }
 
         visibleBuildings.push({
-          x: drawX,
-          y: by,
+          x: moved.x,
+          y: moved.y,
           w: bw,
           h: bh,
-          mx: drawMx,
-          my,
+          mx: moved.x + bw * 0.5,
+          my: moved.y + bh * 0.5,
           seed: cache.bSeed[bi],
           keepProb,
         });
@@ -1137,11 +1119,13 @@ function buildChunk(
       const rx = b.mx + Math.cos(ang) * dist - sz * 0.5;
       const ry = b.my + Math.sin(ang) * dist - sz * 0.5;
       if (
-        circleIntersectsSegments(
-          roadSegments,
+        circleIntersectsRoadCorridor(
+          cache.road,
+          cache.wrapW,
           rx + sz * 0.5,
           ry + sz * 0.5,
-          sz * 0.5 + RUIN_ROAD_CLEARANCE
+          sz * 0.5,
+          ROAD_CORRIDOR_HALF_WIDTH
         )
       ) {
         continue;
@@ -1192,30 +1176,11 @@ export function syncRuinLayerCache(
   const height = state.height;
 
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
-    if (prev.road.signature !== road.signature) {
-      const geom = generateMapBuildings(
-        seed,
-        width,
-        height,
-        prev.wrapW,
-        prev.mapH,
-        prev.chunkCols,
-        prev.chunkRows,
-        prev.chunkW,
-        prev.chunkH,
-        road
-      );
-      const dyn = buildDynamicState(state, { ...prev, ...geom });
-      return {
-        ...prev,
-        tilesRef: state.tiles,
-        ...geom,
-        ...dyn,
-        road,
-        chunks: new Map(),
-      };
+    const roadChanged = prev.road.signature !== road.signature;
+    if (prev.tilesRef === state.tiles) {
+      if (!roadChanged) return prev;
+      return { ...prev, road, chunks: new Map() };
     }
-    if (prev.tilesRef === state.tiles) return prev;
 
     let waterChanged = false;
     let ruinsChanged = false;
@@ -1239,7 +1204,7 @@ export function syncRuinLayerCache(
         ...prev,
         tilesRef: state.tiles,
         road,
-        chunks: prev.chunks,
+        chunks: roadChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1264,7 +1229,7 @@ export function syncRuinLayerCache(
         ratio,
         dryCoreBuilding,
         road,
-        chunks: prev.chunks,
+        chunks: roadChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1274,7 +1239,7 @@ export function syncRuinLayerCache(
       tilesRef: state.tiles,
       ...dyn,
       road,
-      chunks: prev.chunks,
+      chunks: roadChanged ? new Map() : prev.chunks,
     };
   }
 
@@ -1294,8 +1259,7 @@ export function syncRuinLayerCache(
     chunkCols,
     chunkRows,
     chunkW,
-    chunkH,
-    road
+    chunkH
   );
   const dyn = buildDynamicState(state, {
     seed,
