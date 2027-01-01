@@ -1,5 +1,6 @@
 import { buildStylizedTerrainCache } from './terrainRenderer';
 import type { PolyLineSeg } from './terrainRenderer';
+import type { LiquidKind, PlanetVisualTheme } from '../game/types';
 
 interface TerrainWorkerRequest {
   key: string;
@@ -7,6 +8,10 @@ interface TerrainWorkerRequest {
   height: number;
   seed: number;
   terrain: Uint8Array;
+  cover?: Uint8Array;
+  frozen?: Uint8Array;
+  liquidKind?: LiquidKind;
+  theme?: PlanetVisualTheme;
 }
 
 interface TerrainWorkerResponse {
@@ -31,12 +36,19 @@ const workerScope = self as unknown as {
 workerScope.onmessage = (event) => {
   const request = event.data;
   try {
-    const tiles = Array.from(request.terrain, (terrain) => ({ terrain }));
+    const coverNames = ['none', 'forest', 'swamp', 'arid', 'ice'] as const;
+    const tiles = Array.from(request.terrain, (terrain, i) => ({
+      terrain,
+      cover: coverNames[request.cover?.[i] ?? 0] ?? 'none',
+      frozen: Boolean(request.frozen?.[i]),
+    }));
     const state = {
       width: request.width,
       height: request.height,
       config: { seed: request.seed },
       tiles,
+      theme: request.theme,
+      liquidKind: request.liquidKind,
     };
     const cache = buildStylizedTerrainCache(state, request.key);
     const toBitmap = (canvas: HTMLCanvasElement | OffscreenCanvas | ImageBitmap): ImageBitmap => {

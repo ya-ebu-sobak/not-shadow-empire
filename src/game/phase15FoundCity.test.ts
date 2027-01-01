@@ -54,7 +54,8 @@ function setStateQty(city: City, resource: keyof City['warehouse'], qty: number)
 function findFoundTile(state: GameState, faction: number, minDist = 4): ReturnType<() => GameState['tiles'][number]> {
   const tile = state.tiles.find(
     (t) =>
-      [1, 2, 3, 5].includes(t.terrain) &&
+      (t.terrain === 1 || t.terrain === 2) &&
+      t.cover !== 'ice' &&
       state.cities.every((c) => hexDistance(c.x, c.y, t.x, t.y, state.width) >= minDist) &&
       state.villages.every((v) => hexDistance(v.x, v.y, t.x, t.y, state.width) >= 2) &&
       !state.assets.some((a) => a.hexId === hexKey(t.x, t.y) && (a.units ?? 0) > 0)
@@ -68,6 +69,7 @@ function prepareFoundCityState(seed = 42) {
   const state = makeBaseState(seed);
   const cap = state.cities.find((c) => c.owner === 0 && c.isCapital)!;
   const tile = findFoundTile(state, 0);
+  state.treasuryCents[0] = 5_000_000;
   setStateQty(cap, 'steel', 200);
   setStateQty(cap, 'food', 200);
   setStateQty(cap, 'water', 200);
@@ -90,7 +92,7 @@ function findTileDistanceFromSet(
   anchor?: { x: number; y: number; min: number; max: number }
 ) {
   return state.tiles.find((t) => {
-    if (![1, 2, 3, 5].includes(t.terrain)) return false;
+    if ((t.terrain !== 1 && t.terrain !== 2) || t.cover === 'ice') return false;
     if (state.cities.some((c) => hexDistance(c.x, c.y, t.x, t.y, state.width) < minFromAllCities)) return false;
     if (state.assets.some((a) => a.hexId === hexKey(t.x, t.y) && (a.units ?? 0) > 0)) return false;
     if (anchor) {
@@ -186,7 +188,9 @@ test('phase 1.5 validity = preview = fact, invalid placements are rejected with 
   assert.ok(donorPopBefore > 0);
 
   // Invalid placements.
-  const neutralTile = state.tiles.find((t) => t.owner !== 0 && [1, 2, 3, 5].includes(t.terrain))!;
+  const neutralTile = state.tiles.find(
+    (t) => t.owner !== 0 && (t.terrain === 1 || t.terrain === 2)
+  )!;
   assert.equal(evaluateFoundCity(state, 0, neutralTile.x, neutralTile.y).ok, false);
   const cityTile = state.tiles[cap.y * state.width + cap.x];
   assert.equal(evaluateFoundCity(state, 0, cityTile.x, cityTile.y).ok, false);
@@ -456,7 +460,11 @@ test('phase 1.5 protected region reassignment keeps assets/core and preview matc
   const tile2 = findFoundTile(current, 0, 4);
   tile2.road = 1;
   for (const t of current.tiles) {
-    if (t.owner !== 0 && hexDistance(t.x, t.y, tile2.x, tile2.y, current.width) === 2 && [1, 2, 3, 5].includes(t.terrain)) {
+    if (
+      t.owner !== 0 &&
+      hexDistance(t.x, t.y, tile2.x, tile2.y, current.width) === 2 &&
+      (t.terrain === 1 || t.terrain === 2)
+    ) {
       t.owner = 0;
     }
   }
@@ -635,9 +643,9 @@ test('phase 1.5 synthetic runtime catalog entry works in command and AI planner;
   (FOUND_CITY_ENTRIES as Record<string, FoundCityEntry>).synthetic_outpost = synthetic;
   try {
     const state = makeBaseState(42);
-    const cap = state.cities.find((c) => c.owner === 1)!;
-    state.players[1].isAI = true;
-    const tile = findFoundTile(state, 1);
+    const cap = state.cities.find((c) => c.owner === 0 && c.isCapital)!;
+    state.treasuryCents[0] = 5_000_000;
+    const tile = findFoundTile(state, 0);
     setStateQty(cap, 'steel', 100);
     setStateQty(cap, 'food', 100);
     setStateQty(cap, 'water', 100);
@@ -676,9 +684,9 @@ test('phase 1.5 synthetic runtime catalog entry works in command and AI planner;
     });
     assert.equal(neutralPlan.options.some((o) => o.kind === 'foundCity'), false);
 
-    const preview = evaluateFoundCity(state, 1, tile.x, tile.y, 'synthetic_outpost');
+    const preview = evaluateFoundCity(state, 0, tile.x, tile.y, 'synthetic_outpost');
     assert.equal(preview.ok, true, preview.reason);
-    const startedRes = executeEconomicCommand(state, 1, {
+    const startedRes = executeEconomicCommand(state, 0, {
       type: 'FOUND_CITY',
       x: tile.x,
       y: tile.y,
@@ -688,9 +696,9 @@ test('phase 1.5 synthetic runtime catalog entry works in command and AI planner;
     const started = startedRes.state;
     assert.equal(started.foundCityProjects?.length, 1);
     assert.equal(started.foundCityProjects![0].turnsTotal, 1);
-    const completed = completeProject(started, 1, 1);
+    const completed = completeProject(started, 0, 1);
     const city = completed.cities.find((c) => c.x === tile.x && c.y === tile.y)!;
-    assert.equal(city.owner, 1);
+    assert.equal(city.owner, 0);
     assert.equal(city.pop, 1000);
   } finally {
     delete (FOUND_CITY_ENTRIES as Record<string, FoundCityEntry>).synthetic_outpost;
@@ -726,37 +734,36 @@ test('phase 1.5 player reducer / command / AI intent parity', () => {
   assert.equal(cancelIntent.ok, true);
   assert.deepEqual(cancelIntent.state, cancelReducer);
 
-  // Public AI planner execution path uses the same command and produces identical state.
-  const aiState = makeBaseState(42);
-  aiState.players[1].isAI = true;
-  aiState.currentFaction = 1;
-  const aiCap = aiState.cities.find((c) => c.owner === 1)!;
-  const aiTile = findFoundTile(aiState, 1);
-  setStateQty(aiCap, 'steel', 200);
-  setStateQty(aiCap, 'food', 200);
-  setStateQty(aiCap, 'water', 200);
-  const plan = planCityEconomy(aiState, aiCap, {
+  // Public planner execution path uses the same command and produces identical state.
+  const plannerState = makeBaseState(42);
+  plannerState.treasuryCents[0] = 5_000_000;
+  const plannerCap = plannerState.cities.find((c) => c.owner === 0 && c.isCapital)!;
+  findFoundTile(plannerState, 0);
+  setStateQty(plannerCap, 'steel', 200);
+  setStateQty(plannerCap, 'food', 200);
+  setStateQty(plannerCap, 'water', 200);
+  const plan = planCityEconomy(plannerState, plannerCap, {
     profile: 'public',
     allowStateInvestment: true,
-    turn: aiState.turn,
+    turn: plannerState.turn,
   });
   const chosen = plan.chosen.find((o) => o.kind === 'foundCity');
   assert.ok(chosen && chosen.tile && chosen.entryId);
-  assert.ok((aiState.aiDecisionJournal ?? []).length >= 0);
-  const aiResult = executeEconomicCommand(aiState, 1, {
+  assert.ok((plannerState.aiDecisionJournal ?? []).length >= 0);
+  const plannerResult = executeEconomicCommand(plannerState, 0, {
     type: 'FOUND_CITY',
     x: chosen!.tile!.x,
     y: chosen!.tile!.y,
     entryId: chosen!.entryId,
   });
-  assert.equal(aiResult.ok, true);
-  const playerEquivalent = gameReducer(aiState, {
+  assert.equal(plannerResult.ok, true);
+  const playerEquivalent = gameReducer(plannerState, {
     type: 'FOUND_CITY',
     x: chosen!.tile!.x,
     y: chosen!.tile!.y,
     entryId: chosen!.entryId,
   });
-  assert.deepEqual(aiResult.state, playerEquivalent);
+  assert.deepEqual(plannerResult.state, playerEquivalent);
 });
 
 test('founded city builds roads to starter assets and has no heatingFuelDeaths on the next turn', () => {
@@ -767,6 +774,9 @@ test('founded city builds roads to starter assets and has no heatingFuelDeaths o
 
   const clearTileForRoad = (t: GameState['tiles'][number]) => {
     t.terrain = 1;
+    t.cover = 'none';
+    t.fertility = 1;
+    t.frozen = false;
     t.owner = 0;
     t.regionCityId = null;
     t.buildings = [];

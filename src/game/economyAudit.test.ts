@@ -60,6 +60,7 @@ import {
   unitCostCents,
 } from './constants';
 import { computeUnitReach, getUnitStepCost, isTileNearRoad } from './movement';
+import { getTileMoveCost, isForestTile } from './terrainModel';
 import {
   balanceCityStartingEconomy,
   canOpenSteelMill,
@@ -714,7 +715,7 @@ test('faction energy breakdown includes PropertyAsset producers and sinks', () =
   city.privateEco.citizenCreditsCents = 100000;
   city.privateEco.regionalPoolCents = 100000;
   state.treasuryCents[faction] = 100000;
-  const forestTile = state.tiles.find((t) => t.terrain === 2 && (t.owner === faction || t.owner === -1))!;
+  const forestTile = state.tiles.find((t) => isForestTile(t) && (t.owner === faction || t.owner === -1))!;
   forestTile.owner = faction;
   forestTile.forestMaxTimber = 10000;
   forestTile.forestTimber = 10000;
@@ -1959,6 +1960,9 @@ test('recycler extracts per-resource units independently using configurable outp
   const tile = state.tiles[city.y * state.width + city.x];
   state.villages = [];
   city.pop = 10000;
+  for (const t of state.tiles) {
+    if (t !== tile) t.ruins = null;
+  }
   setPublicStock(city, 'water', 0);
   setPrivateStockTotal(city, 'water', 0);
   setPublicStock(city, 'fuel', 0);
@@ -2027,6 +2031,9 @@ test('recycler heats on all civ tiers only while ruins have fuel, conserves mone
     const tile = state.tiles[city.y * state.width + city.x];
     state.villages = [];
     city.pop = 12000;
+    for (const t of state.tiles) {
+      if (t !== tile) t.ruins = null;
+    }
     city.buildings = {
       housing: 2,
       hospital: 1,
@@ -2126,7 +2133,10 @@ test('balanceCityStartingEconomy stops within iteration cap, enforces survival-o
       t.deposit = null;
       t.buildings = [];
       t.road = 0;
-      t.terrain = t.x === poorCity.x && t.y === poorCity.y ? 1 : 5; // desert ring around capital
+      const isCapitalTile = t.x === poorCity.x && t.y === poorCity.y;
+      t.terrain = 1;
+      t.cover = isCapitalTile ? 'none' : 'arid'; // arid ring around capital
+      t.fertility = isCapitalTile ? 1 : 0.3;
     }
   }
   poor.roadEdges = {};
@@ -2167,11 +2177,12 @@ test('balanceCityStartingEconomy stops within iteration cap, enforces survival-o
       [1, 1],
       [2, 2],
     ] as const) {
-      const setup = createSetupState();
-      setup.config.seed = seed;
-      setup.config.climate = climate;
-      setup.config.water = water;
-      setup.config.debugLogEnabled = true;
+      const setup = gameReducer(createSetupState(), {
+        type: 'UPDATE_CONFIG',
+        patch: { seed, climate, water, debugLogEnabled: true },
+      });
+      const preExistingRoadEdges = { ...(setup.roadEdges ?? {}) };
+      const preExistingTiles = setup.tiles;
       const state = startGameState(setup);
       for (const cap of state.cities.filter((c) => c.isCapital)) {
         const capAssets = state.assets.filter((a) => a.cityId === cap.id && a.units > 0);
@@ -2204,9 +2215,13 @@ test('balanceCityStartingEconomy stops within iteration cap, enforces survival-o
         for (const t of state.tiles) {
           if (hexDistance(cap.x, cap.y, t.x, t.y, state.width) !== 1) continue;
           const hasRoad = t.road > 0 || getRoadEdgeTier(state.roadEdges, cap.x, cap.y, t.x, t.y) > 0;
+          const preExisting =
+            getRoadEdgeTier(preExistingRoadEdges, cap.x, cap.y, t.x, t.y) > 0 ||
+            (preExistingTiles[t.y * state.width + t.x]?.road ?? 0) > 0;
+          const isFoodWater = foodWaterHexes.has(hexKey(t.x, t.y));
           assert.equal(
             hasRoad,
-            foodWaterHexes.has(hexKey(t.x, t.y)),
+            isFoodWater || preExisting,
             `seed ${seed} ${cap.id}: road mismatch on neighbor (${t.x},${t.y})`
           );
         }
@@ -3295,7 +3310,7 @@ test('subsistenceCovered unemployed are excluded from market consumption, state_
 
 test('forest timber reserves initialize with edge/interior scaling (~10k avg) and regen 0.5% only when > 0', () => {
   const state = makeStartedTestState(888);
-  const forestTiles = state.tiles.filter((t) => t.terrain === 2);
+  const forestTiles = state.tiles.filter((t) => isForestTile(t));
   assert.ok(forestTiles.length > 0, 'map must have forest tiles');
   const avg = forestTiles.reduce((s, t) => s + (t.forestMaxTimber ?? 0), 0) / forestTiles.length;
   assert.ok(avg > 5000 && avg < 15000, `expected average forest reserve around 5k-15k, got ${avg}`);
@@ -3333,7 +3348,7 @@ test('wood_power and charcoal_kiln require forest outside city, scale radius by 
   assert.equal(getWoodAssetRadius(25), 2);
 
   // Pick a forest tile and its neighbor forest tile
-  const center = state.tiles.find((t) => t.terrain === 2)!;
+  const center = state.tiles.find((t) => isForestTile(t))!;
   center.owner = faction;
   center.forestMaxTimber = 10000;
   center.forestTimber = 100;
@@ -3343,7 +3358,8 @@ test('wood_power and charcoal_kiln require forest outside city, scale radius by 
       Math.abs(t.x - center.x) <= 1 &&
       Math.abs(t.y - center.y) <= 1
   )!;
-  neighbor.terrain = 2;
+  neighbor.terrain = 1;
+  neighbor.cover = 'forest';
   neighbor.owner = faction;
   neighbor.forestMaxTimber = 10000;
   neighbor.forestTimber = 500;
@@ -3358,7 +3374,7 @@ test('wood_power and charcoal_kiln require forest outside city, scale radius by 
 
   // Zero out all forest tiles in radius 0 and verify charcoal_kiln auto-destroys with zero drift
   for (const t of state.tiles) {
-    if (t.terrain === 2) t.forestTimber = 0;
+    if (isForestTile(t)) t.forestTimber = 0;
   }
   state.assets = [
     {
@@ -3446,7 +3462,7 @@ test('isTileNearRoad detects road adjacency within radius 1 without giving a spe
 
   // Speed cost for entering offTile with no road edge remains plain terrain cost (no buff).
   const costPlain = getUnitStepCost(adjTile, offTile, state.roadEdges);
-  assert.equal(costPlain, TERRAIN_MOVE_COST[offTile.terrain], 'road-adjacent tile must not receive a road speed buff');
+  assert.equal(costPlain, getTileMoveCost(offTile), 'road-adjacent tile must not receive a road speed buff');
 });
 
 test('starting logistics demand accounts for stationed units and dirt-road decay', () => {
@@ -5132,6 +5148,7 @@ test('steel_mill expansion is blocked by low inputRatio, lossStreak > 0, or raw 
 
   setPublicStock(city, 'steel', 500);
   setPrivateStockTotal(city, 'steel', 500);
+  setPublicStock(city, 'iron', 0);
   setPrivateStockTotal(city, 'iron', 0);
   setPrivateStockTotal(city, 'coal', 500);
   city.marketPricesCents!.iron = getBaseMarketPriceCents('iron') + 100; // iron above base -> deficit
@@ -5146,6 +5163,19 @@ test('steel_mill expansion is blocked by low inputRatio, lossStreak > 0, or raw 
   };
 
   state.assets = [
+    {
+      id: 'sm-solar',
+      cityId: city.id,
+      hexId: cityKey,
+      sector: 'solar_panel',
+      units: 60,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lossStreak: 0,
+    },
     {
       id: 'sm-truck',
       cityId: city.id,
@@ -5859,6 +5889,9 @@ test('recycler produces iron from ruins iron reserve and depletes only ruins iro
   const tile = state.tiles[city.y * state.width + city.x];
   state.villages = [];
   city.pop = 10000;
+  for (const t of state.tiles) {
+    if (t !== tile) t.ruins = null;
+  }
   tile.ruins = {
     steel: 20,
     iron: 30,
@@ -5909,10 +5942,11 @@ test('generated ruins contain iron reserves at 150% of steel reserves', () => {
   const state = createSetupState({
     seed: 947,
     size: 0,
+    planetClass: 'terran',
     water: 1,
     climate: 1,
     ruggedness: 1,
-    players: 2,
+    players: 1,
     debugLogEnabled: false,
     noEnemies: false,
     noNeutrals: false,
@@ -6354,6 +6388,68 @@ test('staged construction: active open is co-funded by other classes and dilutes
   assert.equal(asset!.equityCents.workers, 60_000 - coTotal);
 });
 
+test('regression: staged co-investment that completes via internal materials and rolls back surplus does not crash on removed construction', () => {
+  const state = makeStartedTestState(9531);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assets = [];
+  state.pendingAssetOrders = [];
+  state.assetConstructions = [];
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 200_000;
+  cls.elites.investPoolCents = 200_000;
+  syncCityLegacyMirrors(city);
+  for (const owner of ['state', 'workers', 'specialists', 'elites'] as const) {
+    setWarehouseQty(city, 'steel', owner, 0);
+  }
+  setWarehouseQty(city, 'steel', 'workers', toStockUnits(100));
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'solar_panel',
+    hexId: hexKey(cityTile.x, cityTile.y),
+    x: cityTile.x,
+    y: cityTile.y,
+    hardCap: 100,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 60_000,
+    requiredSteelUnits: toStockUnits(10),
+    requiredHitechUnits: 0,
+  });
+  c.downPaymentDone = true;
+
+  const moneyBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  let summary: ReturnType<typeof runCityPropertyTurn> | undefined;
+  assert.doesNotThrow(() => {
+    summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: false,
+      ledger,
+    });
+  });
+  assert.equal(summary!.driftCents, 0, 'rollback after completed construction must keep 0¢ drift');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'rollback after completed construction must conserve money');
+  assert.equal(
+    (state.assetConstructions ?? []).some((item) => item.id === c.id),
+    false,
+    'completed staged construction must be removed'
+  );
+  assert.ok(
+    ledger.some((t) => t.reason.startsWith(`co_invest_rollback:staged:${c.id}:`)),
+    'unspent collected co-investment must be rolled back to contributors'
+  );
+});
+
 test('staged construction: active expansion co-funded by others preserves old equity and adds new shares', () => {
   const state = makeStartedTestState(955);
   state.turn = 12;
@@ -6532,6 +6628,19 @@ test('existing profitable goods factory expands while steel chain is not yet com
   city.marketPrices!.goods = maxGoods / 100;
   state.assets = [
     {
+      id: 'goods-expand-power',
+      cityId: city.id,
+      hexId: cityKey,
+      sector: 'solar_panel',
+      units: 60,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lossStreak: 0,
+    },
+    {
       id: 'goods-expand-iron',
       cityId: city.id,
       hexId: cityKey,
@@ -6601,9 +6710,14 @@ test('steel chain blocker reason ignores a live charcoal_kiln and names the real
   state.villages = [];
   state.assetConstructions = [];
   state.pendingAssetOrders = [];
-  const forestTile = state.tiles.find((t) => t.terrain === 2) ?? state.tiles[city.y * state.width + city.x];
+  const forestTile = state.tiles.find((t) => isForestTile(t)) ?? state.tiles[city.y * state.width + city.x];
   forestTile.owner = faction;
   forestTile.regionCityId = city.id;
+  if (!isForestTile(forestTile)) {
+    forestTile.terrain = 1;
+    forestTile.cover = 'forest';
+    forestTile.fertility = 0.85;
+  }
   forestTile.forestTimber = 10_000;
   forestTile.forestMaxTimber = 10_000;
   const forestKey = hexKey(forestTile.x, forestTile.y);
@@ -7373,7 +7487,9 @@ test('neutral protected asset downsizes and throttles utilization on persistent 
   for (const rk of PHYSICAL_RESOURCE_KEYS) setPrivateStockTotal(neutral, rk, 0);
   setPrivateStockTotal(neutral, 'steel', 100);
   const tile = state.tiles[neutral.y * state.width + neutral.x];
-  tile.terrain = 7; // glacier so glacier_water site is valid
+  tile.terrain = 1;
+  tile.cover = 'ice'; // glacier cover so glacier_water site is valid
+  tile.fertility = 0;
   tile.ruins = null;
 
   const asset: PropertyAsset = {
@@ -8490,7 +8606,9 @@ test('steel chain: private AI can open steel_mill with live iron/kiln and no fre
   city.pop = 15_000;
   city.civTier = 2;
   const cityTile = state.tiles[city.y * state.width + city.x];
-  cityTile.terrain = 2;
+  cityTile.terrain = 1;
+  cityTile.cover = 'forest';
+  cityTile.fertility = 0.85;
   cityTile.forestTimber = 10_000;
   cityTile.forestMaxTimber = 10_000;
   const cls = ensureCityClasses(city);
@@ -8905,9 +9023,7 @@ function setupIronStagedOpenScenario(
     1
   ).steel;
   setPrivateStockTotal(city, 'steel', Math.max(1, Math.ceil(starterSteel * 0.5)));
-  if (params.publicSteel !== undefined) {
-    setPublicStock(city, 'steel', params.publicSteel);
-  }
+  setPublicStock(city, 'steel', params.publicSteel ?? 0);
   setPrivateStockTotal(city, 'iron', params.ironStock);
   setPrivateStockTotal(city, 'coal', 500);
   setPrivateStockTotal(city, 'food', 200);
@@ -10085,8 +10201,7 @@ test('CANCEL_TRAINING refunds popReserved to original source cities and avoids d
   const hostCity = state.cities.find((c) => c.owner === faction)!;
   const secondCity = state.cities.find((c) => c.id !== hostCity.id)!;
   secondCity.owner = faction;
-  const otherFaction = state.players.findIndex((_, idx) => idx !== faction);
-  assert.ok(otherFaction >= 0, 'expected another faction');
+  const otherFaction = -1; // single-player: captured city can belong to a neutral owner
 
   const infModel = state.models.find((m) => m.faction === faction && m.chassis === 'inf')!;
   const trainAmount = Math.max(infModel.fullSize, infModel.step);
@@ -10385,9 +10500,9 @@ test('wood_power with mixed ownership produces energy on the same forest hex as 
 
   // Pick a single forest hex and isolate surrounding tiles from timber so tests are deterministic.
   for (const t of state.tiles) {
-    if (t.terrain === 2) t.forestTimber = 0;
+    if (isForestTile(t)) t.forestTimber = 0;
   }
-  const forestTile = state.tiles.find((t) => t.terrain === 2 && !(t.x === city.x && t.y === city.y))!;
+  const forestTile = state.tiles.find((t) => isForestTile(t) && !(t.x === city.x && t.y === city.y))!;
   forestTile.owner = faction;
   forestTile.forestMaxTimber = 10_000;
   forestTile.forestTimber = 1_000;
@@ -11924,15 +12039,17 @@ test('nearby owned forest prevents false steel-chain no-forest block reason', ()
   state.pendingAssetOrders = [];
   const cityKey = `${city.x},${city.y}`;
   for (const t of state.tiles) {
-    if (t.terrain === 2) t.forestTimber = 0;
+    if (isForestTile(t)) t.forestTimber = 0;
     if (t.deposit?.type === 'coal') t.deposit = null;
   }
   const neighborCoord = getNeighbors(city.x, city.y, state.width, state.height).find(([nx, ny]) => {
     const t = state.tiles[ny * state.width + nx];
-    return Boolean(t && t.terrain !== 0 && t.terrain !== 7);
+    return Boolean(t && t.terrain !== 0 && t.cover !== 'ice');
   })!;
   const forestTile = state.tiles[neighborCoord[1] * state.width + neighborCoord[0]];
-  forestTile.terrain = 2;
+  forestTile.terrain = 1;
+  forestTile.cover = 'forest';
+  forestTile.fertility = 0.85;
   forestTile.owner = faction;
   forestTile.regionCityId = city.id;
   forestTile.forestMaxTimber = 10_000;
@@ -12565,7 +12682,9 @@ test('steel chain: steel_mill does not disappear into awaiting-launch when steel
   city.pop = 15_000;
   city.civTier = 2;
   const cityTile = state.tiles[city.y * state.width + city.x];
-  cityTile.terrain = 2;
+  cityTile.terrain = 1;
+  cityTile.cover = 'forest';
+  cityTile.fertility = 0.85;
   cityTile.forestTimber = 10_000;
   cityTile.forestMaxTimber = 10_000;
   const cls = ensureCityClasses(city);
@@ -12747,7 +12866,9 @@ test('glacier_water throttles and loss-pauses under water overstock instead of d
   // competing recycler water covering current city consumption.
   setPrivateStockTotal(neutral, 'water', 300);
   const tile = state.tiles[neutral.y * state.width + neutral.x];
-  tile.terrain = 7; // glacier so glacier_water site is valid
+  tile.terrain = 1;
+  tile.cover = 'ice'; // glacier cover so glacier_water site is valid
+  tile.fertility = 0;
   tile.ruins = {
     steel: 0,
     fuel: 0,
@@ -12883,7 +13004,9 @@ test('glacier_water recovers targetUtilization after throttling when water defic
   // deficit is already recorded for the city.
   setPrivateStockTotal(neutral, 'water', 30);
   const tile = state.tiles[neutral.y * state.width + neutral.x];
-  tile.terrain = 7;
+  tile.terrain = 1;
+  tile.cover = 'ice';
+  tile.fertility = 0;
   tile.ruins = {
     steel: 0,
     fuel: 0,
@@ -13282,6 +13405,10 @@ test('regression: no multi-turn co_invest/co_invest_rollback cycle under reserve
     setPublicStock(city, rk, 1000);
     setPrivateStockTotal(city, rk, 1000);
   }
+  // Keep food below overproduction cover while covering several turns of consumption
+  // so the farm stays at full targetUtilization and its operating steel reserve remains 4.00.
+  setPublicStock(city, 'food', 500);
+  setPrivateStockTotal(city, 'food', 900);
   // Active farm requires 100 * 0.04 = 4.00 operating steel upkeep reserve.
   state.assets = [
     {
@@ -13449,7 +13576,9 @@ test('regression: steel_mill missing coal boosts charcoal_kiln/coal ahead of sec
   const forestTile = state.tiles[nbY * state.width + nbX];
   forestTile.owner = faction;
   forestTile.regionCityId = city.id;
-  forestTile.terrain = 2;
+  forestTile.terrain = 1;
+  forestTile.cover = 'forest';
+  forestTile.fertility = 0.85;
   forestTile.forestMaxTimber = 10_000;
   forestTile.forestTimber = 10_000;
   forestTile.deposit = null;
@@ -14204,6 +14333,8 @@ test('regression: failed private expansion immediately returns assetBuffer to ow
   cls.elites.investPoolCents = 2_000_000;
   syncCityLegacyMirrors(city);
   const cityKey = hexKey(city.x, city.y);
+  const farmSiteTile = state.tiles[city.y * state.width + city.x];
+  farmSiteTile.terrain = 1;
   const farm: PropertyAsset = {
     id: 'buffer-rollback-farm',
     cityId: city.id,
@@ -14226,7 +14357,29 @@ test('regression: failed private expansion immediately returns assetBuffer to ow
     lastPaybackTurns: 8,
     lossStreak: 0,
   };
-  state.assets = [farm];
+  state.assets = [
+    farm,
+    {
+      id: 'buffer-rollback-power',
+      cityId: city.id,
+      hexId: cityKey,
+      sector: 'solar_panel',
+      units: 60,
+      hardCap: 200,
+      builtTurn: 1,
+      cashCents: 100_000,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lastRevenueCents: 100_000,
+      lastOperatingCostCents: 1_000,
+      lastOutput: 60,
+      lastWorkersAllocated: 10,
+      lastInputRatio: 1,
+      lastPaybackTurns: 8,
+      lossStreak: 0,
+    },
+  ];
   syncDisplayCreditsFromCents(state);
   const moneyBefore = sumAllMoneyCents(state);
   const poolBefore = cls.elites.investPoolCents;
@@ -14359,4 +14512,300 @@ test('regression: optional extra consumption and savings are blocked when income
     false,
     'uncovered base basket must block savings/reinvest transfers'
   );
+});
+
+test('regression: surplus total water stock blocks AI open/expand of water pumps despite high price and empty private stock', () => {
+  const state = makeStartedTestState(5201);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assets = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  city.pop = 10_000;
+  city.civTier = 1;
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  cityTile.owner = faction;
+  cityTile.regionCityId = city.id;
+  cityTile.terrain = 1;
+  cityTile.deposit = {
+    type: 'water',
+    reserves: 50_000,
+    maxReserves: 50_000,
+    richness: 2,
+    difficulty: 1,
+  };
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 5_000_000;
+  cls.specialists.investPoolCents = 5_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  state.treasuryCents[faction] = 5_000_000;
+  syncCityLegacyMirrors(city);
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 1000);
+    setPrivateStockTotal(city, rk, 1000);
+  }
+  // Total water stock covers over 100 turns of demand, but private stock is empty.
+  setPublicStock(city, 'water', 3000);
+  setPrivateStockTotal(city, 'water', 0);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), water: 10 };
+  // High market price caused by the empty private key must not bypass surplus guard.
+  const waterHighPrice = Math.round(getBaseMarketPriceCents('water') * 3);
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), water: waterHighPrice };
+  city.marketPrices = { ...(city.marketPrices ?? {}), water: waterHighPrice / 100 };
+  city.marketStats = {};
+  syncDisplayCreditsFromCents(state);
+
+  const openPlan = planCityEconomy(state, city, {
+    profile: 'public',
+    allowStateInvestment: true,
+    turn: state.turn,
+  });
+  assert.equal(
+    openPlan.chosen.some(
+      (o) =>
+        o.kind === 'open' &&
+        (o.sector === 'water' || o.sector === 'wind_water' || o.sector === 'glacier_water')
+    ),
+    false,
+    'water pump open must not be chosen under total-stock surplus'
+  );
+  assert.equal(
+    openPlan.options.some(
+      (o) =>
+        o.kind === 'open' &&
+        o.owner === 'state' &&
+        (o.sector === 'water' || o.sector === 'wind_water' || o.sector === 'glacier_water')
+    ),
+    false,
+    'state water pump open option must not be offered under total-stock surplus'
+  );
+  assert.ok(
+    openPlan.rejected.some((r) => r.id === 'open:water' && r.reason === 'strong_surplus'),
+    `open:water must be rejected as strong_surplus, got ${openPlan.rejected
+      .filter((r) => r.id === 'open:water')
+      .map((r) => r.reason)
+      .join(',')}`
+  );
+
+  const waterAsset: PropertyAsset = {
+    id: 'surplus-priced-water',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'water',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+    lastOutput: 10,
+    lastWorkersAllocated: 10,
+    lastInputRatio: 1,
+    lastRevenueCents: 100_000,
+    lastOperatingCostCents: 1_000,
+    lastDividendCents: 50_000,
+    lastPaybackTurns: 5,
+    lossStreak: 0,
+    targetUtilization: 1,
+  };
+  state.assets = [waterAsset];
+  const expandPlan = planCityEconomy(state, city, {
+    profile: 'public',
+    allowStateInvestment: true,
+    turn: state.turn,
+  });
+  assert.equal(
+    expandPlan.options.some((o) => o.kind === 'expand' && o.assetId === waterAsset.id),
+    false,
+    'water pump expand must not be offered under total-stock surplus'
+  );
+  assert.equal(
+    expandPlan.chosen.some((o) => o.kind === 'expand' && o.assetId === waterAsset.id),
+    false,
+    'water pump expand must not be chosen under total-stock surplus'
+  );
+});
+
+test('regression: sole private water producer stays active while privStock.water covers fewer than 5 turns', () => {
+  const state = makeStartedTestState(5202);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  city.pop = 30_000;
+  city.civTier = 1;
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  cityTile.owner = faction;
+  cityTile.regionCityId = city.id;
+  cityTile.terrain = 1;
+  cityTile.deposit = {
+    type: 'water',
+    reserves: 50_000,
+    maxReserves: 50_000,
+    richness: 2,
+    difficulty: 1,
+  };
+  const cls = ensureCityClasses(city);
+  cls.workers.walletCents = 5_000_000;
+  cls.specialists.walletCents = 2_000_000;
+  cls.elites.walletCents = 2_000_000;
+  cls.workers.investPoolCents = 2_000_000;
+  cls.specialists.investPoolCents = 2_000_000;
+  cls.elites.investPoolCents = 5_000_000;
+  state.treasuryCents[faction] = 5_000_000;
+  syncCityLegacyMirrors(city);
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 500);
+    setPrivateStockTotal(city, rk, 500);
+  }
+  // Public water is abundant (surplus should block new state pumps), but private
+  // water covers only ~1.3 turns (< 5) of city/farm demand.
+  setPublicStock(city, 'water', 5000);
+  setPrivateStockTotal(city, 'water', 40);
+  city.avgConsumption = { ...(city.avgConsumption ?? {}), water: 30 };
+  const waterHighPrice = Math.round(getBaseMarketPriceCents('water') * 2.5);
+  city.marketPricesCents = { ...(city.marketPricesCents ?? {}), water: waterHighPrice };
+  city.marketPrices = { ...(city.marketPrices ?? {}), water: waterHighPrice / 100 };
+  city.marketStats = {};
+
+  const waterAsset: PropertyAsset = {
+    id: 'asset-4',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'water',
+    units: 10,
+    hardCap: 100,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 0, workers: 0, specialists: 40_000, elites: 60_000 },
+    lastRevenueCents: 0,
+    lastOperatingCostCents: 10_000,
+    lastOutput: 0,
+    lastWorkersAllocated: 10,
+    lastInputRatio: 1,
+    lossStreak: LOSS_CALL_MAX_STREAK + 2,
+    targetUtilization: 0.25,
+  };
+  const powerAsset: PropertyAsset = {
+    id: 'asset-power',
+    cityId: city.id,
+    hexId: hexKey(city.x, city.y),
+    sector: 'solar_panel',
+    units: 80,
+    hardCap: 200,
+    builtTurn: 1,
+    cashCents: 100_000,
+    investmentBufferCents: 0,
+    investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+    equityCents: { state: 0, workers: 20_000, specialists: 20_000, elites: 20_000 },
+    lastRevenueCents: 100_000,
+    lastOperatingCostCents: 1_000,
+    lastOutput: 80,
+    lastWorkersAllocated: 10,
+    lastInputRatio: 1,
+    lossStreak: 0,
+    targetUtilization: 1,
+  };
+  state.assets = [waterAsset, powerAsset];
+  syncDisplayCreditsFromCents(state);
+  const moneyBefore = sumAllMoneyCents(state);
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: false,
+    allowStateInvestment: false,
+  });
+  assert.equal(summary.driftCents, 0, 'water protection must keep 0¢ drift');
+  assert.equal(sumAllMoneyCents(state), moneyBefore, 'money must be conserved');
+  assert.equal(waterAsset.paused ?? false, false, 'sole private water must remain active');
+  assert.notEqual(waterAsset.autoPaused, true, 'sole private water must not be autoPaused');
+  assert.notEqual(waterAsset.autoPausedReason, 'loss', 'sole private water must not be loss-paused');
+  assert.ok(waterAsset.units > 0, 'sole private water must keep operating capacity');
+  assert.ok(
+    (waterAsset.targetUtilization ?? 1) >= 0.5,
+    `sole private water must not be throttled to 0.1 while private stock is low, got ${waterAsset.targetUtilization}`
+  );
+});
+
+test('regression: no multi-turn co_invest/co_invest_rollback on staged construction while steel is unavailable', () => {
+  const state = makeStartedTestState(5203);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.assets = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  state.cargoShipments = [];
+  const cls = ensureCityClasses(city);
+  cls.workers.investPoolCents = 0;
+  cls.specialists.investPoolCents = 200_000;
+  cls.elites.investPoolCents = 200_000;
+  syncCityLegacyMirrors(city);
+  for (const c of state.cities) {
+    for (const k of ['state', 'workers', 'specialists', 'elites'] as const) {
+      setWarehouseQty(c, 'steel', k, 0);
+    }
+  }
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    if (rk === 'steel') continue;
+    setPublicStock(city, rk, 1000);
+    setPrivateStockTotal(city, rk, 1000);
+  }
+  const cityTile = state.tiles[city.y * state.width + city.x];
+  const c = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'solar_panel',
+    hexId: hexKey(cityTile.x, cityTile.y),
+    x: cityTile.x,
+    y: cityTile.y,
+    hardCap: 100,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 60_000,
+    requiredSteelUnits: 3_600,
+    requiredHitechUnits: 0,
+  });
+  c.downPaymentDone = true;
+  const moneyBefore = sumAllMoneyCents(state);
+
+  for (let i = 0; i < 4; i++) {
+    const ledger: MoneyTransferRecord[] = [];
+    const summary = runCityPropertyTurn(state, city, {
+      allowAIExpansion: true,
+      allowStateInvestment: false,
+      ledger,
+    });
+    assert.equal(summary.driftCents, 0, `turn ${state.turn}: drift must stay 0`);
+    assert.equal(sumAllMoneyCents(state), moneyBefore, `turn ${state.turn}: money must be conserved`);
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith(`co_invest:staged:${c.id}:`)),
+      false,
+      `turn ${state.turn}: staged construction must not pull co_invest while steel is unavailable`
+    );
+    assert.equal(
+      ledger.some((t) => t.reason.startsWith(`co_invest_rollback:staged:${c.id}:`)),
+      false,
+      `turn ${state.turn}: staged construction must not emit co_invest_rollback while steel is unavailable`
+    );
+    state.turn += 1;
+  }
 });

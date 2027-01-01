@@ -258,6 +258,7 @@ function runSimulation(args: Record<string, string>): SimReport {
   const config: PlanetConfig = {
     seed,
     size,
+    planetClass: 'terran',
     water: 1,
     climate: 1,
     ruggedness: 1,

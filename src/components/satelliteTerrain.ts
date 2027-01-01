@@ -41,7 +41,9 @@ interface GradeSpec {
  * natural palette, medium contrast, and proportional feature scale so the map
  * reads as a single printed wargame atlas rather than a collage.
  */
-const TERRAIN_GRADES: Record<Exclude<TerrainType, 0 | 6 | 8>, GradeSpec> = {
+type TextureTerrain = 1 | 2 | 3 | 4 | 5 | 7;
+
+const TERRAIN_GRADES: Record<TextureTerrain, GradeSpec> = {
   // 1: Plains / Grassland — calm muted sage-olive & dry straw steppe
   1: {
     filter: 'brightness(0.76) saturate(0.84) contrast(1.04)',
@@ -134,7 +136,7 @@ const TERRAIN_GRADES: Record<Exclude<TerrainType, 0 | 6 | 8>, GradeSpec> = {
   },
 };
 
-const SOURCE_URLS: Partial<Record<TerrainType, string>> = {
+const SOURCE_URLS: Partial<Record<TextureTerrain, string>> = {
   1: cartoPlainsUrl,
   2: cartoForestUrl,
   3: cartoHillsUrl,
@@ -706,10 +708,10 @@ function bakeGradedCanvas(img: HTMLImageElement, grade: GradeSpec): HTMLCanvasEl
 }
 
 export class SatelliteTerrainCache {
-  private entries = new Map<TerrainType, SatelliteTextureEntry>();
+  private entries = new Map<number, SatelliteTextureEntry>();
   private patternCache = new WeakMap<
     CanvasRenderingContext2D,
-    Map<TerrainType, CanvasPattern | null>
+    Map<number, CanvasPattern | null>
   >();
   private started = false;
   private listeners = new Set<() => void>();
@@ -742,7 +744,7 @@ export class SatelliteTerrainCache {
       this.scheduleNotify(this.pendingCount === 0);
     };
 
-    const loadOne = (terrain: Exclude<TerrainType, 0 | 6 | 8>, url: string) => {
+    const loadOne = (terrain: TextureTerrain, url: string) => {
       const img = new Image();
       img.decoding = 'async';
       img.onload = () => {
@@ -763,9 +765,6 @@ export class SatelliteTerrainCache {
           };
           this.entries.set(terrain, entry);
 
-          // Legacy terrain ID 6 shares the exact mountain texture entry.
-          if (terrain === 4) this.entries.set(6, entry);
-
           this.patternCache = new WeakMap();
           this.version++;
         } catch {
@@ -781,7 +780,7 @@ export class SatelliteTerrainCache {
 
     for (const [key, url] of entries) {
       if (url) {
-        loadOne(Number(key) as Exclude<TerrainType, 0 | 6 | 8>, url);
+        loadOne(Number(key) as TextureTerrain, url);
       } else {
         finishOne();
       }

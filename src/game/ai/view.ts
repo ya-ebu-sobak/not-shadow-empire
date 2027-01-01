@@ -33,8 +33,8 @@ export interface AgentAssetView {
   paused: boolean;
   autoPaused: boolean;
   autoPausedReason?: PropertyAsset['autoPausedReason'];
-  lastOutput: number;
-  lastWorkersAllocated: number;
+  lastOutput?: number;
+  lastWorkersAllocated?: number;
   lastInputRatio: number;
   lossStreak: number;
   targetUtilization: number;
@@ -131,8 +131,8 @@ function buildAssetView(asset: PropertyAsset): AgentAssetView {
     paused: Boolean(asset.paused),
     autoPaused: Boolean(asset.autoPaused),
     autoPausedReason: asset.autoPausedReason,
-    lastOutput: asset.lastOutput ?? 0,
-    lastWorkersAllocated: asset.lastWorkersAllocated ?? 0,
+    lastOutput: asset.lastOutput,
+    lastWorkersAllocated: asset.lastWorkersAllocated,
     lastInputRatio: asset.lastInputRatio ?? 1,
     lossStreak: asset.lossStreak ?? 0,
     targetUtilization: asset.targetUtilization ?? 1,

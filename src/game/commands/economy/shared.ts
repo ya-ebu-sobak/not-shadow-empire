@@ -1,10 +1,11 @@
 ﻿import {
   PHYSICAL_RESOURCE_KEYS,
-  TERRAIN_MOVE_COST,
   createDefaultAutoTradeRules,
   getCityMarketPriceCents,
   getRoadBuildSpec,
 } from '../../constants';
+import { isTilePassable } from '../../terrainModel';
+import { getPlanetBuildCostMult } from '../../planet/modifiers';
 import {
   createEmptyPrivateStockpile,
   getPrivateStockpile,
@@ -40,7 +41,7 @@ import {
   toStockUnits,
   tradeStockAtomic,
 } from '../../warehouse';
-import { splitBuilderWageCents } from '../../wages';
+import { getBuilderWageMultiplier, splitBuilderWageCents } from '../../wages';
 import type {
   BuildMaterial,
   City,
@@ -61,7 +62,7 @@ export function validateBuildRoad(
   allowEngineerFrontier = false,
   material: BuildMaterial = 'steel'
 ): { ok: boolean; reason?: string } {
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) {
+  if (!isTilePassable(tile)) {
     return { ok: false, reason: 'Непроходимый рельеф' };
   }
   if (tile.road >= tier) {
@@ -74,7 +75,18 @@ export function validateBuildRoad(
     return { ok: false, reason: 'Дороги можно строить только на своей территории' };
   }
   void allowEngineerFrontier;
-  const spec = getRoadBuildSpec(tier, tier === 1 ? material : 'steel');
+  const roadRegionCity = findRegionCityForTile(
+    state,
+    faction,
+    tile.x,
+    tile.y,
+    tile.regionCityId ?? undefined
+  );
+  const spec = getRoadBuildSpec(
+    tier,
+    tier === 1 ? material : 'steel',
+    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(state)
+  );
   const creditsNeed = spec.cost.derived?.credits ?? 0;
   if (getWalletBalanceCents(state, { kind: 'state', faction }) + 1e-6 < toCents(creditsNeed)) {
     return { ok: false, reason: 'Недостаточно кредитов для дороги' };

@@ -1,12 +1,13 @@
 import {
   HEX_BUILDING_DEFS,
   SECTOR_DEFS,
-  TERRAIN_MOVE_COST,
   getRoadBuildSpec,
   multiplyResourceCost,
 } from './constants';
 import { DEFAULT_ROAD_TIER } from './catalog/roads';
 import { getNeighbors, getRoadEdgeTier, hexKey, setRoadEdgeTier } from './hexMath';
+import { isHillTile, isMountainTile, isTilePassable } from './terrainModel';
+import { getPlanetBuildCostMult } from './planet/modifiers';
 import type {
   BuildMaterial,
   FoundCityRoadEdge,
@@ -117,7 +118,7 @@ export function findRoadConnectionPlan(
 ): AutoRoadPlan {
   const { width, height, tiles, cities } = state;
   const target = tiles[y * width + x];
-  if (!target || TERRAIN_MOVE_COST[target.terrain] > 9) {
+  if (!target || !isTilePassable(target)) {
     return { pathTiles: [], neededTiles: [], cost: {}, connected: false };
   }
   if (target.owner !== faction) {
@@ -177,13 +178,13 @@ export function findRoadConnectionPlan(
     const ct = tiles[cy * width + cx];
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
-      if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
+      if (!isTilePassable(nt)) continue;
       if (nt.owner !== faction) continue;
 
       const hasEdgeOrProj =
         getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
         hasPlannedRoadConnection(ct, nt);
-      const stepCost = hasEdgeOrProj ? 0.05 : nt.terrain === 4 ? 1.4 : 1.0;
+      const stepCost = hasEdgeOrProj ? 0.05 : isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
 
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
@@ -218,7 +219,7 @@ export function findRoadConnectionPlan(
       neededTiles.push(t);
     }
   }
-  const roadSpec = getRoadBuildSpec(tier, material);
+  const roadSpec = getRoadBuildSpec(tier, material, getPlanetBuildCostMult(state));
   const cost =
     neededTiles.length > 0
       ? multiplyResourceCost(roadSpec.cost, neededTiles.length)
@@ -275,7 +276,7 @@ export function planFoundCityRoadConnections(
   ): HexTile[] | null => {
     const targetKey = hexKey(target.x, target.y);
     if (network.has(targetKey)) return [target];
-    if (target.owner !== faction || TERRAIN_MOVE_COST[target.terrain] > 9) return null;
+    if (target.owner !== faction || !isTilePassable(target)) return null;
 
     const dist = new Map<string, number>([[targetKey, 0]]);
     const prev = new Map<string, [number, number] | null>([[targetKey, null]]);
@@ -295,7 +296,7 @@ export function planFoundCityRoadConnections(
       if (!ct) continue;
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nt = tiles[ny * width + nx];
-        if (!nt || TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
+        if (!nt || !isTilePassable(nt)) continue;
         const nk = hexKey(nx, ny);
         const passable =
           nt.owner === faction ||
@@ -304,7 +305,7 @@ export function planFoundCityRoadConnections(
         const linked =
           getRoadEdgeTier(virtualRoadEdges, cx, cy, nx, ny) >= 1 ||
           hasPlannedRoadConnection(ct, nt);
-        const stepCost = linked ? 0.05 : nt.terrain === 4 ? 1.4 : 1.0;
+        const stepCost = linked ? 0.05 : isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
         const nextCost = cost + stepCost;
         if (nextCost < (dist.get(nk) ?? Infinity)) {
           dist.set(nk, nextCost);
@@ -336,10 +337,14 @@ export function planFoundCityRoadConnections(
     }
   };
 
-  const tryConnect = (x: number, y: number): boolean => {
+  // City center must connect to the existing supplying-city road network first.
+  const cityConnected = tryConnect(cityX, cityY);
+  connectedTargets.push({ x: cityX, y: cityY, ok: cityConnected });
+
+  function tryConnect(x: number, y: number): boolean {
     const target = tiles[y * width + x];
     if (!target) return false;
-    if (target.owner !== faction || TERRAIN_MOVE_COST[target.terrain] > 9) return false;
+    if (target.owner !== faction || !isTilePassable(target)) return false;
     if (x === cityX && y === cityY) {
       const network = computeRoadNetworkHexSet(simBase, faction);
       const path =
@@ -349,6 +354,19 @@ export function planFoundCityRoadConnections(
       addPath(path);
       return true;
     }
+    // Starter assets adjacent to the new city center should attach directly to
+    // the city instead of chaining through another freshly added asset.
+    const cityTile = tiles[cityY * width + cityX];
+    const adjacentToCity =
+      cityTile &&
+      getNeighbors(cityX, cityY, width, height).some(
+        ([nx, ny]) => nx === x && ny === y
+      );
+    if (adjacentToCity && cityTile.owner === faction) {
+      const directPath = [target, cityTile];
+      addPath(directPath);
+      return true;
+    }
     const network = computeRoadNetworkHexSet(simBase, faction);
     const path =
       findPathToNetwork(target, network) ??
@@ -356,11 +374,7 @@ export function planFoundCityRoadConnections(
     if (!path) return false;
     addPath(path);
     return true;
-  };
-
-  // City center must connect to the existing supplying-city road network first.
-  const cityConnected = tryConnect(cityX, cityY);
-  connectedTargets.push({ x: cityX, y: cityY, ok: cityConnected });
+  }
 
   const seenAssets = new Set<string>([hexKey(cityX, cityY)]);
   for (const pt of assetPoints) {
@@ -371,7 +385,11 @@ export function planFoundCityRoadConnections(
     connectedTargets.push({ x: pt.x, y: pt.y, ok });
   }
 
-  const roadSpec = getRoadBuildSpec(DEFAULT_ROAD_TIER, 'steel');
+  const roadSpec = getRoadBuildSpec(
+    DEFAULT_ROAD_TIER,
+    'steel',
+    getPlanetBuildCostMult(state)
+  );
   const cost =
     edges.length > 0 ? multiplyResourceCost(roadSpec.cost, edges.length) : {};
 

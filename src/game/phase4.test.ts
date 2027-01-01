@@ -47,12 +47,16 @@ function makeExternalFoodDeficitState(): { state: GameState; city: GameState['ci
   for (const tile of state.tiles) {
     if (tile.owner === 0 && (!tile.regionCityId || tile.regionCityId === city.id)) {
       tile.terrain = 1;
+      tile.cover = 'none';
+      tile.fertility = 1;
       tile.deposit = null;
     }
   }
   const cityTile = state.tiles[city.y * state.width + city.x];
   // Low-fertility passable city tile forces a farm site outside the city hex.
-  cityTile.terrain = 5;
+  cityTile.terrain = 1;
+  cityTile.cover = 'arid';
+  cityTile.fertility = 0.3;
   fundPrivateClasses(city);
   for (const rk of PHYSICAL_RESOURCE_KEYS) {
     const qty = rk === 'food' ? 0 : 1_000_000;

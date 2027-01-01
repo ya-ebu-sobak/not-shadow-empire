@@ -21,7 +21,6 @@ import {
   RAW_RESOURCE_META,
   ROAD_META,
   SECTOR_DEFS,
-  TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   getAssetHardCap,
   getCityBuildingDemolishRefund,
@@ -46,7 +45,23 @@ import { findAutoRoadPlan } from '../game/logistics';
 import { checkAssetMaterialCost, evaluateAssetSite, formatAssetSectorFlow, getReserveRatioForAsset } from '../game/propertyEconomy';
 import { formatCreditsFromCents, getOwnerWallet, getWalletBalanceCents } from '../game/money';
 import { getBuilderWageMultiplier } from '../game/wages';
+import {
+  getCurrentSeasonTemperature,
+  getOpenFarmMultiplier,
+  getPlanetBuildCostMult,
+  hasUsableSurfaceWater,
+} from '../game/planet/modifiers';
 import { getWarehouseTotal } from '../game/warehouse';
+import {
+  COVER_NAMES,
+  getEffectiveCover,
+  getForestCoverLevel,
+  getTileFertility,
+  isForestTile,
+  isHydroponicsSite,
+  isIceCoverTile,
+  isTilePassable,
+} from '../game/terrainModel';
 import { validateBuildRoad } from '../game/reducer';
 import { evaluateFoundCity } from '../game/foundCityEvaluation';
 import type {
@@ -80,6 +95,7 @@ interface HexContextMenuProps {
 
 const HEX_BUILDING_ASSET_SECTOR: Partial<Record<HexBuildingType, AssetSector>> = {
   farm: 'farm',
+  hydroponics: 'hydroponics',
   water_pump: 'water',
   glacier_water_pump: 'glacier_water',
   wind_catcher: 'wind_water',
@@ -106,6 +122,7 @@ const HEX_BUILDING_ASSET_SECTOR: Partial<Record<HexBuildingType, AssetSector>> =
 
 const GENERAL_BUILDINGS: HexBuildingType[] = [
   'farm',
+  'hydroponics',
   'wind_catcher',
   'truck_station',
   'depot',
@@ -223,6 +240,37 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   const onSea = tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height);
   const waterSrc = getWaterPumpSource(state, tile, riverSet);
   const ruinsRem = ruinsTotal(tile.ruins);
+  const planet = state.planet;
+  const seasonTemp = getCurrentSeasonTemperature(planet, state.seasonIndex ?? 0);
+  const tileHazards = tile.hazards ?? { rad: 0, toxin: 0, volcanic: 0, acid: 0 };
+  const hazardActive =
+    tileHazards.rad > 0.01 ||
+    tileHazards.toxin > 0.01 ||
+    tileHazards.volcanic > 0.01 ||
+    tileHazards.acid > 0.01;
+  const openFarmMult = getOpenFarmMultiplier(state, tile);
+  const farmBlockReason = isTilePassable(tile)
+    ? tile.ruins
+      ? 'руины'
+      : planet.waterQuality === 'toxic'
+        ? 'токсичная вода'
+        : getTileFertility(tile) <= 0
+          ? 'нет плодородной почвы'
+          : openFarmMult <= 0
+            ? 'условия среды'
+            : null
+    : 'непроходимый рельеф';
+  const waterBlockReason = waterSrc
+    ? null
+    : planet.atmosphere === 'none'
+      ? 'вакуум'
+      : !hasUsableSurfaceWater(planet)
+        ? 'нет пригодной воды'
+        : tile.frozen
+          ? 'замёрзло'
+          : tile.deposit?.type === 'water'
+            ? 'водоносный слой исчерпан'
+            : 'нет источника';
 
   const currentHexKey = hexKey(tile.x, tile.y);
   const hasBuildingType = (bt: HexBuildingType) =>
@@ -234,7 +282,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     });
 
   const depositExtractor = tile.deposit ? RAW_RESOURCE_META[tile.deposit.type].extractor : null;
-  const hasForestTrees = tile.terrain === 2 && (tile.forestTimber ?? 0) > 0;
+  const hasForestTrees = isForestTile(tile) && (tile.forestTimber ?? 0) > 0;
 
   const specialBuilds: HexBuildingType[] = [];
   if (ruinsRem > 0 && !hasBuildingType('recycler')) specialBuilds.push('recycler');
@@ -242,14 +290,14 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
   if (waterSrc && tile.deposit?.type !== 'water' && !hasBuildingType('water_pump')) {
     specialBuilds.push('water_pump');
   }
-  if (tile.terrain === 7 && !hasBuildingType('glacier_water_pump')) {
+  if (isIceCoverTile(tile) && !hasBuildingType('glacier_water_pump')) {
     specialBuilds.push('glacier_water_pump');
   }
   if (hasForestTrees && !hasBuildingType('charcoal_kiln')) specialBuilds.push('charcoal_kiln');
   if (hasForestTrees && !hasBuildingType('wood_power')) specialBuilds.push('wood_power');
 
   const autoRoadPlan =
-    isOwned && !hasCity && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6
+    isOwned && !hasCity && isTilePassable(tile)
       ? findAutoRoadPlan(state, tile.x, tile.y, faction, defaultMaterial)
       : { pathTiles: [], neededTiles: [], cost: {} };
 
@@ -324,7 +372,11 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       };
     }
     const site = evaluateAssetSite(state, ownerCity, sector, isUrban ? null : tile, riverSet, resource);
-    const openCost = hexOpenTotalCostCents(sector, site.distFromCity, getBuilderWageMultiplier(ownerCity));
+    const openCost = hexOpenTotalCostCents(
+      sector,
+      site.distFromCity,
+      getBuilderWageMultiplier(ownerCity) * getPlanetBuildCostMult(state)
+    );
     const materials = checkAssetMaterialCost(
       ownerCity,
       'state',
@@ -506,7 +558,12 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     const steelHave = Math.trunc(getWarehouseTotal(ownerCity, 'steel', 'state'));
     const hitechHave = Math.trunc(getWarehouseTotal(ownerCity, 'hitech', 'state'));
     const reserveRatio = getReserveRatioForAsset(state, existing);
-    const nextCostCents = unitCostCents(sector, existing.units, reserveRatio, getBuilderWageMultiplier(ownerCity));
+    const nextCostCents = unitCostCents(
+      sector,
+      existing.units,
+      reserveRatio,
+      getBuilderWageMultiplier(ownerCity) * getPlanetBuildCostMult(state)
+    );
     const materials = checkAssetMaterialCost(
       ownerCity,
       'state',
@@ -612,7 +669,11 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
     const hitechHave = Math.trunc(getWarehouseTotal(city, 'hitech', 'state'));
 
     const site = evaluateAssetSite(state, city, sector, null, riverSet);
-    const openCost = hexOpenTotalCostCents(sector, 0, getBuilderWageMultiplier(city));
+    const openCost = hexOpenTotalCostCents(
+      sector,
+      0,
+      getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state)
+    );
     const materials = checkAssetMaterialCost(
       city,
       'state',
@@ -684,7 +745,8 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       const sector = HEX_BUILDING_ASSET_SECTOR[bType];
       if (!sector) return;
       if (!isBuildingUnlocked(state, faction, bType)) return;
-      if (!highlight && bType === 'farm' && TERRAIN_FERTILITY[tile.terrain] <= 0) return;
+      if (!highlight && bType === 'farm' && getTileFertility(tile) <= 0) return;
+      if (!highlight && bType === 'hydroponics' && !isHydroponicsSite(tile)) return;
       seenHex.add(bType);
       out.push({
         kind: 'hex_building',
@@ -739,7 +801,11 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         return renderAssetExpandButton(existing, city, entry.key);
       }
       const site = evaluateAssetSite(state, city, sector, null, riverSet);
-      const cost = hexOpenTotalCostCents(sector, 0, getBuilderWageMultiplier(city));
+      const cost = hexOpenTotalCostCents(
+        sector,
+        0,
+        getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state)
+      );
       const materials = checkAssetMaterialCost(
         city,
         'state',
@@ -867,7 +933,7 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
             defaultMaterial,
             privStock,
             autoProcure,
-            getBuilderWageMultiplier(roadCity)
+            getBuilderWageMultiplier(roadCity) * getPlanetBuildCostMult(state)
           );
           const canStart =
             check.ok || tile.owner === faction || Boolean(city && city.owner === faction);
@@ -959,7 +1025,13 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
       {/* Header */}
       <div className="px-3 py-2 bg-[#141A21] border-b border-[#2A3441] flex items-center justify-between gap-2 shrink-0">
         <div className="text-xs font-semibold text-[#E6EDF3] truncate">
-          {city ? city.name : village ? `Деревня ${village.name}` : TERRAIN_NAMES[tile.terrain]}{' '}
+          {city
+            ? city.name
+            : village
+              ? `Деревня ${village.name}`
+              : getEffectiveCover(tile) !== 'none'
+                ? `${TERRAIN_NAMES[tile.terrain]} · ${COVER_NAMES[getEffectiveCover(tile)]}`
+                : TERRAIN_NAMES[tile.terrain]}{' '}
           <span className="font-mono-tabular text-[#8B98A8] font-normal">
             [{x}, {y}]
           </span>
@@ -982,6 +1054,28 @@ export const HexContextMenu: React.FC<HexContextMenuProps> = ({
         >
           <X className="w-3.5 h-3.5" />
         </button>
+      </div>
+
+      <div className="px-3 py-1.5 bg-[#141A21]/60 border-b border-[#2A3441] text-[10px] text-[#8B98A8] flex flex-wrap gap-x-3 gap-y-0.5 shrink-0">
+        <span>Плодор. {Math.round(getTileFertility(tile) * 100)}%</span>
+        <span>
+          Лес ур. {getForestCoverLevel(tile)}
+          {isForestTile(tile) ? ` (${Math.round(tile.forestTimber ?? 0)} др.)` : ''}
+        </span>
+        <span>
+          Темп. {tile.temperature !== undefined ? Math.round(tile.temperature) : Math.round(seasonTemp)}°C
+        </span>
+        <span>Осадки {Math.round((tile.precipitation ?? planet.precipitation) * 100)}%</span>
+        {hazardActive && (
+          <span className="text-[#F59E0B]">
+            Рад {Math.round(tileHazards.rad * 100)}% · Токс {Math.round(tileHazards.toxin * 100)}% ·
+            Вулк {Math.round(tileHazards.volcanic * 100)}% · Кисл {Math.round(tileHazards.acid * 100)}%
+          </span>
+        )}
+        <span>Вода: {waterSrc ?? `нет (${waterBlockReason})`}</span>
+        <span className={farmBlockReason ? 'text-[#F87171]' : 'text-[#22C55E]'}>
+          Ферма: {farmBlockReason ?? `×${openFarmMult.toFixed(2)}`}
+        </span>
       </div>
 
       {/* Main tabs & category subtabs (wood/steel selector removed) */}

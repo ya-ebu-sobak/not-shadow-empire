@@ -10,10 +10,6 @@ import {
   STAGES_AT_FULL_AP,
   STAGE_LOSS_ATK,
   STAGE_LOSS_DEF,
-  TERRAIN_CONCEAL_MULT,
-  TERRAIN_DEFENSE,
-  TERRAIN_ENTRENCH_BASE,
-  TERRAIN_MOVE_COST,
   WOUNDED_RANGE,
   getHexBuildingRate,
   isNeutralMilitiaOwner,
@@ -21,6 +17,17 @@ import {
 } from './constants';
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
 import { createRng, getNeighbors, hexDistance, hexKey, tileHasRiver } from './hexMath';
+import {
+  getTileConcealMult,
+  getTileDefenseMult,
+  getTileEntrenchBase,
+  isCanyonTile,
+  isForestTile,
+  isHillTile,
+  isMountainTile,
+  isTilePassable,
+  isTilePassableForVehicle,
+} from './terrainModel';
 import type {
   BattleReport,
   BattleStageReport,
@@ -53,9 +60,7 @@ export function getUnitCmdEff(state: Pick<GameState, 'units' | 'width'>, unit: U
 }
 
 export function getEntrenchCap(tile: HexTile, model: UnitModel): number {
-  const base = tile.ruins
-    ? Math.max(5, TERRAIN_ENTRENCH_BASE[tile.terrain])
-    : TERRAIN_ENTRENCH_BASE[tile.terrain];
+  const base = getTileEntrenchBase(tile);
   const mult = CHASSIS_ENTRENCH_MULT[model.chassis] ?? 0.5;
   return Math.max(0, Math.round(base * mult));
 }
@@ -76,8 +81,7 @@ export function getSupplyCombatMult(unit: Unit, model: UnitModel, inSupply: bool
 }
 
 export function getTerrainDefenseMult(state: GameState, tile: HexTile): number {
-  let mult = TERRAIN_DEFENSE[tile.terrain] ?? 1;
-  if (tile.ruins) mult += 0.15;
+  let mult = getTileDefenseMult(tile);
   const riverSet = new Set(state.riverEdges);
   if (tileHasRiver(riverSet, tile.x, tile.y, state.width, state.height)) {
     mult += 0.1;
@@ -217,7 +221,7 @@ export function computeDetection(
     const tile = state.tiles[u.y * state.width + u.x];
     const model = getUnitModel(state, u);
     const baseConceal = Math.max(0.5, model.concealment - (u.isHq ? 1 : 0));
-    const terrainMult = tile ? TERRAIN_CONCEAL_MULT[tile.terrain] ?? 1 : 1;
+    const terrainMult = tile ? getTileConcealMult(tile) : 1;
     const entrenchMult = u.entrenchment > 0 ? 1 + 0.08 * u.entrenchment : 1;
     const conceal = Number((baseConceal * terrainMult * entrenchMult).toFixed(2));
     const reconScore = getHexReconScore(state, viewerFaction, u.x, u.y, outposts);
@@ -253,8 +257,8 @@ export function findRetreatHex(
     const k = hexKey(nx, ny);
     if (occ.has(k)) continue;
     const tile = state.tiles[ny * state.width + nx];
-    if (!tile || TERRAIN_MOVE_COST[tile.terrain] > 9) continue;
-    if (model.kind === 'vehicle' && tile.terrain === 4) continue;
+    if (!tile || !isTilePassable(tile)) continue;
+    if (model.kind === 'vehicle' && !isTilePassableForVehicle(tile)) continue;
     // Prefer friendly/neutral hexes; avoid stepping into hostile city/tiles if possible
     const tileCity = state.cities.find((c) => c.x === nx && c.y === ny);
     if (isRaiderOwner(unit.owner) && tileCity) continue;
@@ -374,13 +378,15 @@ export function resolveCombat(
   const fortBreakPenalty = hasCity ? 0.15 : hasOutpost ? 0.1 : 0;
   const terrainBreakPenalty = !defTile
     ? 0
-    : defTile.terrain === 4
+    : isMountainTile(defTile)
       ? 0.1
-      : defTile.terrain === 2 || defTile.ruins
+      : isForestTile(defTile) || defTile.ruins
         ? 0.08
-        : defTile.terrain === 3
+        : isHillTile(defTile)
           ? 0.05
-          : 0;
+          : isCanyonTile(defTile)
+            ? 0.04
+            : 0;
 
   const flankCount = state.units.filter(
     (u) =>
@@ -996,6 +1002,7 @@ export function computeCombatPreview(
       designRoll: 1,
       fieldXp: 0,
       designVersion: 1,
+      planet: state.planet,
     });
     simDefModel = defBaseModel;
     const estRatio = clamp(0.75 + signedNoise * sigma * 0.5, 0.35, 1.0);

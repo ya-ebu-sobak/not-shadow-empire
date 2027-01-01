@@ -27,6 +27,7 @@ import { hexDistance, hexKey } from '../game/hexMath';
 import { findAutoRoadPlan } from '../game/logistics';
 import { formatCreditsFromCents, getOwnershipShares, totalEquityCents } from '../game/money';
 import { getBuilderWageMultiplier } from '../game/wages';
+import { getPlanetBuildCostMult } from '../game/planet/modifiers';
 import { getWarehouseTotal } from '../game/warehouse';
 import {
   checkAssetMaterialCost,
@@ -474,7 +475,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
           const totalEq = totalEquityCents(asset.equityCents);
           const add10 = Math.min(10, Math.max(0, cap - asset.units));
           const reserveRatio = getReserveRatioForAsset(state, asset);
-          const wageMult = getBuilderWageMultiplier(regionCity);
+          const wageMult = getBuilderWageMultiplier(regionCity) * getPlanetBuildCostMult(state);
           const nextCost1 = unitCostCents(asset.sector, asset.units, reserveRatio, wageMult);
           const nextCost10 = expansionRangeCostCents(asset.sector, asset.units, add10, reserveRatio, wageMult);
           const matCheck1 = regionCity
@@ -1077,7 +1078,7 @@ export const PropertyAssetsPanel: React.FC<PropertyAssetsPanelProps> = ({
                   const openBreakdown = hexOpenTotalCostCents(
                     sector,
                     regionCity ? hexDistance(regionCity.x, regionCity.y, tile.x, tile.y, state.width) + 1 : 1,
-                    getBuilderWageMultiplier(regionCity)
+                    getBuilderWageMultiplier(regionCity) * getPlanetBuildCostMult(state)
                   );
                   const matText = formatMatCost(matCheck.cost.steel, matCheck.cost.hitech);
                   const creditsOk = treasuryCents >= openCostCents;

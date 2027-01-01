@@ -11,6 +11,7 @@ import {
   HQ_SURCHARGE,
   MORALE_CFG,
   PHYSICAL_RESOURCE_KEYS,
+  PLANET_SEASON_LENGTH_TURNS,
   isNeutralMilitiaOwner,
   isRaiderOwner,
   RAW_RESOURCE_META,
@@ -20,7 +21,6 @@ import {
   STAGES_AT_FULL_AP,
   STARTING_PRIVATE_GOODS_STOCK,
   STATE_VERSION,
-  TERRAIN_MOVE_COST,
   TRADABLE_RESOURCE_KEYS,
   addResourceCosts,
   createDefaultAutoTradeRules,
@@ -98,6 +98,11 @@ import {
   syncFactionStockpilesFromCities,
 } from './logistics';
 import { generatePlanetWorld } from './planetGen';
+import { getPlanetBuildCostMult } from './planet/modifiers';
+import {
+  isTilePassable,
+  isTilePassableForVehicle,
+} from './terrainModel';
 import { advanceNeutralCityArmyAI } from './neutralArmyAI';
 import {
   captureFactionPhysicalStocks,
@@ -352,10 +357,11 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
   const baseConfig: PlanetConfig = prevConfig ?? {
     seed: Math.floor(Math.random() * 1_000_000_000),
     size: 1,
+    planetClass: 'terran',
     water: 1,
     climate: 1,
     ruggedness: 1,
-    players: 2,
+    players: 1,
     debugLogEnabled: false,
     noEnemies: false,
     noNeutrals: false,
@@ -365,6 +371,12 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
   const randomizePreFall = Boolean(baseConfig.randomizePreFallPopulation);
   const config: PlanetConfig = {
     ...baseConfig,
+    planetClass: baseConfig.planetClass ?? 'terran',
+    water: baseConfig.water ?? 1,
+    climate: baseConfig.climate ?? 1,
+    ruggedness: baseConfig.ruggedness ?? 1,
+    // Single-player architecture: legacy configs and UI patches always clamp to one faction.
+    players: 1,
     randomizePreFallPopulation: randomizePreFall,
     preFallPopulation:
       baseConfig.preFallPopulation !== undefined
@@ -374,10 +386,10 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
           : PRE_FALL_POP_DEFAULT,
   };
   const world = generatePlanetWorld(config);
-  const players = Array.from({ length: config.players }, (_, i) => ({
-    id: i === 0 ? 'local-p1' : `ai-${i}`,
-    name: i === 0 ? `Вы (${FACTION_NAMES[i]})` : `ИИ · ${FACTION_NAMES[i]}`,
-    isAI: i !== 0,
+  const players = Array.from({ length: 1 }, (_, i) => ({
+    id: 'local-p1',
+    name: `Вы (${FACTION_NAMES[i]})`,
+    isAI: false,
     color: FACTION_COLORS[i],
   }));
 
@@ -386,6 +398,10 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     phase: 'setup',
     config,
     planetName: planetName(config.seed),
+    planet: world.planet,
+    planetReport: world.report,
+    seasonIndex: 0,
+    planetVisualTheme: world.planetVisualTheme,
     width: world.width,
     height: world.height,
     turn: 1,
@@ -431,15 +447,29 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
 }
 
 export function startGameState(state: GameState): GameState {
-  const world = generatePlanetWorld(state.config);
+  const config: PlanetConfig = {
+    ...state.config,
+    planetClass: state.config.planetClass ?? 'terran',
+    water: state.config.water ?? 1,
+    climate: state.config.climate ?? 1,
+    ruggedness: state.config.ruggedness ?? 1,
+    players: 1,
+  };
+  const world = generatePlanetWorld(config);
+  const players = Array.from({ length: 1 }, (_, i) => ({
+    id: 'local-p1',
+    name: state.players?.[0]?.name ?? `Вы (${FACTION_NAMES[i]})`,
+    isAI: false,
+    color: FACTION_COLORS[i],
+  }));
   const units: Unit[] = [];
   const models: UnitModel[] = [];
   const reserves: GameState['reserves'] = [];
   let nextUnitId = 1;
   let nextModelId = 1;
 
-  for (let i = 0; i < state.config.players; i++) {
-    const starter = createStarterModelsForFaction(i, nextModelId);
+  for (let i = 0; i < 1; i++) {
+    const starter = createStarterModelsForFaction(i, nextModelId, world.planet);
     models.push(...starter.models);
     nextModelId = starter.nextModelId;
 
@@ -471,8 +501,14 @@ export function startGameState(state: GameState): GameState {
   const next: GameState = {
     ...state,
     version: STATE_VERSION,
+    config,
+    players,
     phase: 'play',
     planetName: planetName(state.config.seed),
+    planet: world.planet,
+    planetReport: world.report,
+    seasonIndex: 0,
+    planetVisualTheme: world.planetVisualTheme,
     width: world.width,
     height: world.height,
     turn: 1,
@@ -493,21 +529,21 @@ export function startGameState(state: GameState): GameState {
     returnQueue: [],
     lastBattleReport: null,
     nextReportId: 1,
-    stockpiles: state.players.map(() => createStarterStockpile()),
-    privateStockpiles: state.players.map(() => createEmptyPrivateStockpile()),
-    treasuryCents: state.players.map(() => toCents(createStarterStockpile().derived.credits)),
+    stockpiles: players.map(() => createStarterStockpile()),
+    privateStockpiles: players.map(() => createEmptyPrivateStockpile()),
+    treasuryCents: players.map(() => toCents(createStarterStockpile().derived.credits)),
     assets: [],
     nextAssetId: 1,
     lastTransferLedger: [],
     lastMoneyDriftCents: 0,
     cargoShipments: [],
     nextShipmentId: 1,
-    autoProcurePrivate: state.players.map(() => true),
-    autoProcureEnergy: state.players.map(() => true),
-    autoProcureLogistics: state.players.map(() => true),
-    autoTradeRules: state.players.map((p) => createDefaultAutoTradeRules(p.isAI)),
-    stateAutoInvest: state.players.map((p) => createDefaultStateAutoInvestConfig(p.isAI)),
-    research: state.players.map(() => []),
+    autoProcurePrivate: players.map(() => true),
+    autoProcureEnergy: players.map(() => true),
+    autoProcureLogistics: players.map(() => true),
+    autoTradeRules: players.map((p) => createDefaultAutoTradeRules(p.isAI)),
+    stateAutoInvest: players.map((p) => createDefaultStateAutoInvestConfig(p.isAI)),
+    research: players.map(() => []),
     lastRaiderSpawnTurn: 1,
     debugLog: state.config.debugLogEnabled ? createEmptyDebugLog() : undefined,
     log: [
@@ -1120,12 +1156,15 @@ function tryRecruitUnitInternal(
   const spot = [
     [city.x, city.y],
     ...getNeighbors(city.x, city.y, next.width, next.height),
-  ].find(
-    ([sx, sy]) =>
-      TERRAIN_MOVE_COST[next.tiles[sy * next.width + sx].terrain] < 9 &&
-      !(model.kind === 'vehicle' && next.tiles[sy * next.width + sx].terrain === 4) &&
+  ].find(([sx, sy]) => {
+    const spotTile = next.tiles[sy * next.width + sx];
+    return (
+      Boolean(spotTile) &&
+      isTilePassable(spotTile) &&
+      !(model.kind === 'vehicle' && !isTilePassableForVehicle(spotTile)) &&
       !occ.has(hexKey(sx, sy))
-  );
+    );
+  });
   if (!spot) {
     return { ok: false, reason: 'Нет свободной клетки около города для формирования' };
   }
@@ -1555,7 +1594,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
         }
         const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
         const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
-        const resolvedRoad = getRoadBuildSpec(1, 'steel');
+        const resolvedRoad = getRoadBuildSpec(1, 'steel', getPlanetBuildCostMult(next));
         const roadRes = reserveProjectMaterialsInSectorCity(
           next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
           roadTile.regionCityId ?? undefined, false
@@ -2112,7 +2151,7 @@ function gameReducerCore(
   }
   switch (action.type) {
     case 'UPDATE_CONFIG': {
-      const nextConfig: PlanetConfig = { ...state.config, ...action.patch };
+      const nextConfig: PlanetConfig = { ...state.config, ...action.patch, players: 1 };
       if (action.patch.preFallPopulation !== undefined) {
         nextConfig.preFallPopulation = clampPreFallPopulation(action.patch.preFallPopulation);
       }
@@ -2777,6 +2816,12 @@ function gameReducerCore(
           if (next.currentFaction === 0) {
             onBeforeTurnLedgerReset?.(next.lastTransferLedger ?? [], next.lastMoneyDriftCents ?? 0);
             next.turn++;
+            const seasonCount = Math.max(1, next.planet?.seasons ?? 1);
+            if ((next.turn - 1) % PLANET_SEASON_LENGTH_TURNS === 0) {
+              next.seasonIndex = ((next.seasonIndex ?? 0) + 1) % seasonCount;
+            } else {
+              next.seasonIndex = (next.seasonIndex ?? 0) % seasonCount;
+            }
             // PropertyAsset audit is scoped to one complete world turn, across all factions + neutrals.
             next.lastTransferLedger = [];
             next.lastMoneyDriftCents = 0;

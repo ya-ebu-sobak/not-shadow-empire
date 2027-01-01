@@ -45,6 +45,17 @@ import {
 } from './catalog/staffing';
 import { hasEffect, getEffectNumber, getEffect } from './catalog/effects';
 import type { SectorDef } from './catalog/types';
+import {
+  FOREST_COVER_THRESHOLDS,
+  RUINS_COMBAT_BONUS_THRESHOLD,
+  TERRAIN_COLORS,
+  TERRAIN_CONCEAL_MULT,
+  TERRAIN_DEFENSE,
+  TERRAIN_ENTRENCH_BASE,
+  TERRAIN_FERTILITY,
+  TERRAIN_MOVE_COST,
+  TERRAIN_NAMES,
+} from './terrainModel';
 
 export {
   CITY_BUILDING_DEFS,
@@ -56,6 +67,16 @@ export {
   getSectorStaffingMix,
 };
 export type { CityBuildingDef, HexBuildingDef, ClassStaffingMix, SectorDef };
+export {
+  FOREST_COVER_THRESHOLDS,
+  TERRAIN_COLORS,
+  TERRAIN_CONCEAL_MULT,
+  TERRAIN_DEFENSE,
+  TERRAIN_ENTRENCH_BASE,
+  TERRAIN_FERTILITY,
+  TERRAIN_MOVE_COST,
+  TERRAIN_NAMES,
+};
 
 /** Catalog-derived compatibility projection of all PropertyAsset sector definitions. */
 export const SECTOR_DEFS: Record<AssetSector, SectorDef> = Object.fromEntries(
@@ -65,7 +86,10 @@ export const SECTOR_DEFS: Record<AssetSector, SectorDef> = Object.fromEntries(
   ])
 ) as Record<AssetSector, SectorDef>;
 
-export const STATE_VERSION = 100;
+export const STATE_VERSION = 101;
+
+/** Number of world turns in one planetary season. */
+export const PLANET_SEASON_LENGTH_TURNS = 12;
 
 /** Starting state warehouse sale rules for a human player. */
 export const DEFAULT_PLAYER_STEEL_SALE_PCT = 25;
@@ -193,6 +217,7 @@ export const CITY_ECON_CITY_BUILDINGS: CityBuildingType[] = [];
 
 export const CITY_ECON_HEX_BUILDINGS: HexBuildingType[] = [
   'farm',
+  'hydroponics',
   'wind_catcher',
   'truck_station',
   'depot',
@@ -342,65 +367,7 @@ export function getFactionName(owner: number, gangs?: BanditGang[]): string {
   return FACTION_NAMES[owner] ?? '?';
 }
 
-export const TERRAIN_NAMES: Record<TerrainType, string> = {
-  0: 'Вода',
-  1: 'Равнины',
-  2: 'Лес',
-  3: 'Холмы',
-  4: 'Горы',
-  5: 'Пустыня',
-  6: 'Горы',
-  7: 'Ледник',
-  8: 'Руины',
-};
 
-export const TERRAIN_COLORS: Record<TerrainType, string> = {
-  0: '#354F64', // Ocean — muted slate-blue
-  1: '#78815C', // Plains — calm muted sage-olive
-  2: '#46583E', // Forest — dense evergreen & olive canopy mass
-  3: '#80795E', // Hills — rolling khaki-taupe upland
-  4: '#78746A', // Mountains — weathered warm slate-granite
-  5: '#A89472', // Desert — muted sand & dusty ochre
-  6: '#78746A', // Legacy ridge saves use the mountain palette
-  7: '#AAB8C2', // Glacier — muted overcast ice plateau
-  8: '#6E6C66', // Ruins — weathered concrete & slate rubble
-};
-
-export const TERRAIN_MOVE_COST: Record<TerrainType, number> = {
-  0: 99,
-  1: 1,
-  2: 2,
-  3: 2,
-  4: 99,
-  5: 1,
-  6: 99,
-  7: 2,
-  8: 2,
-};
-
-export const TERRAIN_DEFENSE: Record<TerrainType, number> = {
-  0: 1,
-  1: 1,
-  2: 1.25,
-  3: 1.4,
-  4: 1.65,
-  5: 1,
-  6: 1.65,
-  7: 1.15,
-  8: 1.45,
-};
-
-export const TERRAIN_FERTILITY: Record<TerrainType, number> = {
-  0: 0,
-  1: 1.0,
-  2: 0.85,
-  3: 0.6,
-  4: 0,
-  5: 0.3,
-  6: 0,
-  7: 0,
-  8: 0,
-};
 
 export const RAW_RESOURCE_LIST: RawResourceType[] = [
   'iron',
@@ -878,6 +845,7 @@ export const PRIVATE_POOL_BUILD_COST: Record<HexBuildingType, number> = {
   deep_extractor: 1600,
   recycler: 180,
   farm: 210,
+  hydroponics: 520,
   truck_station: 260,
   depot: 180,
   wood_power: 200,
@@ -1077,10 +1045,23 @@ export const BUILDING_COST_MULT = 2;
 
 export function getMaterialBuildSpec(
   def: { buildTurns: number; cost: ResourceCost },
-  _material: BuildMaterial = 'steel'
+  _material: BuildMaterial = 'steel',
+  wageMult = 1
 ): { cost: ResourceCost; buildTurns: number } {
+  const base = multiplyResourceCost(def.cost, BUILDING_COST_MULT);
+  const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
+  if (Math.abs(safeMult - 1) <= 1e-9 || !base.derived?.credits) {
+    return { cost: base, buildTurns: def.buildTurns };
+  }
+  // Construction surcharge applies only to the credit-labor part, never to materials.
   return {
-    cost: multiplyResourceCost(def.cost, BUILDING_COST_MULT),
+    cost: {
+      ...base,
+      derived: {
+        ...base.derived,
+        credits: Math.max(1, Math.round(base.derived.credits * safeMult)),
+      },
+    },
     buildTurns: def.buildTurns,
   };
 }
@@ -1556,29 +1537,7 @@ export const RECON_RADIUS: Record<UnitType, number> = {
   art: 0,
 };
 
-export const TERRAIN_CONCEAL_MULT: Record<TerrainType, number> = {
-  0: 0.7,
-  1: 0.85,
-  2: 1.45,
-  3: 1.25,
-  4: 1.4,
-  5: 0.75,
-  6: 1.4,
-  7: 0.9,
-  8: 1.5,
-};
 
-export const TERRAIN_ENTRENCH_BASE: Record<TerrainType, number> = {
-  0: 0,
-  1: 2,
-  2: 4,
-  3: 3,
-  4: 2,
-  5: 1,
-  6: 2,
-  7: 1,
-  8: 4,
-};
 
 export const CHASSIS_ENTRENCH_MULT: Record<UnitType, number> = {
   inf: 1.0,
@@ -1599,9 +1558,8 @@ export const RECYCLER_RADIUS_UNITS_STEP = 25;
 /** Recycler productivity bonus per adjacent hex containing active ruins (+10% each, capped at +60%). */
 export const RECYCLER_ADJ_RUINS_BONUS_PER_HEX = 0.1;
 export const RECYCLER_ADJ_RUINS_BONUS_MAX = 0.6;
-/** Terrain type overlay for hexes with more than RUINS_TERRAIN_THRESHOLD total ruin resources. */
-export const RUINS_TERRAIN_ID: TerrainType = 8;
-export const RUINS_TERRAIN_THRESHOLD = 5000;
+/** Ruin stock threshold above which ruins grant their combat (defense/conceal/entrench) bonus. */
+export const RUINS_TERRAIN_THRESHOLD = RUINS_COMBAT_BONUS_THRESHOLD;
 /** Pre-fall planet population bounds and logarithmic default. */
 export const PRE_FALL_POP_MIN = 750_000;
 export const PRE_FALL_POP_MAX = 1_000_000_000_000;
@@ -1670,39 +1628,6 @@ export function computeRuinsDepositTotal(
     Math.max(0, ruins.food ?? 0) +
     Math.max(0, ruins.hitech ?? 0)
   );
-}
-
-/**
- * Synchronizes tile.terrain with the 5,000-unit Ruins terrain threshold.
- * Returns true when tile.terrain actually changed.
- */
-export function syncTileRuinsTerrain(tile: {
-  terrain: TerrainType;
-  baseTerrain?: TerrainType;
-  ruins: Parameters<typeof computeRuinsDepositTotal>[0];
-}): boolean {
-  const total = computeRuinsDepositTotal(tile.ruins);
-  if (total > RUINS_TERRAIN_THRESHOLD) {
-    if (tile.terrain !== RUINS_TERRAIN_ID) {
-      if (tile.baseTerrain === undefined) {
-        tile.baseTerrain = tile.terrain;
-      }
-      tile.terrain = RUINS_TERRAIN_ID;
-      return true;
-    }
-    if (tile.baseTerrain === undefined) {
-      tile.baseTerrain = 1;
-    }
-    return false;
-  }
-  if (tile.terrain === RUINS_TERRAIN_ID) {
-    tile.terrain =
-      tile.baseTerrain !== undefined && tile.baseTerrain !== RUINS_TERRAIN_ID
-        ? tile.baseTerrain
-        : 1;
-    return true;
-  }
-  return false;
 }
 
 export function getRecyclerRadius(units: number): number {

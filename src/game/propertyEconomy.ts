@@ -83,8 +83,6 @@ import {
   VILLAGE_SELL_ALLOWLIST,
   VILLAGE_TRADE_PRICE_MULT,
   TARGET_WORKING_BUFFER_TURNS,
-  TERRAIN_FERTILITY,
-  TERRAIN_MOVE_COST,
   WAREHOUSE_BASE_PRIVATE_CAP,
   WAREHOUSE_BASE_PUBLIC_CAP,
   WORKFORCE_PARTICIPATION,
@@ -112,10 +110,24 @@ import {
   getSectorStaffingMix,
   getStockpilePhysicalValue,
   hexOpenTotalCostCents,
-  syncTileRuinsTerrain,
   unitCostCents,
   type AssetMaterialCost,
 } from './constants';
+import {
+  getTileFertility,
+  isForestTile,
+  isTilePassable,
+} from './terrainModel';
+import {
+  getHeatDemandMult,
+  getOpenFarmMultiplier,
+  getPlanetBuildCostMult,
+  getPlanetOrBaseline,
+  getSolarEfficiency,
+  getWaterQualityMult,
+  getWindCatcherMult,
+  hasUsableSurfaceWater,
+} from './planet/modifiers';
 import {
   computeAssetClassWageSplit,
   computeBuildingWageDueCents,
@@ -616,8 +628,11 @@ export function initializeCityClassesFromAssets(state: GameState, city: City): v
 // temporary operating deficits (they are funded by loss_call when possible).
 // Neutral cities have no treasury safety net, so persistent losses there may
 // still downsize these sectors instead of draining owners' investPools forever.
+// Below this environmental open-farm factor (season/hazards/water quality, excluding
+// soil fertility), starting food AI prefers a closed hydroponics dome when available.
+const FARM_ENV_FALLBACK_MULT = 0.75;
 const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
-  'farm', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
+  'farm', 'hydroponics', 'water', 'glacier_water', 'wind_water', 'housing', 'hospital',
   'city_logistics', 'warehouse', 'truck_station', 'security_hq',
   'recycler', 'heating_plant',
 ]);
@@ -671,7 +686,7 @@ function getCityResourceStructuralDemand(
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   // Subsistence-covered people satisfy food/water outside the market warehouse;
   // structural market demand must match the actual paying market population.
   const subsistencePopK = Math.max(0, (city.subsistenceCovered ?? 0) / 1000);
@@ -820,7 +835,7 @@ function assetServesScarceOutput(
   const outputs = getAssetPhysicalOutputResourcesForCapacity(state, asset);
   const singleOutput = outputs.length === 1 ? outputs[0] : null;
   for (const rk of outputs) {
-    const demand = getCityResourceStructuralDemand(state, city, rk);
+    const demand = getCityResourceStructuralDemand(state, city, rk, undefined, { liveOnly: true });
     if (demand <= 0.01) continue;
     if (legacyStartupBehavior) {
       if (getCityResourceTurnsCover(state, city, rk) >= SCARCE_OUTPUT_COVER_TURNS) continue;
@@ -934,12 +949,20 @@ function getAssetMinimumCapacityUnits(
       ) {
         continue;
       }
-      otherCapacity += other.units * SECTOR_DEFS[other.sector].energyProdPerUnit;
+      otherCapacity +=
+        other.units *
+        SECTOR_DEFS[other.sector].energyProdPerUnit *
+        (other.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
     }
-    minUnits = Math.max(
-      minUnits,
-      Math.ceil(Math.max(0, requiredTotal - otherCapacity) / def.energyProdPerUnit - 1e-9)
-    );
+    const selfPerUnit =
+      def.energyProdPerUnit *
+      (asset.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
+    if (selfPerUnit > 1e-9) {
+      minUnits = Math.max(
+        minUnits,
+        Math.ceil(Math.max(0, requiredTotal - otherCapacity) / selfPerUnit - 1e-9)
+      );
+    }
   }
   const physicalOutputs = getAssetPhysicalOutputResourcesForCapacity(state, asset);
   if (
@@ -1357,7 +1380,7 @@ export function getTreasuryPropertyFlowForecast(
   // Clone forest tiles so consumeForestTimberInRadius never depletes live map timber,
   // plus every asset tile (with deposit/ruins clones).
   const simTiles = state.tiles.map((tile) =>
-    tile && tile.terrain === 2 ? { ...tile } : tile
+    tile && isForestTile(tile) ? { ...tile } : tile
   );
   for (const a of simAssets) {
     if (!a.hexId) continue;
@@ -1511,9 +1534,35 @@ function getVitalAssetKind(asset: Pick<PropertyAsset, 'sector'>): VitalAssetKind
   return null;
 }
 
+/** True for water-pump catalog sectors (water/wind/glacier extraction). */
+export function isWaterPumpSector(sector: AssetSector): boolean {
+  const entry = ASSET_ENTRIES[sector];
+  if (!entry) return false;
+  return entry.effects.some((effect) => effect.id === 'waterExtraction');
+}
+
+/**
+ * True when the city reports an affordability-only food shortfall: citizens cannot
+ * pay for food even though physical supply covers demand (foodPhysicalDeficit === 0).
+ */
+export function isFoodAffordabilityOnlyDeficit(
+  city: Pick<City, 'demographics'>,
+  summary?: { foodPhysicalDeficit?: number; foodAffordabilityDeficit?: number }
+): boolean {
+  const physical = Math.max(
+    0,
+    summary?.foodPhysicalDeficit ?? city.demographics?.foodPhysicalDeficit ?? 0
+  );
+  const affordability = Math.max(
+    0,
+    summary?.foodAffordabilityDeficit ?? city.demographics?.foodAffordabilityDeficit ?? 0
+  );
+  return affordability > 0.05 && physical <= 0.01;
+}
+
 /** True when this asset is the only active producer of food/water/energy in the city. */
 export function isOnlyWorkingVitalSource(
-  state: Pick<GameState, 'assets'>,
+  state: Pick<GameState, 'assets' | 'width' | 'height' | 'tiles'>,
   city: Pick<City, 'id'>,
   asset: PropertyAsset
 ): boolean {
@@ -1530,8 +1579,99 @@ export function isOnlyWorkingVitalSource(
       continue;
     }
     if (getVitalAssetKind(other) === kind) return false;
+    if (other.sector === 'recycler' && (kind === 'food' || kind === 'water')) {
+      const tile =
+        Array.isArray(state.tiles) && Number.isFinite(state.width) && Number.isFinite(state.height)
+          ? getTileByHexId(state as GameState, other.hexId)
+          : undefined;
+      if (tile?.ruins && (tile.ruins[kind] ?? 0) > 0) return false;
+    }
   }
   return true;
+}
+
+/** Minimum private water stock cover (turns of demand) that protects the sole private water source. */
+const SOLE_PRIVATE_WATER_MIN_COVER_TURNS = 5;
+
+function getAssetPrivateShare(asset: Pick<PropertyAsset, 'equityCents'>): number {
+  const total = totalEquityCents(asset.equityCents);
+  if (total <= 0) return 1;
+  return Math.max(0, Math.min(1, 1 - Math.max(0, asset.equityCents.state ?? 0) / total));
+}
+
+/**
+ * True when this asset is the only active privately held producer of water in the city.
+ * State-owned water capacity does not count as a private substitute: private buyers/farms
+ * cannot rely on automatic transfers from pubStock into the private warehouse.
+ */
+export function isOnlyWorkingPrivateWaterSource(
+  state: Pick<GameState, 'assets' | 'width' | 'height' | 'tiles'>,
+  city: Pick<City, 'id'>,
+  asset: PropertyAsset
+): boolean {
+  if (getVitalAssetKind(asset) !== 'water') return false;
+  if (getAssetPrivateShare(asset) <= 1e-9) return false;
+  for (const other of state.assets ?? []) {
+    if (
+      other.id === asset.id ||
+      other.cityId !== city.id ||
+      other.units <= 0 ||
+      other.paused ||
+      other.autoPaused
+    ) {
+      continue;
+    }
+    const otherIsPrivate = getAssetPrivateShare(other) > 1e-9;
+    if (!otherIsPrivate) continue;
+    if (getVitalAssetKind(other) === 'water') return false;
+    if (other.sector === 'recycler') {
+      const tile =
+        Array.isArray(state.tiles) && Number.isFinite(state.width) && Number.isFinite(state.height)
+          ? getTileByHexId(state as GameState, other.hexId)
+          : undefined;
+      if (tile?.ruins && (tile.ruins.water ?? 0) > 0) return false;
+    }
+  }
+  return true;
+}
+
+function getPrivateWaterTurnsCover(
+  state: GameState,
+  city: City,
+  summary?: VitalSummaryLike
+): number {
+  const estimate = getCityResourceDemandEstimate(state, city, 'water', summary as never);
+  const demand = Math.max(
+    estimate.demand,
+    Math.max(0, city.pop) / 1000,
+    city.avgConsumption?.water ?? 0,
+    city.marketStats?.water?.localCons ?? 0
+  );
+  if (demand <= 0.01) return Number.POSITIVE_INFINITY;
+  const priv = Math.max(0, getWarehouseTotal(city, 'water', 'privateTotal'));
+  return priv / demand;
+}
+
+/**
+ * True when the sole privately held water producer is still needed to refill private
+ * water stock (privStock.water below the protection threshold), regardless of pubStock.
+ */
+export function isSolePrivateWaterSourceAtRisk(
+  state: GameState,
+  city: City,
+  asset: PropertyAsset,
+  summary?: VitalSummaryLike
+): boolean {
+  if (!isOnlyWorkingPrivateWaterSource(state, city, asset)) return false;
+  const estimate = getCityResourceDemandEstimate(state, city, 'water', summary as never);
+  const demand = Math.max(
+    estimate.demand,
+    Math.max(0, city.pop) / 1000,
+    city.avgConsumption?.water ?? 0,
+    city.marketStats?.water?.localCons ?? 0
+  );
+  if (demand <= 0.01) return false;
+  return getPrivateWaterTurnsCover(state, city, summary) < SOLE_PRIVATE_WATER_MIN_COVER_TURNS;
 }
 
 type VitalSummaryLike = { deficits?: Partial<Record<PhysicalResourceKey, number>> };
@@ -1556,7 +1696,13 @@ export function hasLocalVitalDeficitOrRisk(
         Math.min(1, getAssetEffectiveLoadRatio(a, city.owner < 0).effectiveRatio)
       );
       if (def.energyNeedPerUnit > 0) demand += a.units * load * def.energyNeedPerUnit;
-      if (def.energyProdPerUnit > 0) capacity += a.units * load * def.energyProdPerUnit;
+      if (def.energyProdPerUnit > 0) {
+        capacity +=
+          a.units *
+          load *
+          def.energyProdPerUnit *
+          (a.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
+      }
     }
     // For the only working power source, any positive city demand means pausing
     // it would create a next-turn energy deficit.
@@ -1598,6 +1744,9 @@ export function isSoleVitalSourceAtRisk(
 ): boolean {
   const kind = getVitalAssetKind(asset);
   if (!kind) return false;
+  if (kind === 'water' && isSolePrivateWaterSourceAtRisk(state, city, asset, summary)) {
+    return true;
+  }
   if (!isOnlyWorkingVitalSource(state, city, asset)) return false;
   return hasLocalVitalDeficitOrRisk(state, city, kind, summary);
 }
@@ -1826,6 +1975,39 @@ export function isSteelChainMillSector(sector: AssetSector): boolean {
   return sector === 'steel_mill';
 }
 
+/**
+ * State steel reserve needed for pending critical openings of other downstream
+ * consumers that require the opening sector's output. Catalog-driven and generic
+ * over physical material keys.
+ */
+export function getCriticalStateSteelReserveUnitsForOpen(
+  state: Pick<GameState, 'assets'>,
+  city: Pick<City, 'id'>,
+  openingSector: AssetSector
+): number {
+  const entry = ASSET_ENTRIES[openingSector];
+  const outKey = entry?.outputResource;
+  if (!outKey) return 0;
+  const rawKeys = new Set(Object.keys(RAW_MARKET_PRICES));
+  const present = new Set(
+    (state.assets ?? [])
+      .filter((a) => a.cityId === city.id && a.units > 0 && !a.paused)
+      .map((a) => a.sector)
+  );
+  let reserve = 0;
+  for (const candidate of Object.values(ASSET_ENTRIES)) {
+    if (candidate.id === openingSector || present.has(candidate.id)) continue;
+    const ins = Object.keys(candidate.io.inputsPerUnit ?? {});
+    if (ins.length < 2 || !ins.every((k) => rawKeys.has(k))) continue;
+    if (!ins.includes(outKey)) continue;
+    const mat = computeAssetMaterialCost(candidate.id, 1, true, 0, 1);
+    for (const qty of Object.values(mat)) {
+      reserve += Math.max(0, Number(qty) || 0);
+    }
+  }
+  return toStockUnits(reserve);
+}
+
 /** True for costly non-vital, non-steel-chain projects that should back off after failed open checks. */
 export function isExpensiveNonCoreSector(sector: AssetSector, requiredFullCents: number): boolean {
   const entry = ASSET_ENTRIES[sector];
@@ -1931,21 +2113,15 @@ export function getStagedNextMilestoneMaterialUnits(
     ASSET_CONSTRUCTION_PROGRESS_BPS,
     Math.max(0, construction.progressBps ?? 0) + step
   );
-  if (resource === 'steel') {
-    return Math.max(
-      0,
-      cumConstructionMaterialForBps(construction.requiredSteelUnits ?? 0, milestone) -
-        (construction.consumedSteelUnits ?? 0)
-    );
-  }
-  if (resource === 'hitech') {
-    return Math.max(
-      0,
-      cumConstructionMaterialForBps(construction.requiredHitechUnits ?? 0, milestone) -
-        (construction.consumedHitechUnits ?? 0)
-    );
-  }
-  return 0;
+  const suffix = resource.charAt(0).toUpperCase() + resource.slice(1);
+  const fields = construction as unknown as Record<string, number | undefined>;
+  const requiredUnits = fields[`required${suffix}Units`] ?? 0;
+  const consumedUnits = fields[`consumed${suffix}Units`] ?? 0;
+  if (requiredUnits <= 0 && consumedUnits <= 0) return 0;
+  return Math.max(
+    0,
+    cumConstructionMaterialForBps(requiredUnits, milestone) - consumedUnits
+  );
 }
 
 /**
@@ -1986,6 +2162,137 @@ export function estimateStagedRemainingCostCents(
   const hitechCost =
     remHitechUnits > 0 ? calcCostCents(remHitechUnits, getCityMarketPriceCents(city, 'hitech')) : 0;
   return Math.max(1, remCredits + steelCost + hitechCost);
+}
+
+/**
+ * Exact credit + material budget needed for the next actionable staged milestone.
+ * Used before pulling co-investment so a project cannot collect and then roll back
+ * funds it cannot actually spend on a step.
+ */
+export function estimateStagedNextMilestoneCostCents(
+  city: City,
+  construction: Pick<
+    AssetConstruction,
+    | 'totalCreditsCents'
+    | 'paidCreditsCents'
+    | 'requiredSteelUnits'
+    | 'consumedSteelUnits'
+    | 'bufferedSteelUnits'
+    | 'requiredHitechUnits'
+    | 'consumedHitechUnits'
+    | 'progressBps'
+    | 'downPaymentDone'
+  >,
+  minStepBps = PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS
+): number {
+  const stepBps = !construction.downPaymentDone
+    ? PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS
+    : Math.max(1, Math.trunc(minStepBps));
+  const milestoneBps = Math.min(
+    ASSET_CONSTRUCTION_PROGRESS_BPS,
+    Math.max(0, construction.progressBps ?? 0) + stepBps
+  );
+  const needCredits = Math.max(
+    0,
+    cumConstructionCreditsForBps(construction.totalCreditsCents, milestoneBps) -
+      Math.trunc(construction.paidCreditsCents)
+  );
+  const needSteel = Math.max(
+    0,
+    getStagedNextMilestoneMaterialUnits(construction, 'steel', stepBps) -
+      Math.max(0, Math.trunc(construction.bufferedSteelUnits ?? 0))
+  );
+  const needHitech = Math.max(
+    0,
+    getStagedNextMilestoneMaterialUnits(construction, 'hitech', stepBps)
+  );
+  const steelCost =
+    needSteel > 0 ? calcCostCents(needSteel, getCityMarketPriceCents(city, 'steel')) : 0;
+  const hitechCost =
+    needHitech > 0 ? calcCostCents(needHitech, getCityMarketPriceCents(city, 'hitech')) : 0;
+  return Math.max(1, needCredits + steelCost + hitechCost);
+}
+
+/**
+ * Maximum credit budget this construction can actually spend this turn given real
+ * accessible materials/staged buffers, ignoring wallet limits. Co-investment must not
+ * pull more than this or the excess would be immediately rolled back.
+ */
+export function estimateStagedMaterialSupportedCostCents(
+  state: Pick<GameState, 'assets' | 'autoTradeRules' | 'width' | 'height' | 'tiles'>,
+  city: City,
+  construction: Pick<
+    AssetConstruction,
+    | 'owner'
+    | 'sector'
+    | 'origin'
+    | 'bufferedSteelUnits'
+    | 'totalCreditsCents'
+    | 'paidCreditsCents'
+    | 'requiredSteelUnits'
+    | 'consumedSteelUnits'
+    | 'requiredHitechUnits'
+    | 'consumedHitechUnits'
+    | 'progressBps'
+    | 'downPaymentDone'
+  >
+): number {
+  const steelAvail = getStagedAvailableMaterialUnits(state, city, construction, 'steel');
+  const hitechAvail = getStagedAvailableMaterialUnits(state, city, construction, 'hitech');
+  const maxBpsByMaterials = (res: PhysicalResourceKey): number => {
+    const suffix = res.charAt(0).toUpperCase() + res.slice(1);
+    const fields = construction as unknown as Record<string, number | undefined>;
+    const requiredUnits = fields[`required${suffix}Units`] ?? 0;
+    const consumedUnits = fields[`consumed${suffix}Units`] ?? 0;
+    if (requiredUnits <= 0 && consumedUnits <= 0) return ASSET_CONSTRUCTION_PROGRESS_BPS;
+    const avail = res === 'steel' ? steelAvail : hitechAvail;
+    if (cumConstructionMaterialForBps(requiredUnits, ASSET_CONSTRUCTION_PROGRESS_BPS) - consumedUnits <= avail) {
+      return ASSET_CONSTRUCTION_PROGRESS_BPS;
+    }
+    let lo = Math.max(0, construction.progressBps ?? 0);
+    let hi = ASSET_CONSTRUCTION_PROGRESS_BPS;
+    let best = lo;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const need = Math.max(0, cumConstructionMaterialForBps(requiredUnits, mid) - consumedUnits);
+      if (need <= avail + 1e-6) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  };
+  const supportedBps = Math.min(
+    ASSET_CONSTRUCTION_PROGRESS_BPS,
+    maxBpsByMaterials('steel'),
+    maxBpsByMaterials('hitech')
+  );
+  const currentBps = Math.max(0, construction.progressBps ?? 0);
+  if (supportedBps <= currentBps) return 0;
+  const needCredits = Math.max(
+    0,
+    cumConstructionCreditsForBps(construction.totalCreditsCents, supportedBps) -
+      Math.trunc(construction.paidCreditsCents)
+  );
+  const needSteelTotal = Math.max(
+    0,
+    cumConstructionMaterialForBps(construction.requiredSteelUnits, supportedBps) -
+      Math.trunc(construction.consumedSteelUnits)
+  );
+  const bufferedSteel = Math.max(0, Math.trunc(construction.bufferedSteelUnits ?? 0));
+  const needSteel = Math.max(0, needSteelTotal - Math.min(bufferedSteel, needSteelTotal));
+  const needHitech = Math.max(
+    0,
+    cumConstructionMaterialForBps(construction.requiredHitechUnits, supportedBps) -
+      Math.trunc(construction.consumedHitechUnits)
+  );
+  const steelCost =
+    needSteel > 0 ? calcCostCents(needSteel, getCityMarketPriceCents(city, 'steel')) : 0;
+  const hitechCost =
+    needHitech > 0 ? calcCostCents(needHitech, getCityMarketPriceCents(city, 'hitech')) : 0;
+  return Math.max(0, needCredits + steelCost + hitechCost);
 }
 
 /**
@@ -4244,7 +4551,6 @@ function consumeRuinResourceDirectly(
     r[resource] = Math.max(0, avail - take);
     remaining = Math.max(0, remaining - take);
     consumed += take;
-    syncTileRuinsTerrain(tile);
   }
   return consumed;
 }
@@ -4274,7 +4580,6 @@ function consumeRuinCreditsDirectly(
     remaining -= take;
     consumedCents += take;
     if (!sourceHexId) sourceHexId = hexKey(tile.x, tile.y);
-    syncTileRuinsTerrain(tile);
   }
   return { consumedCents, sourceHexId };
 }
@@ -4561,7 +4866,7 @@ export function getForestTimberTilesInRadius(
   const r = Math.max(0, Math.floor(radius));
   const out: HexTile[] = [];
   for (const t of state.tiles) {
-    if (t.terrain !== 2) continue;
+    if (!isForestTile(t)) continue;
     const rem = Math.max(0, t.forestTimber ?? 0);
     if (rem <= 0) continue;
     const d = hexDistance(centerTile.x, centerTile.y, t.x, t.y, state.width);
@@ -4600,7 +4905,7 @@ export function getTotalForestMaxTimberInRadius(
   const r = Math.max(0, Math.floor(radius));
   let total = 0;
   for (const t of state.tiles) {
-    if (t.terrain !== 2) continue;
+    if (!isForestTile(t)) continue;
     const maxT = Math.max(0, t.forestMaxTimber ?? 0);
     if (maxT <= 0) continue;
     if (hexDistance(centerTile.x, centerTile.y, t.x, t.y, state.width) <= r) {
@@ -4636,7 +4941,7 @@ export function consumeForestTimberInRadius(
 /** Regenerate forest hex reserves by 0.5% of max reserve per world turn (never regenerates from 0). */
 export function regenForestTimber(state: Pick<GameState, 'tiles'>): void {
   for (const t of state.tiles) {
-    if (t.terrain !== 2) continue;
+    if (!isForestTile(t)) continue;
     const cur = t.forestTimber ?? 0;
     const maxT = t.forestMaxTimber ?? 0;
     if (cur <= 0 || maxT <= 0 || cur >= maxT) continue;
@@ -4681,7 +4986,7 @@ export function evaluateAssetSite(
       distFromCity: 0,
     };
   }
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) {
+  if (!isTilePassable(tile)) {
     return {
       valid: false,
       reason: 'Непроходимый ландшафт',
@@ -4722,17 +5027,42 @@ export function evaluateAssetSite(
   let siteMult = 1;
   let reserveRatio = 1;
   let adjForests = 0;
+  const planet = getPlanetOrBaseline(state);
 
   if (hasEffect(entry, 'fertileAgriculture')) {
-    const fert = TERRAIN_FERTILITY[tile.terrain];
-    siteMult = fert * (onRiver ? 1.25 : onSea ? 1.1 : 1.0);
+    const openFarmMult = getOpenFarmMultiplier(state, tile);
+    if (openFarmMult <= 0) {
+      return {
+        valid: false,
+        reason: 'Открытая ферма невозможна: почва/климат/вода/опасности среды',
+        siteMult: 0,
+        hardCap: null,
+        reserveRatio: 0,
+        outputPerUnit: 0,
+        energyNeedPerUnit: def.energyNeedPerUnit,
+        distFromCity,
+      };
+    }
+    const surfaceWaterUsable = hasUsableSurfaceWater(planet);
+    const irrigationBonus =
+      surfaceWaterUsable && !tile.frozen
+        ? onRiver
+          ? 1.25
+          : onSea
+            ? 1.1
+            : 1.0
+        : 1.0;
+    siteMult = openFarmMult * irrigationBonus;
+  } else if (hasEffect(entry, 'closedAgriculture')) {
+    // Closed hydroponics dome: ignores fertility, seasons, hazards and water quality.
+    siteMult = 1;
   } else if (def.requiresForest) {
     const maxT = Math.max(1, tile.forestMaxTimber ?? 10000);
     reserveRatio = Math.max(0, Math.min(1, (tile.forestTimber ?? 0) / maxT));
     adjForests = getNeighbors(tile.x, tile.y, state.width, state.height).filter(
       ([nx, ny]) => {
         const nt = state.tiles[ny * state.width + nx];
-        return nt?.terrain === 2 && (nt.forestTimber ?? 0) > 0;
+        return Boolean(nt) && isForestTile(nt) && (nt.forestTimber ?? 0) > 0;
       }
     ).length;
     siteMult = 1;
@@ -4741,8 +5071,25 @@ export function evaluateAssetSite(
       siteMult = RICHNESS_MULT[tile.deposit.richness] * DIFFICULTY_MULT[tile.deposit.difficulty];
       reserveRatio = tile.deposit.maxReserves > 0 ? tile.deposit.reserves / tile.deposit.maxReserves : 0;
     }
+    siteMult *= getWaterQualityMult(planet);
   } else if (def.requiresGlacier) {
     // Placement requirements already validated the glacier terrain.
+    siteMult = getWaterQualityMult(planet);
+  } else if (sector === 'wind_water') {
+    const windMult = getWindCatcherMult(planet);
+    if (windMult <= 0) {
+      return {
+        valid: false,
+        reason: 'В вакууме конденсация влаги из атмосферы невозможна',
+        siteMult: 0,
+        hardCap: null,
+        reserveRatio: 0,
+        outputPerUnit: 0,
+        energyNeedPerUnit: def.energyNeedPerUnit,
+        distFromCity,
+      };
+    }
+    siteMult = windMult * getWaterQualityMult(planet);
   } else if (hasEffect(entry, 'ruinRecycling')) {
     const rem = getRuinsRemaining(tile);
     reserveRatio = tile.ruins && tile.ruins.maxTotal > 0 ? Math.min(1, rem / tile.ruins.maxTotal) : 1;
@@ -4757,7 +5104,7 @@ export function evaluateAssetSite(
   const hardCap = computeHexHardCap({
     sector,
     terrain: tile.terrain,
-    fertility: TERRAIN_FERTILITY[tile.terrain],
+    fertility: getTileFertility(tile),
     onRiver,
     onSea,
     adjForests,
@@ -4891,7 +5238,7 @@ export function computeCityPropertyPreview(
   const def = SECTOR_DEFS[sector];
   const site = evaluateAssetSite(state, city, sector, tile);
   const currentUnits = existingAsset?.units ?? 0;
-  const builderWageMult = getBuilderWageMultiplier(city);
+  const builderWageMult = getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state);
   const expandUnitCostCents = unitCostCents(sector, currentUnits, site.reserveRatio, builderWageMult);
   const openCost = hexOpenTotalCostCents(sector, site.distFromCity, builderWageMult);
   const effectiveOpenPerUnitCents = Math.max(
@@ -4907,7 +5254,10 @@ export function computeCityPropertyPreview(
   const expectedRevenuePerUnitCents = (() => {
     if (outRes) return Math.round(site.outputPerUnit * outPriceCents);
     if (def.energyProdPerUnit > 0) {
-      return Math.round(def.energyProdPerUnit * getCityServicePriceCents(city, 'energy'));
+      const solarMult = sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1;
+      return Math.round(
+        def.energyProdPerUnit * solarMult * getCityServicePriceCents(city, 'energy')
+      );
     }
     if (def.lisGenPerUnit > 0) {
       return Math.round(def.lisGenPerUnit * getCityServicePriceCents(city, 'logistics'));
@@ -5781,7 +6131,11 @@ export function runCityPropertyTurn(
     if (cDef.energyProdPerUnit > 0) {
       const stalled = (cand.lastInputRatio ?? 1) <= 1e-6 && (cand.lastOutput ?? 0) <= 0.05;
       if (!stalled) {
-        activePowerCapacityForResume += cand.units * cLoad * cDef.energyProdPerUnit;
+        activePowerCapacityForResume +=
+          cand.units *
+          cLoad *
+          cDef.energyProdPerUnit *
+          (cand.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
       }
     }
   }
@@ -5816,6 +6170,13 @@ export function runCityPropertyTurn(
         hasAmplePhysicalWaterReserve(state, city)
       ) {
         a.autoResumeReadyTurns = 0;
+        continue;
+      }
+      // Never leave the sole private water producer loss-paused while private water
+      // stock is below the safety threshold: private farms depend on its output.
+      if (!startupBootstrap && isSolePrivateWaterSourceAtRisk(state, city, a)) {
+        a.autoResumeReadyTurns = 0;
+        pendingAutoResumeAssetIds.push(a.id);
         continue;
       }
       // Recheck loss-paused assets against current prices/tariffs/wages/upkeep.
@@ -5918,7 +6279,8 @@ export function runCityPropertyTurn(
         activePowerCapacityForResume +=
           a.units *
           getAssetEffectiveLoadRatio(a, isNeutral, allowZeroLogisticsUtilization).effectiveRatio *
-          def.energyProdPerUnit;
+          def.energyProdPerUnit *
+          (a.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
       } else {
         const readyTurns = Math.max(0, Math.trunc(a.autoResumeReadyTurns ?? 0)) + 1;
         a.autoResumeReadyTurns = readyTurns;
@@ -6086,7 +6448,7 @@ export function runCityPropertyTurn(
   const civTier = computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   const popK = city.pop / 1000;
 
   const foodNeed = popK * 2.0;
@@ -6228,6 +6590,11 @@ export function runCityPropertyTurn(
       isSoleVitalSourceAtRisk(state, city, a, summary);
     const logisticsThrottleActive = isLogisticsThrottleCandidate(a);
     let util = a.targetUtilization ?? 1;
+    const lossThrottleActive =
+      (prevLoss && outRes && cover > 20) ||
+      persistentOverstockLoss ||
+      highSurplus ||
+      neutralPersistentLoss;
     if (logisticsThrottleActive) {
       util =
         !startupBootstrap && logisticsThrottleRatio < 0.1
@@ -6241,21 +6608,19 @@ export function runCityPropertyTurn(
                 )
               )
           : Number(logisticsThrottleRatio.toFixed(2));
+    } else if (!startupBootstrap && scarceOutput && util < 1) {
+      // Real scarcity (including a recorded deficit) takes priority over loss
+      // throttling: recover targetUtilization instead of strangling supply.
+      util = Math.min(1, Number((util + 0.25).toFixed(2)));
+    } else if (lossThrottleActive) {
+      // A sole working vital source must keep a baseline operational capacity
+      // instead of being throttled down to zero while still losing money.
+      const floor = !startupBootstrap && vitalSoleRisk ? 0.5 : 0.1;
+      util = Math.max(floor, Number((util - 0.25).toFixed(2)));
     } else if (!startupBootstrap && vitalSoleRisk) {
       // The only working vital source (food/water/energy) must not be paused or
       // starved while the city has a local deficit/risk; throttle load instead.
       util = Math.max(0.1, Math.min(util, 0.5));
-    } else if (!startupBootstrap && scarceOutput) {
-      // Real scarcity (including a recorded deficit) takes priority over loss
-      // throttling: recover targetUtilization instead of strangling supply.
-      if (util < 1) util = Math.min(1, Number((util + 0.25).toFixed(2)));
-    } else if (
-      (prevLoss && outRes && cover > 20) ||
-      persistentOverstockLoss ||
-      highSurplus ||
-      neutralPersistentLoss
-    ) {
-      util = Math.max(0.1, Number((util - 0.25).toFixed(2)));
     } else if (util < 1 && (!outRes || cover < 12 || (!prevLoss && cover < 15))) {
       util = Math.min(1, Number((util + 0.25).toFixed(2)));
     }
@@ -6947,7 +7312,7 @@ export function runCityPropertyTurn(
       continue;
     }
 
-    if (a.sector === 'farm') {
+    if (a.sector === 'farm' || a.sector === 'hydroponics') {
       if (foodLowOrDef) {
         pushSlice(1, a, targetNeed);
       } else {
@@ -7429,7 +7794,8 @@ export function runCityPropertyTurn(
     }
     allocatedInputRatio.set(a.id, fuelRatio);
 
-    const prod = def.energyProdPerUnit * a.units * laborRatio * fuelRatio;
+    const solarMult = a.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1;
+    const prod = def.energyProdPerUnit * solarMult * a.units * laborRatio * fuelRatio;
     assetEnergyProd.set(a.id, prod);
     assetOutputQty.set(a.id, prod);
     energyPool += prod;
@@ -8000,8 +8366,6 @@ export function runCityPropertyTurn(
             targetTile.ruins.creditsCents = Math.max(0, prevCreditsCents - tileDep.creditsDepletedCents);
             targetTile.ruins.credits = fromCents(targetTile.ruins.creditsCents);
           }
-          // Revert Ruins terrain (8) back to baseTerrain once remaining resources drop to <= 5,000.
-          syncTileRuinsTerrain(targetTile);
         }
         const prodPct = Math.round(laborRatio * (def.energyNeedPerUnit > 0 ? enRatio : 1) * lisEff * (1 + adjBonus) * 100);
         const bonusTag = adjBonus > 0 ? ` · +${Math.round(adjBonus * 100)}% руины` : '';
@@ -10717,7 +11081,11 @@ export function runCityPropertyTurn(
     let didDownsize = false;
     const recyclerRuinsExhausted =
       a.sector === 'recycler' &&
-      getRuinsRemaining(getTileByHexId(state, a.hexId)) <= 1e-6;
+      getActiveRuinsTilesInRadius(
+        state,
+        getTileByHexId(state, a.hexId),
+        getRecyclerRadius(a.units)
+      ).length === 0;
     const woodAssetExhausted =
       ((SECTOR_DEFS[a.sector].forestTimberPerUnit ?? 0) > 0 &&
         getTotalForestTimberInRadius(
@@ -10733,8 +11101,11 @@ export function runCityPropertyTurn(
     // Neutral cities have no state treasury to sustain non-viable core services
     // through loss_call forever. When population/demand collapses, protected core
     // sectors must still shrink on persistent losses instead of draining owners.
+    // Vital sole-source risk protects against a full pause, but must not block
+    // downsizing of genuinely surplus units. Neutral cities still keep a minimum
+    // operational unit for vital producers below.
     const protectedFromLossDownsize =
-      (PROTECTED_CORE_SECTORS.has(a.sector) && !isNeutral) || vitalSoleRiskProtected;
+      PROTECTED_CORE_SECTORS.has(a.sector) && !isNeutral;
     if (recyclerRuinsExhausted || woodAssetExhausted) {
       // Automatically dismiss recyclers on depleted ruins and wood_power/charcoal_kiln when
       // all forest timber within their radius is gone. Zero-drift liquidation returns cash/buffer.
@@ -10795,7 +11166,8 @@ export function runCityPropertyTurn(
               Boolean(options?.startupBootstrap)
             )
           : 0;
-        const minUnits = Math.max(minContinuityUnits, minDemandUnits);
+        const minVitalUnits = isNeutral && getVitalAssetKind(a) ? 1 : 0;
+        const minUnits = Math.max(minContinuityUnits, minDemandUnits, minVitalUnits);
         const nextUnits = Math.max(minUnits, prevUnits - step);
         if (nextUnits < prevUnits) {
           if (stateEq > 0) {
@@ -10933,7 +11305,12 @@ export function runCityPropertyTurn(
     a.lastInputPhysicalRatio = Number((allocatedInputPhysicalRatio.get(a.id) ?? 1).toFixed(2));
     a.lastLisEff = Number(lisEff.toFixed(2));
     a.lastLossDownsize = didDownsize;
-    const nextUnitCost = unitCostCents(a.sector, a.units, getReserveRatioForAsset(state, a));
+    const nextUnitCost = unitCostCents(
+      a.sector,
+      a.units,
+      getReserveRatioForAsset(state, a),
+      getPlanetBuildCostMult(state)
+    );
     a.lastPaybackTurns = computeAssetPaybackTurns(nextUnitCost, a.lastDividendPerUnitCents ?? 0);
 
     if (
@@ -11409,7 +11786,7 @@ export function runCityPropertyTurn(
   // After real investment runs, return stagnant excess investPool liquidity back to
   // its owning class wallet (zero-drift dividend) so elites' capital cannot hoard
   // several times citizens' liquidity while households run insolvent with full stocks.
-  {
+  if (options?.allowAIExpansion !== false) {
     const citizensWalletPostAi = activeClassKeys.reduce(
       (sum, k) => sum + Math.max(0, Math.trunc(cityClasses[k]?.walletCents ?? 0)),
       0
@@ -11746,7 +12123,7 @@ function getCityResourceStockTarget(
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   const popK = Math.max(0, city.pop / 1000);
   const foodNeed = popK * 2.0;
   const waterNeed = popK * 1.0;
@@ -11783,7 +12160,7 @@ function getCityResourceTurnsCover(
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   const popK = Math.max(0, city.pop / 1000);
   let popBase = 0;
   if (resource === 'food') popBase = popK * 2.0;
@@ -11856,7 +12233,7 @@ function getCityResourceDemandEstimate(
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   const popK = Math.max(0, city.pop / 1000);
   let popBase = 0;
   if (resource === 'food') popBase = popK * 2.0;
@@ -12385,7 +12762,7 @@ function getAssetInvestmentBufferCapCents(state: GameState, asset: PropertyAsset
     asset.sector,
     asset.units,
     reserveRatio,
-    city ? getBuilderWageMultiplier(city) : 1
+    city ? getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state) : 1
   );
   const mat = computeAssetMaterialCost(asset.sector, 1, false, asset.units, reserveRatio);
   const matCents = city
@@ -12581,7 +12958,7 @@ function computePoliceClassNeed(
     }
   }
   const prevUnits = isOpening ? 0 : existingPrivate!.units;
-  const wageMult = getBuilderWageMultiplier(city);
+  const wageMult = getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state);
   const creditsCost = expansionRangeCostCents('security_hq', prevUnits, 1, 1, wageMult);
   const mat = computeAssetMaterialCost('security_hq', 1, isOpening, prevUnits, 1);
   const costCents = Math.max(
@@ -12745,7 +13122,7 @@ export function attemptPoliceInvestmentForClass(
   const activeClassKeys = (['workers', 'specialists', 'elites'] as SocialClassKey[]).filter(
     (k) => Boolean(city.classes?.[k])
   );
-  const wageMult = getBuilderWageMultiplier(city);
+  const wageMult = getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state);
   const investPoolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: ck };
   const investPoolAvailCents = getWalletBalanceCents(state, investPoolRef);
   const walletAvailCents = getPoliceUpkeepAvailableCents(state, city, ck);
@@ -13288,7 +13665,9 @@ function updateCityOpenBlockReasons(state: GameState, city: City): void {
               : s + Math.max(0, Math.trunc(city.classes?.[ck]?.investPoolCents ?? 0)),
           0
         );
-        const millCostCents = millDef ? hexOpenTotalCostCents(millEntry.id, 0).totalCents : 0;
+        const millCostCents = millDef
+          ? hexOpenTotalCostCents(millEntry.id, 0, getPlanetBuildCostMult(state)).totalCents
+          : 0;
         const minInstallmentCents = Math.ceil(
           (millCostCents * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000
         );
@@ -13459,7 +13838,11 @@ export function openHexAssetForOwner(
   if (!ev.valid) {
     return { ok: false, reason: ev.reason ?? 'Неподходящий гекс' };
   }
-  const cost = hexOpenTotalCostCents(sector, ev.distFromCity, getBuilderWageMultiplier(city));
+  const cost = hexOpenTotalCostCents(
+    sector,
+    ev.distFromCity,
+    getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state)
+  );
   const payer = getOwnerWallet(city, owner);
   if (!payer) return { ok: false, reason: 'Нет кошелька владельца' };
   const matCheck = checkAssetMaterialCost(city, owner, sector, cost.starterUnits, true, state, tile.x, tile.y);
@@ -13653,7 +14036,13 @@ export function expandAssetForOwner(
   if (actualAdd <= 0) return { ok: false, reason: asset.sector === 'recycler' ? `Достигнут лимит утилизатора (${cap})` : 'Достигнут предел гекса (hardCap)' };
 
   const rRatio = getReserveRatioForAsset(state, asset);
-  const costCents = expansionRangeCostCents(asset.sector, asset.units, actualAdd, rRatio, getBuilderWageMultiplier(city));
+  const costCents = expansionRangeCostCents(
+    asset.sector,
+    asset.units,
+    actualAdd,
+    rRatio,
+    getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state)
+  );
   const payer = getOwnerWallet(city, owner);
   if (!payer) return { ok: false, reason: 'Нет кошелька владельца' };
   const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
@@ -14040,6 +14429,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
     deep_extractor: 'deep_extractor',
     recycler: 'recycler',
     farm: 'farm',
+    hydroponics: 'hydroponics',
     truck_station: 'truck_station',
     depot: 'depot',
     wood_power: 'wood_power',
@@ -14128,6 +14518,7 @@ export function seedInitialAssetsFromWorld(state: GameState): void {
         if (
           !isNeutral &&
           sector !== 'farm' &&
+          sector !== 'hydroponics' &&
           sector !== 'water' &&
           sector !== 'glacier_water' &&
           sector !== 'wind_water' &&
@@ -14268,7 +14659,7 @@ export function computeCityFullDemandBalance(
   const civTier = computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = 0.75 + latitude * 0.35;
+  const climateHeatMult = getHeatDemandMult(state, city);
   const popK = city.pop / 1000;
 
   const popDemand = {
@@ -14326,7 +14717,8 @@ export function computeCityFullDemandBalance(
     }
 
     if (def.energyProdPerUnit > 0) {
-      supply.energy = (supply.energy ?? 0) + def.energyProdPerUnit * a.units;
+      const solarMult = a.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1;
+      supply.energy = (supply.energy ?? 0) + def.energyProdPerUnit * solarMult * a.units;
     }
     if (def.lisGenPerUnit > 0) {
       supply.logistics = (supply.logistics ?? 0) + def.lisGenPerUnit * a.units;
@@ -14467,6 +14859,24 @@ export function balanceCityStartingEconomy(
     return best?.tile ?? null;
   };
 
+  const bestFarmEnvFactorForBalance = (): number => {
+    let best = 0;
+    const consider = (tile: HexTile | null) => {
+      if (!tile) return;
+      const ev = evaluateAssetSite(state, city, 'farm', tile, rivers);
+      if (!ev.valid) return;
+      const fert = getTileFertility(tile);
+      const envFactor = fert > 1e-6 ? ev.siteMult / fert : ev.siteMult;
+      if (envFactor > best) best = envFactor;
+    };
+    for (const asset of getAssets()) {
+      if (asset.sector !== 'farm') continue;
+      consider(getTileByHexId(state, asset.hexId) ?? null);
+    }
+    consider(findRegionalTileForSector('farm'));
+    return best;
+  };
+
   const expandAsset = (asset: PropertyAsset, neededOutput: number, outputPerUnit: number, exactUnitsOverride?: number): boolean => {
     const desiredAdd =
       exactUnitsOverride !== undefined
@@ -14523,7 +14933,9 @@ export function balanceCityStartingEconomy(
 
     let perUnit = ev.outputPerUnit;
     if (def.energyProdPerUnit > 0) {
-      perUnit = def.energyProdPerUnit;
+      perUnit =
+        def.energyProdPerUnit *
+        (sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1);
     } else if (def.lisGenPerUnit > 0) {
       perUnit = def.lisGenPerUnit;
     } else if (def.heatOutputPerUnit && def.heatOutputPerUnit > 0) {
@@ -14559,7 +14971,12 @@ export function balanceCityStartingEconomy(
     sectors: AssetSector[],
     deficit: number,
     privOwned: boolean,
-    allowOpen = true
+    allowOpen = true,
+    skipExisting?: (
+      asset: PropertyAsset,
+      sector: AssetSector,
+      ev: ReturnType<typeof evaluateAssetSite>
+    ) => boolean
   ): boolean => {
     if (deficit <= 1e-4) return false;
     let rem = deficit;
@@ -14571,6 +14988,7 @@ export function balanceCityStartingEconomy(
         const tile = getTileByHexId(state, asset.hexId);
         const ev = evaluateAssetSite(state, city, sector, SECTOR_DEFS[sector].isUrban ? null : (tile ?? null), rivers);
         if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+        if (skipExisting?.(asset, sector, ev)) continue;
         const beforeUnits = asset.units;
         if (expandAsset(asset, rem, ev.outputPerUnit)) {
           didChange = true;
@@ -14618,7 +15036,7 @@ export function balanceCityStartingEconomy(
           const nk = hexKey(nx, ny);
           if (prev.has(nk)) continue;
           const nt = state.tiles[ny * state.width + nx];
-          if (!nt || TERRAIN_MOVE_COST[nt.terrain] >= 9) continue;
+          if (!nt || !isTilePassable(nt)) continue;
           prev.set(nk, [cx, cy]);
           queue.push([nx, ny]);
         }
@@ -14638,6 +15056,7 @@ export function balanceCityStartingEconomy(
     const ensureStarterTileBuilding = (tile: HexTile, sector: AssetSector, privOwned: boolean): void => {
       const sectorToHexType: Partial<Record<AssetSector, HexBuildingType>> = {
         farm: 'farm',
+        hydroponics: 'hydroponics',
         water: 'water_pump',
         glacier_water: 'glacier_water_pump',
         wind_water: 'wind_catcher',
@@ -14702,6 +15121,37 @@ export function balanceCityStartingEconomy(
         if (best) return best.tile;
       }
       if (cityTile && evaluateAssetSite(state, city, 'farm', cityTile, rivers).valid) {
+        return cityTile;
+      }
+      return null;
+    };
+
+    const findBestSurvivalHydroponicsTile = (): HexTile | null => {
+      const searchRadii = [1, 2, 3];
+      for (const maxR of searchRadii) {
+        let best: { tile: HexTile; score: number } | null = null;
+        for (const tile of state.tiles) {
+          const dist = hexDistance(city.x, city.y, tile.x, tile.y, state.width);
+          if (dist < 1 || dist > maxR) continue;
+          const hKey = hexKey(tile.x, tile.y);
+          if (cityKeySet.has(hKey) || villageKeySet.has(hKey)) continue;
+          if (tile.owner !== city.owner && tile.owner !== -1) continue;
+          if (
+            state.assets.some(
+              (a) => a.hexId === hKey && a.sector === 'hydroponics' && a.units > 0
+            )
+          ) {
+            continue;
+          }
+          const ev = evaluateAssetSite(state, city, 'hydroponics', tile, rivers);
+          if (!ev.valid) continue;
+          const depositPenalty = tile.deposit ? -500 : 0;
+          const score = depositPenalty + ev.siteMult * 100 - dist * 12;
+          if (!best || score > best.score) best = { tile, score };
+        }
+        if (best) return best.tile;
+      }
+      if (cityTile && evaluateAssetSite(state, city, 'hydroponics', cityTile, rivers).valid) {
         return cityTile;
       }
       return null;
@@ -14792,39 +15242,84 @@ export function balanceCityStartingEconomy(
       const foodSupply = bal.supply.food ?? 0;
       if (foodDemand > 1e-4 && foodSupply < foodDemand * STARTING_SURVIVAL_MIN_RATIO) {
         let remSupply = foodSupply;
-        const farms = getAssets().filter((a) => a.sector === 'farm');
-        for (const farm of farms) {
-          const tile = getTileByHexId(state, farm.hexId);
-          const ev = evaluateAssetSite(state, city, 'farm', tile ?? null, rivers);
+        const foodAssets = getAssets().filter(
+          (a) => a.sector === 'farm' || a.sector === 'hydroponics'
+        );
+        for (const foodAsset of foodAssets) {
+          const tile = getTileByHexId(state, foodAsset.hexId);
+          const ev = evaluateAssetSite(state, city, foodAsset.sector, tile ?? null, rivers);
           if (!ev.valid || ev.outputPerUnit <= 1e-6) continue;
+          // A hazard/season-crippled open farm is not worth expanding when a closed hydroponics dome is available.
+          const envFactor =
+            tile && getTileFertility(tile) > 1e-6
+              ? ev.siteMult / getTileFertility(tile)
+              : ev.siteMult;
+          if (
+            foodAsset.sector === 'farm' &&
+            envFactor < FARM_ENV_FALLBACK_MULT &&
+            findBestSurvivalHydroponicsTile() !== null
+          ) {
+            continue;
+          }
           const addU = chooseTightAddUnits(foodDemand, remSupply, ev.outputPerUnit);
           if (addU > 0) {
-            const prev = farm.units;
-            if (expandAsset(farm, 0, ev.outputPerUnit, addU)) {
+            const prev = foodAsset.units;
+            if (expandAsset(foodAsset, 0, ev.outputPerUnit, addU)) {
               stepChanged = true;
-              remSupply += (farm.units - prev) * ev.outputPerUnit;
+              remSupply += (foodAsset.units - prev) * ev.outputPerUnit;
             }
           }
         }
         if (remSupply < foodDemand * STARTING_SURVIVAL_MIN_RATIO) {
-          const tile = findBestSurvivalFarmTile();
-          if (tile) {
-            const ev = evaluateAssetSite(state, city, 'farm', tile, rivers);
-            const openU = Math.max(1, chooseTightAddUnits(foodDemand, remSupply, ev.outputPerUnit));
-            const created = openAsset('farm', tile, 0, true, true, openU);
-            if (created) {
-              ensureStarterTileBuilding(tile, 'farm', true);
-              connectStarterRoadTo(tile);
-              stepChanged = true;
+          const bestFarmTile = findBestSurvivalFarmTile();
+          const farmEv = bestFarmTile
+            ? evaluateAssetSite(state, city, 'farm', bestFarmTile, rivers)
+            : null;
+          const hydroTile = findBestSurvivalHydroponicsTile();
+          const hydroEv = hydroTile
+            ? evaluateAssetSite(state, city, 'hydroponics', hydroTile, rivers)
+            : null;
+          const farmViable =
+            Boolean(bestFarmTile && farmEv?.valid && farmEv.outputPerUnit > 1e-6);
+          const farmEnvFactor =
+            bestFarmTile && farmEv && getTileFertility(bestFarmTile) > 1e-6
+              ? farmEv.siteMult / getTileFertility(bestFarmTile)
+              : farmEv?.siteMult ?? 0;
+          const hydroViable =
+            Boolean(hydroTile && hydroEv?.valid && hydroEv.outputPerUnit > 1e-6);
+          let sector: AssetSector | null = null;
+          let tile: HexTile | null = null;
+          if (farmViable && farmEnvFactor >= FARM_ENV_FALLBACK_MULT) {
+            sector = 'farm';
+            tile = bestFarmTile;
+          } else if (hydroViable) {
+            sector = 'hydroponics';
+            tile = hydroTile;
+          } else if (farmViable) {
+            sector = 'farm';
+            tile = bestFarmTile;
+          }
+          if (tile && sector) {
+            const ev = sector === 'farm' ? farmEv! : hydroEv!;
+            if (ev.valid && ev.outputPerUnit > 1e-6) {
+              const openU = Math.max(1, chooseTightAddUnits(foodDemand, remSupply, ev.outputPerUnit));
+              const created = openAsset(sector, tile, 0, true, true, openU);
+              if (created) {
+                ensureStarterTileBuilding(tile, sector, true);
+                connectStarterRoadTo(tile);
+                stepChanged = true;
+              }
             }
           }
         }
       } else if (foodDemand > 1e-4 && foodSupply < foodDemand * 1.0) {
-        // Fine-tune existing single farm from 95-99.9% up to >=100% if it stays <=110%.
-        const farm = getAssets().find((a) => a.sector === 'farm');
+        // Fine-tune the existing single food asset from 95-99.9% up to >=100% if it stays <=110%.
+        const farm = getAssets().find(
+          (a) => a.sector === 'farm' || a.sector === 'hydroponics'
+        );
         if (farm) {
           const tile = getTileByHexId(state, farm.hexId);
-          const ev = evaluateAssetSite(state, city, 'farm', tile ?? null, rivers);
+          const ev = evaluateAssetSite(state, city, farm.sector, tile ?? null, rivers);
           if (ev.valid && ev.outputPerUnit > 1e-6) {
             const addU = chooseTightAddUnits(foodDemand, foodSupply, ev.outputPerUnit);
             if (addU > 0 && expandAsset(farm, 0, ev.outputPerUnit, addU)) {
@@ -14847,7 +15342,8 @@ export function balanceCityStartingEconomy(
             stepChanged = true;
           }
         } else if (cityTile) {
-          const perUnit = SECTOR_DEFS.solar_panel.energyProdPerUnit;
+          const perUnit =
+            SECTOR_DEFS.solar_panel.energyProdPerUnit * getSolarEfficiency(state.planet);
           const sp = getAssets().find((a) => a.sector === 'solar_panel');
           if (sp) {
             const addU = Math.max(1, Math.ceil((energyDemand - energySupply) / perUnit));
@@ -14989,7 +15485,8 @@ export function balanceCityStartingEconomy(
               a.sector === 'water' ||
               a.sector === 'glacier_water' ||
               a.sector === 'wind_water' ||
-              a.sector === 'farm'
+              a.sector === 'farm' ||
+              a.sector === 'hydroponics'
           )
           .map((a) => a.hexId)
           .filter(Boolean) as string[]
@@ -15026,6 +15523,7 @@ export function balanceCityStartingEconomy(
       if (
         a.hexId &&
         (a.sector === 'farm' ||
+          a.sector === 'hydroponics' ||
           a.sector === 'water' ||
           a.sector === 'glacier_water' ||
           a.sector === 'wind_water')
@@ -15071,7 +15569,8 @@ export function balanceCityStartingEconomy(
       let remEnergy = energyDeficit;
       for (const sp of getAssets().filter((a) => a.sector === 'solar_panel')) {
         if (remEnergy <= 1e-4) break;
-        const perUnit = SECTOR_DEFS.solar_panel.energyProdPerUnit;
+        const perUnit =
+          SECTOR_DEFS.solar_panel.energyProdPerUnit * getSolarEfficiency(state.planet);
         const prev = sp.units;
         if (expandAsset(sp, remEnergy, perUnit)) {
           stepChanged = true;
@@ -15097,7 +15596,21 @@ export function balanceCityStartingEconomy(
     const foodTarget = (bal.demand.food ?? 0) * bufferMult;
     const foodDeficit = foodTarget - (bal.supply.food ?? 0);
     if (foodDeficit > 1e-4) {
-      if (scaleOrOpenResource(['farm'], foodDeficit, true)) {
+      const hasClosedFoodSite = findRegionalTileForSector('hydroponics') !== null;
+      const farmEnv = bestFarmEnvFactorForBalance();
+      const orderedFoodSectors: AssetSector[] =
+        hasClosedFoodSite && farmEnv < FARM_ENV_FALLBACK_MULT
+          ? ['hydroponics', 'farm']
+          : ['farm', 'hydroponics'];
+      if (
+        scaleOrOpenResource(orderedFoodSectors, foodDeficit, true, true, (asset, sector, ev) => {
+          if (sector !== 'farm' || !hasClosedFoodSite) return false;
+          const tile = getTileByHexId(state, asset.hexId);
+          const fert = tile ? getTileFertility(tile) : 0;
+          const envFactor = fert > 1e-6 ? ev.siteMult / fert : ev.siteMult;
+          return envFactor < FARM_ENV_FALLBACK_MULT;
+        })
+      ) {
         stepChanged = true;
       }
     }
@@ -15349,7 +15862,8 @@ export function computeAssetTurnFlows(
 
     // Energy production / consumption
     if (def.energyProdPerUnit > 0) {
-      energyProd = def.energyProdPerUnit * units * laborRatio * inputRatio;
+      const solarMult = asset.sector === 'solar_panel' ? getSolarEfficiency(state.planet) : 1;
+      energyProd = def.energyProdPerUnit * solarMult * units * laborRatio * inputRatio;
     }
     if (def.energyNeedPerUnit > 0) {
       energyCons = units * eNeedBasePerUnit * laborRatio;
@@ -15499,7 +16013,7 @@ export function computeResourceFlowBreakdowns(
       const civTier = computeAssetCityCivTier(state, city);
       const tierMeta = CIV_TIER_META[civTier];
       const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-      const climateHeatMult = 0.75 + latitude * 0.35;
+      const climateHeatMult = getHeatDemandMult(state, city);
       cityCivTier.set(city.id, civTier);
       cityHeatNeed.set(city.id, popK * tierMeta.heatPer1k * climateHeatMult);
     }

@@ -1,8 +1,5 @@
-import {
-  TERRAIN_FERTILITY,
-  TERRAIN_MOVE_COST,
-  getBaseMarketPriceCents,
-} from '../constants';
+import { getBaseMarketPriceCents } from '../constants';
+import { getEffectiveCover, getTileFertility, isTilePassable } from '../terrainModel';
 import {
   getNeighbors,
   hasAnyRoadEdge,
@@ -17,7 +14,7 @@ import type { FoundCityEntry, RequirementSpec } from './types';
 
 export const FOUND_CITY_PASSABLE_TERRAIN: RequirementSpec = {
   kind: 'terrain',
-  anyOf: [1, 2, 3, 5],
+  anyOf: [1, 2],
 };
 
 export const DEFAULT_FOUND_CITY_REQUIREMENTS: RequirementSpec[] = [
@@ -175,10 +172,10 @@ export function scoreFoundCitySite(
     .filter((t): t is HexTile => Boolean(t));
 
   // Fertility on tile and immediate surroundings.
-  const ownFert = TERRAIN_FERTILITY[tile.terrain] ?? 0;
+  const ownFert = getTileFertility(tile);
   const neighFert =
     neighborTiles.length > 0
-      ? neighborTiles.reduce((s, t) => s + (TERRAIN_FERTILITY[t.terrain] ?? 0), 0) / neighborTiles.length
+      ? neighborTiles.reduce((s, t) => s + getTileFertility(t), 0) / neighborTiles.length
       : 0;
   const fertilityScore = Math.min(1, ownFert * 0.8 + neighFert * 0.5);
 
@@ -259,7 +256,7 @@ export function scoreFoundCitySite(
     else if (d < 6) safetyScore = Math.min(safetyScore, hostile ? 0.35 : 0.6);
   }
 
-  const passable = TERRAIN_MOVE_COST[tile.terrain] < 9 && tile.terrain !== 4 && tile.terrain !== 7;
+  const passable = isTilePassable(tile) && getEffectiveCover(tile) !== 'ice';
   const terrainPenalty = passable ? 0 : 40;
 
   const score =
@@ -286,7 +283,7 @@ export function describeFoundCitySiteScore(
 }
 
 export function isFoundCityPassableTerrain(tile: HexTile): boolean {
-  return TERRAIN_MOVE_COST[tile.terrain] < 9 && tile.terrain !== 4 && tile.terrain !== 7;
+  return isTilePassable(tile) && getEffectiveCover(tile) !== 'ice';
 }
 
 /** Non-mutating helper: does tile satisfy catalog placement requirements for a new city? */

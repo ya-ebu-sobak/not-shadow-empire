@@ -161,9 +161,7 @@ export interface RuinLayerCache {
 
 function isTileWater(tile: HexTile | undefined): boolean {
   if (!tile) return true;
-  if (tile.terrain === 0) return true;
-  if (tile.terrain === 8 && tile.baseTerrain === 0) return true;
-  return false;
+  return tile.terrain === 0;
 }
 
 function ruinClusterMetadataEquals(a: HexTile | undefined, b: HexTile | undefined): boolean {

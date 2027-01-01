@@ -739,19 +739,21 @@ export function selectFoundCityAnchor(
   const treasury = Math.trunc(state.treasuryCents?.[faction] ?? 0);
   const materialsCost = foundCityMaterialsCost(entry);
   const supplyCost = foundCitySupplyCost(entry);
+  let materialViableFallback: City | null = null;
   for (const candidate of candidates) {
     const stock = makeVirtualStock(state, candidate);
     const mat = simulateProjectReserve(state, faction, candidate, materialsCost, stock, treasury);
     const sup = simulateProjectReserve(state, faction, candidate, supplyCost, stock, treasury);
-    if (
-      mat.ok &&
-      sup.ok &&
-      entry.costs.creditsCents + mat.procurementCents + sup.procurementCents <= treasury
-    ) {
+    if (!mat.ok || !sup.ok) continue;
+    if (!materialViableFallback) materialViableFallback = candidate;
+    if (entry.costs.creditsCents + mat.procurementCents + sup.procurementCents <= treasury) {
       return candidate;
     }
   }
-  return candidates[0];
+  // Prefer a city that can physically cover materials/supplies even when the
+  // immediate treasury threshold is not met, so validation reports the real
+  // treasury shortage instead of a misleading material shortage at a nearer city.
+  return materialViableFallback ?? candidates[0];
 }
 
 export function evaluateFoundCity(

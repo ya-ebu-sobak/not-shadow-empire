@@ -56,14 +56,14 @@ const BASELINE = [
   {
     seed: 11,
     config: undefined as Partial<GameState['config']> | undefined,
-    before: { cities: 7, pop: 416020, qolSum: 105, assets: 77, assetUnits: 1148, money: 8475514, treasury0: 50000, turn: 1, stocks: 1038521 },
-    after: { cities: 7, pop: 416088, qolSum: 105, assets: 78, assetUnits: 1149, money: 8478159, treasury0: 63084, turn: 1, stocks: 1034737 },
+    before: { cities: 6, pop: 308303, qolSum: 98, assets: 62, assetUnits: 952, money: 5974776, treasury0: 50000, turn: 1, stocks: 859028 },
+    after: { cities: 6, pop: 308346, qolSum: 97, assets: 63, assetUnits: 955, money: 5977610, treasury0: 63837, turn: 1, stocks: 853773 },
   },
   {
     seed: 42,
     config: undefined,
-    before: { cities: 7, pop: 342397, qolSum: 109, assets: 76, assetUnits: 982, money: 6957703, treasury0: 50000, turn: 1, stocks: 852802 },
-    after: { cities: 7, pop: 342455, qolSum: 109, assets: 77, assetUnits: 983, money: 6960003, treasury0: 63745, turn: 1, stocks: 849003 },
+    before: { cities: 6, pop: 293459, qolSum: 91, assets: 74, assetUnits: 953, money: 6663199, treasury0: 50000, turn: 1, stocks: 700771 },
+    after: { cities: 6, pop: 293518, qolSum: 91, assets: 75, assetUnits: 956, money: 6666323, treasury0: 63297, turn: 1, stocks: 695446 },
   },
   {
     seed: 7,
@@ -73,8 +73,8 @@ const BASELINE = [
       climate: 0 as const,
       ruggedness: 0 as const,
     },
-    before: { cities: 5, pop: 249579, qolSum: 77, assets: 50, assetUnits: 696, money: 4312167, treasury0: 50000, turn: 1, stocks: 650502 },
-    after: { cities: 5, pop: 249637, qolSum: 76, assets: 51, assetUnits: 697, money: 4314697, treasury0: 63277, turn: 1, stocks: 646299 },
+    before: { cities: 4, pop: 194587, qolSum: 61, assets: 49, assetUnits: 672, money: 3724458, treasury0: 50000, turn: 1, stocks: 443800 },
+    after: { cities: 4, pop: 194652, qolSum: 61, assets: 50, assetUnits: 675, money: 3729417, treasury0: 58920, turn: 1, stocks: 438744 },
   },
 ];
 

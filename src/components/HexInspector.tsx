@@ -57,7 +57,6 @@ import {
   SECTOR_DEFS,
   STAGES_AT_FULL_AP,
   SUBSIDY_PER_TURN_STEPS,
-  TERRAIN_FERTILITY,
   TERRAIN_NAMES,
   UNIT_CHASSIS_LIST,
   UNIT_DEFS,
@@ -120,6 +119,23 @@ import {
   tileHasSeaNeighbor,
 } from '../game/hexMath';
 import { getBuilderWageMultiplier } from '../game/wages';
+import {
+  getCurrentSeasonTemperature,
+  getOpenFarmMultiplier,
+  getPlanetBuildCostMult,
+  hasUsableSurfaceWater,
+} from '../game/planet/modifiers';
+import {
+  COVER_NAMES,
+  getEffectiveCover,
+  getForestCoverLevel,
+  getTileFertility,
+  isForestTile,
+  isHydroponicsSite,
+  isIceCoverTile,
+  isLiquidTile,
+  isTilePassable,
+} from '../game/terrainModel';
 import {
   findAutoRoadPlan,
   getCityInboundInTransit,
@@ -267,6 +283,16 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           <p className="text-xs text-[#8B98A8] mt-1 leading-relaxed">
             ЛКМ (или рамка / Shift+ЛКМ) — выбор гекса или нескольких отрядов. ПКМ — движение/атака, меню застройки или перетягивание карты (когда отряды не выбраны).
           </p>
+          <div className="mt-2 text-[11px] text-[#8B98A8] space-y-1">
+            <div>
+              Сезон {((state.seasonIndex ?? 0) % Math.max(1, state.planet.seasons)) + 1}/
+              {state.planet.seasons}: {Math.round(getCurrentSeasonTemperature(state.planet, state.seasonIndex ?? 0))}°C
+            </div>
+            <div>
+              Открытая ферма: ×{getOpenFarmMultiplier(state, { terrain: 1, cover: 'none', fertility: 1, hazards: { rad: 0, toxin: 0, volcanic: 0, acid: 0 } }).toFixed(2)}
+              {' · '}СЭС ×{state.planet.solarEfficiency.toFixed(2)}
+            </div>
+          </div>
         </div>
 
         <div className="p-4 border-b border-[#2A3441] space-y-2 text-xs">
@@ -352,8 +378,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
     canAct &&
     isOwnedByCurrent &&
     !city &&
-    tile.terrain !== 0 &&
-    tile.terrain !== 4 && tile.terrain !== 6
+    isTilePassable(tile)
       ? findAutoRoadPlan(state, tile.x, tile.y, state.currentFaction, 'steel')
       : { pathTiles: [], neededTiles: [], cost: {} };
 
@@ -364,6 +389,40 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
       : null;
 
   const waterFarmBonus = economy.waterRatio >= 1 ? 1.3 : 0.85;
+  const planet = state.planet;
+  const seasonTemp = getCurrentSeasonTemperature(planet, state.seasonIndex ?? 0);
+  const tileHazards = tile.hazards ?? { rad: 0, toxin: 0, volcanic: 0, acid: 0 };
+  const hazardActive =
+    tileHazards.rad > 0.01 ||
+    tileHazards.toxin > 0.01 ||
+    tileHazards.volcanic > 0.01 ||
+    tileHazards.acid > 0.01;
+  const openFarmMult = getOpenFarmMultiplier(state, tile);
+  const farmBlockReason = isLiquidTile(tile)
+    ? 'жидкая поверхность'
+    : !isTilePassable(tile)
+      ? 'непроходимый рельеф'
+      : tile.ruins
+        ? 'руины на гексе'
+        : planet.waterQuality === 'toxic'
+          ? 'токсичная вода блокирует открытую ферму'
+          : getTileFertility(tile) <= 0
+            ? 'нет плодородной почвы'
+            : openFarmMult <= 0
+              ? 'условия среды блокируют открытую ферму'
+              : null;
+  const hydroSiteOk = isHydroponicsSite(tile) && !tile.ruins;
+  const waterBlockReason = waterPumpSrc
+    ? null
+    : planet.atmosphere === 'none'
+      ? 'вакуум: открытой воды нет'
+      : !hasUsableSurfaceWater(planet)
+        ? 'нет пригодной поверхностной воды'
+        : tile.frozen
+          ? 'поверхность замёрзла'
+          : tile.deposit?.type === 'water'
+            ? 'водоносный слой исчерпан'
+            : 'нет реки, моря или водоносного слоя';
 
   const villageHasRoadNear = village
     ? hasAnyRoadEdge(state.roadEdges, village.x, village.y, state.width, state.height) ||
@@ -428,8 +487,8 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               ? city.name
               : village
                 ? `Деревня ${village.name}`
-                : tile.terrain === 8 && tile.baseTerrain !== undefined
-                  ? `${TERRAIN_NAMES[tile.terrain]} (${TERRAIN_NAMES[tile.baseTerrain]})`
+                : getEffectiveCover(tile) !== 'none'
+                  ? `${TERRAIN_NAMES[tile.terrain]} · ${COVER_NAMES[getEffectiveCover(tile)]}`
                   : TERRAIN_NAMES[tile.terrain]}
           </h2>
           <span className="font-mono-tabular text-xs text-[#8B98A8]">
@@ -452,10 +511,14 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
           <span>·</span>
           <span>{ROAD_META[tile.road].name}</span>
-          {TERRAIN_FERTILITY[tile.terrain] > 0 && (
+          <span>·</span>
+          <span>
+            Сезон {((state.seasonIndex ?? 0) % Math.max(1, planet.seasons)) + 1}/{planet.seasons} ({Math.round(seasonTemp)}°C)
+          </span>
+          {getTileFertility(tile) > 0 && (
             <>
               <span>·</span>
-              <span>Плодор. {Math.round(TERRAIN_FERTILITY[tile.terrain] * 100)}%</span>
+              <span>Плодор. {Math.round(getTileFertility(tile) * 100)}%</span>
             </>
           )}
           {onRiver && (
@@ -464,19 +527,19 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               <span className="text-[#38BDF8]">Река у края</span>
             </>
           )}
-          {!onRiver && onSea && tile.terrain !== 0 && (
+          {!onRiver && onSea && !isLiquidTile(tile) && (
             <>
               <span>·</span>
               <span className="text-[#38BDF8]">Берег моря</span>
             </>
           )}
-          {ruinsRem > 0 && (city || village || tile.terrain !== 8) && (
+          {ruinsRem > 0 && (
             <>
               <span>·</span>
               <span className="text-[#D97706]">Руины</span>
             </>
           )}
-          {tile.terrain === 2 && (tile.forestMaxTimber ?? 0) > 0 && (() => {
+          {isForestTile(tile) && (tile.forestMaxTimber ?? 0) > 0 && (() => {
             const cur = Math.round(tile.forestTimber ?? 0);
             const max = Math.round(tile.forestMaxTimber ?? 0);
             const pct = max > 0 ? Math.round((cur / max) * 100) : 0;
@@ -493,6 +556,57 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
               </>
             );
           })()}
+        </div>
+      </div>
+
+      {/* Natural conditions / environment passport */}
+      <div className="p-4 border-b border-[#2A3441] space-y-1.5 text-[11px]">
+        <div className="text-xs font-semibold text-[#E6EDF3]">Природные условия</div>
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono-tabular text-[10.5px] text-[#8B98A8]">
+          <div>Температура: {tile.temperature !== undefined ? `${Math.round(tile.temperature)}°C` : `${Math.round(seasonTemp)}°C`}</div>
+          <div>Осадки: {Math.round((tile.precipitation ?? planet.precipitation) * 100)}%</div>
+          <div>Влажность: {Math.round((tile.moisture ?? planet.moisture) * 100)}%</div>
+          <div>Плодородие: {Math.round(getTileFertility(tile) * 100)}%</div>
+          <div>Покров: {COVER_NAMES[getEffectiveCover(tile)]}</div>
+          <div>
+            Лес: ур. {getForestCoverLevel(tile)}
+            {isForestTile(tile) ? ` · ${Math.round(tile.forestTimber ?? 0)} др.` : ''}
+          </div>
+          {tile.frozen && <div className="text-[#7DD3FC]">Замёрзшая поверхность</div>}
+          {tile.shape === 'dry_channel' && <div>Сухое русло</div>}
+          {tile.shape === 'lake' && <div>Озеро</div>}
+        </div>
+        {hazardActive && (
+          <div className="text-[10.5px] font-mono-tabular text-[#F59E0B]">
+            Опасности: рад {Math.round(tileHazards.rad * 100)}% · токс {Math.round(tileHazards.toxin * 100)}% ·
+            вулк {Math.round(tileHazards.volcanic * 100)}% · кисл {Math.round(tileHazards.acid * 100)}%
+          </div>
+        )}
+        <div className="text-[10.5px] text-[#8B98A8] space-y-0.5">
+          <div>
+            Вода: {waterPumpSrc ? `источник (${waterPumpSrc})` : `нет — ${waterBlockReason}`}
+          </div>
+          <div>
+            Открытая ферма:{' '}
+            {farmBlockReason ? (
+              <span className="text-[#F87171]">{farmBlockReason}</span>
+            ) : (
+              <span className="text-[#22C55E]">×{openFarmMult.toFixed(2)}</span>
+            )}
+          </div>
+          <div>
+            Гидропоника:{' '}
+            {hydroSiteOk ? (
+              <span className="text-[#22C55E]">площадка пригодна</span>
+            ) : (
+              <span className="text-[#8B98A8]">нужен проходимый равнинный/холмистый гекс без руин</span>
+            )}
+          </div>
+          {(planet.rhl > 0.01 || planet.bhl > 0.01) && (
+            <div className="text-[#F59E0B]">
+              Фон планеты: радиация {Math.round(planet.rhl * 100)}% · био-угроза {Math.round(planet.bhl * 100)}%
+            </div>
+          )}
         </div>
       </div>
 
@@ -1418,7 +1532,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Road Construction Section */}
-          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
+          {canAct && isOwnedByCurrent && !city && isTilePassable(tile) && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#E6EDF3]">
                 <Route className="w-3.5 h-3.5 text-[#E08A3C]" />
@@ -1443,7 +1557,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
                     'steel',
                     privStock,
                     autoProcure,
-                    getBuilderWageMultiplier(roadCity)
+                    getBuilderWageMultiplier(roadCity) * getPlanetBuildCostMult(state)
                   );
                   const canStart = check.ok || tile.owner === state.currentFaction;
                   return (
@@ -1556,7 +1670,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* River / Coast Water Access (when no water deposit on hex) */}
-          {!city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (onRiver || onSea) && tile.deposit?.type !== 'water' && (
+          {!city && isTilePassable(tile) && (onRiver || onSea) && tile.deposit?.type !== 'water' && (
             <div className="p-4 border-b border-[#2A3441] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-xs font-semibold text-[#E6EDF3]">
@@ -1577,7 +1691,7 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           )}
 
           {/* Glacier Water Pump Option (managed via PropertyAssetsPanel) */}
-          {tile.terrain === 7 && !city && (
+          {isIceCoverTile(tile) && !city && (
             <div className="p-4 border-b border-[#2A3441] space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-[#E6EDF3]">Полярный ледник</span>
@@ -3384,13 +3498,13 @@ export const HexInspector: React.FC<HexInspectorProps> = ({
           })()}
 
           {/* Open-Map Construction moved to PropertyAssetsPanel */}
-          {canAct && isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
+          {canAct && isOwnedByCurrent && !city && isTilePassable(tile) && (
             <div className="p-4 text-[11px] text-[#8B98A8]">
               Открытие и расширение объектов на гексе выполняются через панель «Активы гекса» выше.
             </div>
           )}
 
-          {canAct && !isOwnedByCurrent && !city && tile.terrain !== 0 && tile.terrain !== 4 && tile.terrain !== 6 && (
+          {canAct && !isOwnedByCurrent && !city && isTilePassable(tile) && (
             <div className="p-4 text-xs text-[#8B98A8]">
               Чтобы строить здания и дороги на этом гексе, включите его в границы фракции: подведите сюда отряд.
             </div>

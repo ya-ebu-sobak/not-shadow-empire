@@ -24,6 +24,7 @@ import {
   setRoadEdgeTier,
 } from './hexMath';
 import { planFoundCityRoadConnections } from './roadNetwork';
+import { getHeatDemandMult } from './planet/modifiers';
 import {
   addResourceToCityWarehouse,
   ensureCityStocks,
@@ -256,8 +257,7 @@ export function completeFoundCityProject(
   {
     const turns = Math.max(1, Math.trunc(entry.bootstrap.supplyTurns ?? 5));
     const tMeta = CIV_TIER_META[0];
-    const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-    const climateHeatMult = 0.75 + latitude * 0.35;
+    const climateHeatMult = getHeatDemandMult(state, city);
     const heatPerTurn = (city.pop / 1000) * tMeta.heatPer1k * climateHeatMult;
     const targetCoal = Math.max(5, Math.ceil((heatPerTurn / 2) * turns) + 2);
     const coalHave = getWarehouseTotal(city, 'coal', 'total');

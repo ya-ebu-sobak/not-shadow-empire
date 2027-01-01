@@ -318,3 +318,8 @@ export const NEED_LIST: NeedDef[] = NEED_IDS.map((id) => NEED_DEFS[id]);
 export function measureNeed(needId: NeedId, view: AgentView, city: AgentCityView): NeedMeasure {
   return NEED_DEFS[needId].measure(view, city);
 }
+
+/** Identifies the food/vital-stock need without hardcoding catalog names in AI modules. */
+export function isFoodNeed(needId: NeedId): boolean {
+  return needId === 'food';
+}

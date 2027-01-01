@@ -1,7 +1,12 @@
-import { TERRAIN_MOVE_COST, isRaiderOwner } from './constants';
+import { isRaiderOwner } from './constants';
 import { computeDetection, type DetectionInfo } from './combat';
 import { getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexKey } from './hexMath';
+import {
+  getTileMoveCost,
+  isTilePassable,
+  isTilePassableForVehicle,
+} from './terrainModel';
 import type { GameState, HexTile, RoadTier, Unit, UnitModel } from './types';
 
 export function getUnitStepCost(
@@ -9,7 +14,7 @@ export function getUnitStepCost(
   toTile: HexTile,
   roadEdges?: Record<string, RoadTier>
 ): number {
-  let stepCost = TERRAIN_MOVE_COST[toTile.terrain];
+  let stepCost = getTileMoveCost(toTile);
   const linkRoad = getRoadEdgeTier(roadEdges, fromTile.x, fromTile.y, toTile.x, toTile.y);
   if (linkRoad >= 2) stepCost = 0.5;
   else if (linkRoad === 1) stepCost = Math.min(stepCost, 1);
@@ -47,8 +52,8 @@ export function isTilePassableForUnit(
   model: UnitModel,
   tile: HexTile
 ): boolean {
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) return false;
-  if (model.kind === 'vehicle' && tile.terrain === 4) return false;
+  if (!isTilePassable(tile)) return false;
+  if (model.kind === 'vehicle' && !isTilePassableForVehicle(tile)) return false;
   return true;
 }
 

@@ -1,9 +1,10 @@
 import {
   CITY_BUILDING_DEFS,
   ROAD_META,
-  TERRAIN_MOVE_COST,
   addResourceCosts,
 } from '../../constants';
+import { isTilePassable } from '../../terrainModel';
+import { getPlanetBuildCostMult } from '../../planet/modifiers';
 import {
   computeCostMaterialWeight,
   getPrivateStockpile,
@@ -126,7 +127,7 @@ export function handleBuildRoad(
     prefMat,
     getPrivateStockpile(next, faction),
     isAutoProcureEnabled(next, faction),
-    getBuilderWageMultiplier(roadRegionCity)
+    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next)
   );
   const meta = ROAD_META[action.tier];
   const rRes = reserveProjectMaterialsInSectorCity(
@@ -226,7 +227,7 @@ export function handleBuildRoadPath(
     if (!prevTile || !tile) break;
     if (getRoadEdgeTier(next.roadEdges, px, py, rx, ry) >= action.tier) continue;
     if (getPlannedEdgeTier(prevTile, tile) >= action.tier) continue;
-    if (TERRAIN_MOVE_COST[tile.terrain] > 9 || TERRAIN_MOVE_COST[prevTile.terrain] > 9) break;
+    if (!isTilePassable(tile) || !isTilePassable(prevTile)) break;
     if (tile.owner !== faction || prevTile.owner !== faction) break;
     if (!canClaimOrControl(tile, faction, next)) break;
     const hostTile = !tile.roadProject?.fundedByPool
@@ -243,7 +244,7 @@ export function handleBuildRoadPath(
       prefMat,
       getPrivateStockpile(next, faction),
       isAutoProcureEnabled(next, faction),
-      getBuilderWageMultiplier(roadRegionCity)
+      getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next)
     );
     ensureStateMoneyCents(next);
     if (getWalletCents(next, { kind: 'state', faction }) < toCents(resolved.cost.derived?.credits ?? 0)) {

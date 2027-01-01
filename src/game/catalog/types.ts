@@ -69,6 +69,7 @@ export type EffectId =
   | 'depositExtraction'
   | 'deepExtraction'
   | 'fertileAgriculture'
+  | 'closedAgriculture'
   | 'waterExtraction'
   | 'urbanHeating'
   | 'policeService'

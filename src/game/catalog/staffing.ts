@@ -14,6 +14,7 @@ export const DEFAULT_SECTOR_STAFFING: ClassStaffingMix = {
 
 export const SECTOR_STAFFING_OVERRIDES: Partial<Record<AssetSector, ClassStaffingMix>> = {
   farm: { workers: 0.88, specialists: 0.09, elites: 0.03 },
+  hydroponics: { workers: 0.58, specialists: 0.34, elites: 0.08 },
   water: { workers: 0.82, specialists: 0.14, elites: 0.04 },
   glacier_water: { workers: 0.76, specialists: 0.19, elites: 0.05 },
   wind_water: { workers: 0.80, specialists: 0.16, elites: 0.04 },

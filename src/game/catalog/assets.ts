@@ -27,8 +27,9 @@ const HEX_SITE: RequirementSpec[] = [{ kind: 'nonUrban' }];
 
 const META: Record<AssetSector, SectorCatalogMeta> = {
   farm: { tags: ['vital', 'growth', 'export'], placement: [{ kind: 'fertileLand' }], requirements: [], effects: [{ id: 'fertileAgriculture', params: { capBase: 300, capFertility: 560, riverBonus: 1.25, seaBonus: 1.08 } }], serviceKey: null, building: { kind: 'hex', type: 'farm' } },
+  hydroponics: { tags: ['vital', 'growth', 'export'], placement: [{ kind: 'nonUrban' }, { kind: 'terrain', anyOf: [1, 2] }], requirements: [], effects: [{ id: 'closedAgriculture' }], serviceKey: null, building: { kind: 'hex', type: 'hydroponics' } },
   water: { tags: ['vital', 'growth'], placement: [{ kind: 'waterSource' }], requirements: [], effects: [{ id: 'waterExtraction', params: { riverCap: 950, seaCap: 850, aquiferBase: 320, aquiferRich: 210 } }], serviceKey: null, building: { kind: 'hex', type: 'water_pump' } },
-  glacier_water: { tags: ['vital'], placement: [{ kind: 'terrain', anyOf: [7] }], requirements: [], effects: [{ id: 'waterExtraction', params: { fixedCap: 820 } }], serviceKey: null, building: { kind: 'hex', type: 'glacier_water_pump' } },
+  glacier_water: { tags: ['vital'], placement: [{ kind: 'adjacentGlacier' }], requirements: [], effects: [{ id: 'waterExtraction', params: { fixedCap: 820 } }], serviceKey: null, building: { kind: 'hex', type: 'glacier_water_pump' } },
   wind_water: { tags: ['vital'], placement: HEX_SITE, requirements: [], effects: [{ id: 'waterExtraction', params: { fixedCap: 360 } }], serviceKey: null, building: { kind: 'hex', type: 'wind_catcher' } },
   housing: { tags: ['vital', 'urban', 'growth'], placement: URBAN, requirements: [], effects: [{ id: 'housingCapacity', params: { capacityPerUnit: 2500 } }, { id: 'cityBuilding' }], serviceKey: 'housing', building: { kind: 'city', type: 'housing' }, extraOutputs: { housing: 1 } },
   hospital: { tags: ['vital', 'urban', 'service'], placement: URBAN, requirements: [], effects: [{ id: 'healthService' }, { id: 'cityBuilding' }], serviceKey: 'hospital', building: { kind: 'city', type: 'hospital' }, extraOutputs: { health: 1, hospital: 1 } },
@@ -90,6 +91,32 @@ const RAW_SECTOR_DEFS: Record<AssetSector, RawSectorDef> = {
     inputsPerUnit: { steel: 0.04, water: 0.4 },
     upkeepCentsPerUnit: 18,
     steelPer10Units: 100,
+    iconKey: 'farm',
+  },
+  hydroponics: {
+    sector: 'hydroponics',
+    name: 'Гидропоника',
+    short: 'Гид',
+    category: 'agriculture',
+    priority: 1,
+    isUrban: false,
+    hasHexCap: true,
+    optimalUnits: 100,
+    starterUnits: 15,
+    setupCostCents: 55000,
+    baseUnitCostCents: 4200,
+    distanceLogisticsFeeCentsPerHex: 5500,
+    workersPerUnit: 180,
+    energyNeedPerUnit: 1.0,
+    energyProdPerUnit: 0,
+    lisDemandPerUnit: 0.9,
+    lisGenPerUnit: 0,
+    outputResource: 'food',
+    outputPerUnit: 3.0,
+    inputsPerUnit: { steel: 0.05, water: 0.08 },
+    upkeepCentsPerUnit: 26,
+    steelPer10Units: 120,
+    hitechPer10Units: 30,
     iconKey: 'farm',
   },
   water: {
@@ -990,7 +1017,7 @@ export function toSectorDef(entry: AssetEntry): SectorDef {
   const depositReq = entry.placement.find((p) => p.kind === 'deposit');
   const hasForest = entry.placement.some((p) => p.kind === 'forestTimber');
   const hasRuins = entry.placement.some((p) => p.kind === 'ruins');
-  const hasGlacier = entry.placement.some((p) => p.kind === 'terrain' && p.anyOf.includes(7));
+  const hasGlacier = entry.placement.some((p) => p.kind === 'adjacentGlacier');
   const hasWaterSource = entry.placement.some((p) => p.kind === 'waterSource');
   const heatOut = entry.io.outputsPerUnit.heat;
   const housingCap = entry.effects.find((e) => e.id === 'housingCapacity')?.params?.capacityPerUnit;
@@ -1053,7 +1080,7 @@ export const ASSET_ENTRIES: Record<AssetSector, AssetEntry> = Object.fromEntries
         : undefined,
       requiresForest: entry.placement.some((p) => p.kind === 'forestTimber') || undefined,
       requiresRuins: entry.placement.some((p) => p.kind === 'ruins') || undefined,
-      requiresGlacier: entry.placement.some((p) => p.kind === 'terrain' && p.anyOf.includes(7)) || undefined,
+      requiresGlacier: entry.placement.some((p) => p.kind === 'adjacentGlacier') || undefined,
       requiresWaterSource: entry.placement.some((p) => p.kind === 'waterSource') || undefined,
     };
     RAW_SECTOR_DEFS[sector] = normalized;

@@ -22,6 +22,8 @@ import {
 } from './mapIcons';
 import {
   buildStylizedTerrainCache,
+  buildTerrainCacheKey,
+  computeTerrainHash,
   drawStylizedTerrain,
   type StylizedTerrainCache,
 } from './terrainRenderer';
@@ -54,6 +56,7 @@ import { computeRoadCorridorGeometry } from './roadCorridor';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
+import { isForestTile } from '../game/terrainModel';
 import type { UnitMoveArrow } from '../game/movement';
 import {
   DIRS_ODD_R,
@@ -375,12 +378,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   );
 
   const terrainHash = useMemo(() => {
-    let h = 2166136261;
-    for (let i = 0; i < state.tiles.length; i++) {
-      h = Math.imul(h ^ state.tiles[i].terrain, 16777619);
-    }
-    return h >>> 0;
-  }, [state.tiles]);
+    return computeTerrainHash(state.tiles);
+  }, [state.tiles, state.planetVisualTheme, state.seasonIndex]);
 
   // Precompute seamless mitered outer border segments per faction so adjacent hex edges
   // meet at exact shared inset vertices without gaps, seams, or doubled alpha corners.
@@ -606,7 +605,15 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
 
     // 1. Unified Stylized Physical Terrain (mipmap LOD far, live vector contours close)
-    const cacheKey = `${state.config.seed}|${state.width}|${state.height}|${terrainHash}|v6`;
+    const cacheKey = buildTerrainCacheKey({
+      seed: state.config.seed,
+      width: state.width,
+      height: state.height,
+      tiles: state.tiles,
+      theme: state.planetVisualTheme,
+      seasonIndex: state.seasonIndex ?? 0,
+      liquidKind: state.planet?.liquidKind,
+    });
     let terrainCache = terrainCacheRef.current;
     if (!terrainCache || terrainCache.key !== cacheKey) {
       if (typeof Worker !== 'undefined' && !terrainWorkerFailedRef.current) {
@@ -661,6 +668,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           if (terrainWorkerKeyRef.current !== cacheKey) {
             terrainWorkerKeyRef.current = cacheKey;
             const terrain = Uint8Array.from(state.tiles, (tile) => tile.terrain);
+            const coverMap: Record<string, number> = {
+              none: 0,
+              forest: 1,
+              swamp: 2,
+              arid: 3,
+              ice: 4,
+            };
+            const cover = Uint8Array.from(
+              state.tiles,
+              (tile) => coverMap[tile.cover ?? 'none'] ?? 0
+            );
+            const frozen = Uint8Array.from(state.tiles, (tile) => (tile.frozen ? 1 : 0));
             worker.postMessage(
               {
                 key: cacheKey,
@@ -668,8 +687,12 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
                 height: state.height,
                 seed: state.config.seed,
                 terrain,
+                cover,
+                frozen,
+                liquidKind: state.planet?.liquidKind,
+                theme: state.planetVisualTheme,
               },
-              [terrain.buffer]
+              [terrain.buffer, cover.buffer, frozen.buffer]
             );
           }
         } catch {
@@ -738,7 +761,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           if (
             resDimPath &&
             !tile.deposit &&
-            tile.terrain !== 2 &&
+            !isForestTile(tile) &&
             ruinsTotal(tile.ruins) <= 0
           ) {
             addHexSubpath(resDimPath, cx, cy, HEX_SIZE + 0.05);
@@ -802,7 +825,12 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     }
     // 1.5 Satellite-Style Rivers (meandering, variable width, micro-branches & estuaries)
     if (state.riverEdges && state.riverEdges.length > 0) {
-      const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}`;
+      const themeSig = state.planetVisualTheme?.signature ?? 'default';
+      let frozenTiles = 0;
+      for (const tile of state.tiles) {
+        if (tile.frozen) frozenTiles++;
+      }
+      const rKey = `${state.config.seed}|${state.width}|${state.height}|${state.riverEdges.length}|${state.riverEdges[0] ?? ''}|${state.riverEdges[state.riverEdges.length - 1] ?? ''}|${themeSig}|s${state.seasonIndex ?? 0}|f${frozenTiles}`;
       let riverNet = riverCacheRef.current;
       if (!riverNet || riverNet.key !== rKey) {
         riverNet = buildRiverNetwork(
@@ -810,11 +838,21 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           state.tiles,
           state.width,
           state.height,
-          state.config.seed
+          state.config.seed,
+          state.planetVisualTheme,
+          state.seasonIndex ?? 0
         );
         riverCacheRef.current = riverNet;
       }
-      drawSatelliteRivers(ctx, riverNet, visible, shifts, visMinWx, visMaxWx);
+      drawSatelliteRivers(
+        ctx,
+        riverNet,
+        visible,
+        shifts,
+        visMinWx,
+        visMaxWx,
+        state.planetVisualTheme
+      );
     }
 
     // Forest canopy and ruins terrain overlap rivers; draw the grid above them for legibility.

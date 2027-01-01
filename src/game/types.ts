@@ -1,4 +1,32 @@
-export type TerrainType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8; // 6 is legacy Mountains, 8 is Ruins overlay
+/** Five base terrain types: 0 liquid, 1 plain, 2 hills, 3 canyon, 4 mountain. */
+export type TerrainType = 0 | 1 | 2 | 3 | 4;
+
+export type CoverType = 'none' | 'forest' | 'swamp' | 'arid' | 'ice';
+
+export type PlanetClass =
+  | 'terran'
+  | 'desert'
+  | 'volcanic'
+  | 'oceanic'
+  | 'ice'
+  | 'barren'
+  | 'jungle'
+  | 'toxic';
+
+export type PlanetAge = 'young' | 'mature' | 'ancient' | 'primordial';
+
+export type Atmosphere = 'breathable' | 'thin' | 'toxic' | 'none';
+
+export type WaterQuality = 'fresh' | 'brackish' | 'toxic';
+
+export type LiquidKind = 'water' | 'lava' | 'acid';
+
+export interface TileHazards {
+  rad: number;
+  toxin: number;
+  volcanic: number;
+  acid: number;
+}
 
 export type RawResourceType =
   | 'iron'
@@ -40,6 +68,7 @@ export type HexBuildingType =
   | 'deep_extractor'
   | 'recycler'
   | 'farm'
+  | 'hydroponics'
   | 'truck_station'
   | 'depot'
   | 'wood_power'
@@ -70,6 +99,7 @@ export type CityBuildingType =
 
 export type AssetSector =
   | 'farm'
+  | 'hydroponics'
   | 'water'
   | 'glacier_water'
   | 'wind_water'
@@ -402,8 +432,26 @@ export interface HexTile {
   x: number;
   y: number;
   terrain: TerrainType;
-  /** Underlying default terrain restored when ruins drop to/below RUINS_TERRAIN_THRESHOLD (5,000). */
-  baseTerrain?: TerrainType;
+  cover: CoverType;
+  /** Normalized planetary/tectonic elevation (0..1+, generator-defined). */
+  elevation?: number;
+  /** Normalized surface moisture (0..1). */
+  moisture?: number;
+  /** Normalized precipitation (0..1; 0 in vacuum). */
+  precipitation?: number;
+  /** Local surface temperature in degrees Celsius. */
+  temperature?: number;
+  /** Hex-grid distance to the nearest liquid tile (0 on liquid). */
+  distanceToCoast?: number;
+  /** Agricultural fertility (0..1+, can be modified by planet hazards/climate). */
+  fertility?: number;
+  hazards: TileHazards;
+  /** Hydrological shape marker used by river/lake validation. */
+  shape?: 'lake' | 'dry_channel';
+  /** Cached flag: this hex borders at least one river edge (riverEdges remains canonical). */
+  hasRiver?: boolean;
+  /** True when surface water/glacier/river is frozen on this tile depending on season/climate. */
+  frozen?: boolean;
   owner: number; // -1 neutral, 0..3 faction index
   regionCityId: string | null; // Nearest regional capital city ID for owned hexes
   road: RoadTier;
@@ -1474,9 +1522,25 @@ export type AiDifficulty = 'relaxed' | 'standard' | 'hard';
 export interface PlanetConfig {
   seed: number;
   size: 0 | 1 | 2;
-  water: 0 | 1 | 2;
-  climate: 0 | 1 | 2;
-  ruggedness: 0 | 1 | 2;
+  /** Planet class preset; required. */
+  planetClass: PlanetClass;
+  /** Optional class key axes; absent values are derived deterministically from class + seed. */
+  planetAge?: PlanetAge;
+  gravity?: number;
+  solarOutput?: number;
+  axialTilt?: number;
+  /** Explicit overrides for derived passport fields (UI/tests). */
+  atmosphere?: Atmosphere;
+  rhl?: number;
+  bhl?: number;
+  waterQuality?: WaterQuality;
+  seasons?: number;
+  moisture?: number;
+  precipitation?: number;
+  /** Legacy override sliders on top of the planet class preset. */
+  water?: 0 | 1 | 2;
+  climate?: 0 | 1 | 2;
+  ruggedness?: 0 | 1 | 2;
   players: number;
   debugLogEnabled?: boolean;
   noEnemies?: boolean;
@@ -1487,6 +1551,104 @@ export interface PlanetConfig {
   preFallPopulation?: number;
   /** Randomize pre-fall population logarithmically and hide population/ruins/road counts during setup. */
   randomizePreFallPopulation?: boolean;
+}
+
+export interface ResolvedPlanet {
+  planetClass: PlanetClass;
+  planetAge: PlanetAge;
+  gravity: number;
+  solarOutput: number;
+  axialTilt: number;
+  atmosphere: Atmosphere;
+  rhl: number;
+  bhl: number;
+  hazardExposure: number;
+  seasons: number;
+  moisture: number;
+  precipitation: number;
+  waterQuality: WaterQuality;
+  baseTemperatureC: number;
+  seasonTemperatures: number[];
+  liquidKind: LiquidKind;
+  solarEfficiency: number;
+}
+
+export interface PlanetClampedField {
+  field: string;
+  from: string | number | boolean | null;
+  to: string | number | boolean | null;
+  reason: string;
+}
+
+export interface PlanetTypeShare {
+  terrain: TerrainType;
+  cover: CoverType;
+  count: number;
+  share: number;
+}
+
+export interface PlanetRiverStats {
+  count: number;
+  totalEdges: number;
+  frozenEdges: number;
+  dryChannels: number;
+  lakes: number;
+}
+
+export interface PlanetStartCheck {
+  faction: number;
+  x: number;
+  y: number;
+  waterAccessible: boolean;
+  foodAccessible: boolean;
+  ok: boolean;
+  reason?: string;
+}
+
+export interface PlanetReport {
+  clampedFields: PlanetClampedField[];
+  rerolledSeeds: number[];
+  unreachableSpawns: Array<{ x: number; y: number; reason: string }>;
+  typeShares: PlanetTypeShare[];
+  riverStats: PlanetRiverStats;
+  startChecks: PlanetStartCheck[];
+  invalidTiles: Array<{ x: number; y: number; reason: string }>;
+}
+
+/**
+ * Deterministic visual identity for a planet. All colors are plain hex/rgb strings
+ * so the terrain raster worker can consume the serialized theme without DOM access.
+ */
+export interface PlanetVisualTheme {
+  signature: string;
+  archetype: string;
+  terrainColors: Record<TerrainType, string>;
+  coverColors: Record<'arid' | 'ice' | 'swamp', string>;
+  waterShallow: string;
+  waterDeep: string;
+  waterShore: string;
+  beach: string;
+  snow: string;
+  ice: string;
+  rock: string;
+  forest: {
+    coniferHue: number;
+    coniferSat: number;
+    coniferLight: number;
+    deciduousHue: number;
+    deciduousSat: number;
+    deciduousLight: number;
+  };
+  river: {
+    main: string;
+    shallow: string;
+    ice: string;
+  };
+  ruinsTint: string;
+  lavaGlow: boolean;
+  /** Optional forest ground/undergrowth colors (fall back to baseline constants). */
+  forestGround?: string;
+  forestUnderstory?: string;
 }
 
 export interface PlayerSlot {
@@ -1553,6 +1715,14 @@ export interface GameState {
   phase: GamePhase;
   config: PlanetConfig;
   planetName: string;
+  /** Resolved planetary passport (derived from config + seed). */
+  planet: ResolvedPlanet;
+  /** Generation/validation report persisted with the save. */
+  planetReport: PlanetReport;
+  /** Current world season index (0..planet.seasons-1), advanced every PLANET_SEASON_LENGTH_TURNS turns. */
+  seasonIndex: number;
+  /** Visual identity computed once during planet generation and persisted with the save. */
+  planetVisualTheme: PlanetVisualTheme;
   width: number;
   height: number;
   turn: number;

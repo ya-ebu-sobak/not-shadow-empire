@@ -134,6 +134,7 @@ export const ModelDesignPanel: React.FC<ModelDesignPanelProps> = ({
     designRoll: lineageStats.roll,
     fieldXp: lineageStats.fieldXp,
     designVersion: lineageStats.version,
+    planet: state.planet,
   });
 
   const fullCost = getModelFullCost(previewModel);

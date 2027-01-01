@@ -371,6 +371,7 @@ export function getBuildingFamilyForSector(
 ): BuildingFamily | null {
   switch (sector) {
     case 'farm':
+    case 'hydroponics':
       return 'farm';
     case 'charcoal_kiln':
       return 'wood';

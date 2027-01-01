@@ -191,22 +191,22 @@ test('phase 5 debug UI exposes the AI decision journal tab', () => {
   assert.ok(src.includes('Отклонено:'));
 });
 
-test('phase 5 autoplay matrix: AI factions stay drift-free, deterministic and healthy', () => {
+test('phase 5 autoplay matrix: single faction stays drift-free, deterministic and healthy', () => {
   const MATRIX = [
     {
       seed: 7,
       config: { size: 0 as const, water: 0 as const, climate: 0 as const, ruggedness: 0 as const },
       expected: {
-        before: { cities: 2, pop: 72992, qol: 36, assets: 8, units: 93, money: 2289738, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
-        after: { cities: 2, pop: 72962, qol: 37, assets: 10, units: 98, money: 2305838, treasury0: 105191, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 2 },
+        before: { cities: 1, pop: 54272, qol: 18, assets: 4, units: 94, money: 1633140, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
+        after: { cities: 1, pop: 54597, qol: 18, assets: 7, units: 103, money: 1657935, treasury0: 135668, constructions: 1, pendingOrders: 0, foundProjects: 0, journal: 8 },
       },
     },
     {
       seed: 42,
       config: { size: 0 as const, water: 1 as const, climate: 1 as const, ruggedness: 1 as const },
       expected: {
-        before: { cities: 2, pop: 84040, qol: 36, assets: 8, units: 107, money: 2752960, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
-        after: { cities: 2, pop: 84173, qol: 40, assets: 10, units: 112, money: 2771935, treasury0: 104493, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 2 },
+        before: { cities: 1, pop: 51408, qol: 18, assets: 4, units: 59, money: 2782102, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
+        after: { cities: 1, pop: 51696, qol: 18, assets: 6, units: 66, money: 2798042, treasury0: 121294, constructions: 1, pendingOrders: 0, foundProjects: 0, journal: 8 },
       },
     },
   ];
@@ -216,7 +216,7 @@ test('phase 5 autoplay matrix: AI factions stay drift-free, deterministic and he
       const setup = createSetupState();
       setup.config.seed = item.seed;
       Object.assign(setup.config, item.config, {
-        players: 2,
+        players: 1,
         noEnemies: true,
         noNeutrals: true,
       });
@@ -259,7 +259,15 @@ test('phase 5 autoplay matrix: AI factions stay drift-free, deterministic and he
       (b.state.aiDecisionJournal ?? []).map((r) => r.chosen),
       (a.state.aiDecisionJournal ?? []).map((r) => r.chosen)
     );
-    assert.equal(a.after.constructions, 0, 'no stalled constructions after matrix run');
+    assert.ok(
+      (a.state.assetConstructions ?? []).every(
+        (construction) =>
+          construction.status === 'active' &&
+          construction.progressBps > 0 &&
+          a.state.turn - construction.createdTurn <= 12
+      ),
+      'no stalled or frozen constructions after matrix run'
+    );
     assert.equal(a.after.pendingOrders, 0, 'no stuck pending asset orders after matrix run');
     assert.equal(a.after.foundProjects, 0, 'no stuck found-city projects after matrix run');
     assert.ok(a.after.cities >= a.before.cities);

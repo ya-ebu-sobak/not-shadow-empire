@@ -1,5 +1,6 @@
 import type { BuildingFamily } from '../game/buildingFamilies';
-import type { RawResourceType, TerrainType, UnitType } from '../game/types';
+import { parseHexColor } from '../game/planet/visualTheme';
+import type { PlanetVisualTheme, RawResourceType, TerrainType, UnitType } from '../game/types';
 import {
   CAPITAL_ICON_SHAPES,
   CITY_BUILDING_ICON_SHAPES,
@@ -60,7 +61,7 @@ export function drawTerrainFeature(
 
   if (textured) {
     // Consistent subtle northwest directional relief illumination across elevated biomes
-    if (terrain === 3 || terrain === 4 || terrain === 6) {
+    if (terrain === 2 || terrain === 3 || terrain === 4) {
       ctx.save();
       const grad = ctx.createLinearGradient(
         cx - hexSize * 0.72,
@@ -68,39 +69,22 @@ export function drawTerrainFeature(
         cx + hexSize * 0.72,
         cy + hexSize * 0.72
       );
-      if (terrain === 3) {
+      if (terrain === 2) {
         grad.addColorStop(0, 'rgba(232, 220, 194, 0.045)');
         grad.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
         grad.addColorStop(1, 'rgba(22, 20, 16, 0.10)');
-      } else if (terrain === 4) {
+      } else if (terrain === 3) {
+        grad.addColorStop(0, 'rgba(190, 150, 112, 0.06)');
+        grad.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
+        grad.addColorStop(1, 'rgba(42, 28, 20, 0.18)');
+      } else {
         grad.addColorStop(0, 'rgba(218, 224, 228, 0.055)');
         grad.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
         grad.addColorStop(1, 'rgba(14, 18, 24, 0.16)');
-      } else {
-        grad.addColorStop(0, 'rgba(214, 224, 234, 0.05)');
-        grad.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
-        grad.addColorStop(1, 'rgba(14, 18, 26, 0.14)');
       }
       ctx.fillStyle = grad;
       ctx.fill();
       ctx.restore();
-    } else if (terrain === 5) {
-      // Restrained dusty ochre / pale sandstone variation across arid expanses
-      if (h2 > 0.56) {
-        ctx.fillStyle = `rgba(176, 152, 114, ${((h2 - 0.56) * 0.09).toFixed(3)})`;
-        ctx.fill();
-      } else if (h2 < 0.36) {
-        ctx.fillStyle = `rgba(82, 70, 52, ${((0.36 - h2) * 0.09).toFixed(3)})`;
-        ctx.fill();
-      }
-    } else if (terrain === 2) {
-      // Gentle olive-moss vs deep pine stand variation across large forest belts
-      if (h2 > 0.52) {
-        ctx.fillStyle = `rgba(74, 92, 54, ${((h2 - 0.52) * 0.09).toFixed(3)})`;
-      } else {
-        ctx.fillStyle = `rgba(22, 42, 30, ${((0.52 - h2) * 0.09).toFixed(3)})`;
-      }
-      ctx.fill();
     } else if (terrain === 1) {
       // Very subtle meadow/dry-grass variation keeping plains clean and readable
       if (h2 > 0.58) {
@@ -108,12 +92,6 @@ export function drawTerrainFeature(
         ctx.fill();
       } else if (h2 < 0.32) {
         ctx.fillStyle = `rgba(68, 84, 52, ${((0.32 - h2) * 0.08).toFixed(3)})`;
-        ctx.fill();
-      }
-    } else if (terrain === 7) {
-      // Subtle muted overcast ice-grey variation
-      if (h2 > 0.55) {
-        ctx.fillStyle = `rgba(182, 200, 212, ${((h2 - 0.55) * 0.08).toFixed(3)})`;
         ctx.fill();
       }
     }
@@ -155,53 +133,34 @@ export function drawTerrainFeature(
       ctx.fill();
     }
   } else if (terrain === 2) {
-    for (let i = 0; i < 12; i++) {
-      const px = (tileHash(x, y, 300 + i * 5) - 0.5) * 40;
-      const py = (tileHash(x, y, 340 + i * 7) - 0.5) * 40;
-      const r = 3.2 + tileHash(x, y, 380 + i) * 3.4;
-      ctx.fillStyle =
-        i % 3 === 0
-          ? 'rgba(34, 52, 34, 0.42)'
-          : i % 3 === 1
-            ? 'rgba(68, 88, 56, 0.34)'
-            : 'rgba(48, 68, 42, 0.38)';
-      ctx.beginPath();
-      ctx.arc(cx + px, cy + py, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  } else if (terrain === 3 || terrain === 4 || terrain === 6) {
+    // Rolling hills: soft alternating relief bands.
     const g = ctx.createLinearGradient(cx - 22, cy - 22, cx + 22, cy + 22);
-    if (terrain === 3) {
-      g.addColorStop(0, 'rgba(164, 150, 118, 0.14)');
-      g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
-      g.addColorStop(1, 'rgba(36, 32, 24, 0.22)');
-    } else if (terrain === 4) {
-      g.addColorStop(0, 'rgba(156, 154, 146, 0.18)');
-      g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
-      g.addColorStop(1, 'rgba(28, 32, 38, 0.34)');
-    } else {
-      g.addColorStop(0, 'rgba(186, 196, 206, 0.22)');
-      g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
-      g.addColorStop(1, 'rgba(24, 30, 40, 0.42)');
-    }
+    g.addColorStop(0, 'rgba(164, 150, 118, 0.14)');
+    g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
+    g.addColorStop(1, 'rgba(36, 32, 24, 0.22)');
     ctx.fillStyle = g;
     ctx.fillRect(cx - hexSize, cy - hexSize, hexSize * 2, hexSize * 2);
-  } else if (terrain === 5) {
+  } else if (terrain === 3) {
+    // Canyon fissures: narrow diagonal clefts with lit rim and dark floor.
+    ctx.save();
     ctx.translate(cx, cy);
-    ctx.rotate(-0.42 + (h1 - 0.5) * 0.22);
-    for (let i = -3; i <= 3; i++) {
-      const grad = ctx.createLinearGradient(0, i * 8 - 4, 0, i * 8 + 4);
-      grad.addColorStop(0, 'rgba(184, 160, 122, 0.12)');
-      grad.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
-      grad.addColorStop(1, 'rgba(84, 68, 46, 0.12)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(-hexSize, i * 8 - 4, hexSize * 2, 8);
-    }
-  } else if (terrain === 7) {
-    const g = ctx.createLinearGradient(cx - 24, cy - 18, cx + 24, cy + 18);
-    g.addColorStop(0, 'rgba(188, 206, 218, 0.16)');
-    g.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
-    g.addColorStop(1, 'rgba(54, 72, 86, 0.18)');
+    ctx.rotate((h1 - 0.5) * 0.5);
+    ctx.fillStyle = 'rgba(36, 28, 22, 0.34)';
+    ctx.fillRect(-hexSize, -3, hexSize * 2, 6);
+    ctx.fillStyle = 'rgba(210, 170, 128, 0.12)';
+    ctx.fillRect(-hexSize, -5, hexSize * 2, 2);
+    ctx.restore();
+    const g = ctx.createLinearGradient(cx - 22, cy - 22, cx + 22, cy + 22);
+    g.addColorStop(0, 'rgba(190, 150, 112, 0.16)');
+    g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
+    g.addColorStop(1, 'rgba(38, 26, 18, 0.28)');
+    ctx.fillStyle = g;
+    ctx.fillRect(cx - hexSize, cy - hexSize, hexSize * 2, hexSize * 2);
+  } else if (terrain === 4) {
+    const g = ctx.createLinearGradient(cx - 22, cy - 22, cx + 22, cy + 22);
+    g.addColorStop(0, 'rgba(156, 154, 146, 0.18)');
+    g.addColorStop(0.5, 'rgba(0, 0, 0, 0)');
+    g.addColorStop(1, 'rgba(28, 32, 38, 0.34)');
     ctx.fillStyle = g;
     ctx.fillRect(cx - hexSize, cy - hexSize, hexSize * 2, hexSize * 2);
   }
@@ -219,22 +178,14 @@ export function terrainDominanceRank(t: TerrainType): number {
   switch (t) {
     case 1:
       return 0; // Plains — always dominant
-    case 5:
-      return 1; // Desert
-    case 2:
-      return 2; // Forest
     case 3:
-      return 3; // Hills
+      return 1; // Canyon
+    case 2:
+      return 2; // Hills
     case 4:
-      return 4; // Mountains
-    case 6:
-      return 5; // Snow-capped impassable ridges
-    case 7:
-      return 6; // Glacier
-    case 8:
-      return 7; // Ruins overlay
+      return 3; // Mountains
     default:
-      return 99; // Water handled by coastline pass
+      return 99; // Liquid handled by coastline pass
   }
 }
 
@@ -333,10 +284,8 @@ export function drawTerrainEdgeTransition(
     maxReach = hexSize * 0.50;
   } else if (tileTerrain === 4) {
     maxReach = hexSize * 0.46;
-  } else if (tileTerrain === 6) {
-    maxReach = hexSize * 0.36;
-  } else if (tileTerrain === 7) {
-    maxReach = hexSize * 0.46;
+  } else if (tileTerrain === 3) {
+    maxReach = hexSize * 0.40;
   }
 
   // Tighter 5-step painterly feather keeps borders natural without muddying biome readability
@@ -357,22 +306,7 @@ export function drawTerrainEdgeTransition(
     ctx.fill();
   }
 
-  // On forest borders with plains/desert, carve subtle natural meadow clearings along the woodland margin
-  if (tileTerrain === 2 && (neighborTerrain === 1 || neighborTerrain === 5)) {
-    const ex = vx2 - vx1;
-    const ey = vy2 - vy1;
-    for (let i = 0; i < 3; i++) {
-      const t = 0.18 + i * 0.30 + (edgeWaveHash(seed, 200 + i) - 0.5) * 0.10;
-      const dist = 5.0 + edgeWaveHash(seed, 220 + i) * 7.5;
-      const r = 3.0 + edgeWaveHash(seed, 240 + i) * 3.0;
-      const tx = vx1 + ex * t + nx * dist;
-      const ty = vy1 + ey * t + ny * dist;
-      ctx.globalAlpha = 0.28 + edgeWaveHash(seed, 260 + i) * 0.16;
-      ctx.beginPath();
-      ctx.ellipse(tx, ty, r, r * 0.72, edgeWaveHash(seed, 280 + i) * Math.PI, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
+  void neighborTerrain;
 
   ctx.restore();
 }
@@ -458,7 +392,8 @@ export function drawCoastalShorelineApron(
   vy2: number,
   seed: number,
   hexSize: number,
-  waterFill?: string | CanvasPattern
+  waterFill?: string | CanvasPattern,
+  theme?: PlanetVisualTheme
 ): void {
   const mx = (vx1 + vx2) * 0.5;
   const my = (vy1 + vy2) * 0.5;
@@ -530,9 +465,10 @@ export function drawCoastalShorelineApron(
 
     // Muted cartographic sand palette matching the desert & plains tones
     const tone = edgeWaveHash(seed, 71);
-    const dryR = Math.round(156 + tone * 18);
-    const dryG = Math.round(142 + tone * 16);
-    const dryB = Math.round(112 + tone * 14);
+    const themeBeach = theme ? parseHexColor(theme.beach) : null;
+    const dryR = themeBeach ? themeBeach.r : Math.round(156 + tone * 18);
+    const dryG = themeBeach ? themeBeach.g : Math.round(142 + tone * 16);
+    const dryB = themeBeach ? themeBeach.b : Math.round(112 + tone * 14);
 
     // 1. Subtle dry coastal scrub transition fading inland
     ctx.fillStyle = 'rgba(116, 114, 84, 0.26)';
@@ -589,17 +525,27 @@ export function drawCoastalShorelineApron(
     }
 
     // 6. Encroaching cartographic ocean tile lapping smoothly inland onto the cove
-    ctx.fillStyle = waterFill ?? '#2F4659';
+    ctx.fillStyle = waterFill ?? theme?.waterDeep ?? '#2F4659';
     traceContourPolygon(ctx, vx1, vy1, vx2, vy2, waterPts);
     ctx.fill();
 
     // Muted slate-teal nearshore shallow wash
-    ctx.fillStyle = 'rgba(86, 126, 140, 0.34)';
+    if (theme) {
+      const ws = parseHexColor(theme.waterShallow);
+      ctx.fillStyle = `rgba(${ws.r}, ${ws.g}, ${ws.b}, 0.34)`;
+    } else {
+      ctx.fillStyle = 'rgba(86, 126, 140, 0.34)';
+    }
     traceContourPolygon(ctx, vx1, vy1, vx2, vy2, waterPts);
     ctx.fill();
 
     // Soft nearshore cartographic waterline glow
-    ctx.strokeStyle = 'rgba(138, 170, 182, 0.34)';
+    if (theme) {
+      const wsh = parseHexColor(theme.waterShore);
+      ctx.strokeStyle = `rgba(${wsh.r}, ${wsh.g}, ${wsh.b}, 0.34)`;
+    } else {
+      ctx.strokeStyle = 'rgba(138, 170, 182, 0.34)';
+    }
     ctx.lineWidth = 2.4;
     ctx.lineCap = 'round';
     traceContourStroke(ctx, waterPts);
@@ -632,17 +578,14 @@ export function drawCoastalShorelineApron(
   }
 
   const outerCol =
-    tileTerrain === 7
-      ? 'rgba(176, 196, 208, 0.32)'
-      : tileTerrain === 4 || tileTerrain === 6
-        ? 'rgba(116, 118, 120, 0.28)'
-        : tileTerrain === 2
-          ? 'rgba(92, 102, 74, 0.28)'
+    tileTerrain === 4
+      ? 'rgba(116, 118, 120, 0.28)'
+      : tileTerrain === 2
+        ? 'rgba(92, 102, 74, 0.28)'
+        : tileTerrain === 3
+          ? 'rgba(120, 96, 74, 0.28)'
           : 'rgba(142, 128, 98, 0.28)';
-  const innerCol =
-    tileTerrain === 7
-      ? 'rgba(130, 158, 176, 0.16)'
-      : 'rgba(96, 90, 72, 0.14)';
+  const innerCol = 'rgba(96, 90, 72, 0.14)';
 
   ctx.fillStyle = outerCol;
   buildEdgeFeatherPath(ctx, vx1, vy1, vx2, vy2, nx, ny, hexSize * 0.13, seed, 19);

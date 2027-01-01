@@ -11,7 +11,6 @@ import {
   RAW_RESOURCE_LIST,
   ROAD_META,
   SECTOR_DEFS,
-  TERRAIN_MOVE_COST,
   WAREHOUSE_BASE_PRIVATE_CAP,
   WAREHOUSE_BASE_PUBLIC_CAP,
   WAREHOUSE_BUILDING_CAP,
@@ -37,6 +36,12 @@ import {
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
 import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
+import {
+  isForestTile,
+  isHillTile,
+  isMountainTile,
+  isTilePassable,
+} from './terrainModel';
 import {
   applyCityPopDelta,
   fromCents,
@@ -529,7 +534,11 @@ export function getEdgeSpeedStepCost(
   if (linkTier === 3) return 0.25;
   if (linkTier === 2) return 0.4;
   if (linkTier === 1) return 0.7;
-  return to.terrain === 4 ? 1.8 : to.terrain === 2 || to.terrain === 3 ? 1.45 : 1.25;
+  return isMountainTile(to)
+    ? 1.8
+    : isForestTile(to) || isHillTile(to)
+      ? 1.45
+      : 1.25;
 }
 
 export function canHexPassLogistics(
@@ -537,7 +546,7 @@ export function canHexPassLogistics(
   tile: HexTile,
   faction: number
 ): boolean {
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) return false;
+  if (!isTilePassable(tile)) return false;
   const hasEnemyUnit = state.units.some(
     (u) => u.carriedBy === null && u.owner !== faction && u.x === tile.x && u.y === tile.y
   );
@@ -953,14 +962,17 @@ function stepNextFlow(
   to: HexTile,
   roadEdges?: Record<string, RoadTier>
 ): number {
-  if (TERRAIN_MOVE_COST[to.terrain] > 9) return 0;
+  if (!isTilePassable(to)) return 0;
   const linkTier = getRoadEdgeTier(roadEdges, from.x, from.y, to.x, to.y);
   if (linkTier >= 1) {
-    const mountDrag = to.terrain === 4 ? 4 : 0;
+    const mountDrag = isMountainTile(to) ? 4 : 0;
     return flow - (ROAD_META[linkTier].baseDecay + mountDrag);
   }
-  const terrainDrag =
-    to.terrain === 4 ? 8 : to.terrain === 2 || to.terrain === 3 ? 4 : 0;
+  const terrainDrag = isMountainTile(to)
+    ? 8
+    : isForestTile(to) || isHillTile(to)
+      ? 4
+      : 0;
   return Math.min(flow, OFFROAD_ENTRY_CAP) - (ROAD_META[0].baseDecay + terrainDrag);
 }
 
@@ -2245,7 +2257,7 @@ export function reassignRegionsWithProtection(
         (tile.ruins.creditsCents ?? 0) > 0 ||
         (tile.ruins.credits ?? 0) > 0 ||
         (tile.ruins.steel ?? 0) > 0);
-    if (hasRuins || tile.terrain === 2 || tile.road > 0) informativeTransfers++;
+    if (hasRuins || isForestTile(tile) || tile.road > 0) informativeTransfers++;
   }
   if (informativeTransfers > 0) {
     warnings.push(
@@ -2319,7 +2331,7 @@ export function reclaimTerritory(state: GameState): void {
       for (let x = 0; x < width; x++) {
         if (hexDistance(c.x, c.y, x, y, width) <= rad) {
           const t = tiles[y * width + x];
-          if (TERRAIN_MOVE_COST[t.terrain] < 9 && t.owner === -1) {
+          if (isTilePassable(t) && t.owner === -1) {
             t.owner = c.owner;
           }
         }
@@ -2337,7 +2349,7 @@ export function reclaimTerritory(state: GameState): void {
 
   if (capturingUnits.length > 0) {
     for (const t of tiles) {
-      if (TERRAIN_MOVE_COST[t.terrain] > 9) continue;
+      if (!isTilePassable(t)) continue;
 
       const influence = new Map<number, number>();
       const onTileWinnerCheck = new Set<number>();
@@ -2383,7 +2395,7 @@ export function reclaimTerritory(state: GameState): void {
       if (neutralized.has(key)) return;
       neutralized.add(key);
       const t = tiles[ty * width + tx];
-      if (!t || TERRAIN_MOVE_COST[t.terrain] > 9) return;
+      if (!t || !isTilePassable(t)) return;
       if (cityAt.has(key)) return;
       if (t.owner !== -1) {
         for (const b of t.buildings) b.demolishPending = false;
@@ -2444,7 +2456,7 @@ export function reclaimTerritory(state: GameState): void {
     if (t.owner >= 0 && hasActiveOutpostAt(t)) {
       for (const [nx, ny] of getNeighbors(t.x, t.y, width, height)) {
         const nt = tiles[ny * width + nx];
-        if (TERRAIN_MOVE_COST[nt.terrain] < 9 && nt.owner === -1) {
+        if (isTilePassable(nt) && nt.owner === -1) {
           nt.owner = t.owner;
         }
       }

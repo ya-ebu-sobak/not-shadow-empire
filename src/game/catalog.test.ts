@@ -147,7 +147,8 @@ test('requirement registry evaluates typed predicates consistently', () => {
   const tile: any = {
     x: 2,
     y: 2,
-    terrain: 2,
+    terrain: 1,
+    cover: 'forest',
     deposit: { type: 'iron', richness: 2, difficulty: 2, reserves: 100, maxReserves: 100 },
     ruins: { credits: 0, steel: 10, fuel: 0, rare: 0, water: 0, food: 0, hitech: 0, maxTotal: 10 },
     forestTimber: 100,
@@ -168,14 +169,14 @@ test('requirement registry evaluates typed predicates consistently', () => {
 
   const okSpecs: RequirementSpec[] = [
     { kind: 'deposit', resource: 'iron' },
-    { kind: 'terrain', anyOf: [2] },
+    { kind: 'terrain', anyOf: [1] },
     { kind: 'forestTimber' },
     { kind: 'ruins' },
     { kind: 'civTier', min: 1 },
   ];
   assert.equal(evaluateRequirements(okSpecs, ctx).ok, true);
   assert.equal(evaluateRequirements([{ kind: 'deposit', resource: 'coal' }], ctx).ok, false);
-  assert.equal(evaluateRequirements([{ kind: 'terrain', anyOf: [7] }], ctx).ok, false);
+  assert.equal(evaluateRequirements([{ kind: 'terrain', anyOf: [4] }], ctx).ok, false);
   assert.equal(evaluateRequirements([{ kind: 'civTier', min: 3 }], ctx).ok, false);
 });
 

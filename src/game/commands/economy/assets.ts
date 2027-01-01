@@ -1,5 +1,7 @@
 import { getRoadBuildSpec } from '../../constants';
 import { computeCostMaterialWeight } from '../../economy';
+import { getPlanetBuildCostMult } from '../../planet/modifiers';
+import { getBuilderWageMultiplier } from '../../wages';
 import { syncFactionStockpilesFromCities } from '../../logistics';
 import { fromCents } from '../../money';
 import {
@@ -92,7 +94,11 @@ export function handleOpenHexAsset(
       if (roadTile.roadProject) continue;
       const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
       const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
-      const resolvedRoad = getRoadBuildSpec(1, 'steel');
+      const resolvedRoad = getRoadBuildSpec(
+        1,
+        'steel',
+        getBuilderWageMultiplier(city) * getPlanetBuildCostMult(next)
+      );
       const roadRes = reserveProjectMaterialsInSectorCity(
         next,
         faction,

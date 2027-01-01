@@ -1,10 +1,17 @@
 import { hexDistance, hexKey } from '../hexMath';
-import type { City, GameState, HexTile, RawResourceType, TerrainType } from '../types';
+import { hasUsableSurfaceWater } from '../planet/modifiers';
+import {
+  getEffectiveCover,
+  getForestCoverLevel,
+  getTileFertility,
+  isForestTile,
+} from '../terrainModel';
+import type { City, GameState, HexTile, RawResourceType } from '../types';
 import type { RequirementSpec } from './types';
 
 export interface RequirementContext {
   state?: Pick<GameState, 'tiles' | 'width' | 'height' | 'riverEdges'> &
-    Partial<Pick<GameState, 'cities' | 'assets' | 'villages'>>;
+    Partial<Pick<GameState, 'cities' | 'assets' | 'villages' | 'planet'>>;
   city?: Pick<City, 'x' | 'y' | 'civTier' | 'owner'>;
   tile?: HexTile | null;
   riverSet?: Set<string>;
@@ -36,6 +43,8 @@ function tile(ctx: RequirementContext): HexTile | null {
 
 function hasRiver(tile: HexTile | null, ctx: RequirementContext): boolean {
   if (!tile || !ctx.state) return false;
+  if (!hasUsableSurfaceWater(ctx.state.planet)) return false;
+  if (tile.frozen) return false;
   const rivers = ctx.riverSet ?? new Set(ctx.state.riverEdges ?? []);
   const width = ctx.state.width;
   const height = ctx.state.height;
@@ -50,6 +59,8 @@ function hasRiver(tile: HexTile | null, ctx: RequirementContext): boolean {
   ];
   for (const [nx, ny] of pts) {
     if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+    const neighbor = ctx.state.tiles[ny * width + nx];
+    if (neighbor?.frozen) continue;
     if (rivers.has(`${hexKey(tile.x, tile.y)}|${hexKey(nx, ny)}`) || rivers.has(`${hexKey(nx, ny)}|${hexKey(tile.x, tile.y)}`)) {
       return true;
     }
@@ -59,6 +70,8 @@ function hasRiver(tile: HexTile | null, ctx: RequirementContext): boolean {
 
 function hasSeaNeighbor(tile: HexTile | null, ctx: RequirementContext): boolean {
   if (!tile || !ctx.state) return false;
+  if (!hasUsableSurfaceWater(ctx.state.planet)) return false;
+  if (tile.frozen) return false;
   const { width, height, tiles } = ctx.state;
   const pts: [number, number][] = [
     [tile.x - 1, tile.y],
@@ -70,7 +83,8 @@ function hasSeaNeighbor(tile: HexTile | null, ctx: RequirementContext): boolean 
   ];
   for (const [nx, ny] of pts) {
     if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-    if (tiles[ny * width + nx]?.terrain === 0) return true;
+    const neighbor = tiles[ny * width + nx];
+    if (neighbor?.terrain === 0 && !neighbor.frozen) return true;
   }
   return false;
 }
@@ -98,14 +112,12 @@ function hasRuins(tile: HexTile | null): boolean {
 }
 
 function hasForestTimber(tile: HexTile | null): boolean {
-  return tile?.terrain === 2 && (tile.forestTimber ?? 0) > 0;
+  return Boolean(tile) && isForestTile(tile) && getForestCoverLevel(tile) > 0;
 }
 
 function isFertile(tile: HexTile | null): boolean {
   if (!tile) return false;
-  // Terrain fertility table in the engine: water/mountains/glacier are barren.
-  const fertileTerrain: TerrainType[] = [1, 2, 3, 5];
-  return fertileTerrain.includes(tile.terrain);
+  return getTileFertility(tile) > 0;
 }
 
 export const REQUIREMENT_REGISTRY: RequirementRegistry = {
@@ -133,7 +145,7 @@ export const REQUIREMENT_REGISTRY: RequirementRegistry = {
   },
   adjacentGlacier(_spec, ctx) {
     const t = tile(ctx);
-    if (!t || t.terrain !== 7) return { ok: false, reason: 'Требуется ледник' };
+    if (!t || getEffectiveCover(t) !== 'ice') return { ok: false, reason: 'Требуется ледник' };
     return { ok: true };
   },
   waterSource(_spec, ctx) {
@@ -152,7 +164,7 @@ export const REQUIREMENT_REGISTRY: RequirementRegistry = {
   },
   forestTimber(_spec, ctx) {
     const t = tile(ctx);
-    if (!t || t.terrain !== 2) return { ok: false, reason: 'Требуется лес' };
+    if (!t || !isForestTile(t)) return { ok: false, reason: 'Требуется лес' };
     if (!hasForestTimber(t)) return { ok: false, reason: 'В гексе нет деревьев (древесина истощена)' };
     return { ok: true };
   },

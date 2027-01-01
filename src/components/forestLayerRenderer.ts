@@ -1,5 +1,7 @@
 import { createRng, HEX_SIZE, SQRT3, wrapWorldWidth } from '../game/hexMath';
-import type { GameState } from '../game/types';
+import { isForestTile } from '../game/terrainModel';
+import { TERRAN_MODERATE_PALETTE } from '../game/planet/visualTheme';
+import type { GameState, PlanetVisualTheme } from '../game/types';
 import {
   displaceCircleFromRoadCorridor,
   EMPTY_ROAD_CORRIDOR,
@@ -71,6 +73,9 @@ export interface ForestLayerCache {
   mapH: number;
   tilesRef: GameState['tiles'];
   terrainHash: number;
+  themeSignature: string;
+  seasonIndex: number;
+  forestUnderstory: string;
   forestMask: Uint8Array;
   forestPct: Uint8Array;
   ruinBlockMask: Uint8Array;
@@ -84,9 +89,28 @@ export interface ForestLayerCache {
   chunks: Map<string, ForestChunk>;
 }
 
-let cachedCrowns: HTMLCanvasElement[] | null = null;
+const cachedCrownsByTheme = new Map<string, HTMLCanvasElement[]>();
 
-function buildCrownTexture(isPine: boolean, index: number): HTMLCanvasElement {
+function resolveForestPalette(theme: PlanetVisualTheme | undefined): typeof TERRAN_MODERATE_PALETTE {
+  if (!theme) return TERRAN_MODERATE_PALETTE;
+  return {
+    ...TERRAN_MODERATE_PALETTE,
+    ...theme,
+    coverColors: { ...TERRAN_MODERATE_PALETTE.coverColors, ...theme.coverColors },
+    terrainColors: { ...TERRAN_MODERATE_PALETTE.terrainColors, ...theme.terrainColors },
+    forest: { ...TERRAN_MODERATE_PALETTE.forest, ...theme.forest },
+    river: { ...TERRAN_MODERATE_PALETTE.river, ...theme.river },
+    forestGround: theme.forestGround ?? TERRAN_MODERATE_PALETTE.forestGround,
+    forestUnderstory: theme.forestUnderstory ?? TERRAN_MODERATE_PALETTE.forestUnderstory,
+  };
+}
+
+function buildCrownTexture(
+  isPine: boolean,
+  index: number,
+  theme: PlanetVisualTheme | undefined
+): HTMLCanvasElement {
+  const palette = resolveForestPalette(theme);
   const canvas = document.createElement('canvas');
   canvas.width = CROWN_TEX_SIZE;
   canvas.height = CROWN_TEX_SIZE;
@@ -94,8 +118,13 @@ function buildCrownTexture(isPine: boolean, index: number): HTMLCanvasElement {
   if (!ctx) return canvas;
 
   const rnd = createRng(index + 50);
-  const hue = isPine ? 98 + rnd() * 16 : 68 + rnd() * 20;
-  const baseLightness = isPine ? 22 + rnd() * 4 : 31 + rnd() * 6;
+  const hue = isPine
+    ? palette.forest.coniferHue + rnd() * 16
+    : palette.forest.deciduousHue + rnd() * 20;
+  const baseLightness = isPine
+    ? palette.forest.coniferLight + rnd() * 4
+    : palette.forest.deciduousLight + rnd() * 6;
+  const saturation = isPine ? palette.forest.coniferSat : palette.forest.deciduousSat;
   const clumps: [number, number, number][] = [[36, 36, 22]];
   for (let i = 0; i < 5; i++) {
     const angle = i * 1.26 + rnd();
@@ -112,7 +141,7 @@ function buildCrownTexture(isPine: boolean, index: number): HTMLCanvasElement {
       const lit =
         ((36 - x) + (36 - y)) / 40 + (-Math.cos(angle) - Math.sin(angle)) * (q / radius) * 0.35;
       const lightness = baseLightness + lit * 9 + (rnd() - 0.5) * 11;
-      ctx.fillStyle = `hsl(${hue + rnd() * 10} ${isPine ? 24 : 28}% ${lightness}%)`;
+      ctx.fillStyle = `hsl(${hue + rnd() * 10} ${saturation}% ${lightness}%)`;
       ctx.beginPath();
       ctx.arc(x, y, 1.3 + rnd() * 1.6, 0, Math.PI * 2);
       ctx.fill();
@@ -122,13 +151,23 @@ function buildCrownTexture(isPine: boolean, index: number): HTMLCanvasElement {
   return canvas;
 }
 
-function getCrownTextures(): HTMLCanvasElement[] {
-  if (cachedCrowns) return cachedCrowns;
+function getCrownTextures(theme: PlanetVisualTheme | undefined): HTMLCanvasElement[] {
+  // Headless test/tooling environments have no DOM canvas; cache geometry still works.
+  if (typeof document === 'undefined') return [];
+  const key = theme
+    ? `${theme.signature}|${JSON.stringify(theme.forest)}`
+    : 'baseline';
+  const cached = cachedCrownsByTheme.get(key);
+  if (cached) return cached;
+  if (cachedCrownsByTheme.size > 12) {
+    const firstKey = cachedCrownsByTheme.keys().next().value;
+    if (firstKey !== undefined) cachedCrownsByTheme.delete(firstKey);
+  }
   const crowns: HTMLCanvasElement[] = [];
   for (let i = 0; i < TOTAL_CROWN_COUNT; i++) {
-    crowns.push(buildCrownTexture(i >= BROADLEAF_CROWN_COUNT, i));
+    crowns.push(buildCrownTexture(i >= BROADLEAF_CROWN_COUNT, i, theme));
   }
-  cachedCrowns = crowns;
+  cachedCrownsByTheme.set(key, crowns);
   return crowns;
 }
 
@@ -255,7 +294,7 @@ function buildScatterPoints(
 const FOREST_PCT_STEPS = 20;
 
 function tileForestPct(tile: GameState['tiles'][number]): number {
-  if (tile.terrain !== 2) return 0;
+  if (!isForestTile(tile)) return 0;
   const max = tile.forestMaxTimber ?? 0;
   if (max <= 0) return FOREST_PCT_STEPS;
   const cur = Math.max(0, tile.forestTimber ?? 0);
@@ -266,7 +305,7 @@ function tileForestPct(tile: GameState['tiles'][number]): number {
 function buildForestMask(state: GameState): Uint8Array {
   const mask = new Uint8Array(state.width * state.height);
   for (let i = 0; i < state.tiles.length; i++) {
-    if (state.tiles[i].terrain === 2) mask[i] = 1;
+    if (isForestTile(state.tiles[i])) mask[i] = 1;
   }
   return mask;
 }
@@ -283,7 +322,7 @@ function buildRuinBlockMask(state: GameState): Uint8Array {
   const mask = new Uint8Array(state.width * state.height);
   for (let i = 0; i < state.tiles.length; i++) {
     const t = state.tiles[i];
-    if (t.terrain === 8 || Boolean(t.ruins)) mask[i] = 1;
+    if (Boolean(t.ruins)) mask[i] = 1;
   }
   return mask;
 }
@@ -511,7 +550,7 @@ function buildChunk(
 
   // Undergrowth pool first: all soft woodland floor circles sit under every tree.
   const underRadius = 8 * RADIUS_SCALE;
-  ctx.fillStyle = '#46562f';
+  ctx.fillStyle = cache.forestUnderstory;
   ctx.beginPath();
   for (let i = 0; i < trees.length; i++) {
     const t = trees[i];
@@ -564,6 +603,32 @@ export function syncForestLayerCache(
   const seed = state.config.seed >>> 0;
   const width = state.width;
   const height = state.height;
+  const themeSignature = state.planetVisualTheme?.signature ?? 'default';
+  const seasonIndex = state.seasonIndex ?? 0;
+
+  if (
+    prev &&
+    prev.seed === seed &&
+    prev.width === width &&
+    prev.height === height &&
+    (prev.themeSignature !== themeSignature || prev.seasonIndex !== seasonIndex)
+  ) {
+    return {
+      ...prev,
+      tilesRef: state.tiles,
+      terrainHash,
+      themeSignature,
+      seasonIndex,
+      forestUnderstory:
+        resolveForestPalette(state.planetVisualTheme).forestUnderstory ?? '#46562f',
+      forestMask: buildForestMask(state),
+      forestPct: buildForestPct(state),
+      ruinBlockMask: buildRuinBlockMask(state),
+      road,
+      crowns: getCrownTextures(state.planetVisualTheme),
+      chunks: new Map(),
+    };
+  }
 
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
     const roadChanged = prev.road.signature !== road.signature;
@@ -579,7 +644,7 @@ export function syncForestLayerCache(
         if (prev.forestPct[i] !== tileForestPct(t)) {
           pctChanged = true;
         }
-        const blocked = t.terrain === 8 || Boolean(t.ruins) ? 1 : 0;
+        const blocked = Boolean(t.ruins) ? 1 : 0;
         if (prev.ruinBlockMask[i] !== blocked) {
           blockChanged = true;
         }
@@ -638,12 +703,16 @@ export function syncForestLayerCache(
     mapH,
     tilesRef: state.tiles,
     terrainHash,
+    themeSignature,
+    seasonIndex,
+    forestUnderstory:
+      resolveForestPalette(state.planetVisualTheme).forestUnderstory ?? '#46562f',
     forestMask: buildForestMask(state),
     forestPct: buildForestPct(state),
     ruinBlockMask: buildRuinBlockMask(state),
     road,
     points,
-    crowns: getCrownTextures(),
+    crowns: getCrownTextures(state.planetVisualTheme),
     chunkCols,
     chunkRows,
     chunkW: wrapW / chunkCols,

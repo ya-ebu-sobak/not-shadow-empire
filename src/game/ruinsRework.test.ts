@@ -5,7 +5,6 @@ import {
   PRE_FALL_POP_MIN,
   RECYCLER_OUTPUT_PER_UNIT,
   RECYCLER_RUIN_DEPLETION_PER_OUTPUT,
-  RUINS_TERRAIN_ID,
   RUINS_TERRAIN_THRESHOLD,
   clampPreFallPopulation,
   computeRuinsDepositTotal,
@@ -13,8 +12,14 @@ import {
   getRecyclerRadius,
   preFallPopulationFactor,
   rollLogPreFallPopulation,
-  syncTileRuinsTerrain,
 } from './constants';
+import {
+  getTileConcealMult,
+  getTileDefenseMult,
+  getTileEntrenchBase,
+  hasRuinCombatBonus,
+  isTilePassable,
+} from './terrainModel';
 import {
   MICRO_HEX_CELLS_BY_ID,
   computeHexBuildingLayout,
@@ -53,10 +58,11 @@ function makeConfig(overrides: Partial<PlanetConfig> = {}): PlanetConfig {
   return {
     seed: 12345,
     size: 1,
+    planetClass: 'terran',
     water: 1,
     climate: 1,
     ruggedness: 1,
-    players: 2,
+    players: 1,
     debugLogEnabled: false,
     noEnemies: false,
     noNeutrals: false,
@@ -73,10 +79,7 @@ function countWaterDeposits(world: ReturnType<typeof generatePlanetWorld>): numb
 }
 
 function countPassableLand(world: ReturnType<typeof generatePlanetWorld>): number {
-  return world.tiles.filter((t) => {
-    const bt = t.baseTerrain ?? t.terrain;
-    return bt !== 0 && bt !== 4 && bt !== 6 && bt !== 7;
-  }).length;
+  return world.tiles.filter((t) => isTilePassable(t) && t.cover !== 'ice').length;
 }
 
 function countRuinsTiles(world: ReturnType<typeof generatePlanetWorld>): number {
@@ -84,7 +87,7 @@ function countRuinsTiles(world: ReturnType<typeof generatePlanetWorld>): number 
 }
 
 function countRuinsTerrainTiles(world: ReturnType<typeof generatePlanetWorld>): number {
-  return world.tiles.filter((t) => t.terrain === RUINS_TERRAIN_ID).length;
+  return world.tiles.filter((t) => hasRuinCombatBonus(t)).length;
 }
 
 test('pre-fall population logarithmic scaling and clamping bounds', () => {
@@ -118,12 +121,13 @@ test('pre-fall population logarithmic scaling and clamping bounds', () => {
   }
 });
 
-test('ruins overlay terrain activates above 5000 and reverts to baseTerrain at or below 5000', () => {
+test('ruins are a separate layer with combat bonuses above 5000 and none at or below 5000', () => {
   const tile: HexTile = {
     x: 2,
     y: 2,
-    terrain: 2,
-    baseTerrain: 2,
+    terrain: 1,
+    cover: 'none',
+    hazards: { rad: 0, toxin: 0, volcanic: 0, acid: 0 },
     owner: -1,
     regionCityId: null,
     deposit: null,
@@ -133,17 +137,25 @@ test('ruins overlay terrain activates above 5000 and reverts to baseTerrain at o
     buildingProjects: [],
     ruins: makeEmptyRuins({ steel: 5100 }),
   };
+  const baseDefense = getTileDefenseMult({ ...tile, ruins: null });
+  const baseConceal = getTileConcealMult({ ...tile, ruins: null });
+  const baseEntrench = getTileEntrenchBase({ ...tile, ruins: null });
 
-  syncTileRuinsTerrain(tile);
-  assert.equal(tile.terrain, RUINS_TERRAIN_ID);
+  assert.equal(tile.terrain, 1, 'ruins must not alter base terrain');
+  assert.equal(hasRuinCombatBonus(tile), true);
+  assert.ok(getTileDefenseMult(tile) > baseDefense);
+  assert.ok(getTileConcealMult(tile) > baseConceal);
+  assert.ok(getTileEntrenchBase(tile) > baseEntrench);
 
   tile.ruins!.steel = RUINS_TERRAIN_THRESHOLD;
-  syncTileRuinsTerrain(tile);
-  assert.equal(tile.terrain, 2, 'should revert to baseTerrain at exactly 5000');
+  assert.equal(hasRuinCombatBonus(tile), false);
+  assert.equal(getTileDefenseMult(tile), baseDefense, 'bonus ends at exactly 5000');
+  assert.equal(getTileConcealMult(tile), baseConceal);
+  assert.equal(getTileEntrenchBase(tile), baseEntrench);
 
   tile.ruins!.steel = 1200;
-  syncTileRuinsTerrain(tile);
-  assert.equal(tile.terrain, 2, 'should remain baseTerrain below 5000 while keeping ruin stock');
+  assert.equal(hasRuinCombatBonus(tile), false);
+  assert.equal(tile.terrain, 1, 'below 5000 ruins remain on the separate layer');
   assert.equal(computeRuinsDepositTotal(tile.ruins), 1200);
 });
 
@@ -203,7 +215,7 @@ test('higher pre-fall population scales ruins coverage, cuts all deposits includ
   }
 });
 
-test('dirt roads appear with higher pre-fall pop, stay absent near min, and never enter ruin clusters', () => {
+test('dirt roads appear with higher pre-fall pop, stay absent near min, and may enter ruin clusters', () => {
   const minWorld = generatePlanetWorld(makeConfig({ seed: 909, preFallPopulation: PRE_FALL_POP_MIN }));
   const highWorld = generatePlanetWorld(makeConfig({ seed: 909, preFallPopulation: 50_000_000_000 }));
 
@@ -218,22 +230,15 @@ test('dirt roads appear with higher pre-fall pop, stay absent near min, and neve
   assert.equal(minWildRoads.length, 0, `expected 0 inter-cluster wild roads at min pop, got ${minWildRoads.length}`);
   assert.ok(highRoadCount >= minRoadCount, 'expected more roads at high pre-fall pop');
 
-  // Verify no wild inter-cluster road edge connects two tiles both inside ruin clusters
-  // (excluding starter farm edge adjacent to faction capital).
-  const capKeys = new Set(highWorld.cities.filter((c) => c.owner >= 0).map((c) => hexKey(c.x, c.y)));
+  // Pre-fall broken dirt roads are allowed inside ruin clusters as well as
+  // between them; every high-pop ruin cluster edge must reference real tiles.
   for (const edgeKey of Object.keys(highWorld.roadEdges)) {
     const [aStr, bStr] = edgeKey.split('|');
     const [ax, ay] = aStr.split(',').map(Number);
     const [bx, by] = bStr.split(',').map(Number);
     const ta = highWorld.tiles[ay * highWorld.width + ax];
     const tb = highWorld.tiles[by * highWorld.width + bx];
-    const isStarterEdge = capKeys.has(aStr) || capKeys.has(bStr);
-    if (!isStarterEdge) {
-      assert.ok(
-        !(ta.ruinClusterCenter && tb.ruinClusterCenter),
-        `road edge ${edgeKey} must not lie inside ruin cluster`
-      );
-    }
+    assert.ok(ta && tb, `road edge ${edgeKey} must reference valid tiles`);
   }
 });
 
@@ -293,7 +298,6 @@ test('overlapping recycler radii never double-spend shared ruin stock and conser
   // Clear all ruins on the map so we test a controlled overlap scenario
   for (const t of state.tiles) {
     t.ruins = null;
-    if (t.terrain === RUINS_TERRAIN_ID) t.terrain = t.baseTerrain ?? 1;
   }
 
   const cityTile = state.tiles[city.y * state.width + city.x];
@@ -307,12 +311,11 @@ test('overlapping recycler radii never double-spend shared ruin stock and conser
 
   // Place small shared iron stock directly on sharedTile (only 12 units available)
   sharedTile.ruins = makeEmptyRuins({ iron: 12, steel: 10, maxTotal: 6000 });
-  sharedTile.baseTerrain = sharedTile.baseTerrain ?? 1;
   sharedTile.terrain = 1;
-  // Give a small adjacent deposit >5000 on cityTile to verify terrain revert too
+  sharedTile.cover = 'none';
+  // Give a small adjacent deposit >5000 on cityTile to verify ruin bonus threshold
   cityTile.ruins = makeEmptyRuins({ iron: 0, steel: 5050, maxTotal: 6000 });
-  syncTileRuinsTerrain(cityTile);
-  assert.equal(cityTile.terrain, RUINS_TERRAIN_ID);
+  assert.equal(hasRuinCombatBonus(cityTile), true);
 
   // Place secondRecTile adjacent to sharedTile (distance 1 from sharedTile)
   const rec2Neighbors = getNeighbors(sharedTile.x, sharedTile.y, state.width, state.height);

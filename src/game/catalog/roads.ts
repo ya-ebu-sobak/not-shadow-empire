@@ -28,7 +28,7 @@ export interface RoadEntry {
 }
 
 const BUILDABLE_ROAD_TERRAIN: RequirementSpec[] = [
-  { kind: 'terrain', anyOf: [1, 2, 3, 5, 7] },
+  { kind: 'terrain', anyOf: [1, 2] },
   { kind: 'ownedByFaction' },
 ];
 

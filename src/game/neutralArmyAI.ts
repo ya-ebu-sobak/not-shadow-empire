@@ -3,16 +3,13 @@ import { NEUTRAL_MILITIA_OWNER } from './constants';
 import { buildModelStats, getUnitModel } from './design';
 import { getNeighbors, hexDistance, hexKey } from './hexMath';
 import { computeUnitReach, findUnitPath } from './movement';
+import { isCanyonTile, isForestTile, isHillTile, isMountainTile } from './terrainModel';
 import { fromStockUnits, takeStockFromLiveKeys, toStockUnits } from './warehouse';
-import type { City, GameState, TerrainType, Unit, UnitModel } from './types';
+import type { City, GameState, Unit, UnitModel } from './types';
 
 const MILITIA_MODEL_ID = 'm-neutral-city-militia';
 const MILITIA_SUPPLY_CAP = 8;
 const MIN_ATTACK_RATIO = 1.3;
-const TERRAIN_MOUNTAINS: TerrainType = 4;
-const TERRAIN_HILLS: TerrainType = 3;
-const TERRAIN_FOREST: TerrainType = 2;
-const TERRAIN_RIDGES: TerrainType = 6;
 
 export interface NeutralArmyAIHelpers {
   moveUnit: (state: GameState, unit: Unit, x: number, y: number, remainingMv: number) => boolean;
@@ -34,6 +31,7 @@ function ensureMilitiaModel(state: GameState): UnitModel {
       designRoll: 0.9,
       fieldXp: 0,
       designVersion: 1,
+      planet: state.planet,
     });
     // The militia is represented as one flexible headcount unit per city.
     model.fullSize = 1000;
@@ -98,10 +96,10 @@ function unitStrength(state: GameState, unit: Unit): number {
   const model = getUnitModel(state, unit);
   const tile = state.tiles[unit.y * state.width + unit.x];
   const terrainDefense =
-    tile?.terrain === TERRAIN_MOUNTAINS ? 1.35 :
-    tile?.terrain === TERRAIN_RIDGES ? 1.25 :
-    tile?.terrain === TERRAIN_HILLS ? 1.18 :
-    tile?.terrain === TERRAIN_FOREST ? 1.12 : 1;
+    isMountainTile(tile) ? 1.35 :
+    isCanyonTile(tile) ? 1.25 :
+    isHillTile(tile) ? 1.18 :
+    isForestTile(tile) ? 1.12 : 1;
   const entrenchment = 1 + Math.max(0, unit.entrenchment) * 0.06;
   return Math.max(0.01, unit.size) *
     (model.softAtk + model.hardAtk + model.softDef + model.hardDef) *

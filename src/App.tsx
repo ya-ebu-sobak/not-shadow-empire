@@ -36,7 +36,7 @@ import {
   splitStockUnits,
   toStockUnits,
 } from './game/warehouse';
-import { ensureCityClasses } from './game/money';
+import { ensureCityClasses, toCents } from './game/money';
 import { normalizeAiDecisionRecords } from './game/ai/journal';
 import { normalizeCityIdCounter, normalizeNextFoundCityProjectId } from './game/cityInit';
 import { computeCombatPreview, computeDetection } from './game/combat';
@@ -66,8 +66,10 @@ import {
   type UnitMoveArrow,
 } from './game/movement';
 import { computeResourceFlowBreakdowns, getTreasuryPropertyFlowForecast } from './game/propertyEconomy';
+import { getCurrentSeasonTemperature } from './game/planet/modifiers';
 import { evaluateFoundCity } from './game/foundCityEvaluation';
 import { ensureLootRegionsAndGangs, ensureRaiderModels } from './game/raiders';
+import { isTilePassable } from './game/terrainModel';
 import {
   computeUnitReach,
   computeUnitTargets,
@@ -213,7 +215,16 @@ function migrateProjectKeyed<T extends {
 }
 
 export function normalizeGameState(parsed: GameState): GameState {
-  const count = parsed.players?.length ?? parsed.stockpiles?.length ?? 2;
+  // Single-player architecture: legacy saves with AI/multi-player configs clamp to one faction.
+  const count = 1;
+  const normalizedPlayers = [
+    {
+      id: 'local-p1',
+      name: parsed.players?.[0]?.name ?? `Вы (${FACTION_NAMES[0]})`,
+      isAI: false,
+      color: FACTION_COLORS[0],
+    },
+  ];
   const starterStock = createStarterStockpile();
   const emptyPriv = createEmptyPrivateStockpile();
 
@@ -288,7 +299,7 @@ export function normalizeGameState(parsed: GameState): GameState {
   models = models.filter((m) => m.chassis in UNIT_DEFS);
   if (models.length === 0) {
     for (let f = 0; f < count; f++) {
-      const starter = createStarterModelsForFaction(f, nextModelId);
+      const starter = createStarterModelsForFaction(f, nextModelId, parsed.planet);
       models.push(...starter.models);
       nextModelId = starter.nextModelId;
     }
@@ -497,21 +508,29 @@ export function normalizeGameState(parsed: GameState): GameState {
   const normalized: GameState = {
     ...parsed,
     version: STATE_VERSION,
-    tiles: migrateTileProjects(tiles),
+    players: normalizedPlayers,
+    treasuryCents: Array.isArray(parsed.treasuryCents)
+      ? parsed.treasuryCents.slice(0, 1)
+      : [toCents(createStarterStockpile().derived.credits)],
+    tiles: migrateTileProjects(tiles).map((t) =>
+      t && t.owner > 0 ? { ...t, owner: -1 } : t
+    ),
     roadEdges,
-    cities,
+    cities: (cities ?? []).map((c) => (c && c.owner > 0 ? { ...c, owner: -1 } : c)),
     villages,
-    models,
+    models: models.filter((m) => m.faction === 0),
     nextModelId,
-    units: migratedUnits,
+    units: migratedUnits.filter((u) => u.owner === 0),
+    nextOrderId: parsed.nextOrderId ?? 1,
+    returnQueue: Array.isArray(parsed.returnQueue)
+      ? parsed.returnQueue.filter((r) => r.faction === 0)
+      : [],
     reserves: Array.isArray(parsed.reserves)
-      ? parsed.reserves.filter((r) => validModelIds.has(r.modelId))
+      ? parsed.reserves.filter((r) => validModelIds.has(r.modelId) && r.faction === 0)
       : [],
     trainingQueue: Array.isArray(parsed.trainingQueue)
-      ? parsed.trainingQueue.filter((o) => validModelIds.has(o.modelId))
+      ? parsed.trainingQueue.filter((o) => validModelIds.has(o.modelId) && o.faction === 0)
       : [],
-    nextOrderId: parsed.nextOrderId ?? 1,
-    returnQueue: Array.isArray(parsed.returnQueue) ? parsed.returnQueue : [],
     lastBattleReport: parsed.lastBattleReport ?? null,
     nextReportId: parsed.nextReportId ?? 1,
     stockpiles,
@@ -614,6 +633,7 @@ export function normalizeGameState(parsed: GameState): GameState {
     config: (() => {
       const config = {
         ...parsed.config,
+        players: 1,
         debugLogEnabled: Boolean(parsed.config?.debugLogEnabled),
         noEnemies: Boolean(parsed.config?.noEnemies),
         noNeutrals: Boolean(parsed.config?.noNeutrals),
@@ -1305,7 +1325,7 @@ export default function App() {
         return;
       }
       const tile = state.tiles[y * state.width + x];
-      if (tile && tile.terrain !== 0 && tile.terrain !== 6) {
+      if (tile && isTilePassable(tile)) {
         if (selectedOwnUnits.length === 1) {
           const rem = reachable?.get(k);
           dispatch({
@@ -1339,8 +1359,7 @@ export default function App() {
     if (
       tile &&
       (canBuildOnCity || canBuildOnHex) &&
-      tile.terrain !== 0 &&
-      tile.terrain !== 6
+      isTilePassable(tile)
     ) {
       setSelectedHex([x, y]);
       setSelectedUnitIds([]);
@@ -1404,6 +1423,20 @@ export default function App() {
     { id: 'logistics', label: 'Логистика' },
     { id: 'territory', label: 'Территория' },
   ];
+
+  const seasonCount = Math.max(1, state.planet?.seasons ?? 1);
+  const seasonIndex = (((state.seasonIndex ?? 0) % seasonCount) + seasonCount) % seasonCount;
+  const seasonTemp = state.planet
+    ? getCurrentSeasonTemperature(state.planet, state.seasonIndex ?? 0)
+    : 14;
+  const seasonEffectLabel =
+    seasonTemp < 0
+      ? 'зима режет открытые фермы'
+      : (state.planet?.waterQuality ?? 'fresh') === 'toxic'
+        ? 'токсичная вода блокирует открытые фермы'
+        : Math.max(state.planet?.rhl ?? 0, state.planet?.bhl ?? 0) > 0.35
+          ? 'среда угнетает открытые фермы'
+          : 'открытые фермы в норме';
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0F1419] text-[#E6EDF3] overflow-hidden">
@@ -1519,6 +1552,22 @@ export default function App() {
               </span>
               <span className="text-[#64748B]">·</span>
               <span className="text-[#8B98A8]">{state.planetName}</span>
+              <span className="text-[#64748B]">·</span>
+              <span
+                className="font-mono-tabular text-[#CBD5E1] whitespace-nowrap"
+                title={seasonEffectLabel}
+              >
+                Сезон {seasonIndex + 1}/{seasonCount} · {Math.round(seasonTemp)}°C
+              </span>
+              <span
+                className={`whitespace-nowrap ${
+                  seasonEffectLabel === 'открытые фермы в норме'
+                    ? 'text-[#22C55E]'
+                    : 'text-[#F59E0B]'
+                }`}
+              >
+                {seasonEffectLabel}
+              </span>
               <span className="text-[#64748B]">·</span>
               <span className="flex items-center gap-1.5 font-medium text-[#E6EDF3]">
                 <span

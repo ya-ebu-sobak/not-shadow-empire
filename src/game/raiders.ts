@@ -2,7 +2,6 @@ import {
   BANDIT_GANG_PRESETS,
   MORALE_CFG,
   RAIDER_FACTION,
-  TERRAIN_MOVE_COST,
   isNeutralMilitiaOwner,
   isRaiderOwner,
 } from './constants';
@@ -15,12 +14,19 @@ import {
 import { buildModelStats, getUnitMaxAp, getUnitModel } from './design';
 import { createRng, getNeighbors, hexDistance, hexKey } from './hexMath';
 import { computeFactionLogistics, reclaimTerritory } from './logistics';
+import {
+  isForestTile,
+  isHillTile,
+  isTilePassable,
+  isTilePassableForVehicle,
+} from './terrainModel';
 import type {
   BanditGang,
   GameState,
   HexTile,
   LogisticsSnapshot,
   LootRegion,
+  ResolvedPlanet,
   Unit,
   UnitModel,
   UnitType,
@@ -110,7 +116,7 @@ const RAIDER_ARCHETYPES: RaiderArchetype[] = [
   },
 ];
 
-export function createRaiderModels(): UnitModel[] {
+export function createRaiderModels(planet?: ResolvedPlanet | null): UnitModel[] {
   return RAIDER_ARCHETYPES.map((arch) => {
     const built = buildModelStats({
       id: arch.id,
@@ -124,6 +130,7 @@ export function createRaiderModels(): UnitModel[] {
       designRoll: 1.0,
       fieldXp: 0,
       designVersion: 1,
+      planet,
     });
     return {
       ...built,
@@ -137,7 +144,7 @@ export function createRaiderModels(): UnitModel[] {
 
 export function ensureRaiderModels(state: GameState): void {
   const existingIds = new Set(state.models.map((m) => m.id));
-  for (const rm of createRaiderModels()) {
+  for (const rm of createRaiderModels(state.planet)) {
     if (!existingIds.has(rm.id)) {
       state.models.push(rm);
     }
@@ -185,11 +192,11 @@ export function ensureLootRegionsAndGangs(state: GameState): void {
   const needsRegions =
     !state.lootRegions ||
     state.lootRegions.length === 0 ||
-    state.tiles.some((t) => TERRAIN_MOVE_COST[t.terrain] < 9 && t.lootRegionId === undefined);
+    state.tiles.some((t) => isTilePassable(t) && t.lootRegionId === undefined);
 
   if (!needsRegions) return;
 
-  const landTiles = state.tiles.filter((t) => TERRAIN_MOVE_COST[t.terrain] < 9);
+  const landTiles = state.tiles.filter((t) => isTilePassable(t));
   if (landTiles.length === 0) {
     state.lootRegions = [];
     return;
@@ -240,7 +247,7 @@ export function ensureLootRegionsAndGangs(state: GameState): void {
     const cur = bfsQueue[head++];
     for (const [nx, ny] of getNeighbors(cur.x, cur.y, state.width, state.height)) {
       const nt = state.tiles[ny * state.width + nx];
-      if (!nt || TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
+      if (!nt || !isTilePassable(nt)) continue;
       if (nt.lootRegionId !== undefined) continue;
       nt.lootRegionId = cur.regionId;
       bfsQueue.push({ x: nx, y: ny, regionId: cur.regionId });
@@ -366,7 +373,7 @@ function createRaiderUnit(
 ): Unit {
   const model =
     state.models.find((m) => m.id === arch.id) ??
-    createRaiderModels().find((m) => m.id === arch.id)!;
+    createRaiderModels(state.planet).find((m) => m.id === arch.id)!;
   const size = arch.sizes[Math.floor(r() * arch.sizes.length)] ?? model.fullSize;
   const cap = getRaiderSupplyCap(model, { size });
   const supply = Number((cap * initialSupplyFrac).toFixed(2));
@@ -416,7 +423,7 @@ function getMainlandTileSet(state: GameState): Set<string> {
 
   for (const city of state.cities) {
     const tile = state.tiles[city.y * state.width + city.x];
-    if (!tile || tile.terrain === 0 || tile.terrain === 6 || tile.terrain === 7) continue;
+    if (!tile || !isTilePassable(tile)) continue;
     const key = hexKey(city.x, city.y);
     if (!mainland.has(key)) {
       mainland.add(key);
@@ -429,8 +436,7 @@ function getMainlandTileSet(state: GameState): Set<string> {
     const [cx, cy] = queue[head++];
     for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
       const nt = state.tiles[ny * state.width + nx];
-      if (!nt || nt.terrain === 0 || nt.terrain === 6 || nt.terrain === 7) continue;
-      if (TERRAIN_MOVE_COST[nt.terrain] > 9) continue;
+      if (!nt || !isTilePassable(nt)) continue;
       const nk = hexKey(nx, ny);
       if (!mainland.has(nk)) {
         mainland.add(nk);
@@ -451,9 +457,8 @@ function isValidRaiderSpawnTile(
   mainlandKeys: Set<string>
 ): tile is HexTile {
   if (!tile) return false;
-  if (tile.terrain === 0 || tile.terrain === 6 || tile.terrain === 7) return false;
-  if (TERRAIN_MOVE_COST[tile.terrain] > 9) return false;
-  if (model.kind === 'vehicle' && tile.terrain === 4) return false;
+  if (!isTilePassable(tile)) return false;
+  if (model.kind === 'vehicle' && !isTilePassableForVehicle(tile)) return false;
 
   const hk = hexKey(tile.x, tile.y);
   if (!mainlandKeys.has(hk)) return false;
@@ -467,8 +472,8 @@ function isValidRaiderSpawnTile(
     ([nx, ny]) => {
       const nt = state.tiles[ny * state.width + nx];
       if (!nt || nt.owner !== -1) return false;
-      if (nt.terrain === 0 || nt.terrain === 6 || nt.terrain === 7) return false;
-      if (model.kind === 'vehicle' && nt.terrain === 4) return false;
+      if (!isTilePassable(nt)) return false;
+      if (model.kind === 'vehicle' && !isTilePassableForVehicle(nt)) return false;
       return true;
     }
   );
@@ -523,7 +528,7 @@ export function spawnInitialRaiders(state: GameState): void {
 
       let score = r() * 2;
       if (tile.ruins) score += 2.5;
-      if (tile.terrain === 2 || tile.terrain === 3) score += 1.2;
+      if (isForestTile(tile) || isHillTile(tile)) score += 1.2;
       if (state.villages.some((v) => hexDistance(v.x, v.y, tx, ty, state.width) <= 2)) score += 6;
 
       if (!bestTile || score > bestTile.score) {
@@ -680,8 +685,8 @@ function pickLocalGoalTile(
   const candidates: { x: number; y: number; score: number }[] = [];
 
   for (const t of state.tiles) {
-    if (TERRAIN_MOVE_COST[t.terrain] > 9) continue;
-    if (model.kind === 'vehicle' && t.terrain === 4) continue;
+    if (!isTilePassable(t)) continue;
+    if (model.kind === 'vehicle' && !isTilePassableForVehicle(t)) continue;
     if (state.cities.some((c) => c.x === t.x && c.y === t.y)) continue;
     if (targetRegion && t.lootRegionId !== targetRegion.id) continue;
 
@@ -699,7 +704,7 @@ function pickLocalGoalTile(
     else if (minVillageDist <= 4) score += 8;
 
     if (t.ruins) score += 3;
-    if (t.terrain === 2 || t.terrain === 3) score += 2;
+    if (isForestTile(t) || isHillTile(t)) score += 2;
     if (t.owner === -1) score += 1.5;
     if (state.units.some((u) => u.owner >= 0 && u.carriedBy === null && u.x === t.x && u.y === t.y)) {
       score -= 15;

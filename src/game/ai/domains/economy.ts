@@ -3,11 +3,15 @@ import {
   checkAssetMaterialCost,
   closeAssetAndLiquidate,
   estimateLocalMaterialChargeCents,
+  estimateStagedMaterialSupportedCostCents,
+  estimateStagedNextMilestoneCostCents,
   estimateStagedRemainingCostCents,
   evaluateAssetSite,
   finalizePoliceInvestmentTelemetry,
   findUnfinishedConstructionForTarget,
   getAssetExpandCooldownRemaining,
+  getTileByHexId,
+  getCriticalStateSteelReserveUnitsForOpen,
   checkChainedProductionPreflight,
   canOpenChainedSector,
   getConstructionBlockedMaterial,
@@ -27,6 +31,7 @@ import {
   computeAssetMaterialCost,
   expansionRangeCostCents,
   getAssetHardCap,
+  getBaseMarketPriceCents,
   getCityMarketPriceCents,
   SECTOR_DEFS,
   unitCostCents,
@@ -42,6 +47,7 @@ import {
 import { ASSET_ENTRIES } from '../../catalog/assets';
 import { getAssetCatalogIndexes } from '../../catalog/indexes';
 import { getBuilderWageMultiplier } from '../../wages';
+import { getPlanetBuildCostMult } from '../../planet/modifiers';
 import { getLiveOwnerKeys, toStockUnits } from '../../warehouse';
 import {
   ensureStateMoneyCents,
@@ -120,11 +126,17 @@ function setCityCoInvestCooldown(city: City, key: string, turn: number): void {
   );
 }
 
+function constructionExists(state: GameState, constructionId: string): boolean {
+  return (state.assetConstructions ?? []).some((c) => c.id === constructionId);
+}
+
 function setConstructionCoInvestCooldown(
   exec: PropertyIntentExecutor,
+  state: GameState,
   constructionId: string,
   turn: number
 ): void {
+  if (!constructionExists(state, constructionId)) return;
   exec.updateConstruction(constructionId, {
     coInvestCooldownUntilTurn: turn + CO_INVEST_ROLLBACK_COOLDOWN_TURNS,
   });
@@ -147,7 +159,7 @@ function stagedConstructionHasMaterialsForNextStep(
   city: City,
   c: AssetConstruction
 ): boolean {
-  for (const resource of ['steel', 'hitech'] as const) {
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
     const required = getStagedNextMilestoneMaterialUnits(
       c,
       resource,
@@ -282,35 +294,12 @@ function materialUnitsMap(mat: Record<string, number>): Record<string, number> {
   return out;
 }
 
-function materialUnitsTotal(mat: Record<string, number>): number {
-  let total = 0;
-  for (const qty of Object.values(mat ?? {})) total += Math.max(0, Number(qty) || 0);
-  return total;
-}
-
 function criticalSteelReserveUnitsForOpen(
   state: GameState,
   city: City,
   openingSector: AssetSector
 ): number {
-  const entry = ASSET_ENTRIES[openingSector];
-  const outKey = entry?.outputResource;
-  if (!outKey) return 0;
-  const rawKeys = new Set(Object.keys(RAW_MARKET_PRICES));
-  const present = new Set(
-    (state.assets ?? [])
-      .filter((a) => a.cityId === city.id && a.units > 0 && !a.paused)
-      .map((a) => a.sector)
-  );
-  let reserve = 0;
-  for (const candidate of getAssetCatalogIndexes().entries) {
-    if (candidate.id === openingSector || present.has(candidate.id)) continue;
-    const ins = Object.keys(candidate.io.inputsPerUnit ?? {});
-    if (ins.length < 2 || !ins.every((k) => rawKeys.has(k))) continue;
-    if (!ins.includes(outKey)) continue;
-    reserve += materialUnitsTotal(computeAssetMaterialCost(candidate.id, 1, true, 0, 1) as any);
-  }
-  return toStockUnits(reserve);
+  return getCriticalStateSteelReserveUnitsForOpen(state, city, openingSector);
 }
 
 function sectorDefExists(sector: AssetSector): boolean {
@@ -942,10 +931,7 @@ function executePrivateBufferExpansion(
   if (getAssetExpandCooldownRemaining(asset, state.turn ?? 1) > 0) {
     return { ok: false, spentCents: 0, completed: false };
   }
-  if (!opts.startupBootstrap && (asset.lossStreak ?? 0) > 0) {
-    return { ok: false, spentCents: 0, completed: false };
-  }
-  if (!opts.startupBootstrap && isAssetInStrongSurplus(state, city, asset)) {
+  if (!opts.startupBootstrap && (asset.lossStreak ?? 0) > 1) {
     return { ok: false, spentCents: 0, completed: false };
   }
   const sector = asset.sector;
@@ -954,7 +940,7 @@ function executePrivateBufferExpansion(
   if (asset.units >= cap) return { ok: false, spentCents: 0, completed: false };
   const [assetX, assetY] = asset.hexId ? asset.hexId.split(',').map(Number) : [city.x, city.y];
   const reserveRatio = 1;
-  const wageMult = getBuilderWageMultiplier(city);
+  const wageMult = getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state);
   const materialAccess = materialAccessFor(owner);
   const bufRef: WalletRef = { kind: 'assetBuffer', assetId: asset.id };
   const liveOwners = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
@@ -1239,9 +1225,6 @@ function executeExpandOption(
   if (!opts.startupBootstrap && getAssetExpandBlockReason(asset)) {
     return { ok: false, spentCents: 0, completed: false };
   }
-  if (!opts.startupBootstrap && isAssetInStrongSurplus(state, city, asset)) {
-    return { ok: false, spentCents: 0, completed: false };
-  }
   const sector = asset.sector;
   if (!sectorDefExists(sector)) return { ok: false, spentCents: 0, completed: false };
   const wallet = walletRefForOwner(city, owner, city.owner);
@@ -1262,7 +1245,7 @@ function executeExpandOption(
     asset.units,
     addUnits,
     reserveRatio,
-    getBuilderWageMultiplier(city)
+    getBuilderWageMultiplier(city) * getPlanetBuildCostMult(state)
   );
   const materialAccess = materialAccessFor(owner);
   const matCheck = checkAssetMaterialCost(
@@ -1389,14 +1372,23 @@ function advanceStagedWithCoInvestment(
   const coInvestOnCooldown =
     currentTurn < Math.max(0, Math.trunc(c.coInvestCooldownUntilTurn ?? 0));
   const hasMaterialsForNextStep = stagedConstructionHasMaterialsForNextStep(state, city, c);
+  const nextStepCostCents = estimateStagedNextMilestoneCostCents(city, c);
+  const materialSupportedCostCents = hasMaterialsForNextStep
+    ? estimateStagedMaterialSupportedCostCents(state, city, c)
+    : 0;
+  const availableForNextStepCents = leadDesired + otherFree;
+  const hasBudgetForNextStep = availableForNextStepCents + 1e-6 >= nextStepCostCents;
+  const coInvestUsefulBudgetCents = Math.min(remainingCost, materialSupportedCostCents);
   if (
     !skipCoInvestForMaterialBlock &&
     !coInvestOnCooldown &&
     hasMaterialsForNextStep &&
+    hasBudgetForNextStep &&
+    coInvestUsefulBudgetCents > leadDesired + 1e-6 &&
     otherFree > 0 &&
     remainingCost > leadDesired
   ) {
-    const target = Math.min(remainingCost, leadDesired + otherFree);
+    const target = Math.min(coInvestUsefulBudgetCents, leadDesired + otherFree);
     const plan = planCoInvestment(
       state,
       city,
@@ -1411,7 +1403,7 @@ function advanceStagedWithCoInvestment(
         applied = collected.applied;
         collectedTotal = CLASS_ORDER.reduce((sum, ck) => sum + Math.max(0, Math.trunc(applied[ck] ?? 0)), 0);
       } else {
-        setConstructionCoInvestCooldown(exec, c.id, currentTurn);
+        setConstructionCoInvestCooldown(exec, state, c.id, currentTurn);
       }
     }
   }
@@ -1426,8 +1418,14 @@ function advanceStagedWithCoInvestment(
     allowRemoteSteel: true,
   });
   const blockedResource = getConstructionBlockedMaterial(adv.waitReason);
+  const constructionLiveAfterAdvance = constructionExists(state, c.id);
   if (collectedTotal <= 0) {
-    if (!adv.completed && blockedResource && adv.deltaBps < PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS) {
+    if (
+      constructionLiveAfterAdvance &&
+      !adv.completed &&
+      blockedResource &&
+      adv.deltaBps < PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS
+    ) {
       exec.updateConstruction(c.id, {
         coInvestMaterialBlockedTurn: state.turn ?? 1,
         coInvestMaterialBlockedResource: blockedResource,
@@ -1439,7 +1437,10 @@ function advanceStagedWithCoInvestment(
           blockedResource
         ),
       });
-    } else if (adv.completed || (adv.deltaBps >= PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS && !blockedResource)) {
+    } else if (
+      constructionLiveAfterAdvance &&
+      (adv.completed || (adv.deltaBps >= PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS && !blockedResource))
+    ) {
       if (c.coInvestMaterialBlockedResource) {
         exec.updateConstruction(c.id, {
           coInvestMaterialBlockedTurn: undefined,
@@ -1458,7 +1459,13 @@ function advanceStagedWithCoInvestment(
   const spentFromLead = Math.max(0, leadBefore + collectedTotal - leadAfter);
   const leadContribAfter = Math.max(0, Math.trunc(c.contributionsCents?.[lead] ?? 0));
   const leadContribDelta = Math.max(0, leadContribAfter - leadContribBefore);
-  const coInvested = Math.min(collectedTotal, spentFromLead, leadContribDelta);
+  // The lead class may spend up to `leadDesired` from its own budget; only spending
+  // above that should be attributed to co-investors. Any collected co-investment
+  // beyond that (for example when internal materials make actual cost lower than
+  // the market-price estimate used to size collection) must be rolled back instead
+  // of being left in the lead wallet as its unspent own budget.
+  const coInvestSpentFromLead = Math.max(0, spentFromLead - leadDesired);
+  const coInvested = Math.min(collectedTotal, coInvestSpentFromLead, leadContribDelta);
   const appliedKeys = CLASS_ORDER.filter(
     (ck) => ck !== lead && Math.max(0, Math.trunc(applied[ck] ?? 0)) > 0
   );
@@ -1506,7 +1513,13 @@ function advanceStagedWithCoInvestment(
     rolledBackCoInvest = true;
   }
   if (rolledBackCoInvest) {
-    setConstructionCoInvestCooldown(exec, c.id, currentTurn);
+    setConstructionCoInvestCooldown(exec, state, c.id, currentTurn);
+  }
+  if (!constructionLiveAfterAdvance) {
+    return {
+      spentCents: adv.paidCreditsCents + adv.paidMaterialCents,
+      completed: Boolean(adv.completed),
+    };
   }
   if (
     !adv.completed &&
@@ -1677,6 +1690,26 @@ function reclaimIdleBuffers(
       if (a.bufferIdleTurns) exec.updateAsset(a.id, { bufferIdleTurns: 0 }, 'buffer_active_plan');
       continue;
     }
+    const siteDef = SECTOR_DEFS[a.sector];
+    if (siteDef && !siteDef.isUrban && a.hexId) {
+      const tile = getTileByHexId(state, a.hexId);
+      const site = tile
+        ? evaluateAssetSite(state, city, a.sector, tile, new Set(state.riverEdges))
+        : null;
+      if (!site || !site.valid) {
+        // Non-temporary site failure (e.g. barren soil) cannot ever consume the
+        // staged buffer, so return it immediately instead of waiting for idle timeout.
+        returned += exec.returnInvestmentBufferCents(
+          a,
+          buffer,
+          'expand_rollback',
+          opts.ledger,
+          'site_invalid'
+        );
+        exec.updateAsset(a.id, { bufferIdleTurns: 0 }, 'buffer_rollback_reset');
+        continue;
+      }
+    }
     const nextIdle = Math.max(0, Math.trunc(a.bufferIdleTurns ?? 0)) + 1;
     exec.updateAsset(a.id, { bufferIdleTurns: nextIdle }, 'buffer_idle_tick');
     const full = a.units >= getAssetHardCap(a);
@@ -1729,10 +1762,42 @@ export function runCatalogEconomyPolicy(
   result.expandedCount += constructionResult.expandedCount;
   result.openedCount += constructionResult.openedCount;
 
-  // Service/safety investment path (catalog effect-driven, executed by the engine helper).
+  // Input-chain check is retained, but it no longer silently suppresses police
+  // investment; the catalog-driven split below decides priority vs. productive opens.
   const chainNeedsInput =
     hasIncompleteRawChain(state, city) || isChainBlockedWithoutRawInput(state, city);
-  if (city.owner >= 0 && opts.summary && !chainNeedsInput) {
+  void chainNeedsInput;
+
+  const profileId = city.owner < 0 ? 'neutral' : opts.profile ?? (state.players[city.owner]?.isAI ? 'public' : 'autopilot');
+  const plan = planCityEconomy(
+    state,
+    city,
+    {
+      profile: profileId,
+      allowStateInvestment: opts.allowStateInvestment,
+      stateInvestMaxBudgetCents: opts.stateInvestMaxBudgetCents,
+      summary: opts.summary,
+      turn: state.turn ?? 1,
+      startupBootstrap: opts.startupBootstrap,
+      blockedPrivateInvestClasses: opts.blockedPrivateInvestClasses,
+    },
+    false
+  );
+
+  const runPoliceInvestmentPass = (): void => {
+    if (city.owner < 0 || !opts.summary) return;
+    const hasStartedSteelChain = (state.assets ?? []).some((a) => {
+      if (a.cityId !== city.id || a.units <= 0 || a.paused) return false;
+      const entry = ASSET_ENTRIES[a.sector];
+      if (!entry) return false;
+      if (strategicProcessingSectors.has(a.sector)) return true;
+      return Boolean(entry.outputResource && rawKeysForStrategic.has(entry.outputResource));
+    });
+    const policeCriticalReserveUnits =
+      planHasStrategicOpening && hasStartedSteelChain
+        ? Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0)) +
+          Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0))
+        : 0;
     const rawOrder: SocialClassKey[] = ['elites', 'specialists', 'workers'];
     for (const ck of rawOrder) {
       const cls = city.classes?.[ck];
@@ -1745,7 +1810,7 @@ export function runCatalogEconomyPolicy(
         ledger: opts.ledger,
         freshOutput: opts.freshOutput,
         extraUnitsAddedThisTurn: 0,
-        criticalStateSteelReserveUnits: 0,
+        criticalStateSteelReserveUnits: policeCriticalReserveUnits,
       });
       if (policeRes.attempted) {
         result.investedCents += policeRes.investedCents;
@@ -1761,23 +1826,55 @@ export function runCatalogEconomyPolicy(
         if (policeRes.investedCents > 0) break;
       }
     }
+  };
+
+  const isPureServiceOpening = (sector: AssetSector): boolean => {
+    const entry = ASSET_ENTRIES[sector];
+    if (!entry) return false;
+    return entry.tags.includes('service') && entry.io.energyProdPerUnit <= 0;
+  };
+  const rawKeysForStrategic = new Set(Object.keys(RAW_MARKET_PRICES));
+  const strategicProcessingSectors = new Set<AssetSector>();
+  for (const entry of getAssetCatalogIndexes().entries) {
+    if (!entry.tags.includes('processing')) continue;
+    const ins = Object.keys(entry.io.inputsPerUnit ?? {});
+    if (ins.some((k) => rawKeysForStrategic.has(k))) {
+      strategicProcessingSectors.add(entry.id);
+    }
   }
-
-
-  const profileId = city.owner < 0 ? 'neutral' : opts.profile ?? (state.players[city.owner]?.isAI ? 'public' : 'autopilot');
-  const plan = planCityEconomy(
-    state,
-    city,
-    {
-      profile: profileId,
-      allowStateInvestment: opts.allowStateInvestment,
-      stateInvestMaxBudgetCents: opts.stateInvestMaxBudgetCents,
-      summary: opts.summary,
-      turn: state.turn ?? 1,
-      startupBootstrap: opts.startupBootstrap,
-    },
-    false
+  const isStrategicOrVitalProductionOpening = (sector: AssetSector): boolean => {
+    const entry = ASSET_ENTRIES[sector];
+    if (!entry) return false;
+    if (entry.effects.some((e) => e.id === 'policeService')) return false;
+    if (entry.io.energyProdPerUnit > 0) return true;
+    if (strategicProcessingSectors.has(sector)) return true;
+    if (entry.tags.includes('extraction')) return true;
+    if (entry.tags.includes('vital') && !isPureServiceOpening(sector)) return true;
+    return false;
+  };
+  const optionHasUrgentScarceOutput = (option: PlannerOption): boolean => {
+    if (option.urgency >= 1.39) return true;
+    if (
+      option.category &&
+      (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(option.category)
+    ) {
+      const resource = option.category as PhysicalResourceKey;
+      const price = getCityMarketPriceCents(city, resource);
+      const base = Math.max(1, getBaseMarketPriceCents(resource));
+      if (price / base > 1.4) return true;
+    }
+    return false;
+  };
+  const planHasStrategicOpening = plan.chosen.some(
+    (o) =>
+      o.kind === 'open' &&
+      o.sector &&
+      (isStrategicOrVitalProductionOpening(o.sector) || optionHasUrgentScarceOutput(o))
   );
+  const policeBeforePlan = city.owner >= 0 && Boolean(opts.summary) && !planHasStrategicOpening;
+  if (policeBeforePlan) {
+    runPoliceInvestmentPass();
+  }
 
   const rng = createDecisionRng(state.config?.seed ?? 0, state.turn ?? 1, city.owner, `policy:${city.id}`);
   void rng.next();
@@ -1809,6 +1906,7 @@ export function runCatalogEconomyPolicy(
   }
 
   let cityOpenedThisTurn = result.openedCount;
+  const openedBeforePlanLoop = result.openedCount;
   for (const option of plan.chosen) {
     if (option.kind === 'close') {
       const assetId = option.assetId!;
@@ -2029,6 +2127,17 @@ export function runCatalogEconomyPolicy(
       });
     }
   }
+  const openedByPlan = result.openedCount - openedBeforePlanLoop;
+  if (
+    !policeBeforePlan &&
+    openedByPlan === 0 &&
+    result.openedCount === 0
+  ) {
+    // The planned strategic opening failed to materialize this turn (e.g. zero
+    // steel): fall back to police priority using the actual opening outcome.
+    runPoliceInvestmentPass();
+  }
+
   if (!opts.suppressJournal) {
     const hadOpenChoice = plan.chosen.some((o) => o.kind === 'open');
     const openRejections = plan.rejected.filter((r) => r.kind === 'open');

@@ -23,23 +23,39 @@ import { DEFAULT_ROAD_TIER, getRoadEntry } from '../catalog/roads';
 import { evaluateRequirements } from '../catalog/requirements';
 import { findRoadConnectionPlan, isSiteRoadReachable } from '../roadNetwork';
 import { evaluateFoundCity } from '../foundCityEvaluation';
-import { NEED_DEFS, NEED_IDS, measureNeed, type NeedId, type NeedMeasure } from '../catalog/needs';
+import {
+  NEED_DEFS,
+  NEED_IDS,
+  isFoodNeed,
+  measureNeed,
+  type NeedId,
+  type NeedMeasure,
+} from '../catalog/needs';
 import {
   checkAssetMaterialCost,
   computeCityPropertyPreview,
   countActivePrivateConstructions,
   evaluateAssetSite,
   findUnfinishedConstructionForTarget,
+  getCriticalStateSteelReserveUnitsForOpen,
+  getStagedAvailableMaterialUnits,
+  getStagedNextMilestoneMaterialUnits,
   getTileByHexId,
   hasActiveOrJustCompletedOpenConstruction,
   hasStalledDuplicateSectorAsset,
   isAssetInStarterLossProtection,
+  isFoodAffordabilityOnlyDeficit,
   isResourceInStrongOverproduction,
+  isChainBlockedWithoutRawInput,
   isSoleVitalSourceAtRisk,
+  isSteelChainMillSector,
+  isWaterPumpSector,
+  STEEL_UPKEEP_ONLY_MAX_PER_UNIT,
   type CityTurnSummary,
 } from '../propertyEconomy';
-import { getLiveOwnerKeys } from '../warehouse';
+import { getLiveOwnerKeys, toStockUnits } from '../warehouse';
 import { getWalletBalanceCents, type WalletRef } from '../money';
+import { getPlanetBuildCostMult, getPlanetOrBaseline, getCurrentSeasonTemperature } from '../planet/modifiers';
 import { hexKey } from '../hexMath';
 import type {
   AssetConstruction,
@@ -99,7 +115,7 @@ export interface PlannerOption {
   /** Resource site this road is built for, so the open can be prioritized next turns. */
   targetSector?: AssetSector;
   targetResource?: string;
-  /** Open option targets a previously planned road site or a steel-chain connected site. */
+  /** Open option targets a previously planned road site or a chain-connected site. */
   pendingTarget?: boolean;
 }
 
@@ -127,6 +143,8 @@ export interface CatalogPlannerOptions {
   turn?: number;
   /** Deterministic world bootstrap pre-simulation: keep legacy neutral-city initialization free of new planner guards. */
   startupBootstrap?: boolean;
+  /** Private classes without affordable base consumption this turn; excluded from investment planning. */
+  blockedPrivateInvestClasses?: readonly SocialClassKey[];
 }
 
 interface OwnerBudget {
@@ -142,7 +160,7 @@ const CLASS_RESERVE_FLOORS: Record<SocialClassKey, number> = {
   elites: 5000,
 };
 const STATE_RESERVE_FLOOR = 25000;
-const EXPAND_LOSS_STREAK_LIMIT = 1;
+const EXPAND_LOSS_STREAK_LIMIT = 2;
 const EXPAND_MIN_INPUT_RATIO = 0.5;
 const STRONG_SURPLUS_COVER_TURNS = 15;
 
@@ -170,7 +188,13 @@ export function getAssetExpandBlockReason(
   // allocated workforce (or no operating history at all). A staffed asset with
   // a temporary output interruption (e.g. power/logistics outage) still needs
   // its capacity expanded when its output resource is in deficit.
-  if (asset.lastOutput === 0 && (asset.lastWorkersAllocated ?? 0) <= 0) return 'zero_output';
+  if (
+    asset.lastOutput === 0 &&
+    asset.lastWorkersAllocated !== undefined &&
+    asset.lastWorkersAllocated <= 0
+  ) {
+    return 'zero_output';
+  }
   if ((asset.lastInputRatio ?? 1) < EXPAND_MIN_INPUT_RATIO) return 'low_input_ratio';
   return null;
 }
@@ -195,6 +219,7 @@ function buildOwnerBudgets(
   const owners: OwnerKey[] = [];
   if (includeState) owners.push('state');
   for (const key of ['workers', 'specialists', 'elites'] as SocialClassKey[]) {
+    if (options.blockedPrivateInvestClasses?.includes(key)) continue;
     if (live.includes(key)) owners.push(key);
   }
   const profile = getAgentProfile(isNeutral ? 'neutral' : profileId, resolveAgentDifficulty(state));
@@ -551,39 +576,44 @@ function getPendingSiteTargetForSector(
   return targets[0] ?? null;
 }
 
+function findChainAnchorEntry(): (typeof ASSET_ENTRIES)[AssetSector] | undefined {
+  return Object.values(ASSET_ENTRIES).find((entry) => isSteelChainMillSector(entry.id));
+}
+
 function isSteelChainWaitingDisconnected(state: GameState, city: City): boolean {
   const reason = city.steelChainOpenBlockReason ?? '';
   if (reason.includes('disconnected')) return true;
-  const hasSteelMill =
+  const hasMill =
     (state.assets ?? []).some(
-      (a) => a.cityId === city.id && a.sector === 'steel_mill' && a.units > 0
+      (a) => a.cityId === city.id && isSteelChainMillSector(a.sector) && a.units > 0
     ) ||
     (state.assetConstructions ?? []).some(
-      (c) => c.cityId === city.id && c.sector === 'steel_mill' && c.status === 'active'
+      (c) => c.cityId === city.id && isSteelChainMillSector(c.sector) && c.status === 'active'
     ) ||
     (state.pendingAssetOrders ?? []).some(
-      (o) => o.cityId === city.id && o.sector === 'steel_mill'
+      (o) => o.cityId === city.id && isSteelChainMillSector(o.sector)
     );
-  if (!hasSteelMill) return false;
-  const connectedIron = (state.assets ?? []).some(
-    (a) => a.cityId === city.id && a.sector === 'iron' && a.units > 0 && !a.paused
+  if (!hasMill) return false;
+  const anchorEntry = findChainAnchorEntry();
+  if (!anchorEntry) return false;
+  const requiredInputs = entryInputKeys(anchorEntry.id);
+  if (requiredInputs.length === 0) return false;
+  const activeAssets = (state.assets ?? []).filter(
+    (a) => a.cityId === city.id && a.units > 0 && !a.paused
   );
-  const connectedCoal = (state.assets ?? []).some(
-    (a) =>
-      a.cityId === city.id &&
-      (a.sector === 'coal' || a.sector === 'charcoal_kiln') &&
-      a.units > 0 &&
-      !a.paused
-  );
-  return !(connectedIron && connectedCoal);
+  return requiredInputs.some((inputKey) => {
+    const resource = inputKey as PhysicalResourceKey;
+    return !activeAssets.some((asset) =>
+      getAssetPhysicalOutputResources(state, asset).includes(resource)
+    );
+  });
 }
 
-function sectorFeedsSteelMill(sector: AssetSector): boolean {
-  const millEntry = ASSET_ENTRIES['steel_mill'];
-  if (!millEntry) return false;
-  const millInputs = new Set(Object.keys(millEntry.io.inputsPerUnit ?? {}));
-  const outputs = entryOutputKeys(sector);
-  return outputs.some((key) => millInputs.has(key));
+function sectorFeedsChainAnchor(sector: AssetSector): boolean {
+  const anchorEntry = findChainAnchorEntry();
+  if (!anchorEntry) return false;
+  const anchorInputs = new Set(entryInputKeys(anchorEntry.id));
+  return entryOutputKeys(sector).some((key) => anchorInputs.has(key));
 }
 
 function assetHasHighOutputCover(
@@ -759,14 +789,21 @@ function computeOutputUrgencyMap(
   city: City,
   cityView: AgentCityView,
   view: AgentView,
-  profile: AgentProfile
+  profile: AgentProfile,
+  summary?: CityTurnSummary
 ): { byOutput: Map<string, { urgency: number; needId: NeedId; measure: NeedMeasure }>; measures: Map<NeedId, NeedMeasure> } {
   const measures = new Map<NeedId, NeedMeasure>();
   const byOutput = new Map<string, { urgency: number; needId: NeedId; measure: NeedMeasure }>();
+  const affordabilityOnlyFoodDeficit = isFoodAffordabilityOnlyDeficit(city, summary);
   for (const needId of NEED_IDS) {
     const def = NEED_DEFS[needId];
     const measure = measureNeed(needId, view, cityView);
     measures.set(needId, measure);
+    if (isFoodNeed(needId) && affordabilityOnlyFoodDeficit) {
+      // Affordability-driven shortfall is not a physical supply shortage:
+      // do not trigger production/infrastructure need while physical deficit is zero.
+      continue;
+    }
     let weight = 1;
     for (const tag of def.tags) {
       const w = profile.tagWeights[tag];
@@ -776,6 +813,9 @@ function computeOutputUrgencyMap(
     for (const output of def.relatedOutputs) {
       const signal = resourceShortageSignal(city, cityView, output);
       if (signal.boost > 0) urgency = Math.max(urgency, signal.boost * weight);
+      if (signal.lowCover && !signal.strongSurplus) {
+        urgency = Math.max(urgency, 0.35 * weight);
+      }
       const prev = byOutput.get(output);
       if (!prev || urgency > prev.urgency) {
         byOutput.set(output, { urgency, needId, measure });
@@ -810,11 +850,12 @@ function computeOutputUrgencyMap(
     if (ins.length > 0) {
       for (const key of ins) {
         if (!rawKeys.has(key)) continue;
+        const signal = resourceShortageSignal(city, cityView, key);
         if (isRawAnchor && !existingOutputs.has(key)) {
-          neededRawInputs.add(key);
+          if (!signal.strongSurplus) neededRawInputs.add(key);
           continue;
         }
-        if (!resourceShortageSignal(city, cityView, key).shortage) continue;
+        if (!signal.shortage) continue;
         neededRawInputs.add(key);
       }
     }
@@ -827,6 +868,8 @@ function computeOutputUrgencyMap(
     for (const outKey of entryOutputKeys(entry.id)) boostOutput(outKey, 1.4);
     for (const key of ins) {
       if (existingOutputs.has(key)) continue;
+      const signal = resourceShortageSignal(city, cityView, key);
+      if (signal.strongSurplus) continue;
       neededRawInputs.add(key);
     }
   }
@@ -885,16 +928,37 @@ function needUrgencyForEntry(
   return best;
 }
 
+function hasOpenFarmEnvironmentalStress(
+  state: GameState,
+  tile: { hazards?: { rad: number; toxin: number; volcanic: number; acid: number } } | null
+): boolean {
+  const planet = getPlanetOrBaseline(state);
+  if (planet.rhl > 1e-6 || planet.bhl > 1e-6) return true;
+  if (planet.waterQuality !== 'fresh') return true;
+  if (planet.atmosphere !== 'breathable' || planet.seasons > 1) return true;
+  const temp = getCurrentSeasonTemperature(planet, state.seasonIndex ?? 0);
+  if (Math.abs(temp - 14) > 0.01) return true;
+  const h = tile?.hazards;
+  if (h && (h.rad > 1e-6 || h.toxin > 1e-6 || h.volcanic > 1e-6 || h.acid > 1e-6)) return true;
+  return false;
+}
+
 function closureForEntry(
   sector: AssetSector,
   outputKey: string,
   measure: NeedMeasure,
-  units: number
+  units: number,
+  effectiveOutputPerUnit?: number
 ): { closureRatio: number; outputPerUnit: number } {
   const entry = ASSET_ENTRIES[sector];
   if (!entry) return { closureRatio: 0, outputPerUnit: 0 };
-  let outputPerUnit = entryUnitsOutputPerUnit(entry, outputKey);
-  if (outputPerUnit <= 0) {
+  let outputPerUnit =
+    typeof effectiveOutputPerUnit === 'number' &&
+    Number.isFinite(effectiveOutputPerUnit) &&
+    effectiveOutputPerUnit >= 0
+      ? effectiveOutputPerUnit
+      : entryUnitsOutputPerUnit(entry, outputKey);
+  if (outputPerUnit <= 0 && effectiveOutputPerUnit === undefined) {
     for (const key of entryOutputKeys(sector)) {
       outputPerUnit = Math.max(outputPerUnit, entryUnitsOutputPerUnit(entry, key));
     }
@@ -912,6 +976,43 @@ function repeatedNeedPenalty(city: City, category: string, turn: number): number
   if (gap < 0 || gap > 2) return 1;
   const exponent = gap === 2 ? Math.max(1, mem.streak - 1) : Math.max(1, mem.streak);
   return Math.max(0.12, Math.pow(0.55, exponent));
+}
+
+function openFirstInstallmentMaterialsAvailable(
+  state: GameState,
+  city: City,
+  owner: OwnerKey,
+  sector: AssetSector,
+  starterUnits: number,
+  criticalStateSteelReserveUnits: number
+): boolean {
+  const mat = computeAssetMaterialCost(sector, starterUnits, true, 0, 1);
+  const pseudo = {
+    owner,
+    sector,
+    origin: owner === 'state' ? 'player' : 'private_ai',
+    bufferedSteelUnits: 0,
+    progressBps: 0,
+    downPaymentDone: false,
+  } as Record<string, unknown>;
+  for (const [key, qty] of Object.entries(mat)) {
+    const suffix = key.charAt(0).toUpperCase() + key.slice(1);
+    pseudo[`required${suffix}Units`] = toStockUnits(Math.max(0, Number(qty) || 0));
+    pseudo[`consumed${suffix}Units`] = 0;
+  }
+  for (const resource of PHYSICAL_RESOURCE_KEYS) {
+    const required = getStagedNextMilestoneMaterialUnits(
+      pseudo as any,
+      resource,
+      PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS
+    );
+    if (required <= 1e-6) continue;
+    const available = getStagedAvailableMaterialUnits(state, city, pseudo as any, resource, {
+      criticalStateSteelReserveUnits: Math.max(0, Math.trunc(criticalStateSteelReserveUnits)),
+    });
+    if (available + 1e-6 < required) return false;
+  }
+  return true;
 }
 
 function preflightCommon(
@@ -971,7 +1072,13 @@ export function enumerateCatalogOptions(
   const owners = context?.owners ?? buildOwnerBudgets(state, city, profileId, options);
   const turn = context?.turn ?? options.turn ?? state.turn ?? 1;
   const ctx = { view, cityView, profile, owners, turn };
-  const { byOutput, measures } = computeOutputUrgencyMap(city, cityView, view, profile);
+  const { byOutput, measures } = computeOutputUrgencyMap(
+    city,
+    cityView,
+    view,
+    profile,
+    options.summary
+  );
   const cityAssets = (state.assets ?? []).filter((a) => a.cityId === city.id);
   const activeAssets = cityAssets.filter((a) => a.units > 0);
   const energyOutputKey = getEnergyOutputKey();
@@ -981,9 +1088,11 @@ export function enumerateCatalogOptions(
     const e = ASSET_ENTRIES[a.sector];
     return Boolean(e && e.io.energyProdPerUnit > 0);
   });
-  const energyShortage = Boolean(
-    energyInfo && energyInfo.measure.ratio < 0.95 && energyProducerPresent
-  );
+  const energyShortage = Boolean(energyInfo && energyInfo.measure.ratio < 0.95);
+  const needsPowerToOpen = (entry: (typeof ASSET_ENTRIES)[AssetSector]): boolean =>
+    entry.effects.some((e) => e.id === 'closedAgriculture') &&
+    energyShortage &&
+    !energyProducerPresent;
   const result: PlannerOption[] = [];
   const rejected: PlannerRejection[] = [];
 
@@ -992,6 +1101,10 @@ export function enumerateCatalogOptions(
     const sector = entry.id;
     const needInfo = needUrgencyForEntry(sector, byOutput);
     if (!needInfo || needInfo.urgency <= 0.001) continue;
+    if (needsPowerToOpen(entry)) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'requires_power');
+      continue;
+    }
     const existingSame = activeAssets.filter((a) => a.sector === sector);
     if (existingSame.length > 0) continue;
     if (
@@ -1009,11 +1122,15 @@ export function enumerateCatalogOptions(
     const needSignal = resourceShortageSignal(city, cityView, needInfo.outputKey);
     const needShortage = needSignal.shortage || needSignal.lowCover;
     const allowUrgentStrongSurplusOpen = needInfo.urgency >= 1.39;
+    const entryStrongSurplus = entryInStrongSurplus(state, city, cityView, entry);
+    const waterPumpStrongSurplus =
+      !options.startupBootstrap &&
+      isWaterPumpSector(sector) &&
+      entryStrongSurplus;
     if (
       !options.startupBootstrap &&
-      entryInStrongSurplus(state, city, cityView, entry) &&
-      !needShortage &&
-      !allowUrgentStrongSurplusOpen
+      (waterPumpStrongSurplus ||
+        (entryStrongSurplus && !needShortage && !allowUrgentStrongSurplusOpen))
     ) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'strong_surplus');
       continue;
@@ -1072,7 +1189,7 @@ export function enumerateCatalogOptions(
     const pendingSiteTarget = getPendingSiteTargetForSector(city, sector);
     const steelChainWaitingDisconnected =
       !entry.isUrban &&
-      sectorFeedsSteelMill(sector) &&
+      sectorFeedsChainAnchor(sector) &&
       isSteelChainWaitingDisconnected(state, city);
     let placement: ReturnType<typeof findBestPlacement> | null = null;
     let usedPlannedTarget = false;
@@ -1147,7 +1264,7 @@ export function enumerateCatalogOptions(
       siteRoadNeededTiles > 0
         ? Math.max(1, Math.round((siteRoadPlan?.cost.derived?.credits ?? 0) * 100))
         : 0;
-    const shortage = resourceShortageSignal(city, cityView, needInfo.outputKey).shortage;
+    const shortage = needShortage;
     if (estimate.netPerUnit <= 0 && needInfo.urgency < 0.65 && !shortage) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'unprofitable');
       continue;
@@ -1163,7 +1280,19 @@ export function enumerateCatalogOptions(
         continue;
       }
     }
-    const closureRaw = closureForEntry(sector, needInfo.outputKey, needInfo.measure, estimate.starterUnits);
+    const placementTile = placement.tile
+      ? state.tiles[placement.tile.y * state.width + placement.tile.x] ?? null
+      : null;
+    const useEffectiveOutput =
+      entry.effects.some((e) => e.id === 'fertileAgriculture') &&
+      hasOpenFarmEnvironmentalStress(state, placementTile);
+    const closureRaw = closureForEntry(
+      sector,
+      needInfo.outputKey,
+      needInfo.measure,
+      estimate.starterUnits,
+      useEffectiveOutput ? placement.outputPerUnit : undefined
+    );
     const closure =
       needInfo.urgency >= 1.39
         ? { ...closureRaw, closureRatio: Math.max(closureRaw.closureRatio, 0.5) }
@@ -1193,42 +1322,78 @@ export function enumerateCatalogOptions(
         reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'private_cooldown');
         continue;
       }
-      const staged = ob.owner !== 'state' && ob.budgetCents < cost;
-      const firstInstallment = Math.ceil((cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000);
-      if (!staged && ob.budgetCents < cost) continue;
-      if (staged) {
-        if (countActivePrivateConstructions(state, city.id) >= 2) continue;
-        if (ob.budgetCents < firstInstallment || ob.freeCents < firstInstallment) continue;
+      const openX = placement.tile?.x ?? city.x;
+      const openY = placement.tile?.y ?? city.y;
+      const criticalReserveForPrivate =
+        ob.owner === 'state'
+          ? 0
+          : getCriticalStateSteelReserveUnitsForOpen(state, city, sector);
+      const materialAccess = {
+        enforceStateSaleFlag: ob.owner !== 'state',
+        allowStateSurplusAboveReserve: true,
+        privateKeysFirst: true,
+        criticalStateSteelReserveUnits: criticalReserveForPrivate,
+        preservePrivateSteel: false,
+      };
+      const fullMaterialsOk = entrySectorDefExists(sector)
+        ? (() => {
+            const materialCheck = checkAssetMaterialCost(
+              city,
+              ob.owner,
+              sector,
+              estimate.starterUnits,
+              true,
+              state,
+              openX,
+              openY,
+              0,
+              1,
+              materialAccess
+            );
+            return materialCheck.ok && (materialCheck.remoteSteel ?? 0) <= 0.01;
+          })()
+        : true;
+      const staged = ob.owner !== 'state' && (ob.budgetCents < cost || !fullMaterialsOk);
+      const firstInstallment = Math.ceil(
+        (cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000
+      );
+      if (ob.owner === 'state') {
+        if (ob.budgetCents < cost) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_budget');
+          continue;
+        }
+        if (!fullMaterialsOk) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_materials');
+          continue;
+        }
+      } else if (staged) {
+        if (countActivePrivateConstructions(state, city.id) >= 2) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'construction_limit');
+          continue;
+        }
+        if (ob.budgetCents < firstInstallment || ob.freeCents < firstInstallment) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_budget');
+          continue;
+        }
+        if (
+          !isSteelChainMillSector(sector) &&
+          !openFirstInstallmentMaterialsAvailable(
+            state,
+            city,
+            ob.owner,
+            sector,
+            estimate.starterUnits,
+            criticalReserveForPrivate
+          )
+        ) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_materials');
+          continue;
+        }
       }
       const openRequiredNow = staged ? firstInstallment : cost;
       const targetOwnerMatch = pendingSiteTarget?.owner === ob.owner;
       const targetBoost = usedPlannedTarget ? (targetOwnerMatch ? 3 : 1.8) : 1;
       const ownerUtility = utility * targetBoost;
-      if (siteRoadNeededTiles > 0 && placement.tile) {
-        const steelCheck = checkAssetMaterialCost(
-          city,
-          ob.owner,
-          sector,
-          estimate.starterUnits,
-          true,
-          state,
-          placement.tile.x,
-          placement.tile.y,
-          0,
-          1,
-          {
-            enforceStateSaleFlag: ob.owner !== 'state',
-            allowStateSurplusAboveReserve: true,
-            privateKeysFirst: true,
-            criticalStateSteelReserveUnits: 0,
-            preservePrivateSteel: false,
-          }
-        );
-        if (!steelCheck.ok || (steelCheck.remoteSteel ?? 0) > 0.01) {
-          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_road_open_steel');
-          continue;
-        }
-      }
       if (siteRoadNeededTiles > 0 && ob.budgetCents < siteRoadCostCents + openRequiredNow) {
         reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_road_budget');
         continue;
@@ -1296,7 +1461,18 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'catalog_missing');
       continue;
     }
-    if (!options.startupBootstrap && isAssetInStrongSurplus(state, city, asset, cityView)) {
+    const assetOutputRes = entry.outputResource as PhysicalResourceKey | null;
+    const pumpStockView = assetOutputRes ? cityView.stocks[assetOutputRes] : undefined;
+    const waterPumpStrongSurplus =
+      !options.startupBootstrap &&
+      isWaterPumpSector(asset.sector) &&
+      Boolean(pumpStockView) &&
+      (pumpStockView!.turnsCover > STRONG_SURPLUS_COVER_TURNS ||
+        (pumpStockView!.total > 0.01 && !Number.isFinite(pumpStockView!.turnsCover)));
+    if (
+      !options.startupBootstrap &&
+      (waterPumpStrongSurplus || isAssetInStrongSurplus(state, city, asset, cityView))
+    ) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'strong_surplus');
       continue;
     }
@@ -1304,7 +1480,7 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'overproduction_cover');
       continue;
     }
-    if (!options.startupBootstrap && (asset.lossStreak ?? 0) > 0) {
+    if (!options.startupBootstrap && (asset.lossStreak ?? 0) >= EXPAND_LOSS_STREAK_LIMIT) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'loss_streak');
       continue;
     }
@@ -1331,8 +1507,11 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'energy_priority');
       continue;
     }
-    const physicalInputs = entryInputKeys(asset.sector).filter((key) =>
-      (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(key)
+    const inputRates = SECTOR_DEFS[asset.sector]?.inputsPerUnit ?? {};
+    const physicalInputs = entryInputKeys(asset.sector).filter(
+      (key) =>
+        (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(key) &&
+        (inputRates[key as keyof typeof inputRates] ?? 0) > STEEL_UPKEEP_ONLY_MAX_PER_UNIT
     );
     if (
       physicalInputs.length >= 2 &&
@@ -1346,6 +1525,7 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'no_need');
       continue;
     }
+    let effectiveExpandOutput: number | undefined;
     if (entrySectorDefExists(asset.sector)) {
       const tile = getTileByHexId(state, asset.hexId);
       const preview = computeCityPropertyPreview(state, city, asset.sector, tile ?? null, asset);
@@ -1359,18 +1539,28 @@ export function enumerateCatalogOptions(
         );
         continue;
       }
+      if (hasOpenFarmEnvironmentalStress(state, tile ?? null)) {
+        effectiveExpandOutput = preview.site.outputPerUnit;
+      }
       const shortage = resourceShortageSignal(city, cityView, needInfo.outputKey).shortage;
       if (preview.expectedNetPerUnitCents <= 0 && needInfo.urgency < 0.65 && !shortage) {
         reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, 'unprofitable');
         continue;
       }
     }
+    const expandCostMult = getPlanetBuildCostMult(state);
     const unitCost = entrySectorDefExists(asset.sector)
-      ? unitCostCents(asset.sector, asset.units, 1, 1)
+      ? unitCostCents(asset.sector, asset.units, 1, expandCostMult)
       : Math.max(1, Math.round(entry.costs.unitCostCents * 3));
     const materialCost = estimateMaterialCostCents(state, city, asset.sector, 1, false, asset.units, 1);
     const cost = Math.max(1, unitCost + materialCost);
-    const closureRaw = closureForEntry(asset.sector, needInfo.outputKey, needInfo.measure, 1);
+    const closureRaw = closureForEntry(
+      asset.sector,
+      needInfo.outputKey,
+      needInfo.measure,
+      1,
+      effectiveExpandOutput
+    );
     const closure =
       needInfo.urgency >= 1.39
         ? { ...closureRaw, closureRatio: Math.max(closureRaw.closureRatio, 0.5) }
@@ -1506,8 +1696,7 @@ export function enumerateCatalogOptions(
   if (
     profile.id === 'public' &&
     profile.canFoundCity &&
-    city.owner >= 0 &&
-    state.players[city.owner]?.isAI
+    city.owner >= 0
   ) {
     const expansionMeasure = measures.get('expansion');
     const expansionDef = NEED_DEFS.expansion;
@@ -1803,15 +1992,50 @@ export function planCityEconomy(
   const openedSectors = new Set<string>();
   const chosenRoadTargets = new Set<string>();
   let cityOpenCount = 0;
+  const { chainSectors: strategicOpeningSectors } = getStrategicChainCatalogSets();
+  const chainNeedsInputForTier = isChainBlockedWithoutRawInput(state, city);
+  const isEnergyProducerSector = (sector: AssetSector): boolean =>
+    (ASSET_ENTRIES[sector]?.io.energyProdPerUnit ?? 0) > 0;
   const baseOptionTier = (option: PlannerOption): number => {
     if (option.kind === 'close' || option.kind === 'pause') return 4;
     if (option.kind === 'open' && option.pendingTarget) return 0;
     if (option.kind === 'road') return 3;
+    if (option.kind === 'open' && option.sector) {
+      const entry = ASSET_ENTRIES[option.sector];
+      if (isEnergyProducerSector(option.sector) && option.needId) {
+        const measure = measureNeed(option.needId, view, cityView);
+        if (measure.ratio < 0.95) return -1;
+      }
+      if (
+        strategicOpeningSectors.has(option.sector) &&
+        chainNeedsInputForTier &&
+        option.urgency > 0.001
+      ) {
+        return 0;
+      }
+      if (
+        entry?.placement.some((req) => req.kind === 'deposit') &&
+        option.urgency > 0.001
+      ) {
+        const sig = option.category
+          ? resourceShortageSignal(city, cityView, option.category)
+          : null;
+        if (sig && (sig.shortage || sig.lowCover) && !sig.strongSurplus) return 0;
+        return 1;
+      }
+      if (entry?.tags.includes('service') && option.needId) {
+        const measure = measureNeed(option.needId, view, cityView);
+        if (measure.ratio < 0.95) return 1;
+      }
+    }
     if (option.kind === 'expand' && option.sector && option.needId) {
       const e = ASSET_ENTRIES[option.sector];
       if (e && e.io.energyProdPerUnit > 0) {
         const measure = measureNeed(option.needId, view, cityView);
         if (measure.ratio < 0.95) return -1;
+      }
+      if (strategicOpeningSectors.has(option.sector) && option.urgency > 0.001) {
+        return 0;
       }
     }
     if (option.urgency >= 1.39) return 0;
@@ -1978,7 +2202,11 @@ export function planCityEconomy(
   const records: AiDecisionRecord[] = [];
   for (const option of chosen) {
     const topOptions = enumerated.options
-      .filter((o) => o.needId === option.needId || o.owner === option.owner)
+      .filter((o) => {
+        if (option.needId !== null) return o.needId === option.needId;
+        if (option.assetId) return o.assetId === option.assetId;
+        return o.needId === null && o.kind === option.kind;
+      })
       .slice(0, 6)
       .map((o) => ({
         id: o.id,
@@ -1987,7 +2215,11 @@ export function planCityEconomy(
         summary: o.summary,
       }));
     const rejectedForRecord = rejected
-      .filter((r) => r.needId === option.needId || option.needId === null)
+      .filter((r) => {
+        if (option.needId !== null) return r.needId === option.needId;
+        if (option.assetId) return r.id.includes(option.assetId);
+        return r.needId === null;
+      })
       .slice(0, 8);
     const record: AiDecisionRecord = {
       turn: options.turn ?? state.turn ?? 1,

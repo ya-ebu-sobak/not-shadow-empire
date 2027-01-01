@@ -20,13 +20,12 @@ import {
   PHYSICAL_RESOURCE_KEYS,
   PRICE_HISTORY_LIMIT,
   PRIVATE_POOL_BUILD_COST,
+  SECTOR_DEFS,
   RAW_RESOURCE_LIST,
   RAW_RESOURCE_META,
   RESEARCH_ENABLED,
   RICHNESS_MULT,
   STARTING_STATE_GOODS_RESERVE,
-  TERRAIN_FERTILITY,
-  TERRAIN_MOVE_COST,
   VILLAGE_DEMAND_PER_1K,
   VILLAGE_TRADE_PRICE_MULT,
   WORKERS_PER_CITY_BUILDING,
@@ -58,8 +57,25 @@ import {
   getStockpilePhysicalValue,
   makeEmptyStockpile,
   multiplyResourceCost,
-  syncTileRuinsTerrain,
 } from './constants';
+import {
+  getEffectiveCover,
+  getTileFertility,
+  getTileMoveCost,
+  isForestTile,
+  isHydroponicsSite,
+  isTilePassable,
+} from './terrainModel';
+import {
+  getHeatDemandMult,
+  getOpenFarmMultiplier,
+  getPlanetBuildCostMult,
+  getPlanetOrBaseline,
+  getSolarEfficiency,
+  getWaterQualityMult,
+  getWindCatcherMult,
+  hasUsableSurfaceWater,
+} from './planet/modifiers';
 import {
   findRoadPath,
   getNeighbors,
@@ -70,7 +86,6 @@ import {
   applyRoadEdgeDelta,
   setRoadEdgeTier,
   tileHasRiver,
-  tileHasSeaNeighbor,
 } from './hexMath';
 import {
   addResourceToCityWarehouse,
@@ -601,9 +616,10 @@ export function resolveBuildingMaterial(
   _preferredMaterial: BuildMaterial,
   extraCost: ResourceCost = {},
   privateStockpile?: FactionStockpile,
-  autoProcure = true
+  autoProcure = true,
+  wageMult = 1
 ): ResolvedBuildOption {
-  const spec = getMaterialBuildSpec(def, 'steel');
+  const spec = getMaterialBuildSpec(def, 'steel', wageMult);
   const totalCost = addResourceCosts(spec.cost, extraCost);
   const proc = resolveCostWithProcurement(stockpile, privateStockpile, totalCost, autoProcure);
   return {
@@ -634,10 +650,10 @@ export function resolveHexBuildWithRoad(
   const roadPlan =
     tile.owner === faction &&
     !state.cities.some((c) => c.x === tile.x && c.y === tile.y) &&
-    TERRAIN_MOVE_COST[tile.terrain] < 9
+    isTilePassable(tile)
       ? findAutoRoadPlan(state, tile.x, tile.y, faction, 'steel')
       : { pathTiles: [], neededTiles: [], cost: {} };
-  const spec = getMaterialBuildSpec(def, 'steel');
+  const spec = getMaterialBuildSpec(def, 'steel', getPlanetBuildCostMult(state));
   const totalCost = addResourceCosts(spec.cost, roadPlan.cost);
   const proc = resolveCostWithProcurement(stockpile, privStock, totalCost, autoProcure);
   return {
@@ -680,7 +696,8 @@ export function resolveUpgradeMaterial(
   currentLevel: HexBuildingLevel,
   preferredMaterial: BuildMaterial,
   privateStockpile?: FactionStockpile,
-  autoProcure = true
+  autoProcure = true,
+  wageMult = 1
 ): ResolvedBuildOption | null {
   const targetLevel = (currentLevel + 1) as HexUpgradeLevel;
   const upgradeMult = HEX_UPGRADE_COST_MULT[targetLevel];
@@ -696,7 +713,8 @@ export function resolveUpgradeMaterial(
     preferredMaterial,
     {},
     privateStockpile,
-    autoProcure
+    autoProcure,
+    wageMult
   );
 }
 
@@ -777,8 +795,16 @@ export function getWaterPumpSource(
   level = 1
 ): 'aquifer' | 'river' | 'sea' | null {
   const rSet = riverSet ?? new Set(state.riverEdges);
-  const hasRiver = tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
-  const hasSea = tileHasSeaNeighbor(state.tiles, tile.x, tile.y, state.width, state.height);
+  const planet = getPlanetOrBaseline(state);
+  const surfaceUsable = hasUsableSurfaceWater(planet) && !tile.frozen;
+  const hasRiver =
+    surfaceUsable && tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
+  const hasSea =
+    surfaceUsable &&
+    getNeighbors(tile.x, tile.y, state.width, state.height).some(([nx, ny]) => {
+      const nt = state.tiles[ny * state.width + nx];
+      return nt?.terrain === 0 && !nt.frozen;
+    });
   const hasAquifer = tile.deposit?.type === 'water' && tile.deposit.reserves > 0;
   if (hasAquifer && tile.deposit) {
     if (!hasRiver && !hasSea) return 'aquifer';
@@ -1126,6 +1152,8 @@ export function computeHexExtractionForecast(
   const lisEff = logi ? logi.efficiency : 0;
 
   const levelMult = getHexLevelOutputMult(building.level);
+  const planet = getPlanetOrBaseline(state);
+  const waterQualityMult = getWaterQualityMult(planet);
   let potential = 0;
   if (building.type === 'water_pump') {
     const src = getWaterPumpSource(state, tile, rSet, building.level);
@@ -1135,18 +1163,38 @@ export function computeHexExtractionForecast(
       const diffMult = DIFFICULTY_MULT[tile.deposit.difficulty];
       potential = Math.min(
         tile.deposit.reserves,
-        def.baseOutput * richMult * diffMult * levelMult * rate * energyRatio * workforceRatio
+        def.baseOutput *
+          richMult *
+          diffMult *
+          levelMult *
+          rate *
+          energyRatio *
+          workforceRatio *
+          waterQualityMult
       );
     } else {
       // River edge & Sea coast pump at uniform baseOutput (unlimited water source)
-      potential = def.baseOutput * levelMult * rate * energyRatio * workforceRatio;
+      potential =
+        def.baseOutput * levelMult * rate * energyRatio * workforceRatio * waterQualityMult;
     }
   } else if (building.type === 'glacier_water_pump') {
-    if (tile.terrain !== 7) return { potential: 0, delivered: 0, buffered: 0, lostToLogistics: 0, lisEff };
-    potential = def.baseOutput * levelMult * rate * energyRatio * workforceRatio;
+    if (getEffectiveCover(tile) !== 'ice') return { potential: 0, delivered: 0, buffered: 0, lostToLogistics: 0, lisEff };
+    potential =
+      def.baseOutput * levelMult * rate * energyRatio * workforceRatio * waterQualityMult;
   } else if (building.type === 'wind_catcher') {
-    // Atmospheric moisture is unlimited on any land hex
-    potential = def.baseOutput * levelMult * rate * energyRatio * workforceRatio;
+    // Atmospheric moisture condenser: blocked in vacuum, penalized in toxic/ash atmospheres.
+    const windMult = getWindCatcherMult(planet);
+    if (windMult <= 0) {
+      return { potential: 0, delivered: 0, buffered: 0, lostToLogistics: 0, lisEff };
+    }
+    potential =
+      def.baseOutput *
+      levelMult *
+      rate *
+      energyRatio *
+      workforceRatio *
+      windMult *
+      waterQualityMult;
   } else if (
     building.type === 'deep_extractor' &&
     building.resource
@@ -1183,26 +1231,35 @@ export function computeHexExtractionForecast(
       workforceRatio;
     potential = Math.min(tile.deposit.reserves, potential);
   } else if (building.type === 'farm') {
-    const fert = TERRAIN_FERTILITY[tile.terrain];
-    const onRiver = tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
+    const farmMult = getOpenFarmMultiplier(state, tile);
+    if (farmMult <= 0) {
+      return { potential: 0, delivered: 0, buffered: 0, lostToLogistics: 0, lisEff };
+    }
+    const surfaceUsable = hasUsableSurfaceWater(planet);
+    const onRiver =
+      surfaceUsable && tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
     const hasLocalWater =
       onRiver ||
       state.tiles.some(
         (n) =>
           hexDistance(tile.x, tile.y, n.x, n.y, state.width) <= 1 &&
-          (n.terrain === 0 || n.deposit?.type === 'water')
+          (n.deposit?.type === 'water' ||
+            (surfaceUsable && !n.frozen && n.terrain === 0))
       );
     const localWaterMult = onRiver ? 1.25 : hasLocalWater ? 1.15 : 1.0;
     const effectiveWaterBonus = onRiver ? Math.max(1.15, waterBonus) : waterBonus;
     potential =
       def.baseOutput *
       levelMult *
-      fert *
+      farmMult *
       rate *
       workforceRatio *
       Math.max(0.5, energyRatio * 0.3 + 0.7) *
       effectiveWaterBonus *
       localWaterMult;
+  } else if (building.type === 'hydroponics') {
+    // Closed dome ignores fertility, seasons, hazards, local water bonus and water quality.
+    potential = def.baseOutput * levelMult * rate * energyRatio * workforceRatio;
   }
 
   const delivered = potential * lisEff;
@@ -1267,19 +1324,25 @@ export function getHexBuildingPreview(
   }
 
   if (buildingType === 'farm') {
-    const fert = TERRAIN_FERTILITY[tile.terrain];
-    const onRiver = tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
+    const planet = getPlanetOrBaseline(state);
+    const surfaceUsable = hasUsableSurfaceWater(planet);
+    const farmMult = getOpenFarmMultiplier(state, tile);
+    const onRiver =
+      surfaceUsable &&
+      !tile.frozen &&
+      tileHasRiver(rSet, tile.x, tile.y, state.width, state.height);
     const hasLocalWater =
       onRiver ||
       state.tiles.some(
         (n) =>
           hexDistance(tile.x, tile.y, n.x, n.y, state.width) <= 1 &&
-          (n.terrain === 0 || n.deposit?.type === 'water')
+          (n.deposit?.type === 'water' ||
+            (surfaceUsable && !n.frozen && n.terrain === 0))
       );
     const localWaterMult = onRiver ? 1.25 : hasLocalWater ? 1.15 : 1.0;
     const effectiveWaterBonus = onRiver ? Math.max(1.15, waterBonus) : waterBonus;
-    const est = Number((def.baseOutput * fert * localWaterMult * effectiveWaterBonus).toFixed(1));
-    const fertPct = Math.round(fert * 100);
+    const est = Number((def.baseOutput * farmMult * localWaterMult * effectiveWaterBonus).toFixed(1));
+    const fertPct = Math.round(getTileFertility(tile) * 100);
     const waterNote = onRiver
       ? 'Река (полив)'
       : hasLocalWater
@@ -1289,10 +1352,11 @@ export function getHexBuildingPreview(
           : waterBonus < 0.95
             ? 'Дефицит H₂O'
             : '';
+    const envMult = farmMult > 0 ? Math.round((farmMult / Math.max(1e-6, getTileFertility(tile))) * 100) : 0;
     const note = waterNote ? `Плод. ${fertPct}% · ${waterNote}` : `Плод. ${fertPct}%`;
     return {
       outputText: `+${fmtFlowNum(est)} Еда`,
-      factorsText: note,
+      factorsText: envMult !== 100 ? `${note} · среда ${envMult}%` : note,
       quality: est >= 32 ? 'good' : est >= 18 ? 'mid' : 'poor',
       flows: [{ label: `+${fmtFlowNum(est)} Еда`, direction: 'in' }, ...energyFlow],
       workers,
@@ -1300,8 +1364,21 @@ export function getHexBuildingPreview(
     };
   }
 
+  if (buildingType === 'hydroponics') {
+    const est = Number(def.baseOutput.toFixed(1));
+    const note = 'Закрытый купол · не зависит от плодородия, сезонов, опасностей и качества воды';
+    return {
+      outputText: `+${fmtFlowNum(est)} Еда`,
+      factorsText: note,
+      quality: 'good',
+      flows: [{ label: `+${fmtFlowNum(est)} Еда`, direction: 'in' }, ...energyFlow],
+      workers,
+      note,
+    };
+  }
+
   if (buildingType === 'glacier_water_pump') {
-    if (tile.terrain !== 7) {
+    if (getEffectiveCover(tile) !== 'ice') {
       return {
         outputText: 'Нет ледника',
         factorsText: 'Строится только на ледниках (полюса)',
@@ -1311,35 +1388,52 @@ export function getHexBuildingPreview(
         note: 'Нет ледника',
       };
     }
+    const qualityMult = getWaterQualityMult(getPlanetOrBaseline(state));
+    const est = def.baseOutput * qualityMult;
+    const note = `Ледник (беск.)${Math.abs(qualityMult - 1) > 0.01 ? ` · ×${qualityMult.toFixed(2)}` : ''}`;
     return {
-      outputText: `+${fmtFlowNum(def.baseOutput)} H₂O`,
-      factorsText: 'Ледник (беск.)',
-      quality: 'good',
-      flows: [{ label: `+${fmtFlowNum(def.baseOutput)} H₂O`, direction: 'in' }, ...energyFlow],
+      outputText: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`,
+      factorsText: note,
+      quality: qualityMult < 0.5 ? 'poor' : 'good',
+      flows: [{ label: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`, direction: 'in' }, ...energyFlow],
       workers,
-      note: 'Ледник (беск.)',
+      note,
     };
   }
 
   if (buildingType === 'wind_catcher') {
-    const note = 'Атмосфера (беск.)';
+    const planet = getPlanetOrBaseline(state);
+    const windMult = getWindCatcherMult(planet);
+    if (windMult <= 0) {
+      return {
+        outputText: 'Нет атмосферы',
+        factorsText: 'В вакууме конденсация невозможна',
+        quality: 'poor',
+        flows: energyFlow,
+        workers,
+        note: 'Нет атмосферы',
+      };
+    }
+    const est = def.baseOutput * windMult * getWaterQualityMult(planet);
+    const note = `Атмосфера (беск.) · ×${windMult.toFixed(2)}`;
     return {
-      outputText: `+${fmtFlowNum(def.baseOutput)} H₂O`,
+      outputText: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`,
       factorsText: note,
-      quality: 'mid',
-      flows: [{ label: `+${fmtFlowNum(def.baseOutput)} H₂O`, direction: 'in' }, ...energyFlow],
+      quality: windMult < 0.6 ? 'poor' : 'mid',
+      flows: [{ label: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`, direction: 'in' }, ...energyFlow],
       workers,
       note,
     };
   }
 
   if (buildingType === 'solar_panel') {
-    const est = def.energyProd ?? 0;
+    const solarMult = getSolarEfficiency(state.planet);
+    const est = (def.energyProd ?? 0) * solarMult;
     return {
-      outputText: `+${fmtFlowNum(est)} Эн`,
-      factorsText: 'Неисчерпаемо · без топлива',
-      quality: 'good',
-      flows: [{ label: `+${fmtFlowNum(est)} Эн`, direction: 'in' }],
+      outputText: `+${fmtFlowNum(Number(est.toFixed(1)))} Эн`,
+      factorsText: `Неисчерпаемо · без топлива${Math.abs(solarMult - 1) > 0.01 ? ` · ×${solarMult.toFixed(2)}` : ''}`,
+      quality: solarMult < 0.6 ? 'poor' : 'good',
+      flows: [{ label: `+${fmtFlowNum(Number(est.toFixed(1)))} Эн`, direction: 'in' }],
       workers,
       note: 'Неисчерпаемо',
     };
@@ -1347,11 +1441,12 @@ export function getHexBuildingPreview(
 
   if (buildingType === 'water_pump') {
     const src = getWaterPumpSource(state, tile, rSet);
+    const waterQualityMult = getWaterQualityMult(getPlanetOrBaseline(state));
     if (src === 'aquifer' && tile.deposit) {
       const richMult = RICHNESS_MULT[tile.deposit.richness];
       const diffMult = DIFFICULTY_MULT[tile.deposit.difficulty];
-      const est = Number((def.baseOutput * richMult * diffMult).toFixed(1));
-      const note = `Скважина · ×${(richMult * diffMult).toFixed(2)}`;
+      const est = Number((def.baseOutput * richMult * diffMult * waterQualityMult).toFixed(1));
+      const note = `Скважина · ×${(richMult * diffMult * waterQualityMult).toFixed(2)}`;
       return {
         outputText: `+${fmtFlowNum(est)} H₂O`,
         factorsText: note,
@@ -1362,12 +1457,13 @@ export function getHexBuildingPreview(
       };
     }
     if (src === 'river' || src === 'sea') {
-      const note = src === 'river' ? 'Река (беск.)' : 'Море (беск.)';
+      const est = def.baseOutput * waterQualityMult;
+      const note = `${src === 'river' ? 'Река' : 'Море'} (беск.)${Math.abs(waterQualityMult - 1) > 0.01 ? ` · ×${waterQualityMult.toFixed(2)}` : ''}`;
       return {
-        outputText: `+${fmtFlowNum(def.baseOutput)} H₂O`,
+        outputText: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`,
         factorsText: note,
-        quality: 'good',
-        flows: [{ label: `+${fmtFlowNum(def.baseOutput)} H₂O`, direction: 'in' }, ...energyFlow],
+        quality: waterQualityMult < 0.5 ? 'poor' : 'good',
+        flows: [{ label: `+${fmtFlowNum(Number(est.toFixed(1)))} H₂O`, direction: 'in' }, ...energyFlow],
         workers,
         note,
       };
@@ -1425,7 +1521,7 @@ export function getHexBuildingPreview(
   }
 
   if (buildingType === 'charcoal_kiln') {
-    const forestTimber = tile.terrain === 2 ? Math.round(tile.forestTimber ?? 0) : 0;
+    const forestTimber = isForestTile(tile) ? Math.round(tile.forestTimber ?? 0) : 0;
     const note = forestTimber > 0 ? `Лес: ${forestTimber} дров` : 'Нужен лес с деревьями';
     return {
       outputText: forestTimber > 0 ? '+Уголь (из леса)' : 'Нет леса',
@@ -1482,7 +1578,7 @@ export function getHexBuildingPreview(
       return {
         outputText: '+1.4 Эн/ед',
         factorsText: 'Дровяная ТЭС (из леса)',
-        quality: tile.terrain === 2 && (tile.forestTimber ?? 0) > 0 ? 'mid' : 'poor',
+        quality: isForestTile(tile) && (tile.forestTimber ?? 0) > 0 ? 'mid' : 'poor',
         flows: [
           { label: '+1.4 Эн/ед', direction: 'in' },
           { label: '−0.15 H₂O/ед', direction: 'out' },
@@ -2221,7 +2317,7 @@ export function computeFactionEconomy(
             rec.water * getCityPrice(c.id, 'raw', 'water') +
             rec.food * getCityPrice(c.id, 'derived', 'food') +
             rec.hitech * getCityPrice(c.id, 'derived', 'hitech');
-        } else if (b.type === 'farm') {
+        } else if (b.type === 'farm' || b.type === 'hydroponics') {
           const res = computeHexExtractionForecast(t, b, state, logistics, 1, 0.9, 1.15, riverSet);
           estPrivateOutputValue += res.delivered * getCityPrice(c.id, 'derived', 'food');
         } else if (
@@ -2256,7 +2352,8 @@ export function computeFactionEconomy(
           b.type === 'solar_panel'
         ) {
           const eProd = HEX_BUILDING_DEFS[b.type].energyProd ?? 0;
-          estPrivateOutputValue += eProd * outMult * rate * 0.9 * getCityServicePrice(c, 'energy') * 0.5;
+          const solarMult = b.type === 'solar_panel' ? getSolarEfficiency(state.planet) : 1;
+          estPrivateOutputValue += eProd * solarMult * outMult * rate * 0.9 * getCityServicePrice(c, 'energy') * 0.5;
         } else if (b.type === 'truck_station') {
           const lisGen = (HEX_BUILDING_DEFS.truck_station.lisGen ?? 80) * outMult * rate;
           estPrivateOutputValue += lisGen * getCityServicePrice(c, 'logistics') * 0.5;
@@ -2484,7 +2581,12 @@ export function computeFactionEconomy(
       }
     } else if (b.type === 'solar_panel') {
       const prod =
-        (def.energyProd ?? 0) * outMult * rate * wf * Math.max(0.35, lisEff);
+        (def.energyProd ?? 0) *
+        getSolarEfficiency(state.planet) *
+        outMult *
+        rate *
+        wf *
+        Math.max(0.35, lisEff);
       if (b.ownership === 'private') {
         privEnergyProduced += prod;
         if (rid) privEnergyProdByCity.set(rid, (privEnergyProdByCity.get(rid) ?? 0) + prod);
@@ -3317,7 +3419,7 @@ export function computeFactionEconomy(
     populationTotal > 0 ? totalWaterRatioWeighted / populationTotal : 1;
 
   for (const { tile: t, building: b } of ownedHexEntries) {
-    if (b.type !== 'farm') continue;
+    if (b.type !== 'farm' && b.type !== 'hydroponics') continue;
     const wf = getBuildingWorkforceRatio(t, b);
     const rid = getTileRegionId(t);
     const farmBonus = localWaterFarmBonusByCity.get(rid) ?? 1;
@@ -3341,7 +3443,7 @@ export function computeFactionEconomy(
       res.buffered,
       res.lisEff,
       logi?.availableLis ?? 0,
-      HEX_BUILDING_DEFS.farm.name
+      HEX_BUILDING_DEFS[b.type].name
     );
   }
 
@@ -3516,9 +3618,7 @@ export function computeFactionEconomy(
     civTierByCity.set(c.id, tier);
     const tMeta = CIV_TIER_META[tier];
 
-    const latitude =
-      state.height > 1 ? Math.abs((c.y / (state.height - 1)) * 2 - 1) : 0;
-    const climateHeatMult = 0.75 + latitude * 0.35;
+    const climateHeatMult = getHeatDemandMult(state, c);
     const heatNeed = Number(
       (c.lastHeatingNeed ?? (c.pop / 1000) * tMeta.heatPer1k * climateHeatMult).toFixed(1)
     );
@@ -5395,7 +5495,7 @@ export function queuePrivateRoadPathForOwner(
   const { width, height, tiles } = state;
   ensureCityStocks(city);
   ensureStateMoneyCents(state);
-  const spec = getRoadBuildSpec(tier, material);
+  const spec = getRoadBuildSpec(tier, material, getPlanetBuildCostMult(state));
   const hasPlannedEdge = (a: HexTile, b: HexTile, neededTier: RoadTier) =>
     Boolean(
       a.roadProject?.roadConnectTo?.some(([px, py]) => px === b.x && py === b.y && (a.roadProject?.targetRoad ?? 0) >= neededTier) ||
@@ -5409,7 +5509,7 @@ export function queuePrivateRoadPathForOwner(
     const prevT = tiles[py * width + px];
     const t = tiles[ty * width + tx];
     if (!prevT || !t) break;
-    if (TERRAIN_MOVE_COST[t.terrain] > 9 || TERRAIN_MOVE_COST[prevT.terrain] > 9) break;
+    if (!isTilePassable(t) || !isTilePassable(prevT)) break;
     if (t.owner !== faction || prevT.owner !== faction) break;
     if (getRoadEdgeTier(state.roadEdges, px, py, tx, ty) >= tier) continue;
     if (hasPlannedEdge(prevT, t, tier)) continue;
@@ -5828,8 +5928,8 @@ function getMigrationRouteCosts(
     if (current.cost > (costs.get(currentKey) ?? Infinity) || current.cost > maxCost) continue;
     for (const [nx, ny] of getNeighbors(current.x, current.y, state.width, state.height)) {
       const tile = state.tiles[ny * state.width + nx];
-      if (!tile || TERRAIN_MOVE_COST[tile.terrain] >= 9) continue;
-      const terrainCost = Math.max(1, TERRAIN_MOVE_COST[tile.terrain]);
+      if (!tile || !isTilePassable(tile)) continue;
+      const terrainCost = Math.max(1, getTileMoveCost(tile));
       const roadFactor =
         getRoadEdgeTier(state.roadEdges, current.x, current.y, nx, ny) > 0 ? 0.58 : 1;
       const nextCost = current.cost + terrainCost * roadFactor;
@@ -5953,7 +6053,6 @@ function runNeutralCityEconomy(state: GameState, _enableDebugLog = true): void {
     original.localStock = simulated.localStock;
     original.deposit = simulated.deposit;
     original.ruins = simulated.ruins;
-    syncTileRuinsTerrain(original);
   }
   if (sim.roadEdges) {
     if (!state.roadEdges) state.roadEdges = {};
@@ -6008,7 +6107,7 @@ function connectNeutralRoadBFS(
 
     for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
       const nt = state.tiles[ny * state.width + nx];
-      if (!nt || nt.owner !== -1 || TERRAIN_MOVE_COST[nt.terrain] >= 9) continue;
+      if (!nt || nt.owner !== -1 || !isTilePassable(nt)) continue;
       const nk = hexKey(nx, ny);
       const hasEdge = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) > 0;
       const stepCost = hasEdge
@@ -6070,7 +6169,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       (t) =>
         t.owner === -1 &&
         t.regionCityId === city.id &&
-        TERRAIN_MOVE_COST[t.terrain] < 9
+        isTilePassable(t)
     );
 
     const hasTypeInRegion = (bt: HexBuildingType) =>
@@ -6124,12 +6223,15 @@ function bootstrapNeutralCityRegions(state: GameState): void {
     let estFoodProd = regionTiles
       .flatMap((t) =>
         t.buildings
-          .filter((b) => b.type === 'farm')
+          .filter((b) => b.type === 'farm' || b.type === 'hydroponics')
           .map((b) => {
+            if (b.type === 'hydroponics') {
+              return HEX_BUILDING_DEFS.hydroponics.baseOutput * getHexLevelOutputMult(b.level);
+            }
             const onRiv = tileHasRiver(riverSet, t.x, t.y, state.width, state.height);
             return (
               HEX_BUILDING_DEFS.farm.baseOutput *
-              TERRAIN_FERTILITY[t.terrain] *
+              getOpenFarmMultiplier(state, t) *
               (onRiv ? 1.25 : 1) *
               getHexLevelOutputMult(b.level)
             );
@@ -6138,38 +6240,78 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       .reduce((s, v) => s + v, 0);
 
     let farmCount = regionTiles.reduce(
-      (s, t) => s + t.buildings.filter((b) => b.type === 'farm').length,
+      (s, t) =>
+        s + t.buildings.filter((b) => b.type === 'farm' || b.type === 'hydroponics').length,
       0
     );
     while (estFoodProd < foodNeed * 1.05 && farmCount < Math.max(3, Math.ceil(city.pop / 15000) * 3)) {
       const farmTile = getFreeTiles()
-        .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0 && !t.deposit)
+        .filter((t) => getOpenFarmMultiplier(state, t) > 0 && !t.deposit)
         .sort((a, b) => {
           const aRiv = tileHasRiver(riverSet, a.x, a.y, state.width, state.height) ? 1.25 : 1;
           const bRiv = tileHasRiver(riverSet, b.x, b.y, state.width, state.height) ? 1.25 : 1;
-          const aYield = TERRAIN_FERTILITY[a.terrain] * aRiv;
-          const bYield = TERRAIN_FERTILITY[b.terrain] * bRiv;
+          const aYield = getOpenFarmMultiplier(state, a) * aRiv;
+          const bYield = getOpenFarmMultiplier(state, b) * bRiv;
           if (Math.abs(bYield - aYield) > 0.05) return bYield - aYield;
           return distToCity(a) - distToCity(b);
         })[0] ??
         getFreeTiles()
-          .filter((t) => TERRAIN_FERTILITY[t.terrain] > 0)
-          .sort((a, b) => TERRAIN_FERTILITY[b.terrain] - TERRAIN_FERTILITY[a.terrain] || distToCity(a) - distToCity(b))[0];
-      if (!farmTile) break;
-      const onRiv = tileHasRiver(riverSet, farmTile.x, farmTile.y, state.width, state.height);
-      placePrivateBuilding(farmTile, 'farm', `farm-${farmCount}`, true);
-      estFoodProd += HEX_BUILDING_DEFS.farm.baseOutput * TERRAIN_FERTILITY[farmTile.terrain] * (onRiv ? 1.25 : 1);
-      farmCount++;
+          .filter((t) => getOpenFarmMultiplier(state, t) > 0)
+          .sort(
+            (a, b) =>
+              getOpenFarmMultiplier(state, b) - getOpenFarmMultiplier(state, a) ||
+              distToCity(a) - distToCity(b)
+          )[0];
+      const hydroTile = getFreeTiles()
+        .filter((t) => isHydroponicsSite(t))
+        .sort((a, b) => distToCity(a) - distToCity(b))[0];
+      const farmYield = farmTile
+        ? getOpenFarmMultiplier(state, farmTile) *
+          (tileHasRiver(riverSet, farmTile.x, farmTile.y, state.width, state.height) ? 1.25 : 1)
+        : 0;
+      const hydroYield = SECTOR_DEFS.hydroponics.outputPerUnit;
+      const farmEnvFactor =
+        farmTile && getTileFertility(farmTile) > 1e-6
+          ? farmYield / getTileFertility(farmTile)
+          : farmYield;
+      const preferHydro = Boolean(hydroTile) && (!farmTile || farmEnvFactor < 0.75);
+      if (!preferHydro && farmTile) {
+        placePrivateBuilding(farmTile, 'farm', `farm-${farmCount}`, true);
+        estFoodProd += HEX_BUILDING_DEFS.farm.baseOutput * farmYield;
+        farmCount++;
+        continue;
+      }
+      if (hydroTile) {
+        placePrivateBuilding(hydroTile, 'hydroponics', `hydro-${farmCount}`, true);
+        estFoodProd += HEX_BUILDING_DEFS.hydroponics.baseOutput;
+        farmCount++;
+        continue;
+      }
+      if (farmTile && (SECTOR_DEFS.farm.outputPerUnit * farmYield >= hydroYield || !hydroTile)) {
+        placePrivateBuilding(farmTile, 'farm', `farm-${farmCount}`, true);
+        estFoodProd += HEX_BUILDING_DEFS.farm.baseOutput * farmYield;
+        farmCount++;
+        continue;
+      }
+      break;
     }
 
     // 3. Water extractors if the city itself is not on a river.
     if (!cityOnRiver) {
+      const planet = getPlanetOrBaseline(state);
+      const waterQualityMult = getWaterQualityMult(planet);
+      const windMult = getWindCatcherMult(planet);
+      const waterBuildingOutput = (type: HexBuildingType, level: number): number => {
+        const base = HEX_BUILDING_DEFS[type].baseOutput * getHexLevelOutputMult(level as HexBuildingLevel);
+        if (type === 'wind_catcher') return base * windMult * waterQualityMult;
+        return base * waterQualityMult;
+      };
       const waterNeed = (city.pop / 1000) * 1.0;
       let estWaterProd = regionTiles
         .flatMap((t) =>
           t.buildings
             .filter((b) => b.type === 'water_pump' || b.type === 'glacier_water_pump' || b.type === 'wind_catcher')
-            .map((b) => HEX_BUILDING_DEFS[b.type].baseOutput * getHexLevelOutputMult(b.level))
+            .map((b) => waterBuildingOutput(b.type, b.level))
         )
         .reduce((s, v) => s + v, 0);
       let waterCount = regionTiles.reduce(
@@ -6182,9 +6324,9 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       );
       while (estWaterProd < waterNeed * 1.05 && waterCount < Math.max(2, Math.ceil(city.pop / 25000) * 2)) {
         const free = getFreeTiles().sort((a, b) => distToCity(a) - distToCity(b));
-        const glacierTile = free.find((t) => t.terrain === 7);
+        const glacierTile = free.find((t) => getEffectiveCover(t) === 'ice');
         const pumpTile = free.find((t) => getWaterPumpSource(state, t, riverSet) !== null);
-        const windTile = free.find((t) => !t.deposit);
+        const windTile = windMult > 0 ? free.find((t) => !t.deposit) : undefined;
         const chosen = glacierTile
           ? { tile: glacierTile, type: 'glacier_water_pump' as HexBuildingType }
           : pumpTile
@@ -6194,7 +6336,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
               : null;
         if (!chosen) break;
         placePrivateBuilding(chosen.tile, chosen.type, `water-${waterCount}`, true);
-        estWaterProd += HEX_BUILDING_DEFS[chosen.type].baseOutput;
+        estWaterProd += waterBuildingOutput(chosen.type, 1);
         waterCount++;
       }
     }
@@ -6253,12 +6395,14 @@ function bootstrapNeutralCityRegions(state: GameState): void {
       }
 
       // Fuel-based generators need opening stock, so seed a limited solar baseline.
+      const solarEff = getSolarEfficiency(state.planet);
+      const solarPerPanel = 9.5 * solarEff;
       let solarOutput = regionTiles.reduce(
         (sum, t) =>
           sum +
           t.buildings
             .filter((b) => b.type === 'solar_panel')
-            .reduce((bs, b) => bs + 9.5 * getHexLevelOutputMult(b.level), 0),
+            .reduce((bs, b) => bs + solarPerPanel * getHexLevelOutputMult(b.level), 0),
         0
       );
       const solarTarget = Math.min(28.5, Math.max(0, totalEnergyNeed));
@@ -6272,7 +6416,7 @@ function bootstrapNeutralCityRegions(state: GameState): void {
           .sort((a, b) => distToCity(a) - distToCity(b))[0];
         if (!solarTile) break;
         placePrivateBuilding(solarTile, 'solar_panel', `solar-${solarCount}`, true);
-        solarOutput += 9.5;
+        solarOutput += solarPerPanel;
         solarCount++;
       }
     }

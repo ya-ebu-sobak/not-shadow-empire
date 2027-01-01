@@ -134,6 +134,18 @@ export const HEX_BUILDING_DEFS: Record<HexBuildingType, HexBuildingDef> = {
     lisDemand: 9,
     baseOutput: 30,
   },
+  hydroponics: {
+    name: 'Гидропоника',
+    short: 'Гид',
+    category: 'agriculture',
+    description:
+      'Закрытый купол: даёт еду независимо от плодородия, сезонов, радиации и опасностей среды, но требует много энергии и Hi-Tech.',
+    buildTurns: 3,
+    cost: { derived: { steel: 80, hitech: 25, credits: 260 } },
+    energyNeed: 10,
+    lisDemand: 9,
+    baseOutput: 30,
+  },
   truck_station: {
     name: 'Автобаза',
     short: 'Лог',

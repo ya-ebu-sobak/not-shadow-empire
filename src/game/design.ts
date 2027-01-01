@@ -11,10 +11,15 @@ import {
   multiplyResourceCost,
 } from './constants';
 import { createRng } from './hexMath';
+import {
+  getPlanetBuildCostMult,
+  getUnitGravityMobilityMult,
+} from './planet/modifiers';
 import type {
   DerivedResourceType,
   GameState,
   RawResourceType,
+  ResolvedPlanet,
   ResourceCost,
   Unit,
   UnitModel,
@@ -76,6 +81,12 @@ export function buildModelStats(params: {
   designRoll: number;
   fieldXp: number;
   designVersion: number;
+  /** Optional planetary gravity mobility multiplier (1 on terran baseline). */
+  gravityMobilityMult?: number;
+  /** Optional gravity × hazard surcharge applied only to the credit-labor part. */
+  buildCostMult?: number;
+  /** Optional planet passport; used to derive gravity/build modifiers when explicit ones are absent. */
+  planet?: ResolvedPlanet | null;
 }): UnitModel {
   const org = UNIT_CHASSIS_ORG[params.chassis];
   const tiers = clampComponentTiers(
@@ -133,11 +144,42 @@ export function buildModelStats(params: {
     );
   }
 
+  // Gravity affects mobility and fuel consumption per move, never below 1 AP.
+  const gravityMobilityMult =
+    typeof params.gravityMobilityMult === 'number' &&
+    Number.isFinite(params.gravityMobilityMult) &&
+    params.gravityMobilityMult > 0
+      ? params.gravityMobilityMult
+      : params.planet
+        ? getUnitGravityMobilityMult(params.planet)
+        : 1;
+  if (Math.abs(gravityMobilityMult - 1) > 1e-9) {
+    mv = Math.max(1, Math.round(mv * gravityMobilityMult));
+    if (fuelPerMove > 0) {
+      fuelPerMove = Math.max(0.1, Number((fuelPerMove * gravityMobilityMult).toFixed(2)));
+    }
+  }
+
   // Slight fieldXp cost optimization (up to 10% cheaper when fieldXp >= 200)
   const xpDiscount = Math.max(0.9, 1 - Math.min(200, Math.max(0, params.fieldXp)) * 0.0005);
   const finalStepCost = clampResourceCostNonNeg(
     xpDiscount < 0.999 ? multiplyResourceCost(stepCost, xpDiscount) : stepCost
   );
+  // Construction surcharge applies only to credit-labor cost, never to materials.
+  const buildCostMult =
+    typeof params.buildCostMult === 'number' &&
+    Number.isFinite(params.buildCostMult) &&
+    params.buildCostMult > 0
+      ? params.buildCostMult
+      : params.planet
+        ? getPlanetBuildCostMult({ planet: params.planet } as Pick<GameState, 'planet'>)
+        : 1;
+  if (Math.abs(buildCostMult - 1) > 1e-9 && finalStepCost.derived?.credits) {
+    finalStepCost.derived = {
+      ...finalStepCost.derived,
+      credits: Math.max(1, Math.round(finalStepCost.derived.credits * buildCostMult)),
+    };
+  }
 
   return {
     id: params.id,
@@ -179,9 +221,14 @@ export function buildModelStats(params: {
 
 export function createStarterModelsForFaction(
   faction: number,
-  startModelNum = 1
+  startModelNum = 1,
+  planet?: ResolvedPlanet | null
 ): { models: UnitModel[]; nextModelId: number } {
   let idNum = startModelNum;
+  const gravityMobilityMult = getUnitGravityMobilityMult(planet);
+  const buildCostMult = planet
+    ? getPlanetBuildCostMult({ planet } as Pick<GameState, 'planet'>)
+    : 1;
   const models: UnitModel[] = UNIT_CHASSIS_LIST.map((chassis) => {
     const lineageId = `lin-f${faction}-${chassis}-starter`;
     const id = `m-f${faction}-${idNum++}`;
@@ -197,6 +244,8 @@ export function createStarterModelsForFaction(
       designRoll: 1.0,
       fieldXp: 0,
       designVersion: 1,
+      gravityMobilityMult,
+      buildCostMult,
     });
   });
   return { models, nextModelId: idNum };
@@ -324,6 +373,8 @@ export function designNewModel(
     designRoll,
     fieldXp: 0,
     designVersion: 1,
+    gravityMobilityMult: getUnitGravityMobilityMult(state.planet),
+    buildCostMult: getPlanetBuildCostMult(state),
   });
   state.models.push(model);
   return model;
@@ -362,6 +413,8 @@ export function redesignExistingModel(
     designRoll,
     fieldXp: maxFieldXp,
     designVersion: maxVer + 1,
+    gravityMobilityMult: getUnitGravityMobilityMult(state.planet),
+    buildCostMult: getPlanetBuildCostMult(state),
   });
   state.models.push(model);
   return model;

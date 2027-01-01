@@ -1,5 +1,10 @@
 import { HEX_SIZE, hexCenter, wrapWorldWidth } from '../game/hexMath';
-import type { TerrainType } from '../game/types';
+import {
+  parseHexColor,
+  TERRAN_MODERATE_PALETTE,
+  type PlanetVisualPalette,
+} from '../game/planet/visualTheme';
+import type { LiquidKind, PlanetVisualTheme, TerrainType } from '../game/types';
 
 /**
  * Stylized top-down physical military strategy map renderer.
@@ -41,12 +46,83 @@ interface TerrainBakeState {
   width: number;
   height: number;
   config: { seed: number };
-  tiles: ReadonlyArray<{ terrain: number }>;
+  tiles: ReadonlyArray<{
+    terrain: number;
+    cover?: string;
+    frozen?: boolean;
+  }>;
+  theme?: PlanetVisualTheme;
+  planetVisualTheme?: PlanetVisualTheme;
+  liquidKind?: LiquidKind;
 }
+
+const COVER_CODE: Record<string, number> = {
+  none: 0,
+  forest: 1,
+  swamp: 2,
+  arid: 3,
+  ice: 4,
+};
 
 interface TerrainMipLevel {
   canvas: TerrainCanvas;
   scale: number;
+}
+
+const TERRAIN_COVER_CODES: Record<string, number> = {
+  none: 0,
+  forest: 1,
+  swamp: 2,
+  arid: 3,
+  ice: 4,
+};
+
+/**
+ * Stable hash of every tile property that affects the base raster. Theme and
+ * season are folded into the cache key separately.
+ */
+export function computeTerrainHash(
+  tiles: ReadonlyArray<{ terrain: number; cover?: string; frozen?: boolean }>
+): number {
+  let h = 2166136261;
+  for (let i = 0; i < tiles.length; i++) {
+    const tile = tiles[i];
+    h = Math.imul(h ^ (tile.terrain | 0), 16777619);
+    h = Math.imul(h ^ (TERRAIN_COVER_CODES[tile.cover ?? 'none'] ?? 0), 16777619);
+    h = Math.imul(h ^ (tile.frozen ? 1 : 0), 16777619);
+  }
+  return h >>> 0;
+}
+
+/** Builds the complete terrain raster cache key (tiles + theme + season + liquid). */
+export function buildTerrainCacheKey(params: {
+  seed: number;
+  width: number;
+  height: number;
+  tiles: ReadonlyArray<{ terrain: number; cover?: string; frozen?: boolean }>;
+  theme?: PlanetVisualTheme;
+  seasonIndex?: number;
+  liquidKind?: LiquidKind;
+}): string {
+  const themeSig = params.theme?.signature ?? 'default';
+  const hash = computeTerrainHash(params.tiles);
+  return `${params.seed}|${params.width}|${params.height}|${hash}|${themeSig}|${params.liquidKind ?? 'water'}|s${params.seasonIndex ?? 0}`;
+}
+
+function resolveThemePalette(
+  theme: PlanetVisualTheme | undefined
+): PlanetVisualPalette {
+  if (!theme) return TERRAN_MODERATE_PALETTE;
+  return {
+    ...TERRAN_MODERATE_PALETTE,
+    ...theme,
+    terrainColors: { ...TERRAN_MODERATE_PALETTE.terrainColors, ...theme.terrainColors },
+    coverColors: { ...TERRAN_MODERATE_PALETTE.coverColors, ...theme.coverColors },
+    forest: { ...TERRAN_MODERATE_PALETTE.forest, ...theme.forest },
+    river: { ...TERRAN_MODERATE_PALETTE.river, ...theme.river },
+    forestGround: theme.forestGround ?? TERRAN_MODERATE_PALETTE.forestGround,
+    forestUnderstory: theme.forestUnderstory ?? TERRAN_MODERATE_PALETTE.forestUnderstory,
+  };
 }
 
 export interface StylizedTerrainCache {
@@ -255,9 +331,36 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const invR15 = 1 / (R * 1.5);
   const invHW = 1 / HW;
   const halfRefW = refW * 0.5;
-  const typeAmp = [0, 1.5, 1.5, 14, 54, 3, 54, 10, 2.2];
+  const palette = resolveThemePalette(state.theme ?? state.planetVisualTheme);
+  const rgbOf = (hex: string): [number, number, number] => {
+    const c = parseHexColor(hex);
+    return [c.r, c.g, c.b];
+  };
+  const soilRgb = rgbOf(palette.terrainColors[1]);
+  const hillsRgb = rgbOf(palette.terrainColors[2]);
+  const canyonRgb = rgbOf(palette.terrainColors[3]);
+  const mountainRgb = rgbOf(palette.terrainColors[4]);
+  const coverForestRgb = rgbOf(palette.forestGround ?? '#445639');
+  const coverSwampRgb = rgbOf(palette.coverColors.swamp);
+  const coverAridRgb = rgbOf(palette.coverColors.arid);
+  const coverIceRgb = rgbOf(palette.coverColors.ice);
+  const waterShallowRgb = rgbOf(palette.waterShallow);
+  const waterDeepRgb = rgbOf(palette.waterDeep);
+  const waterShoreRgb = rgbOf(palette.waterShore);
+  const iceFrozenRgb = rgbOf(palette.ice);
+  const snowRgb = rgbOf(palette.snow);
+  const rockRgb = rgbOf(palette.rock);
+  const beachRgb = rgbOf(palette.beach);
+
+  const typeAmp = [0, 1.5, 14, 18, 54];
   const tileTerrain = new Uint8Array(width * height);
-  for (let i = 0; i < tileTerrain.length; i++) tileTerrain[i] = tiles[i]?.terrain ?? 0;
+  const tileCover = new Uint8Array(width * height);
+  const tileFrozen = new Uint8Array(width * height);
+  for (let i = 0; i < tileTerrain.length; i++) {
+    tileTerrain[i] = tiles[i]?.terrain ?? 0;
+    tileCover[i] = COVER_CODE[tiles[i]?.cover ?? 'none'] ?? 0;
+    tileFrozen[i] = tiles[i]?.frozen ? 1 : 0;
+  }
 
   const hash = (x: number, y: number, s = 0): number => {
     let v = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(seed + s, 1274126177);
@@ -297,6 +400,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   let cQ = 0;
   let cR = 0;
   let cType = 0;
+  let cCover = 0;
   let cX = 0;
   let cY = 0;
   const locateCell = (x: number, y: number): void => {
@@ -324,6 +428,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
           cQ = q;
           cR = r;
           cType = tileTerrain[r * width + q];
+          cCover = tileCover[r * width + q];
           cX = cx;
           cY = cy;
         }
@@ -338,7 +443,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     for (let q = 0; q < width; q++) {
       const ti = r * width + q;
       const t = tileTerrain[ti];
-      if (t === 4 || t === 6) {
+      if (t === 4) {
         coneOffX[ti] = (hash(q, r, 40) - 0.5) * 26;
         coneOffY[ti] = (hash(q, r, 41) - 0.5) * 26;
       }
@@ -346,9 +451,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   }
 
   // Smoothed fields: [amp, R, G, B, mountainShare, hillOrMountainShare, desertShare]
-  const typeColorR = [0, 119, 68, 132, 112, 206, 112, 188, 112];
-  const typeColorG = [0, 139, 86, 143, 103, 174, 103, 204, 110];
-  const typeColorB = [0, 86, 57, 91, 100, 116, 100, 210, 104];
+  const typeColorR = [0, soilRgb[0], hillsRgb[0], canyonRgb[0], mountainRgb[0]];
+  const typeColorG = [0, soilRgb[1], hillsRgb[1], canyonRgb[1], mountainRgb[1]];
+  const typeColorB = [0, soilRgb[2], hillsRgb[2], canyonRgb[2], mountainRgb[2]];
   const STEP = 8;
   const CH = 7;
   const fw = Math.ceil(refW / STEP) + 2;
@@ -373,18 +478,32 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       for (let n = 0; n < 13; n++) {
         locateCell(baseX + sampleDx[n], baseY + sampleDy[n]);
         const t = cType;
+        const cv = cCover;
         if (t === 0) continue;
         land++;
-        sAmp += typeAmp[t];
-        sR += typeColorR[t];
-        sG += typeColorG[t];
-        sB += typeColorB[t];
-        if (t === 4 || t === 6) {
+        sAmp += typeAmp[t] + (cv === 3 ? 1.5 : cv === 4 ? 8 : 0);
+        let ccR = typeColorR[t];
+        let ccG = typeColorG[t];
+        let ccB = typeColorB[t];
+        if (cv === 1) {
+          ccR = coverForestRgb[0]; ccG = coverForestRgb[1]; ccB = coverForestRgb[2];
+        } else if (cv === 2) {
+          ccR = coverSwampRgb[0]; ccG = coverSwampRgb[1]; ccB = coverSwampRgb[2];
+        } else if (cv === 3) {
+          ccR = coverAridRgb[0]; ccG = coverAridRgb[1]; ccB = coverAridRgb[2];
+        } else if (cv === 4) {
+          ccR = coverIceRgb[0]; ccG = coverIceRgb[1]; ccB = coverIceRgb[2];
+        }
+        sR += ccR;
+        sG += ccG;
+        sB += ccB;
+        if (t === 4) {
           sM++;
           sHM++;
-        } else if (t === 3) {
+        } else if (t === 2 || t === 3) {
           sHM++;
-        } else if (t === 5) {
+        }
+        if (cv === 3) {
           sD++;
         }
       }
@@ -420,6 +539,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const H = new Float32Array(total);
   const wet = new Uint8Array(total);
   const terrainAt = new Uint8Array(total);
+  const coverAt = new Uint8Array(total);
   const warpX = new Float32Array(total);
   const warpY = new Float32Array(total);
   const peakByHex = new Float32Array(width * height);
@@ -447,6 +567,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       locateCell(wx, wy);
       const t = cType;
       terrainAt[i] = t;
+      coverAt[i] = cCover;
       if (t === 0) {
         wet[i] = 1;
         continue;
@@ -462,7 +583,15 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         rv += (dune - rv) * desert;
       }
       let hVal = amp * rv + noise(xRef * inv9, y9, 7) * 1.2;
-      if (t === 4 || t === 6) {
+      if (t === 3) {
+        // Canyons: narrow fracture clefts with steep raised rims, derived from
+        // wrinkle noise rather than generic mountain ridging.
+        const crack = Math.abs(noise(wx * inv70, wy * inv180, 411) * 2 - 1);
+        const rim = smoothstep(0.02, 0.22, crack);
+        const wallNoise = 0.35 + 0.65 * rv;
+        hVal = amp * wallNoise * (0.18 + 0.82 * rim) + noise(xRef * inv9, y9, 7) * 0.8;
+      }
+      if (t === 4) {
         const ti = cR * width + cQ;
         const dx = wx - cX - coneOffX[ti];
         const dy = wy - cY - coneOffY[ti];
@@ -658,17 +787,30 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const dRef = DL[i] * pxToRef;
         let t = Math.sqrt(dRef * inv28);
         if (t > 1) t = 1;
-        cr = 92 + (45 - 92) * t;
-        cg = 138 + (68 - 138) * t;
-        cb = 138 + (86 - 138) * t;
-        light = 0.95 + noise(xr * inv70, yr70, 8) * 0.1;
-        if (dRef < 1.5 + noise(xr * inv9, yr9, 13)) {
-          cr = 168;
-          cg = 196;
-          cb = 190;
+        if (tileFrozen[i]) {
+          const frozenMix = Math.min(1, 0.35 + dRef * 0.04);
+          cr = iceFrozenRgb[0] * (1 - frozenMix * 0.35) + snowRgb[0] * (frozenMix * 0.35);
+          cg = iceFrozenRgb[1] * (1 - frozenMix * 0.35) + snowRgb[1] * (frozenMix * 0.35);
+          cb = iceFrozenRgb[2] * (1 - frozenMix * 0.35) + snowRgb[2] * (frozenMix * 0.35);
+          light = 0.97 + noise(xr * inv70, yr70, 8) * 0.08;
+        } else {
+          cr = waterShallowRgb[0] + (waterDeepRgb[0] - waterShallowRgb[0]) * t;
+          cg = waterShallowRgb[1] + (waterDeepRgb[1] - waterShallowRgb[1]) * t;
+          cb = waterShallowRgb[2] + (waterDeepRgb[2] - waterShallowRgb[2]) * t;
+          light = 0.95 + noise(xr * inv70, yr70, 8) * 0.1;
+          if (palette.lavaGlow) {
+            const glow = 1 - t;
+            light *= 1 + glow * 0.12;
+          }
+          if (dRef < 1.5 + noise(xr * inv9, yr9, 13)) {
+            cr = tileFrozen[i] ? snowRgb[0] : waterShoreRgb[0];
+            cg = tileFrozen[i] ? snowRgb[1] : waterShoreRgb[1];
+            cb = tileFrozen[i] ? snowRgb[2] : waterShoreRgb[2];
+          }
         }
       } else {
         const terrainType = terrainAt[i];
+        const coverType = coverAt[i];
         const leftX = x === 0 ? gw - 1 : x - 1;
         const rightX = x === gw - 1 ? 0 : x + 1;
         const hi = H[i];
@@ -684,30 +826,31 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const rockRaw = Math.max((slope - 0.7) * 1.5, (hi - 22) * inv14);
         if (rockRaw > 0) {
           const rock = (rockRaw > 1 ? 1 : rockRaw) * field(fx, fy, 5);
-          cr += (137 - cr) * rock;
-          cg += (132 - cg) * rock;
-          cb += (126 - cb) * rock;
+          cr += (rockRgb[0] - cr) * rock;
+          cg += (rockRgb[1] - cg) * rock;
+          cb += (rockRgb[2] - cb) * rock;
         }
         const hDelta = hi - B[i];
         const jag = (noise(xr * (1 / 22), yr22, 9) - 0.5) * 13 +
           (noise(xr * (1 / 6), yr6, 12) - 0.5) * 8 + hDelta * 0.7;
         let snowMix = MT[i] > 0.35 ? (hi - SL[i] + jag) * inv2_5 : 0;
         if (snowMix > 0) snowMix *= slope > 2.2 ? 0.6 : 1;
-        if (terrainType === 7) {
+        if (coverType === 4) {
           const climateSnow = (noise(xr * inv380, yr380, 3) - 0.72) * 4;
           if (climateSnow > snowMix) snowMix = climateSnow;
+          if (snowMix < 0.55) snowMix = 0.55;
         }
         if (snowMix > 0) {
           if (snowMix > 1) snowMix = 1;
-          cr += (232 - cr) * snowMix;
-          cg += (236 - cg) * snowMix;
-          cb += (238 - cb) * snowMix;
+          cr += (snowRgb[0] - cr) * snowMix;
+          cg += (snowRgb[1] - cg) * snowMix;
+          cb += (snowRgb[2] - cb) * snowMix;
         }
         light = 1 + (dot - 0.48) * 0.8 + hDelta * 0.018;
         const shDiff = (shadow[i] - hi) * inv3;
         if (shDiff > 0) light *= 1 - (shDiff > 1 ? 1 : shDiff) * 0.3;
         light *= 0.95 + noise(xr * inv3, yr3, 11) * 0.1;
-        if (MT[i] < 0.25 && terrainType !== 7 && terrainType !== 8) {
+        if (MT[i] < 0.25 && coverType !== 4 && terrainType !== 3) {
           const d = DW[i] * pxToRef;
           const beach = 4 + noise(xr * (1 / 35), yr35, 14) * 9;
           if (d < beach) {
@@ -715,9 +858,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
             if (t < 0) t = 0;
             else if (t > 1) t = 1;
             const mt = 1 - t;
-            cr = 206 * mt + cr * t;
-            cg = 188 * mt + cg * t;
-            cb = 140 * mt + cb * t;
+            cr = beachRgb[0] * mt + cr * t;
+            cg = beachRgb[1] * mt + cg * t;
+            cb = beachRgb[2] * mt + cb * t;
             light = light * t + (0.97 + noise(xr * 0.5, yr2, 15) * 0.08) * mt;
           }
         }

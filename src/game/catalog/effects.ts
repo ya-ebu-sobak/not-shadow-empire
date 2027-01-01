@@ -10,6 +10,7 @@ export const EFFECT_META: Record<EffectId, { label: string }> = {
   depositExtraction: { label: 'Добыча месторождения' },
   deepExtraction: { label: 'Глубинная добыча' },
   fertileAgriculture: { label: 'Сельское хозяйство' },
+  closedAgriculture: { label: 'Закрытое земледелие (гидропоника)' },
   waterExtraction: { label: 'Водоснабжение' },
   urbanHeating: { label: 'Городское отопление' },
   policeService: { label: 'Полицейская служба' },

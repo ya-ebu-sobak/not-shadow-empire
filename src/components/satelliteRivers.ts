@@ -1,5 +1,26 @@
 import { DIRS_ODD_R, EDGE_TO_DIR, HEX_SIZE, hexCenter, hexKey, wrapDeltaX, wrapWorldWidth, wrapX } from '../game/hexMath';
-import type { HexTile, TerrainType } from '../game/types';
+import { getEffectiveCover } from '../game/terrainModel';
+import {
+  mixColors,
+  parseHexColor,
+  TERRAN_MODERATE_PALETTE,
+} from '../game/planet/visualTheme';
+import type { CoverType, HexTile, PlanetVisualTheme, TerrainType } from '../game/types';
+
+function rgbaFromHex(hex: string, alpha: number): string {
+  const c = parseHexColor(hex);
+  return `rgba(${c.r}, ${c.g}, ${c.b}, ${alpha})`;
+}
+
+function resolveRiverPalette(theme: PlanetVisualTheme | undefined): {
+  river: PlanetVisualTheme['river'];
+  waterShallow: string;
+} {
+  return {
+    river: { ...TERRAN_MODERATE_PALETTE.river, ...(theme?.river ?? {}) },
+    waterShallow: theme?.waterShallow ?? TERRAN_MODERATE_PALETTE.waterShallow,
+  };
+}
 
 interface RiverPoint {
   x: number;
@@ -59,6 +80,7 @@ interface RiverEdgeRender {
   isArid: boolean;
   isAlpine: boolean;
   isGlacial: boolean;
+  isFrozen: boolean;
   isForested: boolean;
   seed: number;
   branches: RiverBranch[];
@@ -74,15 +96,11 @@ export interface RiverNetworkCache {
 }
 
 const TERRAIN_ELEV_PROXY: Record<TerrainType, number> = {
-  0: -1.0, // Water
+  0: -1.0, // Liquid
   1: 0.30, // Plains
-  2: 0.38, // Forest
-  3: 0.62, // Hills
+  2: 0.62, // Hills
+  3: 0.52, // Canyon
   4: 0.88, // Mountains
-  5: 0.28, // Desert
-  6: 0.88, // Legacy ridge saves render as mountains
-  7: 0.70, // Glacier
-  8: 0.34, // Ruins
 };
 
 function hashSeed(n: number, salt: number): number {
@@ -194,11 +212,11 @@ function buildTributaryBranch(
 
   // Length tuned per biome: longer lush creeks in plains/forest, shorter alpine streams in mountains
   const baseLenFactor =
-    terrain === 1 || terrain === 2
+    terrain === 1
       ? 0.30 + hashSeed(seed, salt + 2) * 0.28
-      : terrain === 5
-        ? 0.24 + hashSeed(seed, salt + 2) * 0.22
-        : terrain === 4 || terrain === 6
+      : terrain === 2
+        ? 0.28 + hashSeed(seed, salt + 2) * 0.24
+        : terrain === 4
           ? 0.22 + hashSeed(seed, salt + 2) * 0.16
           : 0.26 + hashSeed(seed, salt + 2) * 0.24;
   const totalLen = HEX_SIZE * baseLenFactor;
@@ -237,7 +255,7 @@ function buildTributaryBranch(
   // Rare delicate hairline Y-fork for natural dendritic drainage
   let forkPts: RiverPoint[] | null = null;
   let forkStartWidth = 0;
-  const forkChance = terrain === 1 || terrain === 2 ? 0.28 : terrain === 3 || terrain === 4 ? 0.22 : 0.12;
+  const forkChance = terrain === 1 || terrain === 2 ? 0.28 : 0.12;
   if (hashSeed(seed, salt + 9) < forkChance && pts.length >= 5) {
     const fi = 2 + (hashSeed(seed, salt + 10) > 0.55 ? 1 : 0);
     const origin = pts[fi];
@@ -277,9 +295,16 @@ export function buildRiverNetwork(
   tiles: readonly HexTile[],
   width: number,
   height: number,
-  seed: number
+  seed: number,
+  theme?: PlanetVisualTheme,
+  seasonIndex = 0
 ): RiverNetworkCache {
-  const key = `${seed}|${width}|${height}|${riverEdges.length}|${riverEdges[0] ?? ''}|${riverEdges[riverEdges.length - 1] ?? ''}`;
+  let frozenTiles = 0;
+  for (let i = 0; i < tiles.length; i++) {
+    if (tiles[i]?.frozen) frozenTiles++;
+  }
+  const themeSig = theme?.signature ?? 'default';
+  const key = `${seed}|${width}|${height}|${riverEdges.length}|${riverEdges[0] ?? ''}|${riverEdges[riverEdges.length - 1] ?? ''}|${themeSig}|s${seasonIndex}|f${frozenTiles}`;
   if (riverEdges.length === 0) {
     return { key, edges: [] };
   }
@@ -294,6 +319,9 @@ export function buildRiverNetwork(
     y2: number;
     t1: TerrainType;
     t2: TerrainType;
+    c1: CoverType;
+    c2: CoverType;
+    isFrozen: boolean;
     baseCx: number;
     cy1: number;
     cx2: number;
@@ -338,7 +366,7 @@ export function buildRiverNetwork(
     const [x2, y2] = p2Str.split(',').map(Number);
     const tile1 = tiles[y1 * width + x1];
     const tile2 = tiles[y2 * width + x2];
-    if (!tile1 || !tile2 || tile1.terrain === 7 || tile2.terrain === 7) continue;
+    if (!tile1 || !tile2 || getEffectiveCover(tile1) === 'ice' || getEffectiveCover(tile2) === 'ice') continue;
 
     const dirs = DIRS_ODD_R[y1 & 1];
     let edgeIdx = -1;
@@ -370,6 +398,9 @@ export function buildRiverNetwork(
       y2,
       t1: tile1.terrain,
       t2: tile2.terrain,
+      c1: getEffectiveCover(tile1),
+      c2: getEffectiveCover(tile2),
+      isFrozen: Boolean(tile1.frozen || tile2.frozen),
       baseCx,
       cy1,
       cx2,
@@ -463,10 +494,11 @@ export function buildRiverNetwork(
     const nx = -uy;
     const ny = ux;
 
-    const isArid = (re.t1 === 5 || re.t2 === 5) && re.t1 !== 2 && re.t2 !== 2;
-    const isAlpine = re.t1 === 4 || re.t2 === 4 || re.t1 === 6 || re.t2 === 6;
-    const isGlacial = re.t1 === 7 || re.t2 === 7;
-    const isForested = re.t1 === 2 || re.t2 === 2;
+    const covers = [re.c1, re.c2];
+    const isArid = covers.includes('arid') && !covers.includes('forest');
+    const isAlpine = re.t1 === 4 || re.t2 === 4;
+    const isGlacial = covers.includes('ice');
+    const isForested = covers.includes('forest');
     const hasCoast = re.t1 === 0 || re.t2 === 0;
 
     // Organic 3-harmonic natural meander pinned strictly at endpoints so river joints stay seamless
@@ -536,11 +568,7 @@ export function buildRiverNetwork(
           ? 0.48
           : side.t === 3 || side.t === 4
             ? 0.44
-            : side.t === 7
-              ? 0.34
-              : side.t === 6
-                ? 0.30
-                : 0.24; // sparse desert wadis
+            : 0.24; // sparse wadis
       if (hashSeed(re.seed, side.salt) < branchProb) {
         const jIdx = 3 + Math.floor(hashSeed(re.seed, side.salt + 21) * 7); // idx 3..9
         const junction = samples[Math.min(samples.length - 3, jIdx)];
@@ -587,7 +615,7 @@ export function buildRiverNetwork(
 
     // Tiny muted silt/gravel bars inside wider lowland channels
     const sandbars: RiverSandbar[] = [];
-    if (avgWidth >= 2.05 && !isGlacial && re.t1 !== 6 && re.t2 !== 6) {
+    if (avgWidth >= 2.05 && !isGlacial) {
       const barCount = avgWidth >= 2.75 ? 2 : 1;
       for (let b = 0; b < barCount; b++) {
         if (hashSeed(re.seed, 310 + b * 17) > (barCount === 2 ? 0.65 : 0.45)) continue;
@@ -648,6 +676,7 @@ export function buildRiverNetwork(
       isArid,
       isAlpine,
       isGlacial,
+      isFrozen: re.isFrozen,
       isForested,
       seed: re.seed,
       branches,
@@ -671,9 +700,15 @@ export function drawSatelliteRivers(
   visible: Set<string>,
   shifts: readonly number[],
   visMinWx: number,
-  visMaxWx: number
+  visMaxWx: number,
+  theme?: PlanetVisualTheme
 ): void {
   if (network.edges.length === 0) return;
+  const riverPalette = resolveRiverPalette(theme);
+  const rv = riverPalette.river;
+  const estuaryBase = mixColors(rv.main, riverPalette.waterShallow, 0.35);
+  const deepBase = mixColors(rv.main, '#0E1820', 0.45);
+  const deepIce = mixColors(rv.ice, '#0E1820', 0.45);
 
   // Collect visible edges once for multi-pass layered compositing
   const visEdges: RiverEdgeRender[] = [];
@@ -698,10 +733,11 @@ export function drawSatelliteRivers(
         ctx.save();
         ctx.translate(sx, est.y);
         ctx.rotate(est.angle);
+        const gradientBase = parseHexColor(estuaryBase);
         const grad = ctx.createRadialGradient(0, 0, 0.5, est.length * 0.4, 0, est.length);
-        grad.addColorStop(0, 'rgba(84, 114, 126, 0.30)');
-        grad.addColorStop(0.55, 'rgba(72, 102, 116, 0.14)');
-        grad.addColorStop(1, 'rgba(58, 86, 102, 0)');
+        grad.addColorStop(0, `rgba(${gradientBase.r}, ${gradientBase.g}, ${gradientBase.b}, 0.30)`);
+        grad.addColorStop(0.55, `rgba(${gradientBase.r}, ${gradientBase.g}, ${gradientBase.b}, 0.14)`);
+        grad.addColorStop(1, `rgba(${gradientBase.r}, ${gradientBase.g}, ${gradientBase.b}, 0)`);
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.ellipse(est.length * 0.42, 0, est.length * 0.65, est.spread * 0.6, 0, 0, Math.PI * 2);
@@ -761,22 +797,15 @@ export function drawSatelliteRivers(
     }
   }
 
-  // Pass 4: Muted cartographic slate-blue shallow water matching the ocean
+  // Pass 4: Muted cartographic slate-blue shallow water matching the ocean/theme
   for (const edge of visEdges) {
-    const mainWaterColor = edge.isGlacial
-      ? 'rgba(92, 122, 138, 0.90)'
-      : edge.isArid
-        ? 'rgba(74, 102, 114, 0.88)'
-        : edge.isAlpine
-          ? 'rgba(66, 94, 112, 0.90)'
-          : edge.isForested
-            ? 'rgba(62, 92, 108, 0.92)'
-            : 'rgba(68, 100, 118, 0.92)';
-    const branchWaterColor = edge.isGlacial
-      ? 'rgba(90, 118, 134, 0.66)'
-      : edge.isArid
-        ? 'rgba(76, 98, 106, 0.56)'
-        : 'rgba(64, 94, 110, 0.64)';
+    const frozenEdge = edge.isGlacial || edge.isFrozen;
+    const mainWaterColor = frozenEdge
+      ? rgbaFromHex(rv.ice, 0.90)
+      : rgbaFromHex(rv.main, 0.92);
+    const branchWaterColor = frozenEdge
+      ? rgbaFromHex(mixColors(rv.ice, rv.shallow, 0.25), 0.66)
+      : rgbaFromHex(rv.shallow, 0.64);
     for (const shiftX of shifts) {
       if (edge.maxX + shiftX < visMinWx || edge.minX + shiftX > visMaxWx) continue;
       ctx.strokeStyle = mainWaterColor;
@@ -796,11 +825,10 @@ export function drawSatelliteRivers(
 
   // Pass 5: Deeper cartographic steel-blue channel core
   for (const edge of visEdges) {
-    ctx.strokeStyle = edge.isGlacial
-      ? 'rgba(56, 84, 102, 0.88)'
-      : edge.isArid
-        ? 'rgba(46, 70, 82, 0.86)'
-        : 'rgba(40, 66, 82, 0.88)';
+    ctx.strokeStyle =
+      edge.isGlacial || edge.isFrozen
+        ? rgbaFromHex(deepIce, 0.88)
+        : rgbaFromHex(deepBase, 0.88);
     for (const shiftX of shifts) {
       if (edge.maxX + shiftX < visMinWx || edge.minX + shiftX > visMaxWx) continue;
       strokeVariableSamples(ctx, edge.samples, shiftX, 0.56, 0.0, -0.05);
