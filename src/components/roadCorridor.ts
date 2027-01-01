@@ -294,6 +294,20 @@ export function circleIntersectsRoadCorridor(
   return circleIntersectsSegments(segments, x, y, radius);
 }
 
+export function rectIntersectsRoadCorridor(
+  geometry: RoadCorridorGeometry,
+  wrapW: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  roadPadding: number
+): boolean {
+  const extent = Math.hypot(w, h) * 0.5 + roadPadding + 1;
+  const segments = segmentsForDisplacement(geometry, wrapW, x + w * 0.5, y + h * 0.5, extent);
+  return rectIntersectsSegments(segments, x, y, w, h, roadPadding);
+}
+
 export function displaceCircleFromRoadCorridor(
   geometry: RoadCorridorGeometry,
   wrapW: number,

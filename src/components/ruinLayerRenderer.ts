@@ -14,6 +14,7 @@ import {
   circleIntersectsRoadCorridor,
   displaceRectFromRoadCorridor,
   EMPTY_ROAD_CORRIDOR,
+  rectIntersectsRoadCorridor,
   type RoadCorridorGeometry,
 } from './roadCorridor';
 
@@ -741,6 +742,147 @@ function displaceRectTowardCluster(
   };
 }
 
+const HEX_INRADIUS = HEX_SIZE * SQRT3 * 0.5;
+const HEX_EDGE_NORMALS: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [0.5, SQRT3 * 0.5],
+  [-0.5, SQRT3 * 0.5],
+  [-1, 0],
+  [-0.5, -SQRT3 * 0.5],
+  [0.5, -SQRT3 * 0.5],
+];
+
+function hexContainsPointWrapped(
+  cx: number,
+  cy: number,
+  px: number,
+  py: number,
+  wrapW: number
+): boolean {
+  const qx = Math.abs(wrapDeltaX(px - cx, wrapW));
+  const qy = Math.abs(py - cy);
+  return qx <= HEX_INRADIUS + 0.01 && 0.5 * qx + SQRT3 * 0.5 * qy <= HEX_INRADIUS + 0.01;
+}
+
+interface AllowedHex {
+  cx: number;
+  cy: number;
+}
+
+function clusterAllowedHexes(cache: RuinLayerCache, baseHexIdx: number): AllowedHex[] {
+  const col = baseHexIdx % cache.width;
+  const row = (baseHexIdx / cache.width) | 0;
+  const [cx, cy] = hexCenter(col, row);
+  const allowed: AllowedHex[] = [{ cx, cy }];
+  const center = cache.tilesRef[baseHexIdx]?.ruinClusterCenter;
+  if (!center) return allowed;
+
+  for (const [nx, ny] of getNeighbors(col, row, cache.width, cache.height)) {
+    const nidx = ny * cache.width + nx;
+    if (cache.ratio[nidx] <= 0) continue;
+    const nc = cache.tilesRef[nidx]?.ruinClusterCenter;
+    if (!nc || nc[0] !== center[0] || nc[1] !== center[1]) continue;
+    const [ncx, ncy] = hexCenter(nx, ny);
+    allowed.push({ cx: ncx, cy: ncy });
+  }
+  return allowed;
+}
+
+function rectInsideHexUnion(
+  cache: RuinLayerCache,
+  allowed: readonly AllowedHex[],
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): boolean {
+  const mx = x + w * 0.5;
+  const my = y + h * 0.5;
+  const pts: readonly (readonly [number, number])[] = [
+    [x, y],
+    [x + w, y],
+    [x, y + h],
+    [x + w, y + h],
+    [mx, y],
+    [mx, y + h],
+    [x, my],
+    [x + w, my],
+    [mx, my],
+  ];
+  for (let i = 0; i < pts.length; i++) {
+    const px = pts[i][0];
+    const py = pts[i][1];
+    let inside = false;
+    for (let k = 0; k < allowed.length; k++) {
+      if (hexContainsPointWrapped(allowed[k].cx, allowed[k].cy, px, py, cache.wrapW)) {
+        inside = true;
+        break;
+      }
+    }
+    if (!inside) return false;
+  }
+  return true;
+}
+
+function clampRectIntoHomeHex(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): { x: number; y: number } | null {
+  const col = baseHexIdx % cache.width;
+  const row = (baseHexIdx / cache.width) | 0;
+  const [cx, cy] = hexCenter(col, row);
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const originRelX = wrapDeltaX(x + halfW - cx, cache.wrapW);
+  const originRelY = y + halfH - cy;
+  let rx = originRelX;
+  let ry = originRelY;
+
+  for (let iter = 0; iter < 8; iter++) {
+    let moved = false;
+    for (let k = 0; k < HEX_EDGE_NORMALS.length; k++) {
+      const nx = HEX_EDGE_NORMALS[k][0];
+      const ny = HEX_EDGE_NORMALS[k][1];
+      const support = Math.abs(nx) * halfW + Math.abs(ny) * halfH;
+      const limit = HEX_INRADIUS - support;
+      const d = nx * rx + ny * ry;
+      if (d > limit) {
+        rx -= nx * (d - limit);
+        ry -= ny * (d - limit);
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+
+  for (let k = 0; k < HEX_EDGE_NORMALS.length; k++) {
+    const nx = HEX_EDGE_NORMALS[k][0];
+    const ny = HEX_EDGE_NORMALS[k][1];
+    const support = Math.abs(nx) * halfW + Math.abs(ny) * halfH;
+    const limit = HEX_INRADIUS - support;
+    if (nx * rx + ny * ry > limit + 0.01) return null;
+  }
+
+  return { x: x + (rx - originRelX), y: y + (ry - originRelY) };
+}
+
+function constrainRectToCluster(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): { x: number; y: number } | null {
+  const allowed = clusterAllowedHexes(cache, baseHexIdx);
+  if (rectInsideHexUnion(cache, allowed, x, y, w, h)) return { x, y };
+  return clampRectIntoHomeHex(cache, baseHexIdx, x, y, w, h);
+}
+
 function buildDynamicState(
   state: GameState,
   geom: Pick<
@@ -1071,10 +1213,11 @@ function buildChunk(
         if (cache.waterMask[baseHexIdx]) continue;
 
         const hexRatio = cache.ratio[baseHexIdx];
+        if (hexRatio <= 0) continue;
         const coreBi = cache.coastalMask[baseHexIdx]
           ? (cache.dryCoreBuilding.get(baseHexIdx) ?? -1)
           : cache.hexCoreBuilding[baseHexIdx];
-        const isCore = hexRatio > 0 && bi === coreBi;
+        const isCore = bi === coreBi;
         const baseTile = cache.tilesRef[baseHexIdx];
         const clusterCenter = baseTile?.ruinClusterCenter;
         const isClusterCenter = clusterCenter
@@ -1095,7 +1238,20 @@ function buildChunk(
           continue;
         }
 
-        const clusterPull = keepCore ? 0 : (1 - Math.min(1, keepProb)) * HEX_SIZE * 0.5;
+        let clusterPull = 0;
+        if (
+          !keepCore &&
+          clusterCenter &&
+          clusterCenter[0] >= 0 &&
+          clusterCenter[0] < cache.width &&
+          clusterCenter[1] >= 0 &&
+          clusterCenter[1] < cache.height
+        ) {
+          const [ccx, ccy] = hexCenter(clusterCenter[0], clusterCenter[1]);
+          const dist = Math.hypot(wrapDeltaX(drawMx - ccx, cache.wrapW), my - ccy);
+          const reach = Math.max(0, dist - HEX_SIZE * 0.9);
+          clusterPull = Math.min(reach * 0.4, HEX_SIZE * 0.6);
+        }
         const clustered = displaceRectTowardCluster(
           cache,
           baseHexIdx,
@@ -1129,13 +1285,36 @@ function buildChunk(
           continue;
         }
 
+        const constrained = constrainRectToCluster(cache, baseHexIdx, moved.x, moved.y, bw, bh);
+        if (!constrained) continue;
+        if (
+          rectIntersectsRoadCorridor(
+            cache.road,
+            cache.wrapW,
+            constrained.x,
+            constrained.y,
+            bw,
+            bh,
+            RUIN_ROAD_CLEARANCE
+          )
+        ) {
+          continue;
+        }
+        if (
+          isWaterAt &&
+          (cache.coastalMask[baseHexIdx] || hasCoastalRuin) &&
+          buildingTouchesWater(constrained.x, constrained.y, bw, bh, isWaterAt)
+        ) {
+          continue;
+        }
+
         visibleBuildings.push({
-          x: moved.x,
-          y: moved.y,
+          x: constrained.x,
+          y: constrained.y,
           w: bw,
           h: bh,
-          mx: moved.x + bw * 0.5,
-          my: moved.y + bh * 0.5,
+          mx: constrained.x + bw * 0.5,
+          my: constrained.y + bh * 0.5,
           seed: cache.bSeed[bi],
           keepProb,
         });
