@@ -3,12 +3,20 @@ import { ruinsTotal } from '../game/economy';
 import {
   createRng,
   getNeighbors,
+  hexCenter,
   HEX_SIZE,
   SQRT3,
   wrapDeltaX,
   wrapWorldWidth,
 } from '../game/hexMath';
 import type { GameState, HexTile } from '../game/types';
+import {
+  circleIntersectsRoadCorridor,
+  displaceRectFromRoadCorridor,
+  EMPTY_ROAD_CORRIDOR,
+  rectIntersectsRoadCorridor,
+  type RoadCorridorGeometry,
+} from './roadCorridor';
 
 /**
  * Organic ruined urban block renderer using a forest-like continuous density field:
@@ -79,6 +87,9 @@ const CHUNK_TARGET_WORLD = 256;
 const CHUNK_PIXEL_SCALE = 3;
 const CHUNK_PAD_PX = 4;
 const WATER_MASK_SCALE = 2;
+const ROAD_CORRIDOR_HALF_WIDTH = 1.2;
+const RUIN_ROAD_CLEARANCE = ROAD_CORRIDOR_HALF_WIDTH + SHADOW_OFFSET;
+const RUIN_MAX_DISPLACEMENT = HEX_SIZE * 0.5;
 
 // Exact terrainRenderer.ts shoreline constants (ref R=48 coordinate space)
 const REF_R = 48;
@@ -139,6 +150,7 @@ export interface RuinLayerCache {
   /** For coastal hexes, closest dry building index (-1 if none). */
   dryCoreBuilding: Map<number, number>;
   ratio: Float32Array;
+  road: RoadCorridorGeometry;
   /** Chunk cache. */
   chunkCols: number;
   chunkRows: number;
@@ -152,6 +164,15 @@ function isTileWater(tile: HexTile | undefined): boolean {
   if (tile.terrain === 0) return true;
   if (tile.terrain === 8 && tile.baseTerrain === 0) return true;
   return false;
+}
+
+function ruinClusterMetadataEquals(a: HexTile | undefined, b: HexTile | undefined): boolean {
+  const ac = a?.ruinClusterCenter;
+  const bc = b?.ruinClusterCenter;
+  if (ac?.[0] !== bc?.[0] || ac?.[1] !== bc?.[1]) return false;
+  const ad = a?.ruinClusterDir;
+  const bd = b?.ruinClusterDir;
+  return ad?.dx === bd?.dx && ad?.dy === bd?.dy;
 }
 
 /**
@@ -660,6 +681,208 @@ function sampleRuinDensity(
   return sum;
 }
 
+function sampleClusterRuinDensity(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number
+): number {
+  const tile = cache.tilesRef[baseHexIdx];
+  const center = tile?.ruinClusterCenter;
+  if (!center || center[0] < 0 || center[0] >= cache.width || center[1] < 0 || center[1] >= cache.height) {
+    return sampleRuinDensity(cache.ratio, cache.width, cache.height, cache.wrapW, x, y);
+  }
+
+  const centerIdx = center[1] * cache.width + center[0];
+  const localRatio = cache.ratio[baseHexIdx] ?? 0;
+  const centerRatio = cache.ratio[centerIdx] ?? 0;
+  const strength = Math.max(localRatio, centerRatio);
+  if (strength <= 0) return 0;
+
+  const [centerX, centerY] = hexCenter(center[0], center[1]);
+  const dx = wrapDeltaX(x - centerX, cache.wrapW);
+  const dy = y - centerY;
+  const distance = Math.hypot(dx, dy);
+  const radial = Math.exp(-distance / (HEX_SIZE * 1.9));
+  const angle = Math.atan2(dy, dx);
+  const sectorCount = 12;
+  const sectorPosition = ((angle + Math.PI) / (Math.PI * 2)) * sectorCount;
+  const sector = Math.floor(sectorPosition);
+  const sectorT = sectorPosition - sector;
+  const fade = sectorT * sectorT * (3 - 2 * sectorT);
+  const seed = (
+    cache.seed ^
+    Math.imul(center[0] + 17, 0x9e3779b1) ^
+    Math.imul(center[1] + 31, 0x85ebca6b)
+  ) >>> 0;
+  const noiseA = hashNoiseCell(sector, 0, sectorCount, seed);
+  const noiseB = hashNoiseCell(sector + 1, 0, sectorCount, seed);
+  const edgeNoise = noiseA + (noiseB - noiseA) * fade;
+  const edgeAngular = 0.68 + edgeNoise * 0.32;
+  const angularBlend = Math.min(1, distance / (HEX_SIZE * 1.1));
+  const angular = 1 - (1 - edgeAngular) * angularBlend;
+  const reserveFactor = 0.4 + 0.6 * localRatio;
+  return strength * radial * angular * reserveFactor;
+}
+
+function displaceRectTowardCluster(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  amount: number
+): { x: number; y: number } {
+  const dir = cache.tilesRef[baseHexIdx]?.ruinClusterDir;
+  if (!dir || amount <= 0) return { x, y };
+  const length = Math.hypot(dir.dx, dir.dy);
+  if (length <= 1e-4) return { x, y };
+  return {
+    x: x + (dir.dx / length) * amount,
+    y: y + (dir.dy / length) * amount,
+  };
+}
+
+const HEX_INRADIUS = HEX_SIZE * SQRT3 * 0.5;
+const HEX_EDGE_NORMALS: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [0.5, SQRT3 * 0.5],
+  [-0.5, SQRT3 * 0.5],
+  [-1, 0],
+  [-0.5, -SQRT3 * 0.5],
+  [0.5, -SQRT3 * 0.5],
+];
+
+function hexContainsPointWrapped(
+  cx: number,
+  cy: number,
+  px: number,
+  py: number,
+  wrapW: number
+): boolean {
+  const qx = Math.abs(wrapDeltaX(px - cx, wrapW));
+  const qy = Math.abs(py - cy);
+  return qx <= HEX_INRADIUS + 0.01 && 0.5 * qx + SQRT3 * 0.5 * qy <= HEX_INRADIUS + 0.01;
+}
+
+interface AllowedHex {
+  cx: number;
+  cy: number;
+}
+
+function clusterAllowedHexes(cache: RuinLayerCache, baseHexIdx: number): AllowedHex[] {
+  const col = baseHexIdx % cache.width;
+  const row = (baseHexIdx / cache.width) | 0;
+  const [cx, cy] = hexCenter(col, row);
+  const allowed: AllowedHex[] = [{ cx, cy }];
+  const center = cache.tilesRef[baseHexIdx]?.ruinClusterCenter;
+  if (!center) return allowed;
+
+  for (const [nx, ny] of getNeighbors(col, row, cache.width, cache.height)) {
+    const nidx = ny * cache.width + nx;
+    if (cache.ratio[nidx] <= 0) continue;
+    const nc = cache.tilesRef[nidx]?.ruinClusterCenter;
+    if (!nc || nc[0] !== center[0] || nc[1] !== center[1]) continue;
+    const [ncx, ncy] = hexCenter(nx, ny);
+    allowed.push({ cx: ncx, cy: ncy });
+  }
+  return allowed;
+}
+
+function rectInsideHexUnion(
+  cache: RuinLayerCache,
+  allowed: readonly AllowedHex[],
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): boolean {
+  const mx = x + w * 0.5;
+  const my = y + h * 0.5;
+  const pts: readonly (readonly [number, number])[] = [
+    [x, y],
+    [x + w, y],
+    [x, y + h],
+    [x + w, y + h],
+    [mx, y],
+    [mx, y + h],
+    [x, my],
+    [x + w, my],
+    [mx, my],
+  ];
+  for (let i = 0; i < pts.length; i++) {
+    const px = pts[i][0];
+    const py = pts[i][1];
+    let inside = false;
+    for (let k = 0; k < allowed.length; k++) {
+      if (hexContainsPointWrapped(allowed[k].cx, allowed[k].cy, px, py, cache.wrapW)) {
+        inside = true;
+        break;
+      }
+    }
+    if (!inside) return false;
+  }
+  return true;
+}
+
+function clampRectIntoHomeHex(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): { x: number; y: number } | null {
+  const col = baseHexIdx % cache.width;
+  const row = (baseHexIdx / cache.width) | 0;
+  const [cx, cy] = hexCenter(col, row);
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+  const originRelX = wrapDeltaX(x + halfW - cx, cache.wrapW);
+  const originRelY = y + halfH - cy;
+  let rx = originRelX;
+  let ry = originRelY;
+
+  for (let iter = 0; iter < 8; iter++) {
+    let moved = false;
+    for (let k = 0; k < HEX_EDGE_NORMALS.length; k++) {
+      const nx = HEX_EDGE_NORMALS[k][0];
+      const ny = HEX_EDGE_NORMALS[k][1];
+      const support = Math.abs(nx) * halfW + Math.abs(ny) * halfH;
+      const limit = HEX_INRADIUS - support;
+      const d = nx * rx + ny * ry;
+      if (d > limit) {
+        rx -= nx * (d - limit);
+        ry -= ny * (d - limit);
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+
+  for (let k = 0; k < HEX_EDGE_NORMALS.length; k++) {
+    const nx = HEX_EDGE_NORMALS[k][0];
+    const ny = HEX_EDGE_NORMALS[k][1];
+    const support = Math.abs(nx) * halfW + Math.abs(ny) * halfH;
+    const limit = HEX_INRADIUS - support;
+    if (nx * rx + ny * ry > limit + 0.01) return null;
+  }
+
+  return { x: x + (rx - originRelX), y: y + (ry - originRelY) };
+}
+
+function constrainRectToCluster(
+  cache: RuinLayerCache,
+  baseHexIdx: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): { x: number; y: number } | null {
+  const allowed = clusterAllowedHexes(cache, baseHexIdx);
+  if (rectInsideHexUnion(cache, allowed, x, y, w, h)) return { x, y };
+  return clampRectIntoHomeHex(cache, baseHexIdx, x, y, w, h);
+}
+
 function buildDynamicState(
   state: GameState,
   geom: Pick<
@@ -946,10 +1169,10 @@ function buildChunk(
   const ey0 = y0 - CHUNK_PAD_PX / sy;
   const ey1 = y1 + CHUNK_PAD_PX / sy;
 
-  const minX = ex0 - MAX_GROUND_EXTENT;
-  const maxX = ex1 + MAX_GROUND_EXTENT;
-  const minY = ey0 - MAX_GROUND_EXTENT;
-  const maxY = ey1 + MAX_GROUND_EXTENT;
+  const minX = ex0 - MAX_GROUND_EXTENT - RUIN_MAX_DISPLACEMENT;
+  const maxX = ex1 + MAX_GROUND_EXTENT + RUIN_MAX_DISPLACEMENT;
+  const minY = ey0 - MAX_GROUND_EXTENT - RUIN_MAX_DISPLACEMENT;
+  const maxY = ey1 + MAX_GROUND_EXTENT + RUIN_MAX_DISPLACEMENT;
 
   let isWaterAt: ((xw: number, yw: number) => boolean) | null = null;
   if (hasCoastalRuin) {
@@ -990,44 +1213,108 @@ function buildChunk(
         if (cache.waterMask[baseHexIdx]) continue;
 
         const hexRatio = cache.ratio[baseHexIdx];
+        if (hexRatio <= 0) continue;
         const coreBi = cache.coastalMask[baseHexIdx]
           ? (cache.dryCoreBuilding.get(baseHexIdx) ?? -1)
           : cache.hexCoreBuilding[baseHexIdx];
-        const isCore = hexRatio > 0 && bi === coreBi;
+        const isCore = bi === coreBi;
+        const baseTile = cache.tilesRef[baseHexIdx];
+        const clusterCenter = baseTile?.ruinClusterCenter;
+        const isClusterCenter = clusterCenter
+          ? clusterCenter[0] === baseTile?.x && clusterCenter[1] === baseTile?.y
+          : false;
+        const keepCore = isCore && (!clusterCenter || isClusterCenter || hexRatio >= 0.5);
 
-        const mx = bx + bw * 0.5;
-        const dens = sampleRuinDensity(
-          cache.ratio,
-          cache.width,
-          cache.height,
-          cache.wrapW,
-          mx,
-          my
-        );
+        const dens = sampleClusterRuinDensity(cache, baseHexIdx, drawMx, my);
         if (dens <= 0.01 && !isCore) continue;
 
         const d = dens * (0.72 + cache.bEdge[bi] * 0.56);
         let keepProb = (d - RUIN_CUTOFF) * RUIN_INV_SPAN;
         if (keepProb > 1) keepProb = 1;
 
-        if (isCore) {
+        if (keepCore) {
           keepProb = Math.max(keepProb, Math.min(1, hexRatio * 1.35));
         } else if (keepProb <= 0 || cache.bRank[bi] >= keepProb) {
           continue;
         }
 
+        let clusterPull = 0;
+        if (
+          !keepCore &&
+          clusterCenter &&
+          clusterCenter[0] >= 0 &&
+          clusterCenter[0] < cache.width &&
+          clusterCenter[1] >= 0 &&
+          clusterCenter[1] < cache.height
+        ) {
+          const [ccx, ccy] = hexCenter(clusterCenter[0], clusterCenter[1]);
+          const dist = Math.hypot(wrapDeltaX(drawMx - ccx, cache.wrapW), my - ccy);
+          const reach = Math.max(0, dist - HEX_SIZE * 0.9);
+          clusterPull = Math.min(reach * 0.4, HEX_SIZE * 0.6);
+        }
+        const clustered = displaceRectTowardCluster(
+          cache,
+          baseHexIdx,
+          drawX,
+          by,
+          clusterPull
+        );
+
         // Prevent any building from touching stylized coastal water.
         if (isWaterAt && (cache.coastalMask[baseHexIdx] || hasCoastalRuin)) {
-          if (buildingTouchesWater(bx, by, bw, bh, isWaterAt)) continue;
+          if (buildingTouchesWater(clustered.x, clustered.y, bw, bh, isWaterAt)) continue;
+        }
+
+        const moved = displaceRectFromRoadCorridor(
+          cache.road,
+          cache.wrapW,
+          clustered.x,
+          clustered.y,
+          bw,
+          bh,
+          RUIN_ROAD_CLEARANCE,
+          RUIN_MAX_DISPLACEMENT,
+          cache.bSeed[bi]
+        );
+        if (!moved.clear) continue;
+        if (
+          isWaterAt &&
+          (cache.coastalMask[baseHexIdx] || hasCoastalRuin) &&
+          buildingTouchesWater(moved.x, moved.y, bw, bh, isWaterAt)
+        ) {
+          continue;
+        }
+
+        const constrained = constrainRectToCluster(cache, baseHexIdx, moved.x, moved.y, bw, bh);
+        if (!constrained) continue;
+        if (
+          rectIntersectsRoadCorridor(
+            cache.road,
+            cache.wrapW,
+            constrained.x,
+            constrained.y,
+            bw,
+            bh,
+            RUIN_ROAD_CLEARANCE
+          )
+        ) {
+          continue;
+        }
+        if (
+          isWaterAt &&
+          (cache.coastalMask[baseHexIdx] || hasCoastalRuin) &&
+          buildingTouchesWater(constrained.x, constrained.y, bw, bh, isWaterAt)
+        ) {
+          continue;
         }
 
         visibleBuildings.push({
-          x: drawX,
-          y: by,
+          x: constrained.x,
+          y: constrained.y,
           w: bw,
           h: bh,
-          mx: drawMx,
-          my,
+          mx: constrained.x + bw * 0.5,
+          my: constrained.y + bh * 0.5,
           seed: cache.bSeed[bi],
           keepProb,
         });
@@ -1088,6 +1375,18 @@ function buildChunk(
       const sz = 0.45 + rng() * 0.48;
       const rx = b.mx + Math.cos(ang) * dist - sz * 0.5;
       const ry = b.my + Math.sin(ang) * dist - sz * 0.5;
+      if (
+        circleIntersectsRoadCorridor(
+          cache.road,
+          cache.wrapW,
+          rx + sz * 0.5,
+          ry + sz * 0.5,
+          sz * 0.5,
+          ROAD_CORRIDOR_HALF_WIDTH
+        )
+      ) {
+        continue;
+      }
       ctx.fillStyle = rng() < 0.5 ? RUBBLE_COLOR_A : RUBBLE_COLOR_B;
       ctx.fillRect(rx, ry, sz, sz);
     }
@@ -1126,26 +1425,30 @@ function getChunk(cache: RuinLayerCache, col: number, row: number): RuinChunk {
  */
 export function syncRuinLayerCache(
   prev: RuinLayerCache | null,
-  state: GameState
+  state: GameState,
+  road: RoadCorridorGeometry = EMPTY_ROAD_CORRIDOR
 ): RuinLayerCache {
   const seed = state.config.seed >>> 0;
   const width = state.width;
   const height = state.height;
 
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
-    if (prev.tilesRef === state.tiles) return prev;
+    const roadChanged = prev.road.signature !== road.signature;
+    if (prev.tilesRef === state.tiles) {
+      if (!roadChanged) return prev;
+      return { ...prev, road, chunks: new Map() };
+    }
 
     let waterChanged = false;
     let ruinsChanged = false;
+    let clusterChanged = false;
     const n = state.tiles.length;
 
     for (let i = 0; i < n; i++) {
       const tile = state.tiles[i];
       const wm = isTileWater(tile) ? 1 : 0;
-      if (prev.waterMask[i] !== wm) {
-        waterChanged = true;
-        break;
-      }
+      if (prev.waterMask[i] !== wm) waterChanged = true;
+      if (!ruinClusterMetadataEquals(prev.tilesRef[i], tile)) clusterChanged = true;
       const r = tileRuinRatio(tile);
       if ((prev.ratio[i] > 0) !== (r > 0) || Math.abs(prev.ratio[i] - r) > 1e-4) {
         ruinsChanged = true;
@@ -1153,7 +1456,12 @@ export function syncRuinLayerCache(
     }
 
     if (!waterChanged && !ruinsChanged) {
-      return { ...prev, tilesRef: state.tiles };
+      return {
+        ...prev,
+        tilesRef: state.tiles,
+        road,
+        chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
+      };
     }
 
     if (!waterChanged) {
@@ -1176,6 +1484,8 @@ export function syncRuinLayerCache(
         tilesRef: state.tiles,
         ratio,
         dryCoreBuilding,
+        road,
+        chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1184,6 +1494,8 @@ export function syncRuinLayerCache(
       ...prev,
       tilesRef: state.tiles,
       ...dyn,
+      road,
+      chunks: roadChanged || ruinsChanged || clusterChanged ? new Map() : prev.chunks,
     };
   }
 
@@ -1226,6 +1538,7 @@ export function syncRuinLayerCache(
     tilesRef: state.tiles,
     ...geom,
     ...dyn,
+    road,
     chunkCols,
     chunkRows,
     chunkW,

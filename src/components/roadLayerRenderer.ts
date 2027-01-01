@@ -37,7 +37,7 @@ const ROAD_RAIL_SMALL_COLOR = '#d5dbe1';
 const RAIL_GAUGE_HALF = 1.35;
 const RAIL_SLEEPER_HALF_LENGTH = 2.25;
 const RAIL_SLEEPER_SPACING = 6;
-const ROAD_SITE_APOTHEM =
+export const ROAD_SITE_APOTHEM =
   (BUILDING_LAYER_SETTINGS.referenceHexWidthPx / 2) * BUILDING_LAYER_SETTINGS.siteApothemRatio;
 const ROAD_CORNER_RADIUS = 3.5;
 const ROAD_DETAILED_MIN_HEX_WIDTH_PX = 60;
@@ -343,6 +343,130 @@ function shortestRoadPath(
  * (hex width = 124 px, center at 0,0). Returns an empty array when the hex has
  * no explicit connections.
  */
+interface RoadObstacle {
+  cx: number;
+  cy: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  points: RoadPoint[];
+}
+
+function buildRoadObstacles(
+  cellOwners: readonly (string | undefined)[] | undefined
+): RoadObstacle[] {
+  if (!cellOwners) return [];
+  const radius = MICRO_HEX_RADIUS - 0.001;
+  const obstacles: RoadObstacle[] = [];
+  for (const cell of MICRO_HEX_CELLS_BY_ID) {
+    const owner = cellOwners[cell.id];
+    if (owner === undefined || owner === 'empty') continue;
+    obstacles.push({
+      cx: cell.cx,
+      cy: cell.cy,
+      minX: cell.cx - radius,
+      maxX: cell.cx + radius,
+      minY: cell.cy - radius,
+      maxY: cell.cy + radius,
+      points: Array.from({ length: 6 }, (_, side) => {
+        const angle = (Math.PI / 180) * (60 * side);
+        return {
+          x: cell.cx + radius * Math.cos(angle),
+          y: cell.cy + radius * Math.sin(angle),
+        };
+      }),
+    });
+  }
+  return obstacles;
+}
+
+function segmentCrossesObstacle(a: RoadPoint, b: RoadPoint, obstacle: RoadObstacle): boolean {
+  if (
+    Math.max(a.x, b.x) < obstacle.minX ||
+    Math.min(a.x, b.x) > obstacle.maxX ||
+    Math.max(a.y, b.y) < obstacle.minY ||
+    Math.min(a.y, b.y) > obstacle.maxY
+  ) {
+    return false;
+  }
+
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  for (let i = 0; i < obstacle.points.length; i++) {
+    const p = obstacle.points[i];
+    const q = obstacle.points[(i + 1) % obstacle.points.length];
+    const ex = q.x - p.x;
+    const ey = q.y - p.y;
+    const centerValue = ex * (obstacle.cy - p.y) - ey * (obstacle.cx - p.x);
+    const aValue = ex * (a.y - p.y) - ey * (a.x - p.x);
+    const delta = ex * dy - ey * dx;
+    const clipP = centerValue >= 0 ? -delta : delta;
+    const clipQ = centerValue >= 0 ? aValue : -aValue;
+
+    if (Math.abs(clipP) < 1e-12) {
+      if (clipQ < 0) return false;
+      continue;
+    }
+    const r = clipQ / clipP;
+    if (clipP < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+  }
+  return t1 - t0 > 1e-7;
+}
+
+function pointInObstacle(point: RoadPoint, obstacle: RoadObstacle): boolean {
+  for (let i = 0; i < obstacle.points.length; i++) {
+    const p = obstacle.points[i];
+    const q = obstacle.points[(i + 1) % obstacle.points.length];
+    const ex = q.x - p.x;
+    const ey = q.y - p.y;
+    const centerValue = ex * (obstacle.cy - p.y) - ey * (obstacle.cx - p.x);
+    const value = ex * (point.y - p.y) - ey * (point.x - p.x);
+    if (centerValue * value < -1e-7) return false;
+  }
+  return true;
+}
+
+function segmentIsClear(
+  a: RoadPoint,
+  b: RoadPoint,
+  obstacles: readonly RoadObstacle[]
+): boolean {
+  return obstacles.every((obstacle) => !segmentCrossesObstacle(a, b, obstacle));
+}
+
+function smoothRoadPoints(
+  points: readonly RoadPoint[],
+  obstacles: readonly RoadObstacle[]
+): RoadPoint[] {
+  if (points.length < 3) return points.map((point) => ({ ...point }));
+  if (obstacles.length === 0) {
+    return [{ ...points[0] }, { ...points[points.length - 1] }];
+  }
+  const result: RoadPoint[] = [{ ...points[0] }];
+  let anchor = 0;
+  while (anchor < points.length - 1) {
+    let next = anchor + 1;
+    for (let candidate = points.length - 1; candidate > anchor + 1; candidate--) {
+      if (segmentIsClear(points[anchor], points[candidate], obstacles)) {
+        next = candidate;
+        break;
+      }
+    }
+    result.push({ ...points[next] });
+    anchor = next;
+  }
+  return result;
+}
+
 export function computeRoadPolylines(
   cellOwners: readonly (string | undefined)[] | undefined,
   connectedDirs: readonly number[]
@@ -372,6 +496,7 @@ export function computeRoadPolylines(
     });
   }
 
+  const obstacles = buildRoadObstacles(cellOwners);
   const boundaryEdge = new Uint8Array(ROAD_EDGES.length);
   for (let ei = 0; ei < ROAD_EDGES.length; ei++) {
     const edge = ROAD_EDGES[ei];
@@ -380,12 +505,14 @@ export function computeRoadPolylines(
     boundaryEdge[ei] = typeA !== typeB ? 1 : 0;
   }
 
-  const result: RoadPolyline[] = [
-    {
+  const useCenterHub = !cellOwners?.[18] || cellOwners[18] === 'empty';
+  const result: RoadPolyline[] = [];
+  if (!useCenterHub) {
+    result.push({
       points: ROAD_RING_POINTS.map((p) => ({ x: p.x, y: p.y })),
       closed: true,
-    },
-  ];
+    });
+  }
 
   for (const dir of dirs) {
     const direction = ROAD_DIRECTIONS[dir];
@@ -395,13 +522,17 @@ export function computeRoadPolylines(
       x: ROAD_VERTICES[id].x,
       y: ROAD_VERTICES[id].y,
     }));
+    if (useCenterHub) rawPoints.unshift({ x: 0, y: 0 });
     const points = simplifyCollinear(rawPoints);
     const last = points[points.length - 1];
     const end = direction.endPoint;
     if (!last || Math.abs(last.x - end.x) > 1e-9 || Math.abs(last.y - end.y) > 1e-9) {
       points.push({ x: end.x, y: end.y });
     }
-    result.push({ points, closed: false });
+    const directionObstacles = obstacles.filter(
+      (obstacle) => !pointInObstacle(direction.endPoint, obstacle)
+    );
+    result.push({ points: smoothRoadPoints(points, directionObstacles), closed: false });
   }
 
   return result;
@@ -642,6 +773,17 @@ function buildRoadHexTierPaths(
   }
   if (highestTier === 0) return {};
 
+  const hasMicroHexes = Boolean(
+    cellOwners && cellOwners.some((owner) => owner !== undefined && owner !== 'empty')
+  );
+  const useCenterHub = hasMicroHexes && (!cellOwners?.[18] || cellOwners[18] === 'empty');
+  if (useCenterHub) {
+    dirsByTier[highestTier] = maskToDirs(tierMasks[0] | tierMasks[1] | tierMasks[2]);
+    for (const tier of [1, 2, 3] as const) {
+      if (tier !== highestTier) dirsByTier[tier] = [];
+    }
+  }
+
   const tiers: Partial<Record<RoadTier, RoadHexTierPaths>> = {};
   for (const tier of [1, 2, 3] as const) {
     const dirs = dirsByTier[tier];
@@ -679,7 +821,7 @@ function getCachedRoadHexPaths(
   return tiers;
 }
 
-interface ParsedRoadEdge {
+export interface ParsedRoadEdge {
   ax: number;
   ay: number;
   bx: number;
@@ -689,7 +831,7 @@ interface ParsedRoadEdge {
   tier: RoadTier;
 }
 
-function parseRoadEdges(roadEdges: Record<string, RoadTier> | undefined): ParsedRoadEdge[] {
+export function parseRoadEdges(roadEdges: Record<string, RoadTier> | undefined): ParsedRoadEdge[] {
   if (!roadEdges) return [];
   const parsed: ParsedRoadEdge[] = [];
   for (const [edgeKey, tier] of Object.entries(roadEdges)) {
@@ -802,6 +944,7 @@ export function drawRoadLayer(
   const z = cam.z;
   const hexScreenWidth = HEX_SIZE * SQRT3 * z;
   const detailed = hexScreenWidth >= ROAD_DETAILED_MIN_HEX_WIDTH_PX;
+  const useLocalRoads = detailed || layouts.size > 0;
   const scale = hexScreenWidth / BUILDING_LAYER_SETTINGS.referenceHexWidthPx;
   const wrapW = wrapWorldWidth(width);
   const underlayPath = new Path2D();
@@ -809,7 +952,7 @@ export function drawRoadLayer(
   const railSleepersPath = new Path2D();
   const railRailsPath = new Path2D();
 
-  if (detailed) {
+  if (useLocalRoads) {
     const connectedHexes = new Set<string>();
     for (const edge of parsedEdges) {
       connectedHexes.add(edge.keyA);
@@ -849,7 +992,7 @@ export function drawRoadLayer(
           const tierData = tiers[tier];
           if (!tierData) continue;
           underlayPath.addPath(tierData.main, matrix);
-          if (tier === 3) {
+          if (tier === 3 && detailed) {
             if (tierData.sleepers) railSleepersPath.addPath(tierData.sleepers, matrix);
             if (tierData.rails) railRailsPath.addPath(tierData.rails, matrix);
           } else {
@@ -860,7 +1003,7 @@ export function drawRoadLayer(
     }
   }
 
-  const endpointOffset = detailed ? ROAD_SITE_APOTHEM * scale : 0;
+  const endpointOffset = useLocalRoads ? ROAD_SITE_APOTHEM * scale : 0;
   for (const edge of parsedEdges) {
     if (!visible.has(edge.keyA) && !visible.has(edge.keyB)) continue;
     const [baseAx, ayWorld] = hexCenter(edge.ax, edge.ay);
