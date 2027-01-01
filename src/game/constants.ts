@@ -678,6 +678,10 @@ export function computeNextCityResourcePrice(params: {
   tradeVol?: number;
   /** Unmet demand (deficit) recorded for this resource during the turn. */
   unmetDemand?: number;
+  /** Part of unmetDemand caused strictly by buyer lack of money; must not raise price. */
+  affordabilityDeficit?: number;
+  /** Explicit physical deficit (private warehouse stock shortage); overrides unmetDemand - affordabilityDeficit. */
+  physicalDeficit?: number;
 }): {
   nextPrice: number;
   targetPrice: number;
@@ -693,11 +697,15 @@ export function computeNextCityResourcePrice(params: {
     avgCons = 0,
     tradeVol,
     unmetDemand = 0,
+    affordabilityDeficit = 0,
   } = params;
   const base = getResourceMarketPrice(getPhysicalResourceCategory(resource), resource);
   const current = clampResourcePrice(base, currentPrice > 0 ? currentPrice : base);
 
-  const deficit = Math.max(0, unmetDemand);
+  const deficit =
+    params.physicalDeficit !== undefined
+      ? Math.max(0, params.physicalDeficit)
+      : Math.max(0, unmetDemand - Math.max(0, affordabilityDeficit));
   const effectiveCons = localCons + deficit;
   const noFlow = localProd <= 0.01 && effectiveCons <= 0.01;
   const frozen =
@@ -1797,6 +1805,8 @@ export const SUBSISTENCE_BASE_INCOME_CENTS_PER_1K = 1000;
 export const SUBSISTENCE_CAPACITY_PER_RUIN_UNIT = 1;
 /** Share of basic food/water minimum covered directly by each subsistence-covered unemployed person (0..1). */
 export const SUBSISTENCE_SURVIVAL_COVERAGE = 0.6;
+/** Share of this turn's recycler credits extraction paid as tiny ruin-credit income to residents (0..1). */
+export const SUBSISTENCE_CREDITS_RECYCLER_SHARE = 0.1;
 /** Share of free unemployed workers (beyond subsistence coverage) engaged in cottage/handicraft production. */
 export const COTTAGE_FREE_UNEMPLOYED_LABOR_SHARE = 0.5;
 /** Cottage/handicraft goods output per engaged worker per turn (lower than consumer_goods_factory labor efficiency). */
@@ -2169,6 +2179,10 @@ export function computeNextCityResourcePriceCents(params: {
   tradeVol?: number;
   /** Unmet demand (deficit) recorded for this resource during the turn. */
   unmetDemand?: number;
+  /** Part of unmetDemand caused strictly by buyer lack of money; must not raise price. */
+  affordabilityDeficit?: number;
+  /** Explicit physical deficit (private warehouse stock shortage); overrides unmetDemand - affordabilityDeficit. */
+  physicalDeficit?: number;
 }): {
   nextPriceCents: number;
   targetPriceCents: number;
@@ -2181,7 +2195,11 @@ export function computeNextCityResourcePriceCents(params: {
 
   const incoming = params.incomingStock ?? 0;
   const avgCons = params.avgCons ?? 0;
-  const deficit = Math.max(0, params.unmetDemand ?? 0);
+  const affordability = Math.max(0, params.affordabilityDeficit ?? 0);
+  const deficit =
+    params.physicalDeficit !== undefined
+      ? Math.max(0, params.physicalDeficit)
+      : Math.max(0, (params.unmetDemand ?? 0) - affordability);
   const effectiveCons = params.localCons + deficit;
   const noFlow = params.localProd <= 0.01 && effectiveCons <= 0.01;
   const frozen =

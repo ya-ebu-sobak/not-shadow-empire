@@ -452,6 +452,8 @@ export interface CityDemographics {
   affordabilityDeaths?: number;
   foodPhysicalDeficit?: number;
   foodAffordabilityDeficit?: number;
+  waterPhysicalDeficit?: number;
+  waterAffordabilityDeficit?: number;
   migrationIn: number;
   netChange: number;
 }

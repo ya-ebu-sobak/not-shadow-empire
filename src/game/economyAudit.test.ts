@@ -35,6 +35,8 @@ import {
   STARTING_SURVIVAL_MIN_RATIO,
   SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
   SUBSISTENCE_CAPACITY_PER_RUIN_UNIT,
+  SUBSISTENCE_CREDITS_RECYCLER_SHARE,
+  SUBSISTENCE_SURVIVAL_COVERAGE,
   TERRAIN_MOVE_COST,
   BASE_CITY_HOUSING_CAP,
   VILLAGE_BUY_ALLOWLIST,
@@ -3144,12 +3146,15 @@ test('subsistenceCovered unemployed are excluded from market consumption, state_
     }
     const cityTile = state.tiles[city.y * state.width + city.x];
     if (ruinsSteel > 0) {
+      // Keep total subsistence capacity equal to `ruinsSteel` while seeding real
+      // ruins food/water reserves so subsistence-covered workers can actually eat
+      // and drink directly from ruins.
       cityTile.ruins = {
-        steel: ruinsSteel,
+        steel: Math.max(0, ruinsSteel - 40),
         fuel: 0,
         rare: 0,
-        water: 0,
-        food: 0,
+        water: 20,
+        food: 20,
         hitech: 0,
         credits: 0,
         creditsCents: 0,
@@ -5391,12 +5396,12 @@ test('cottage goods production uses free unemployed labor, one market input, and
     steel: 3000,
     fuel: 0,
     rare: 0,
-    water: 0,
-    food: 0,
+    water: 20,
+    food: 20,
     hitech: 0,
     credits: 0,
     creditsCents: 0,
-    maxTotal: 3000,
+    maxTotal: 3040,
   };
   syncCityLegacyMirrors(city);
   setPrivateStockTotal(city, 'food', 1000);
@@ -13665,4 +13670,420 @@ test('regression: micro steel rounding (0.03-0.1) does not block private expansi
   });
   assert.equal(realShortage.cause, 'private_partial_steel');
   assert.equal(realShortage.missingSteel, 15);
+});
+
+test('subsistenceCovered consumes base food/water directly from ruins, shrinks proportionally on shortage, and conserves money', () => {
+  const setupSubsistence = (seed: number, ruinsFood: number, ruinsWater: number) => {
+    const state = makeStartedTestState(seed);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.villages = [];
+    state.units = [];
+    state.assets = [];
+    state.treasuryCents[faction] = 0;
+    city.policy.stateEssentialSupplyEnabled = false;
+    city.policy.stateEssentialSupplySharePct = 0;
+    for (const t of state.tiles) {
+      if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+    }
+    const tile = state.tiles[city.y * state.width + city.x];
+    tile.ruins = {
+      steel: 10000,
+      iron: 0,
+      fuel: 0,
+      rare: 0,
+      water: ruinsWater,
+      food: ruinsFood,
+      hitech: 0,
+      credits: 0,
+      creditsCents: 0,
+      maxTotal: 10000 + ruinsFood + ruinsWater,
+    };
+    const cls = ensureCityClasses(city);
+    cls.workers.pop = 10000;
+    cls.workers.walletCents = 1_000_000;
+    cls.workers.investPoolCents = 0;
+    cls.workers.spendRate = 0;
+    cls.specialists.pop = 0;
+    cls.specialists.walletCents = 0;
+    cls.specialists.investPoolCents = 0;
+    cls.elites.pop = 0;
+    cls.elites.walletCents = 0;
+    cls.elites.investPoolCents = 0;
+    city.pop = 10000;
+    syncCityLegacyMirrors(city);
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    setPrivateStockTotal(city, 'food', 1000);
+    setPrivateStockTotal(city, 'water', 1000);
+    syncDisplayCreditsFromCents(state);
+    return { state, city, tile, cls };
+  };
+
+  const full = setupSubsistence(2101, 50, 50);
+  const fullLedger: MoneyTransferRecord[] = [];
+  const fullSum = runCityPropertyTurn(full.state, full.city, {
+    allowAIExpansion: false,
+    ledger: fullLedger,
+  });
+  const expectedCovered = Math.round(10000 * WORKFORCE_PARTICIPATION);
+  const needFood = expectedCovered * 2.0 * SUBSISTENCE_SURVIVAL_COVERAGE / 1000;
+  const needWater = expectedCovered * 1.0 * SUBSISTENCE_SURVIVAL_COVERAGE / 1000;
+  assert.equal(fullSum.subsistenceCovered, expectedCovered);
+  assert.equal(fullSum.driftCents, 0, 'direct ruins subsistence must keep money drift at 0');
+  assert.ok(
+    Math.abs(fullSum.subsistenceFoodConsumed! - needFood) < 1e-6,
+    `expected ${needFood} food consumed from ruins, got ${fullSum.subsistenceFoodConsumed}`
+  );
+  assert.ok(
+    Math.abs(fullSum.subsistenceWaterConsumed! - needWater) < 1e-6,
+    `expected ${needWater} water consumed from ruins, got ${fullSum.subsistenceWaterConsumed}`
+  );
+  assert.ok(Math.abs(full.tile.ruins!.food - (50 - needFood)) < 1e-6, 'ruins food reserve must be written off');
+  assert.ok(Math.abs(full.tile.ruins!.water - (50 - needWater)) < 1e-6, 'ruins water reserve must be written off');
+  // Subsistence food/water never enter the market; only market dependents buy warehouse stock.
+  const dependentsNeedFood = (10000 - expectedCovered) / 1000 * 2.0;
+  const dependentsNeedWater = (10000 - expectedCovered) / 1000 * 1.0;
+  assert.ok(
+    Math.abs(getWarehouseTotal(full.city, 'food', 'total') - (1000 - dependentsNeedFood)) < 1e-4,
+    'market food stock must only pay for non-subsistence dependents'
+  );
+  assert.ok(
+    Math.abs(getWarehouseTotal(full.city, 'water', 'total') - (1000 - dependentsNeedWater)) < 1e-4,
+    'market water stock must only pay for non-subsistence dependents'
+  );
+  // Workers' wallet must not pay for the covered base basket (only ~28% market dependents).
+  const fullBasketCostUpper =
+    10 * 2.0 * getCityMarketPriceCents(full.city, 'food') +
+    10 * 1.0 * getCityMarketPriceCents(full.city, 'water') +
+    10 * CIV_TIER_META[full.city.civTier ?? 0].fuelPer1k * 20_000;
+  assert.ok(
+    full.cls.workers.lastBaseConsumptionCents > 0 &&
+      full.cls.workers.lastBaseConsumptionCents < fullBasketCostUpper * 0.5,
+    'workers wallet must not be charged for subsistence-covered share of base consumption'
+  );
+
+  // Shortage: food covers only half of candidate need -> coverage shrinks exactly proportionally.
+  const shortage = setupSubsistence(2102, needFood / 2, 100);
+  const shortageSum = runCityPropertyTurn(shortage.state, shortage.city, { allowAIExpansion: false });
+  const expectedHalf = Math.floor(expectedCovered / 2);
+  assert.equal(shortageSum.subsistenceCovered, expectedHalf);
+  assert.equal(shortageSum.driftCents, 0);
+  assert.ok(Math.abs(shortageSum.subsistenceFoodConsumed! - needFood / 2) < 1e-6);
+  assert.ok(Math.abs(shortageSum.subsistenceWaterConsumed! - needWater / 2) < 1e-6);
+  assert.ok(shortage.tile.ruins!.food < 1e-6, 'insufficient ruins food must be fully consumed without going negative');
+  assert.ok(
+    Math.abs(shortage.tile.ruins!.water - (100 - needWater / 2)) < 1e-6,
+    'ruins water consumption must scale with reduced subsistenceCovered'
+  );
+});
+
+test('subsistence trickle credits equal 10% of recycler credit production and conserve money', () => {
+  const state = makeStartedTestState(2103);
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  const tile = state.tiles[city.y * state.width + city.x];
+  tile.ruins = {
+    steel: 10000,
+    iron: 0,
+    fuel: 0,
+    rare: 0,
+    water: 50,
+    food: 50,
+    hitech: 0,
+    credits: 5000,
+    creditsCents: 500000,
+    maxTotal: 15100,
+  };
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 10000;
+  cls.workers.walletCents = 0;
+  cls.workers.investPoolCents = 0;
+  cls.workers.spendRate = 0;
+  cls.specialists.pop = 0;
+  cls.specialists.walletCents = 0;
+  cls.specialists.investPoolCents = 0;
+  cls.elites.pop = 0;
+  cls.elites.walletCents = 0;
+  cls.elites.investPoolCents = 0;
+  city.pop = 10000;
+  syncCityLegacyMirrors(city);
+  const cityKey = hexKey(city.x, city.y);
+  state.assets = [
+    {
+      id: 'subsidy-credit-recycler',
+      cityId: city.id,
+      hexId: cityKey,
+      sector: 'recycler',
+      units: 10,
+      hardCap: 50,
+      builtTurn: 1,
+      cashCents: 500_000,
+      investmentBufferCents: 0,
+      equityCents: { state: 0, workers: 0, specialists: 0, elites: 100_000 },
+      lossStreak: 0,
+    },
+  ];
+  syncDisplayCreditsFromCents(state);
+  const worldBefore = sumAllMoneyCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, { allowAIExpansion: false, ledger });
+  const recyclerCreditsCents = ledger
+    .filter((t) => t.reason.startsWith('ruins_credits:subsidy-credit-recycler:'))
+    .reduce((s, t) => s + t.amountCents, 0);
+  assert.ok(recyclerCreditsCents > 0, 'precondition: recycler must extract some ancient credits');
+  const subsPayments = ledger.filter((t) => t.reason.startsWith('ruins_credits:subsistence:'));
+  assert.equal(subsPayments.length, 1, 'one tiny subsistence credit payout expected');
+  const expectedTrickle = Math.round(recyclerCreditsCents * SUBSISTENCE_CREDITS_RECYCLER_SHARE);
+  assert.ok(expectedTrickle > 0);
+  assert.equal(subsPayments[0].amountCents, expectedTrickle);
+  assert.equal(subsPayments[0].to, `wallet:workers:${city.id}`);
+  assert.equal(summary.subsistenceCreditsCents, expectedTrickle);
+  const expectedCreditsCentsAfter = 500000 - recyclerCreditsCents - expectedTrickle;
+  assert.ok(
+    Math.abs(Math.trunc(tile.ruins!.creditsCents ?? 0) - expectedCreditsCentsAfter) <= 1,
+    `ruins credits stock must be written off by both recycler and subsistence payouts`
+  );
+  assert.equal(summary.driftCents, 0, 'subsistence credit trickle must preserve city drift=0');
+  assert.equal(
+    sumAllMoneyCents(state) - summary.salvagedCreditsCents,
+    worldBefore,
+    'only ruins salvage inflow may increase money supply'
+  );
+});
+
+test('class unable to pay base consumption gets zero extra consumption, no savings sweep, and no private investment/co_invest', () => {
+  const state = makeStartedTestState(2104);
+  state.turn = 12;
+  const faction = state.currentFaction;
+  const city = state.cities.find((c) => c.owner === faction)!;
+  state.villages = [];
+  state.units = [];
+  state.assetConstructions = [];
+  state.pendingAssetOrders = [];
+  for (const t of state.tiles) {
+    if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+  }
+  city.pop = 12000;
+  city.civTier = 1;
+  const cls = ensureCityClasses(city);
+  cls.workers.pop = 10000;
+  cls.workers.walletCents = 0; // cannot pay base consumption this turn
+  cls.workers.investPoolCents = 2_000_000;
+  cls.workers.spendRate = 0.5;
+  cls.specialists.pop = 1000;
+  cls.specialists.walletCents = 5_000_000;
+  cls.specialists.investPoolCents = 0;
+  cls.specialists.spendRate = 0;
+  cls.elites.pop = 1000;
+  cls.elites.walletCents = 5_000_000;
+  cls.elites.investPoolCents = 10_000;
+  cls.elites.spendRate = 0;
+  syncCityLegacyMirrors(city);
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    setPublicStock(city, rk, 0);
+    setPrivateStockTotal(city, rk, 0);
+  }
+  setPublicStock(city, 'food', 1000);
+  setPublicStock(city, 'water', 1000);
+  const cityKey = hexKey(city.x, city.y);
+  state.assets = [
+    {
+      id: 'blocked-worker-income',
+      cityId: city.id,
+      hexId: cityKey,
+      sector: 'farm',
+      units: 10,
+      hardCap: 100,
+      builtTurn: 1,
+      cashCents: 5_000_000,
+      investmentBufferCents: 0,
+      investmentBufferByOwnerCents: { state: 0, workers: 0, specialists: 0, elites: 0 },
+      equityCents: { state: 0, workers: 100_000, specialists: 0, elites: 0 },
+      lossStreak: 0,
+      lastRevenueCents: 100_000,
+      lastOperatingCostCents: 1_000,
+    },
+  ];
+  const cWorker = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'solar_panel',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 200,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'workers',
+    totalCreditsCents: 50_000,
+    requiredSteelUnits: 0,
+    requiredHitechUnits: 0,
+  });
+  cWorker.downPaymentDone = true;
+  const cElites = createAssetConstruction(state, {
+    cityId: city.id,
+    faction,
+    origin: 'private_ai',
+    kind: 'open',
+    sector: 'solar_panel',
+    hexId: null,
+    x: city.x,
+    y: city.y,
+    hardCap: 200,
+    targetUnits: 1,
+    baseUnits: 0,
+    reserveRatio: 1,
+    owner: 'elites',
+    totalCreditsCents: 50_000,
+    requiredSteelUnits: 0,
+    requiredHitechUnits: 0,
+  });
+  cElites.downPaymentDone = true;
+  syncDisplayCreditsFromCents(state);
+  const ledger: MoneyTransferRecord[] = [];
+  const summary = runCityPropertyTurn(state, city, {
+    allowAIExpansion: true,
+    allowStateInvestment: false,
+    ledger,
+  });
+  assert.equal(summary.driftCents, 0, 'hard base-affordability block must preserve drift=0');
+  assert.equal(cls.workers.lastExtraConsumptionCents, 0, 'unaffordable base must force extraConsumption=0');
+  assert.equal(
+    ledger.some((t) => t.reason === 'savings:workers' || t.reason === 'reinvest:workers'),
+    false,
+    'unaffordable class must not transfer savings or reinvest into investPool'
+  );
+  assert.ok(
+    cls.workers.lastWagesCents + cls.workers.lastDividendsCents > 0,
+    'precondition: workers receive income later in the turn so savings would otherwise sweep'
+  );
+  assert.equal(
+    ledger.some(
+      (t) =>
+        t.from.startsWith('investPool:workers') ||
+        (t.reason.startsWith('co_invest:') && t.reason.includes(':workers'))
+    ),
+    false,
+    'unaffordable class must not make new private investments or co_invest'
+  );
+  const workerConstruction = state.assetConstructions!.find((c) => c.id === cWorker.id)!;
+  assert.equal(workerConstruction.progressBps, 0, 'blocked class construction must not advance');
+  assert.equal(workerConstruction.paidCreditsCents, 0);
+  assert.equal(cls.workers.investPoolCents >= 2_000_000, true);
+});
+
+test('pricing ignores affordability deficit and reacts only to real private-warehouse physical shortage', () => {
+  const baseFood = getBaseMarketPriceCents('food');
+  const affordOnly = computeNextCityResourcePriceCents({
+    resource: 'food',
+    currentPriceCents: baseFood,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    avgCons: 0,
+    tradeVol: 1,
+    unmetDemand: 6,
+    affordabilityDeficit: 6,
+  });
+  assert.ok(affordOnly.nextPriceCents <= baseFood, 'affordability-only deficit must not raise price');
+  assert.notEqual(affordOnly.pressure, 'deficit');
+
+  const physical = computeNextCityResourcePriceCents({
+    resource: 'food',
+    currentPriceCents: baseFood,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    avgCons: 0,
+    tradeVol: 0,
+    unmetDemand: 6,
+    affordabilityDeficit: 0,
+  });
+  assert.ok(physical.nextPriceCents > baseFood, 'physical deficit must raise price');
+  assert.equal(physical.pressure, 'deficit');
+
+  const explicitPhysical = computeNextCityResourcePriceCents({
+    resource: 'food',
+    currentPriceCents: baseFood,
+    localProd: 0,
+    localCons: 0,
+    localStock: 0,
+    avgCons: 0,
+    tradeVol: 0,
+    unmetDemand: 6,
+    affordabilityDeficit: 6,
+    physicalDeficit: 6,
+  });
+  assert.ok(explicitPhysical.nextPriceCents > baseFood, 'explicit physical deficit must still raise price');
+
+  const setupPricingScenario = (seed: number, privateFood: number, publicFood: number, wallet: number) => {
+    const state = makeStartedTestState(seed);
+    const faction = state.currentFaction;
+    const city = state.cities.find((c) => c.owner === faction)!;
+    state.villages = [];
+    state.units = [];
+    state.assets = [];
+    state.treasuryCents[faction] = 0;
+    city.policy.stateEssentialSupplyEnabled = false;
+    city.policy.stateEssentialSupplySharePct = 0;
+    for (const t of state.tiles) {
+      if (t.regionCityId === city.id || (t.x === city.x && t.y === city.y)) t.ruins = null;
+    }
+    const cls = ensureCityClasses(city);
+    cls.workers.pop = 10000;
+    cls.workers.walletCents = wallet;
+    cls.workers.investPoolCents = 0;
+    cls.workers.spendRate = 0;
+    cls.specialists.pop = 0;
+    cls.specialists.walletCents = 0;
+    cls.specialists.investPoolCents = 0;
+    cls.elites.pop = 0;
+    cls.elites.walletCents = 0;
+    cls.elites.investPoolCents = 0;
+    syncCityLegacyMirrors(city);
+    for (const rk of PHYSICAL_RESOURCE_KEYS) {
+      setPublicStock(city, rk, 0);
+      setPrivateStockTotal(city, rk, 0);
+    }
+    setPrivateStockTotal(city, 'food', privateFood);
+    setPublicStock(city, 'food', publicFood);
+    setPrivateStockTotal(city, 'water', 10000);
+    city.marketPricesCents = { ...(city.marketPricesCents ?? {}), food: baseFood };
+    city.marketPrices = { ...(city.marketPrices ?? {}), food: baseFood / 100 };
+    city.marketStats = {};
+    city.avgConsumption = { ...(city.avgConsumption ?? {}), food: 0 };
+    syncDisplayCreditsFromCents(state);
+    return { state, city };
+  };
+
+  // Cash-poor buyers + ample private stock: affordability deficit exists, but price must not rise.
+  const cashPoor = setupPricingScenario(2105, 10000, 0, 0);
+  const poorSum = runCityPropertyTurn(cashPoor.state, cashPoor.city, { allowAIExpansion: false });
+  assert.equal(poorSum.driftCents, 0);
+  assert.ok(poorSum.foodAffordabilityDeficit > 0, 'precondition: cash-poor buyers create affordability deficit');
+  assert.equal(poorSum.foodPhysicalDeficit, 0, 'precondition: private stock physically covers demand');
+  assert.ok(
+    getCityMarketPriceCents(cashPoor.city, 'food') <= baseFood,
+    'affordability deficit must not push food price up'
+  );
+
+  // Private warehouse physically empty even though public stock exists: price must rise.
+  const privateEmpty = setupPricingScenario(2106, 0, 1000, 1_000_000);
+  const emptySum = runCityPropertyTurn(privateEmpty.state, privateEmpty.city, { allowAIExpansion: false });
+  assert.equal(emptySum.driftCents, 0);
+  assert.ok(
+    getCityMarketPriceCents(privateEmpty.city, 'food') > baseFood,
+    'real private-warehouse physical shortage must raise price'
+  );
 });

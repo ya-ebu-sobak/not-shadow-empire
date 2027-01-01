@@ -5731,6 +5731,12 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
       const localStock = getWarehouseTotal(c, key, 'total');
       const tradableStock = getCityPricingStock(state, c, key);
       const unmetDemand = c.logisticsStats?.deficits?.[key] ?? 0;
+      const affordabilityDeficit =
+        key === 'food'
+          ? Math.max(0, c.demographics?.foodAffordabilityDeficit ?? 0)
+          : key === 'water'
+            ? Math.max(0, c.demographics?.waterAffordabilityDeficit ?? 0)
+            : 0;
       const incomingStock = inbound[key] ?? 0;
       const avgCons = c.avgConsumption?.[key] ?? 0;
 
@@ -5743,6 +5749,7 @@ export function recalculateCityMarketPrices(state: GameState, faction: number): 
         incomingStock,
         avgCons,
         unmetDemand,
+        affordabilityDeficit,
       });
 
       c.marketPrices![key] = nextPrice;

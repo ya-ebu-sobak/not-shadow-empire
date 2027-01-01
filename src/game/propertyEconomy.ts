@@ -76,6 +76,7 @@ import {
   STARTING_SURVIVAL_MIN_RATIO,
   STARTING_SURVIVAL_TARGET_RATIO,
   SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
+  SUBSISTENCE_CREDITS_RECYCLER_SHARE,
   SUBSISTENCE_SURVIVAL_COVERAGE,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_DEMAND_PER_1K,
@@ -1697,24 +1698,16 @@ export function getCityTradableStock(
 }
 
 /**
- * Stock used for local market price/pressure signals. Essential food/water can
- * always be distributed through emergency state rations even when the state
- * sale flag is off, so their total physical reserve (state + private) is the
- * real available supply; other resources use tradable stock only.
+ * Stock used for local market price/pressure signals. Pricing reacts only to
+ * real physical goods available on the private market warehouse; locked state
+ * reserves and affordability-driven unmet demand must never distort prices.
  */
 export function getCityPricingStock(
-  state: Pick<GameState, 'autoTradeRules'> | undefined,
+  _state: Pick<GameState, 'autoTradeRules'> | undefined,
   city: City,
   resource: PhysicalResourceKey
 ): number {
-  const tradable = getCityTradableStock(state, city, resource);
-  if ((resource === 'food' || resource === 'water') && city.owner >= 0) {
-    const total = Math.max(tradable, getWarehouseTotal(city, resource, 'total'));
-    // Only treat the total reserve as market supply when the locked state share
-    // dominates the tradable market (real overstock, not ordinary state holding).
-    if (total > tradable * 2 + 1e-6) return total;
-  }
-  return tradable;
+  return Math.max(0, getWarehouseTotal(city, resource, 'privateTotal'));
 }
 
 /**
@@ -4217,6 +4210,75 @@ export function getRuinsRemaining(tile: HexTile | undefined): number {
   );
 }
 
+/** Deterministic list of ruin-bearing tiles belonging to a city region (city hex included). */
+function getCityRegionRuinsTiles(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y'>
+): HexTile[] {
+  const out: HexTile[] = [];
+  for (const tile of state.tiles) {
+    if (tile.regionCityId !== city.id && !(tile.x === city.x && tile.y === city.y)) continue;
+    if (!tile.ruins) continue;
+    out.push(tile);
+  }
+  return out;
+}
+
+/** Write off `amount` display units of food/water directly from city-region ruins reserves. */
+function consumeRuinResourceDirectly(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y'>,
+  resource: 'food' | 'water',
+  amount: number
+): number {
+  let remaining = Math.max(0, Number.isFinite(amount) ? amount : 0);
+  if (remaining <= 1e-9) return 0;
+  let consumed = 0;
+  for (const tile of getCityRegionRuinsTiles(state, city)) {
+    if (remaining <= 1e-9) break;
+    const r = tile.ruins;
+    if (!r) continue;
+    const avail = Math.max(0, r[resource] ?? 0);
+    if (avail <= 1e-9) continue;
+    const take = Math.min(avail, remaining);
+    r[resource] = Math.max(0, avail - take);
+    remaining = Math.max(0, remaining - take);
+    consumed += take;
+    syncTileRuinsTerrain(tile);
+  }
+  return consumed;
+}
+
+/** Write off `amountCents` of ancient credits directly from city-region ruins reserves. */
+function consumeRuinCreditsDirectly(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y'>,
+  amountCents: number
+): { consumedCents: number; sourceHexId: string | null } {
+  let remaining = Math.max(0, Math.trunc(Number.isFinite(amountCents) ? amountCents : 0));
+  if (remaining <= 0) return { consumedCents: 0, sourceHexId: null };
+  let consumedCents = 0;
+  let sourceHexId: string | null = null;
+  for (const tile of getCityRegionRuinsTiles(state, city)) {
+    if (remaining <= 0) break;
+    const r = tile.ruins;
+    if (!r) continue;
+    const prevCreditsCents = Math.max(
+      0,
+      Math.trunc(r.creditsCents ?? Math.round((r.credits ?? 0) * 100))
+    );
+    if (prevCreditsCents <= 0) continue;
+    const take = Math.min(prevCreditsCents, remaining);
+    r.creditsCents = Math.max(0, prevCreditsCents - take);
+    r.credits = fromCents(r.creditsCents);
+    remaining -= take;
+    consumedCents += take;
+    if (!sourceHexId) sourceHexId = hexKey(tile.x, tile.y);
+    syncTileRuinsTerrain(tile);
+  }
+  return { consumedCents, sourceHexId };
+}
+
 export function computeRecyclerOutputFactors(
   city: City | undefined,
   openingPricesCents?: Partial<Record<PhysicalResourceKey, number>>
@@ -5176,6 +5238,11 @@ export interface CityTurnSummary {
   marketWorkers?: number;
   subsistenceWageCents?: number;
   workerWageFloorCents?: number;
+  /** Base food/water written off directly from ruins reserves for subsistence-covered workers. */
+  subsistenceFoodConsumed?: number;
+  subsistenceWaterConsumed?: number;
+  /** Tiny ruin-credit income paid directly to residents (cents). */
+  subsistenceCreditsCents?: number;
   /** Cottage/handicraft household production (unemployed labor, no asset, no investPool funding). */
   cottageWorkers?: number;
   cottageInputResource?: 'iron' | 'rare' | null;
@@ -5514,6 +5581,7 @@ export function runCityPropertyTurn(
   const riverSet = new Set(state.riverEdges);
   const moneyBefore = isNeutral ? sumCityMoneyCents(state, city.id) : sumAllMoneyCents(state);
   let villageNetInflowCents = 0;
+  let recyclerCreditsProducedCents = 0;
 
   const summary: CityTurnSummary = {
     cityId: city.id,
@@ -5573,6 +5641,9 @@ export function runCityPropertyTurn(
     villageTradeSellCents: 0,
     villageTradeVolume: 0,
     salvagedCreditsCents: 0,
+    subsistenceFoodConsumed: 0,
+    subsistenceWaterConsumed: 0,
+    subsistenceCreditsCents: 0,
     assetsClosed: 0,
     anyLossDownsized: false,
     assetsExpanded: 0,
@@ -7909,6 +7980,7 @@ export function runCityPropertyTurn(
       }
       const effUnits = a.units * laborRatio * enRatio * lisEff * (1 + adjBonus);
       const ext = computeRecyclerExtractionInRadius(recTiles, effUnits, openingRecyclerFactors);
+      recyclerCreditsProducedCents += Math.max(0, ext.creditsOutCents);
       output = ext.totalDepleted;
       if (output > 0 || Object.keys(ext.produced).length > 0 || ext.creditsOutCents > 0) {
         for (const tileDep of ext.perTile) {
@@ -8226,11 +8298,20 @@ export function runCityPropertyTurn(
     cityId: city.id,
     classKey: ck,
   });
+  const privateStockBeforeMarketConsumption: Partial<Record<PhysicalResourceKey, number>> = {};
+  for (const rk of PHYSICAL_RESOURCE_KEYS) {
+    privateStockBeforeMarketConsumption[rk] = Math.max(
+      0,
+      getWarehouseTotal(city, rk, 'privateTotal')
+    );
+  }
 
   // Biome-agnostic informal/subsistence sector: exclude unemployed workers within
   // subsistenceCapacity from market consumption (food, water, timber/coal, fuel),
   // worker wallet deductions, and treasury state_essential_supply payouts.
-  // No money is minted and no warehouse stock is touched for subsistenceCovered.
+  // Covered workers eat/drink directly from city-region ruins reserves (never enter
+  // the market warehouse); if ruins food/water are insufficient, coverage shrinks
+  // proportionally so consumption can never exceed the physical remainder.
   const totalWorkers = Math.max(0, Math.round(cityClasses.workers?.pop ?? city.pop));
   const specPop = Math.max(0, Math.round(cityClasses.specialists?.pop ?? 0));
   const elitesPop = Math.max(0, Math.round(cityClasses.elites?.pop ?? 0));
@@ -8256,12 +8337,93 @@ export function runCityPropertyTurn(
     Number.isFinite(city.subsistenceBaseIncomeCentsPer1k)
       ? Math.max(0, Math.round(city.subsistenceBaseIncomeCentsPer1k))
       : SUBSISTENCE_BASE_INCOME_CENTS_PER_1K;
-  const subsistenceCovered = Math.min(unemployedWorkers, preSubsistenceCapacity);
+  const subsistenceCandidate = Math.min(unemployedWorkers, preSubsistenceCapacity);
+  const subsistenceBaseFoodNeedPerCovered =
+    (2.0 * CLASS_BASKET_MULT.workers.food * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000;
+  const subsistenceBaseWaterNeedPerCovered =
+    (1.0 * CLASS_BASKET_MULT.workers.water * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000;
+  let ruinsFoodAvailable = 0;
+  let ruinsWaterAvailable = 0;
+  for (const tile of getCityRegionRuinsTiles(state, city)) {
+    ruinsFoodAvailable += Math.max(0, tile.ruins?.food ?? 0);
+    ruinsWaterAvailable += Math.max(0, tile.ruins?.water ?? 0);
+  }
+  const subsistenceFoodNeed = subsistenceCandidate * subsistenceBaseFoodNeedPerCovered;
+  const subsistenceWaterNeed = subsistenceCandidate * subsistenceBaseWaterNeedPerCovered;
+  let subsistenceResourceRatio = 1;
+  if (subsistenceCandidate > 0) {
+    if (subsistenceFoodNeed > 1e-9) {
+      subsistenceResourceRatio = Math.min(
+        subsistenceResourceRatio,
+        Math.max(0, ruinsFoodAvailable) / subsistenceFoodNeed
+      );
+    }
+    if (subsistenceWaterNeed > 1e-9) {
+      subsistenceResourceRatio = Math.min(
+        subsistenceResourceRatio,
+        Math.max(0, ruinsWaterAvailable) / subsistenceWaterNeed
+      );
+    }
+    subsistenceResourceRatio = Math.max(0, Math.min(1, subsistenceResourceRatio));
+  }
+  const subsistenceCovered =
+    subsistenceCandidate > 0
+      ? Math.max(0, Math.min(subsistenceCandidate, Math.floor(subsistenceCandidate * subsistenceResourceRatio + 1e-9)))
+      : 0;
+  const subsistenceFoodConsumed = consumeRuinResourceDirectly(
+    state,
+    city,
+    'food',
+    subsistenceCovered * subsistenceBaseFoodNeedPerCovered
+  );
+  const subsistenceWaterConsumed = consumeRuinResourceDirectly(
+    state,
+    city,
+    'water',
+    subsistenceCovered * subsistenceBaseWaterNeedPerCovered
+  );
+  summary.subsistenceFoodConsumed = subsistenceFoodConsumed;
+  summary.subsistenceWaterConsumed = subsistenceWaterConsumed;
   const marketWorkers = Math.max(0, workersPopForSub - subsistenceCovered);
   city.subsistenceCovered = subsistenceCovered;
   city.marketWorkers = marketWorkers;
   summary.subsistenceCovered = subsistenceCovered;
   summary.marketWorkers = marketWorkers;
+
+  // Tiny trickle of ancient credits from ruins to the people: strictly 10% of
+  // this turn's recycler credits extraction, written off from the same ruins
+  // reserves and credited to the workers' living wallet (zero internal drift;
+  // ruins inflow is accounted in salvagedCreditsCents).
+  const subsistenceCreditAskCents = Math.max(
+    0,
+    Math.round(recyclerCreditsProducedCents * SUBSISTENCE_CREDITS_RECYCLER_SHARE)
+  );
+  if (subsistenceCreditAskCents > 0 && city.pop > 0) {
+    const creditWithdrawal = consumeRuinCreditsDirectly(state, city, subsistenceCreditAskCents);
+    const recipientClass: SocialClassKey | null =
+      cityClasses.workers && (cityClasses.workers.pop ?? 0) > 0
+        ? 'workers'
+        : primaryClassKey;
+    if (
+      creditWithdrawal.consumedCents > 0 &&
+      recipientClass &&
+      cityClasses[recipientClass]
+    ) {
+      const credited = creditFromRuinsCents(
+        state,
+        classWalletRef(recipientClass),
+        creditWithdrawal.consumedCents,
+        creditWithdrawal.sourceHexId ?? hexKey(city.x, city.y),
+        `ruins_credits:subsistence:${city.id}:${recipientClass}`,
+        ledger
+      );
+      if (credited > 0) {
+        summary.salvagedCreditsCents += credited;
+        summary.subsistenceCreditsCents = (summary.subsistenceCreditsCents ?? 0) + credited;
+        cityClasses[recipientClass].lastDividendsCents += credited;
+      }
+    }
+  }
 
   const classPopK: Record<SocialClassKey, number> = {
     workers: marketWorkers / 1000,
@@ -8329,6 +8491,13 @@ export function runCityPropertyTurn(
   const classBaseScale: Record<SocialClassKey, number> = { workers: 1, specialists: 1, elites: 1 };
   const classBaseEstimateCents: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
   const classExtraBudgetCents: Record<SocialClassKey, number> = { workers: 0, specialists: 0, elites: 0 };
+  // Hard affordability gate: a class that cannot pay its base basket may not
+  // spend on extra consumption, savings sweeps or new private investments.
+  const classBaseUnaffordable: Record<SocialClassKey, boolean> = {
+    workers: false,
+    specialists: false,
+    elites: false,
+  };
   for (const ck of activeClassKeys) {
     const cls = cityClasses[ck];
     if (!cls) continue;
@@ -8341,6 +8510,9 @@ export function runCityPropertyTurn(
     classBaseEstimateCents[ck] = mandatoryCostCents;
     const avail = Math.max(0, Math.trunc(cls.walletCents));
     classBaseScale[ck] = mandatoryCostCents > 0 ? Math.min(1, avail / mandatoryCostCents) : 1;
+    if (mandatoryCostCents > 0 && avail < mandatoryCostCents) {
+      classBaseUnaffordable[ck] = true;
+    }
   }
 
   const buyCitizenGood = (
@@ -8369,12 +8541,20 @@ export function runCityPropertyTurn(
               (CLASS_BASKET_MULT[ck].usesHousing ? (opts.housingCushionCents ?? 0) : 0)
           )
         : Math.min(avail, Math.round(avail * Math.max(0.1, classBaseScale[ck])));
+      const unitPriceForBase = getCityMarketPriceCents(city, rk);
+      if (
+        !opts?.discretionaryAfterCushion &&
+        unitPriceForBase > 0 &&
+        calcCostCents(toStockUnits(clsQty), unitPriceForBase) > avail
+      ) {
+        classBaseUnaffordable[ck] = true;
+      }
       if (maxSpend <= 0) continue;
       const res = settleResourceSale({
         buyer: wRef,
         resource: rk,
         qty: clsQty,
-        unitPriceCents: getCityMarketPriceCents(city, rk),
+        unitPriceCents: unitPriceForBase,
         reasonPrefix: `retail_base:${ck}`,
         deductPhysical: true,
         usePubOfferLimit: true,
@@ -8615,6 +8795,15 @@ export function runCityPropertyTurn(
     return delivered;
   };
 
+  // Pricing-only deficit split: affordability-driven shortfalls never raise prices,
+  // and price pressure uses only genuine physical shortage on the private warehouse.
+  const pricingPhysicalDeficit: Partial<Record<PhysicalResourceKey, number>> = {};
+  const pricingAffordabilityDeficit: Partial<Record<PhysicalResourceKey, number>> = {};
+  const foodDeficitBeforeConsumer = summary.deficits.food ?? 0;
+  const foodPrivateBefore = Math.max(
+    0,
+    privateStockBeforeMarketConsumption.food ?? getWarehouseTotal(city, 'food', 'privateTotal')
+  );
   const foodAvailBefore = getWarehouseTotal(city, 'food', 'total');
   const foodMarketDelivered = buyEssentialGood('food', marketFoodNeed, 'Жители (еда)', 'Госснабжение жителей (еда)');
   const foodTotalShortfall = Math.max(0, marketFoodNeed - foodMarketDelivered);
@@ -8625,7 +8814,19 @@ export function runCityPropertyTurn(
   }
   summary.foodPhysicalDeficit = foodPhysicalShortfall > marketFoodNeed * 0.01 ? foodPhysicalShortfall : 0;
   summary.foodAffordabilityDeficit = foodAffordabilityShortfall > marketFoodNeed * 0.01 ? foodAffordabilityShortfall : 0;
+  pricingPhysicalDeficit.food = Math.max(
+    foodDeficitBeforeConsumer,
+    marketFoodNeed > 0
+      ? Math.max(0, marketFoodNeed - Math.min(marketFoodNeed, foodPrivateBefore))
+      : 0
+  );
+  pricingAffordabilityDeficit.food = summary.foodAffordabilityDeficit;
 
+  const waterDeficitBeforeConsumer = summary.deficits.water ?? 0;
+  const waterPrivateBefore = Math.max(
+    0,
+    privateStockBeforeMarketConsumption.water ?? getWarehouseTotal(city, 'water', 'privateTotal')
+  );
   const waterAvailBefore = getWarehouseTotal(city, 'water', 'total');
   const waterMarketDelivered = buyEssentialGood('water', marketWaterNeed, 'Жители (вода)', 'Госснабжение жителей (вода)');
   const waterTotalShortfall = Math.max(0, marketWaterNeed - waterMarketDelivered);
@@ -8636,6 +8837,13 @@ export function runCityPropertyTurn(
   }
   summary.waterPhysicalDeficit = waterPhysicalShortfall > marketWaterNeed * 0.01 ? waterPhysicalShortfall : 0;
   summary.waterAffordabilityDeficit = waterAffordabilityShortfall > marketWaterNeed * 0.01 ? waterAffordabilityShortfall : 0;
+  pricingPhysicalDeficit.water = Math.max(
+    waterDeficitBeforeConsumer,
+    marketWaterNeed > 0
+      ? Math.max(0, marketWaterNeed - Math.min(marketWaterNeed, waterPrivateBefore))
+      : 0
+  );
+  pricingAffordabilityDeficit.water = summary.waterAffordabilityDeficit;
 
   const housingTariffEstimateCents = cityAssets
     .filter((a) => a.sector === 'housing')
@@ -8668,6 +8876,7 @@ export function runCityPropertyTurn(
         capToAvailable: true,
         ledger,
       });
+      if (paidSpec < targetCents) classBaseUnaffordable.specialists = true;
       cityClasses.specialists.lastBaseConsumptionCents += paidSpec;
       cityClasses.specialists.lastHousingPaidCents += paidSpec;
       paid += paidSpec;
@@ -8722,6 +8931,12 @@ export function runCityPropertyTurn(
             capToAvailable: true,
             ledger,
           });
+          if (
+            p < share &&
+            (a.sector === 'heating_plant' || a.sector === 'recycler')
+          ) {
+            classBaseUnaffordable[ck] = true;
+          }
           cityClasses[ck].lastBaseConsumptionCents += p;
           paid += p;
           remCit = Math.max(0, remCit - share);
@@ -8810,9 +9025,31 @@ export function runCityPropertyTurn(
     supplyHeatFromCoal();
     supplyHeatFromAssets(heatingPlants);
   }
+  const fuelDeficitBeforeConsumer = summary.deficits.fuel ?? 0;
   const fuelDelivered = marketFuelNeed > 1e-4 ? buyEssentialGood('fuel', marketFuelNeed, 'Жители (топливо)', 'Госснабжение жителей (топливо)') : 0;
+  const fuelTotalShortfall = marketFuelNeed > 1e-4 ? Math.max(0, marketFuelNeed - fuelDelivered) : 0;
   if (marketFuelNeed > 1e-4 && fuelDelivered < marketFuelNeed * 0.99) {
-    summary.deficits.fuel = (summary.deficits.fuel ?? 0) + (marketFuelNeed - fuelDelivered);
+    summary.deficits.fuel = (summary.deficits.fuel ?? 0) + fuelTotalShortfall;
+  }
+  {
+    const fuelPrivateBefore = Math.max(
+      0,
+      privateStockBeforeMarketConsumption.fuel ?? getWarehouseTotal(city, 'fuel', 'privateTotal')
+    );
+    const fuelPhysicalShortfall = Math.max(
+      0,
+      marketFuelNeed - Math.min(marketFuelNeed, getWarehouseTotal(city, 'fuel', 'total'))
+    );
+    pricingPhysicalDeficit.fuel = Math.max(
+      fuelDeficitBeforeConsumer,
+      marketFuelNeed > 0
+        ? Math.max(0, marketFuelNeed - Math.min(marketFuelNeed, fuelPrivateBefore))
+        : 0
+    );
+    pricingAffordabilityDeficit.fuel = Math.max(
+      0,
+      fuelTotalShortfall - fuelPhysicalShortfall
+    );
   }
   // Base consumer goods demand across all 3 classes — spent strictly from wallet remainder
   // AFTER mandatory survival basket (food, water, heat, fuel + housing cushion for specialists).
@@ -8919,6 +9156,8 @@ export function runCityPropertyTurn(
 
     if (availableCottageWorkers <= 0) {
       cottageStopReason = 'no_unemployed_workers';
+    } else if (classBaseUnaffordable.workers) {
+      cottageStopReason = 'base_unaffordable';
     } else if (!goodsDeficitSignal) {
       cottageStopReason = 'goods_not_scarce';
     } else if (potentialGoodsUnits <= 0) {
@@ -9323,9 +9562,18 @@ export function runCityPropertyTurn(
   // class's solvent free-money budget, and only that solvent demand affects price deficits.
   let goodsExtraDelivered = 0;
   let goodsSolventDemandQty = 0;
+  const goodsDeficitBeforeExtra = summary.deficits.goods ?? 0;
+  const goodsPrivateBeforeExtra = Math.max(
+    0,
+    getWarehouseTotal(city, 'goods', 'privateTotal')
+  );
   for (const ck of activeClassKeys) {
     const cls = cityClasses[ck];
     if (!cls) continue;
+    if (classBaseUnaffordable[ck]) {
+      classExtraBudgetCents[ck] = 0;
+      continue;
+    }
     const baseCushion =
       ((classBaseEstimateCents[ck] ?? 0) +
         (CLASS_BASKET_MULT[ck].usesHousing ? housingTariffEstimateCents : 0)) *
@@ -9366,6 +9614,13 @@ export function runCityPropertyTurn(
       summary.citizenRetailCents += res.paidCents;
     }
   }
+  pricingPhysicalDeficit.goods = Math.max(
+    goodsDeficitBeforeExtra,
+    goodsSolventDemandQty > 0
+      ? Math.max(0, goodsSolventDemandQty - Math.min(goodsSolventDemandQty, goodsPrivateBeforeExtra))
+      : 0
+  );
+  pricingAffordabilityDeficit.goods = 0;
 
   // Connected Village Trade (closed-loop with explicit village.creditsCents wallet!)
   // Fuel is a strategic city input: keep a private reserve covering resident fuel
@@ -9443,7 +9698,9 @@ export function runCityPropertyTurn(
 
     // Closed-loop two-way trade: village sells modest rural timber/food surplus back to live private pools.
     const livePrivateBuyers = PRIVATE_OWNER_ORDER.filter(
-      (k): k is SocialClassKey => getLiveOwnerKeys(city, { includeState: false, state }).includes(k)
+      (k): k is SocialClassKey =>
+        getLiveOwnerKeys(city, { includeState: false, state }).includes(k) &&
+        !classBaseUnaffordable[k]
     );
     const totalPrivatePoolSpendable = livePrivateBuyers.reduce((sum, k) => {
       const balance = Math.max(
@@ -10737,26 +10994,28 @@ export function runCityPropertyTurn(
       }
     }
     const netInflow = Math.max(0, grossInflow - taxPaid);
-    if (netInflow > 0 && !poolSaturated) {
-      transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger, reserveCents);
-    }
-    // Reinvest an extra slice of equity dividend profits, only from free surplus above the liquidity cushion
-    // and never into an already stagnant/saturated investPool.
-    if (cls.lastDividendsCents > 0 && !poolSaturated) {
-      const reinvestShare = ck === 'elites' ? 0.04 : ck === 'specialists' ? 0.02 : 0.01;
-      const reinvestAsk = Math.round(cls.lastDividendsCents * reinvestShare);
-      const freeAfterSavings = Math.max(0, Math.trunc(cls.walletCents) - reserveCents);
-      const reinvestAmount = Math.min(reinvestAsk, freeAfterSavings);
-      if (reinvestAmount > 0) {
-        const paid = transfer(
-          state,
-          classWalletRef(ck),
-          { kind: 'investPool', cityId: city.id, classKey: ck },
-          reinvestAmount,
-          `reinvest:${ck}`,
-          { capToAvailable: true, ledger }
-        );
-        cls.lastSavingsTransferCents += paid;
+    if (!classBaseUnaffordable[ck]) {
+      if (netInflow > 0 && !poolSaturated) {
+        transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger, reserveCents);
+      }
+      // Reinvest an extra slice of equity dividend profits, only from free surplus above the liquidity cushion
+      // and never into an already stagnant/saturated investPool.
+      if (cls.lastDividendsCents > 0 && !poolSaturated) {
+        const reinvestShare = ck === 'elites' ? 0.04 : ck === 'specialists' ? 0.02 : 0.01;
+        const reinvestAsk = Math.round(cls.lastDividendsCents * reinvestShare);
+        const freeAfterSavings = Math.max(0, Math.trunc(cls.walletCents) - reserveCents);
+        const reinvestAmount = Math.min(reinvestAsk, freeAfterSavings);
+        if (reinvestAmount > 0) {
+          const paid = transfer(
+            state,
+            classWalletRef(ck),
+            { kind: 'investPool', cityId: city.id, classKey: ck },
+            reinvestAmount,
+            `reinvest:${ck}`,
+            { capToAvailable: true, ledger }
+          );
+          cls.lastSavingsTransferCents += paid;
+        }
       }
     }
   }
@@ -10933,6 +11192,8 @@ export function runCityPropertyTurn(
     affordabilityDeaths,
     foodPhysicalDeficit: Number(summary.foodPhysicalDeficit.toFixed(2)),
     foodAffordabilityDeficit: Number(summary.foodAffordabilityDeficit.toFixed(2)),
+    waterPhysicalDeficit: Number(summary.waterPhysicalDeficit.toFixed(2)),
+    waterAffordabilityDeficit: Number(summary.waterAffordabilityDeficit.toFixed(2)),
     migrationIn: 0,
     netChange: births - deaths,
   };
@@ -11064,6 +11325,7 @@ export function runCityPropertyTurn(
       intentObserver: options?.intentObserver,
       suppressJournal: options?.suppressJournal,
       startupBootstrap: options?.startupBootstrap,
+      blockedPrivateInvestClasses: activeClassKeys.filter((ck) => classBaseUnaffordable[ck]),
     }));
     if (stateBudgetRef && stateWalletRef) {
       const spent = Math.max(0, stateBalanceBefore - getWalletBalanceCents(state, stateWalletRef));
@@ -11200,6 +11462,11 @@ export function runCityPropertyTurn(
     const localStock = getWarehouseTotal(city, key, 'total');
     const tradableStock = getCityPricingStock(state, city, key);
     const unmetDemand = summary.deficits[key] ?? 0;
+    const physicalDeficit =
+      pricingPhysicalDeficit[key] !== undefined
+        ? pricingPhysicalDeficit[key]!
+        : unmetDemand;
+    const affordabilityDeficit = pricingAffordabilityDeficit[key] ?? 0;
     const avgCons = city.avgConsumption?.[key] ?? localCons;
     const prevStat = city.marketStats[key];
     const tradeVol =
@@ -11216,6 +11483,8 @@ export function runCityPropertyTurn(
       avgCons,
       tradeVol,
       unmetDemand,
+      physicalDeficit,
+      affordabilityDeficit,
     });
     city.marketPricesCents![key] = nextPriceCents;
     city.marketPrices![key] = fromCents(nextPriceCents);

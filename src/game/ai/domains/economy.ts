@@ -91,6 +91,8 @@ export interface CatalogPolicyOptions {
   profile?: CatalogPlannerOptions['profile'];
   suppressJournal?: boolean;
   startupBootstrap?: boolean;
+  /** Classes that could not pay their base consumption this turn: no new private investment / co_invest. */
+  blockedPrivateInvestClasses?: readonly SocialClassKey[];
 }
 
 export interface CatalogPolicyResult {
@@ -180,6 +182,14 @@ function freeWalletCents(state: GameState, city: City, owner: OwnerKey): number 
   const wallet = walletRefForOwner(city, owner, city.owner);
   if (!wallet) return 0;
   return Math.max(0, getWalletBalanceCents(state, wallet) - reserveFloor(owner));
+}
+
+function isPrivateInvestBlocked(
+  owner: OwnerKey | null | undefined,
+  opts: Pick<CatalogPolicyOptions, 'blockedPrivateInvestClasses'>
+): boolean {
+  if (!owner || owner === 'state') return false;
+  return Boolean(opts.blockedPrivateInvestClasses?.includes(owner as SocialClassKey));
 }
 
 function ownerSpendBudget(
@@ -296,15 +306,19 @@ function planCoInvestment(
   city: City,
   lead: SocialClassKey,
   leadDesiredCents: number,
-  requiredTotalCents: number
+  requiredTotalCents: number,
+  blockedClasses?: readonly SocialClassKey[]
 ): { contributions: Partial<Record<SocialClassKey, number>>; hasOthers: boolean } | null {
+  if (blockedClasses?.includes(lead)) return null;
   const total = Math.max(1, Math.trunc(requiredTotalCents));
   const leadFree = freeWalletCents(state, city, lead);
   const leadCents = Math.max(0, Math.min(Math.trunc(leadDesiredCents), leadFree, total));
   const missing = total - leadCents;
   if (missing <= 0) return { contributions: { [lead]: leadCents }, hasOthers: false };
   const live = getLiveOwnerKeys(city, { includeState: false, state });
-  const others = CLASS_ORDER.filter((ck) => ck !== lead && live.includes(ck));
+  const others = CLASS_ORDER.filter(
+    (ck) => ck !== lead && live.includes(ck) && !blockedClasses?.includes(ck)
+  );
   const weights = emptyEquity();
   let totalWeight = 0;
   const freeMap: Partial<Record<SocialClassKey, number>> = {};
@@ -418,6 +432,9 @@ function startStagedPrivateConstruction(
   criticalSteelReserve = 0
 ): { ok: boolean; spentCents: number; completed: boolean } {
   if (owner === 'state') return { ok: false, spentCents: 0, completed: false };
+  if (isPrivateInvestBlocked(owner, opts)) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   if (countPrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) {
     return { ok: false, spentCents: 0, completed: false };
   }
@@ -524,6 +541,9 @@ function executeOpenOption(
     if (steelDiag) city.steelChainOpenBlockReason = steelDiag;
     return { ok: false, spentCents: 0, completed: false, blockReason };
   };
+  if (owner !== 'state' && isPrivateInvestBlocked(owner, opts)) {
+    return fail('base_unaffordable');
+  }
   if (openedInCityThisTurn >= 1) {
     return fail('city_open_limit');
   }
@@ -632,7 +652,14 @@ function executeOpenOption(
     if (balance >= requiredFull) {
       contributions = { [leadClass]: requiredFull };
     } else {
-      const plan = planCoInvestment(state, city, leadClass, leadDesired, requiredFull);
+      const plan = planCoInvestment(
+        state,
+        city,
+        leadClass,
+        leadDesired,
+        requiredFull,
+        opts.blockedPrivateInvestClasses
+      );
       if (plan) contributions = plan.contributions;
     }
     if (!contributions) {
@@ -808,6 +835,9 @@ function executePrivateBufferExpansion(
   budgetCents: number,
   opts: CatalogPolicyOptions
 ): { ok: boolean; spentCents: number; completed: boolean } {
+  if (isPrivateInvestBlocked(owner, opts)) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   if (getAssetExpandCooldownRemaining(asset, state.turn ?? 1) > 0) {
     return { ok: false, spentCents: 0, completed: false };
   }
@@ -850,7 +880,14 @@ function executePrivateBufferExpansion(
   }
   if (deposited + existingBuffer < neededForStep && matChargeNow !== Number.MAX_SAFE_INTEGER) {
     const shortfall = neededForStep - (deposited + existingBuffer);
-    const plan = planCoInvestment(state, city, owner, deposited, deposited + shortfall);
+    const plan = planCoInvestment(
+      state,
+      city,
+      owner,
+      deposited,
+      deposited + shortfall,
+      opts.blockedPrivateInvestClasses
+    );
     if (plan && plan.hasOthers) {
       const tag = `${asset.id}:${owner}`;
       for (const ck of CLASS_ORDER) {
@@ -975,6 +1012,9 @@ function startStagedPrivateExpansion(
   mat: Record<string, number>
 ): { ok: boolean; spentCents: number; completed: boolean } {
   if (owner === 'state') return { ok: false, spentCents: 0, completed: false };
+  if (isPrivateInvestBlocked(owner, opts)) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   if (countPrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) {
     return { ok: false, spentCents: 0, completed: false };
   }
@@ -1144,16 +1184,16 @@ function advanceStagedWithCoInvestment(
   ownerBudget: number,
   opts: CatalogPolicyOptions
 ): { spentCents: number; completed: boolean } | null {
+  if (isPrivateInvestBlocked(lead, opts)) return null;
   const leadWallet: WalletRef = { kind: 'investPool', cityId: city.id, classKey: lead };
   const leadBefore = getWalletBalanceCents(state, leadWallet);
   const leadContribBefore = Math.max(0, Math.trunc(c.contributionsCents?.[lead] ?? 0));
   const leadFree = Math.max(0, leadBefore - reserveFloor(lead));
   const leadDesired = Math.min(Math.max(0, ownerBudget), leadFree);
   const remainingCost = estimateStagedRemainingCostCents(city, c);
-  const otherFree = CLASS_ORDER.filter((ck) => ck !== lead).reduce(
-    (sum, ck) => sum + freeWalletCents(state, city, ck),
-    0
-  );
+  const otherFree = CLASS_ORDER.filter(
+    (ck) => ck !== lead && !opts.blockedPrivateInvestClasses?.includes(ck)
+  ).reduce((sum, ck) => sum + freeWalletCents(state, city, ck), 0);
   let applied: Partial<Record<SocialClassKey, number>> = {};
   let collectedTotal = 0;
   const tag = `staged:${c.id}:${lead}`;
@@ -1184,7 +1224,14 @@ function advanceStagedWithCoInvestment(
 
   if (!skipCoInvestForMaterialBlock && otherFree > 0 && remainingCost > leadDesired) {
     const target = Math.min(remainingCost, leadDesired + otherFree);
-    const plan = planCoInvestment(state, city, lead, leadDesired, target);
+    const plan = planCoInvestment(
+      state,
+      city,
+      lead,
+      leadDesired,
+      target,
+      opts.blockedPrivateInvestClasses
+    );
     if (plan?.hasOthers) {
       const collected = collectCoInvestToLead(state, city, exec, lead, plan.contributions, tag, opts.ledger);
       if (collected.ok) {
@@ -1383,16 +1430,16 @@ function processPrivateConstructions(
     }
     const owner = current.owner;
     if (owner === 'state') continue;
+    if (isPrivateInvestBlocked(owner, opts)) continue;
     const wallet = walletRefForOwner(city, owner, city.owner);
     if (!wallet) continue;
     const key = `${owner}:${city.id}`;
     const baseBudget = ownerSpendBudget(state, city, owner, threshold);
     const remaining = Math.max(0, baseBudget - (walletSpent.get(key) ?? 0));
     if (remaining <= 0) {
-      const otherFree = CLASS_ORDER.filter((ck) => ck !== owner).reduce(
-        (sum, ck) => sum + freeWalletCents(state, city, ck),
-        0
-      );
+      const otherFree = CLASS_ORDER.filter(
+        (ck) => ck !== owner && !opts.blockedPrivateInvestClasses?.includes(ck)
+      ).reduce((sum, ck) => sum + freeWalletCents(state, city, ck), 0);
       if (otherFree <= 0) {
         exec.updateConstruction(current.id, {
           stalledTurns: (current.stalledTurns ?? 0) + 1,
@@ -1510,6 +1557,7 @@ export function runCatalogEconomyPolicy(
     for (const ck of rawOrder) {
       const cls = city.classes?.[ck];
       if (!cls || cls.pop <= 0) continue;
+      if (isPrivateInvestBlocked(ck, opts)) continue;
       if (freeWalletCents(state, city, ck) <= 0) continue;
       const policeRes = exec.attemptPoliceInvestmentForClass(ck, {
         civTier: (opts.civTier ?? city.civTier ?? 0) as any,
@@ -1572,6 +1620,7 @@ export function runCatalogEconomyPolicy(
       }
       continue;
     }
+    if (isPrivateInvestBlocked(owner, opts)) continue;
     const live = getLiveOwnerKeys(city, { includeState: false, state });
     if (!live.includes(owner)) continue;
     const wallet = walletRefForOwner(city, owner, city.owner);
@@ -1655,6 +1704,7 @@ export function runCatalogEconomyPolicy(
     }
     if (option.kind === 'foundCity') {
       if (!option.tile || !option.entryId) continue;
+      if (isPrivateInvestBlocked(option.owner, opts)) continue;
       const foundRes = exec.foundCity(
         option.tile.x,
         option.tile.y,
@@ -1692,6 +1742,7 @@ export function runCatalogEconomyPolicy(
       continue;
     }
     if (option.kind === 'road') {
+      if (isPrivateInvestBlocked(option.owner, opts)) continue;
       const roadRes = executeRoadOption(state, city, exec, option, opts);
       if (!roadRes.ok) continue;
       result.investedCents += roadRes.spentCents;
@@ -1723,6 +1774,7 @@ export function runCatalogEconomyPolicy(
       continue;
     }
     if (option.kind !== 'open' && option.kind !== 'expand') continue;
+    if (isPrivateInvestBlocked(option.owner, opts)) continue;
     const baseBudget = initialBudgets.get(option.owner) ?? 0;
     const remaining = Math.max(0, baseBudget - (spentByOwner.get(option.owner) ?? 0));
     if (remaining <= 0) continue;
