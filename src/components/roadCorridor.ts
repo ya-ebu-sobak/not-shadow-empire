@@ -12,6 +12,7 @@ import {
   computeRoadPolylines,
   getRoadConnectionTierMasks,
   parseRoadEdges,
+  ROAD_SITE_APOTHEM,
 } from './roadLayerRenderer';
 
 export interface RoadCorridorSegment {
@@ -39,6 +40,7 @@ export const EMPTY_ROAD_CORRIDOR: RoadCorridorGeometry = {
 };
 
 const LOCAL_TO_WORLD = (HEX_SIZE * SQRT3) / BUILDING_LAYER_SETTINGS.referenceHexWidthPx;
+const ROAD_ENDPOINT_OFFSET = ROAD_SITE_APOTHEM * LOCAL_TO_WORLD;
 
 function dirsFromMask(mask: number): number[] {
   const dirs: number[] = [];
@@ -54,7 +56,9 @@ export function computeRoadCorridorGeometry(
   height: number,
   layouts: ReadonlyMap<string, HexBuildingLayout>
 ): RoadCorridorGeometry {
-  const parsedEdges = parseRoadEdges(roadEdges);
+  const parsedEdges = parseRoadEdges(roadEdges).sort(
+    (a, b) => a.keyA.localeCompare(b.keyA) || a.keyB.localeCompare(b.keyB) || a.tier - b.tier
+  );
   if (parsedEdges.length === 0) return EMPTY_ROAD_CORRIDOR;
 
   const wrapW = wrapWorldWidth(width);
@@ -98,7 +102,16 @@ export function computeRoadCorridorGeometry(
     const [baseAx, ay] = hexCenter(edge.ax, edge.ay);
     const [rawBx, by] = hexCenter(edge.bx, edge.by);
     const dx = wrapDeltaX(rawBx - baseAx, wrapW);
-    segments.push({ x1: baseAx, y1: ay, x2: baseAx + dx, y2: by });
+
+    const length = Math.hypot(dx, by - ay) || 1;
+    const ux = dx / length;
+    const uy = (by - ay) / length;
+    segments.push({
+      x1: baseAx + ux * ROAD_ENDPOINT_OFFSET,
+      y1: ay + uy * ROAD_ENDPOINT_OFFSET,
+      x2: baseAx + dx - ux * ROAD_ENDPOINT_OFFSET,
+      y2: by - uy * ROAD_ENDPOINT_OFFSET,
+    });
     segments.push(...getLocalSegments(edge.ax, edge.ay));
     segments.push(...getLocalSegments(edge.bx, edge.by));
   }
@@ -114,29 +127,19 @@ export function computeRoadCorridorGeometry(
   return { segments, signature: signatureParts.join(';') };
 }
 
-export function cutRoadCorridor(
-  ctx: CanvasRenderingContext2D,
+export function getRoadSegmentsNearBounds(
   geometry: RoadCorridorGeometry,
   wrapW: number,
   bounds: RoadCorridorBounds,
-  halfWidth: number
-): void {
-  if (geometry.segments.length === 0 || wrapW <= 0 || halfWidth <= 0) return;
+  padding = 0
+): RoadCorridorSegment[] {
+  if (geometry.segments.length === 0 || wrapW <= 0) return [];
 
-  const minX = bounds.minX - halfWidth;
-  const maxX = bounds.maxX + halfWidth;
-  const minY = bounds.minY - halfWidth;
-  const maxY = bounds.maxY + halfWidth;
-
-  ctx.save();
-  ctx.globalCompositeOperation = 'destination-out';
-  ctx.globalAlpha = 1;
-  ctx.strokeStyle = '#000000';
-  ctx.lineWidth = halfWidth * 2;
-  ctx.setLineDash([]);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
+  const minX = bounds.minX - padding;
+  const maxX = bounds.maxX + padding;
+  const minY = bounds.minY - padding;
+  const maxY = bounds.maxY + padding;
+  const result: RoadCorridorSegment[] = [];
 
   for (const segment of geometry.segments) {
     const segmentMinX = Math.min(segment.x1, segment.x2);
@@ -150,11 +153,112 @@ export function cutRoadCorridor(
     for (let k = kMin; k <= kMax; k++) {
       const shiftX = k * wrapW;
       if (segmentMaxX + shiftX < minX || segmentMinX + shiftX > maxX) continue;
-      ctx.moveTo(segment.x1 + shiftX, segment.y1);
-      ctx.lineTo(segment.x2 + shiftX, segment.y2);
+      result.push({
+        x1: segment.x1 + shiftX,
+        y1: segment.y1,
+        x2: segment.x2 + shiftX,
+        y2: segment.y2,
+      });
     }
   }
 
-  ctx.stroke();
-  ctx.restore();
+  return result;
+}
+
+function distanceToSegmentSquared(
+  x: number,
+  y: number,
+  segment: RoadCorridorSegment
+): number {
+  const dx = segment.x2 - segment.x1;
+  const dy = segment.y2 - segment.y1;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq <= 1e-12) {
+    const px = x - segment.x1;
+    const py = y - segment.y1;
+    return px * px + py * py;
+  }
+  const t = Math.max(
+    0,
+    Math.min(1, ((x - segment.x1) * dx + (y - segment.y1) * dy) / lengthSq)
+  );
+  const px = x - (segment.x1 + t * dx);
+  const py = y - (segment.y1 + t * dy);
+  return px * px + py * py;
+}
+
+export function circleIntersectsSegments(
+  segments: readonly RoadCorridorSegment[],
+  x: number,
+  y: number,
+  radius: number
+): boolean {
+  const radiusSq = radius * radius;
+  return segments.some((segment) => distanceToSegmentSquared(x, y, segment) <= radiusSq);
+}
+
+function segmentIntersectsRect(
+  segment: RoadCorridorSegment,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number
+): boolean {
+  const dx = segment.x2 - segment.x1;
+  const dy = segment.y2 - segment.y1;
+  let t0 = 0;
+  let t1 = 1;
+
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) < 1e-12) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+
+  return (
+    clip(-dx, segment.x1 - left) &&
+    clip(dx, right - segment.x1) &&
+    clip(-dy, segment.y1 - top) &&
+    clip(dy, bottom - segment.y1)
+  );
+}
+
+export function rectIntersectsSegments(
+  segments: readonly RoadCorridorSegment[],
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  padding = 0
+): boolean {
+  const left = Math.min(x, x + w) - padding;
+  const right = Math.max(x, x + w) + padding;
+  const top = Math.min(y, y + h) - padding;
+  const bottom = Math.max(y, y + h) + padding;
+  return segments.some((segment) => segmentIntersectsRect(segment, left, top, right, bottom));
+}
+
+export function rectIntersectsRoadCorridor(
+  geometry: RoadCorridorGeometry,
+  wrapW: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  padding = 0
+): boolean {
+  const segments = getRoadSegmentsNearBounds(
+    geometry,
+    wrapW,
+    { minX: x, maxX: x + w, minY: y, maxY: y + h },
+    padding
+  );
+  return rectIntersectsSegments(segments, x, y, w, h, padding);
 }

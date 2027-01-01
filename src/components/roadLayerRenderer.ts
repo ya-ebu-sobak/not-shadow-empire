@@ -37,7 +37,7 @@ const ROAD_RAIL_SMALL_COLOR = '#d5dbe1';
 const RAIL_GAUGE_HALF = 1.35;
 const RAIL_SLEEPER_HALF_LENGTH = 2.25;
 const RAIL_SLEEPER_SPACING = 6;
-const ROAD_SITE_APOTHEM =
+export const ROAD_SITE_APOTHEM =
   (BUILDING_LAYER_SETTINGS.referenceHexWidthPx / 2) * BUILDING_LAYER_SETTINGS.siteApothemRatio;
 const ROAD_CORNER_RADIUS = 3.5;
 const ROAD_DETAILED_MIN_HEX_WIDTH_PX = 60;
@@ -380,12 +380,14 @@ export function computeRoadPolylines(
     boundaryEdge[ei] = typeA !== typeB ? 1 : 0;
   }
 
-  const result: RoadPolyline[] = [
-    {
+  const useCenterHub = !cellOwners?.[18] || cellOwners[18] === 'empty';
+  const result: RoadPolyline[] = [];
+  if (!useCenterHub) {
+    result.push({
       points: ROAD_RING_POINTS.map((p) => ({ x: p.x, y: p.y })),
       closed: true,
-    },
-  ];
+    });
+  }
 
   for (const dir of dirs) {
     const direction = ROAD_DIRECTIONS[dir];
@@ -395,6 +397,7 @@ export function computeRoadPolylines(
       x: ROAD_VERTICES[id].x,
       y: ROAD_VERTICES[id].y,
     }));
+    if (useCenterHub) rawPoints.unshift({ x: 0, y: 0 });
     const points = simplifyCollinear(rawPoints);
     const last = points[points.length - 1];
     const end = direction.endPoint;
@@ -642,6 +645,17 @@ function buildRoadHexTierPaths(
   }
   if (highestTier === 0) return {};
 
+  const hasMicroHexes = Boolean(
+    cellOwners && cellOwners.some((owner) => owner !== undefined && owner !== 'empty')
+  );
+  const useCenterHub = hasMicroHexes && (!cellOwners?.[18] || cellOwners[18] === 'empty');
+  if (useCenterHub) {
+    dirsByTier[highestTier] = maskToDirs(tierMasks[0] | tierMasks[1] | tierMasks[2]);
+    for (const tier of [1, 2, 3] as const) {
+      if (tier !== highestTier) dirsByTier[tier] = [];
+    }
+  }
+
   const tiers: Partial<Record<RoadTier, RoadHexTierPaths>> = {};
   for (const tier of [1, 2, 3] as const) {
     const dirs = dirsByTier[tier];
@@ -802,6 +816,7 @@ export function drawRoadLayer(
   const z = cam.z;
   const hexScreenWidth = HEX_SIZE * SQRT3 * z;
   const detailed = hexScreenWidth >= ROAD_DETAILED_MIN_HEX_WIDTH_PX;
+  const useLocalRoads = detailed || layouts.size > 0;
   const scale = hexScreenWidth / BUILDING_LAYER_SETTINGS.referenceHexWidthPx;
   const wrapW = wrapWorldWidth(width);
   const underlayPath = new Path2D();
@@ -809,7 +824,7 @@ export function drawRoadLayer(
   const railSleepersPath = new Path2D();
   const railRailsPath = new Path2D();
 
-  if (detailed) {
+  if (useLocalRoads) {
     const connectedHexes = new Set<string>();
     for (const edge of parsedEdges) {
       connectedHexes.add(edge.keyA);
@@ -849,7 +864,7 @@ export function drawRoadLayer(
           const tierData = tiers[tier];
           if (!tierData) continue;
           underlayPath.addPath(tierData.main, matrix);
-          if (tier === 3) {
+          if (tier === 3 && detailed) {
             if (tierData.sleepers) railSleepersPath.addPath(tierData.sleepers, matrix);
             if (tierData.rails) railRailsPath.addPath(tierData.rails, matrix);
           } else {
@@ -860,7 +875,7 @@ export function drawRoadLayer(
     }
   }
 
-  const endpointOffset = detailed ? ROAD_SITE_APOTHEM * scale : 0;
+  const endpointOffset = useLocalRoads ? ROAD_SITE_APOTHEM * scale : 0;
   for (const edge of parsedEdges) {
     if (!visible.has(edge.keyA) && !visible.has(edge.keyB)) continue;
     const [baseAx, ayWorld] = hexCenter(edge.ax, edge.ay);

@@ -1,8 +1,9 @@
 import { createRng, HEX_SIZE, SQRT3, wrapWorldWidth } from '../game/hexMath';
 import type { GameState } from '../game/types';
 import {
-  cutRoadCorridor,
+  circleIntersectsSegments,
   EMPTY_ROAD_CORRIDOR,
+  getRoadSegmentsNearBounds,
   type RoadCorridorGeometry,
 } from './roadCorridor';
 
@@ -36,7 +37,7 @@ const CHUNK_TARGET_WORLD = 320;
 const CHUNK_PIXEL_SCALE = 2;
 const CHUNK_PAD_PX = 4;
 const TREE_EXTENT = 16 * RADIUS_SCALE;
-const ROAD_CORRIDOR_HALF_WIDTH = 3.2;
+const ROAD_CORRIDOR_HALF_WIDTH = 1.6;
 
 interface ScatterPoint {
   x: number;
@@ -451,6 +452,12 @@ function buildChunk(
   const maxX = ex1 + TREE_EXTENT;
   const minY = ey0 - TREE_EXTENT;
   const maxY = ey1 + TREE_EXTENT;
+  const roadSegments = getRoadSegmentsNearBounds(
+    cache.road,
+    cache.wrapW,
+    { minX, maxX, minY, maxY },
+    ROAD_CORRIDOR_HALF_WIDTH
+  );
 
   const trees: ForestTree[] = [];
   const points = cache.points;
@@ -484,7 +491,12 @@ function buildChunk(
       ? BROADLEAF_CROWN_COUNT + ((p.v * CONIFER_CROWN_COUNT) | 0)
       : (p.v * BROADLEAF_CROWN_COUNT) | 0;
 
+    const clearanceRadius =
+      Math.max(size * 0.5, 8 * RADIUS_SCALE) +
+      2 * RADIUS_SCALE +
+      ROAD_CORRIDOR_HALF_WIDTH;
     for (let i = 0; i < copies.length; i++) {
+      if (circleIntersectsSegments(roadSegments, copies[i], p.y, clearanceRadius)) continue;
       trees.push({ x: copies[i], y: p.y, size, crown, dens });
     }
   }
@@ -522,14 +534,6 @@ function buildChunk(
       ctx.drawImage(crownImg, t.x - t.size / 2, t.y - t.size / 2, t.size, t.size);
     }
   }
-
-  cutRoadCorridor(
-    ctx,
-    cache.road,
-    cache.wrapW,
-    { minX: ex0, maxX: ex1, minY: ey0, maxY: ey1 },
-    ROAD_CORRIDOR_HALF_WIDTH
-  );
 
   return chunk;
 }
