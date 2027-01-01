@@ -1,5 +1,10 @@
 import { createRng, HEX_SIZE, SQRT3, wrapWorldWidth } from '../game/hexMath';
 import type { GameState } from '../game/types';
+import {
+  cutRoadCorridor,
+  EMPTY_ROAD_CORRIDOR,
+  type RoadCorridorGeometry,
+} from './roadCorridor';
 
 /**
  * Forest layer renderer adapted from the reference 72px leaf-crown design:
@@ -31,6 +36,7 @@ const CHUNK_TARGET_WORLD = 320;
 const CHUNK_PIXEL_SCALE = 2;
 const CHUNK_PAD_PX = 4;
 const TREE_EXTENT = 16 * RADIUS_SCALE;
+const ROAD_CORRIDOR_HALF_WIDTH = 3.2;
 
 interface ScatterPoint {
   x: number;
@@ -67,6 +73,7 @@ export interface ForestLayerCache {
   forestMask: Uint8Array;
   forestPct: Uint8Array;
   ruinBlockMask: Uint8Array;
+  road: RoadCorridorGeometry;
   points: ScatterPoint[];
   crowns: HTMLCanvasElement[];
   chunkCols: number;
@@ -516,6 +523,14 @@ function buildChunk(
     }
   }
 
+  cutRoadCorridor(
+    ctx,
+    cache.road,
+    cache.wrapW,
+    { minX: ex0, maxX: ex1, minY: ey0, maxY: ey1 },
+    ROAD_CORRIDOR_HALF_WIDTH
+  );
+
   return chunk;
 }
 
@@ -537,15 +552,20 @@ function getChunk(cache: ForestLayerCache, col: number, row: number): ForestChun
 export function syncForestLayerCache(
   prev: ForestLayerCache | null,
   state: GameState,
-  terrainHash: number
+  terrainHash: number,
+  road: RoadCorridorGeometry = EMPTY_ROAD_CORRIDOR
 ): ForestLayerCache {
   const seed = state.config.seed >>> 0;
   const width = state.width;
   const height = state.height;
 
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
+    const roadChanged = prev.road.signature !== road.signature;
     if (prev.terrainHash === terrainHash) {
-      if (prev.tilesRef === state.tiles) return prev;
+      if (prev.tilesRef === state.tiles) {
+        if (!roadChanged) return prev;
+        return { ...prev, road, chunks: new Map() };
+      }
       let pctChanged = false;
       let blockChanged = false;
       for (let i = 0; i < state.tiles.length; i++) {
@@ -560,13 +580,20 @@ export function syncForestLayerCache(
         if (pctChanged && blockChanged) break;
       }
       if (!pctChanged && !blockChanged) {
-        return { ...prev, tilesRef: state.tiles };
+        return {
+          ...prev,
+          tilesRef: state.tiles,
+          road,
+          chunks: roadChanged ? new Map() : prev.chunks,
+        };
       }
       return {
         ...prev,
         tilesRef: state.tiles,
+        road,
         forestPct: pctChanged ? buildForestPct(state) : prev.forestPct,
         ruinBlockMask: blockChanged ? buildRuinBlockMask(state) : prev.ruinBlockMask,
+        chunks: roadChanged ? new Map() : prev.chunks,
       };
     }
     return {
@@ -576,6 +603,8 @@ export function syncForestLayerCache(
       forestMask: buildForestMask(state),
       forestPct: buildForestPct(state),
       ruinBlockMask: buildRuinBlockMask(state),
+      road,
+      chunks: roadChanged ? new Map() : prev.chunks,
     };
   }
 
@@ -606,6 +635,7 @@ export function syncForestLayerCache(
     forestMask: buildForestMask(state),
     forestPct: buildForestPct(state),
     ruinBlockMask: buildRuinBlockMask(state),
+    road,
     points,
     crowns: getCrownTextures(),
     chunkCols,

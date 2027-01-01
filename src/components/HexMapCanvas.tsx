@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LocateFixed, Minus, Plus } from 'lucide-react';
 import {
+  ASSET_CONSTRUCTION_PROGRESS_BPS,
   FACTION_COLORS,
   HEX_BUILDING_DEFS,
   HEX_BUILDING_TO_SECTOR,
@@ -48,6 +49,7 @@ import {
   getBuildingLod,
 } from './buildingLayerRenderer';
 import { drawRoadLayer } from './roadLayerRenderer';
+import { computeRoadCorridorGeometry } from './roadCorridor';
 import { computeDetection, deterministicUnitHash, isUnitExposed } from '../game/combat';
 import { getUnitModel, roundToStep } from '../game/design';
 import { ruinsTotal } from '../game/economy';
@@ -378,6 +380,22 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     return layouts;
   }, [state]);
 
+  const assetConstructionsByHex = useMemo(() => {
+    const result = new Map<string, NonNullable<GameState['assetConstructions']>>();
+    for (const construction of state.assetConstructions ?? []) {
+      const key = hexKey(construction.x, construction.y);
+      const existing = result.get(key);
+      if (existing) existing.push(construction);
+      else result.set(key, [construction]);
+    }
+    return result;
+  }, [state]);
+
+  const roadCorridor = useMemo(
+    () => computeRoadCorridorGeometry(state.roadEdges, state.width, state.height, buildingLayouts),
+    [state.roadEdges, state.width, state.height, buildingLayouts]
+  );
+
   const normalizeCamX = useCallback(
     (rawX: number, z: number) => {
       const periodPx = wrapWorldWidth(state.width) * z;
@@ -568,9 +586,14 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         terrainCacheRef.current = terrainCache;
       }
     }
-    const forestCache = syncForestLayerCache(forestCacheRef.current, state, terrainHash);
+    const forestCache = syncForestLayerCache(
+      forestCacheRef.current,
+      state,
+      terrainHash,
+      roadCorridor
+    );
     forestCacheRef.current = forestCache;
-    const ruinsCache = syncRuinLayerCache(ruinsCacheRef.current, state);
+    const ruinsCache = syncRuinLayerCache(ruinsCacheRef.current, state, roadCorridor);
     ruinsCacheRef.current = ruinsCache;
 
     // Keep the previous raster visible while a replacement is being baked.
@@ -1019,15 +1042,53 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
 
     // 4.5 Hex Building Construction / Upgrade Blueprints
     for (const tile of state.tiles) {
-      if (tile.buildingProjects.length === 0) continue;
       const k = hexKey(tile.x, tile.y);
       const visTile = visible.has(k);
       const visibleProjs = tile.buildingProjects.filter(
         (bp) => bp.buildingType && (visTile || bp.faction === viewerFaction)
       );
-      if (visibleProjs.length === 0) continue;
-      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const logi = logistics.hexes[k];
+      const badges: {
+        family: BuildingFamily;
+        color: string;
+        stalled: boolean;
+        private: boolean;
+        progress: number;
+      }[] = visibleProjs.map((bp) => {
+        const sector = HEX_BUILDING_TO_SECTOR[bp.buildingType!];
+        return {
+          family: getBuildingFamilyForSector(sector, bp.resource) ?? 'log',
+          color: bp.faction >= 0 ? FACTION_COLORS[bp.faction] : '#94A3B8',
+          stalled:
+            !bp.fundedByPool &&
+            bp.faction === viewerFaction &&
+            (logi?.storageDeliveryLis ?? 0) <= 0 &&
+            bp.materialsDelivered < bp.materialsTotal,
+          private: bp.ownership === 'private',
+          progress:
+            bp.materialsTotal > 0
+              ? Math.min(1, bp.materialsDelivered / bp.materialsTotal)
+              : 1,
+        };
+      });
+
+      for (const construction of assetConstructionsByHex.get(k) ?? []) {
+        if (!visTile && construction.faction !== viewerFaction) continue;
+        badges.push({
+          family: getBuildingFamilyForSector(construction.sector, construction.resource) ?? 'log',
+          color: construction.faction >= 0 ? FACTION_COLORS[construction.faction] : '#94A3B8',
+          stalled:
+            construction.status !== 'active' || construction.waitReason === 'budget',
+          private: construction.origin === 'private_ai',
+          progress: Math.max(
+            0,
+            Math.min(1, construction.progressBps / ASSET_CONSTRUCTION_PROGRESS_BPS)
+          ),
+        });
+      }
+
+      if (badges.length === 0) continue;
+      const [baseCx, cy] = hexCenter(tile.x, tile.y);
       const hasBuildings = tile.buildings.length > 0 || state.assets.some((a) => a.hexId === k && a.units > 0);
       const onCity = cityKeys.has(k);
 
@@ -1035,33 +1096,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
         const cx = baseCx + shiftX;
         if (cx < visMinWx || cx > visMaxWx) continue;
 
-        visibleProjs.slice(0, 4).forEach((bp, idx) => {
-          if (!bp.buildingType) return;
-          const sector = HEX_BUILDING_TO_SECTOR[bp.buildingType];
-          const family: BuildingFamily =
-            getBuildingFamilyForSector(sector, bp.resource) ?? 'log';
-          const isPrivProj = bp.ownership === 'private';
-          const stalled =
-            !bp.fundedByPool &&
-            bp.faction === viewerFaction &&
-            (logi?.storageDeliveryLis ?? 0) <= 0 &&
-            bp.materialsDelivered < bp.materialsTotal;
-          const matPct =
-            bp.materialsTotal > 0 ? Math.min(1, bp.materialsDelivered / bp.materialsTotal) : 1;
-          const projectColor =
-            bp.faction >= 0 ? FACTION_COLORS[bp.faction] : '#94A3B8';
-
+        badges.slice(0, 4).forEach((badge, idx) => {
           const iconSize = 18;
           const cellW = 21;
           const cellH = 21;
-          const cols = visibleProjs.length > 1 ? 2 : 1;
+          const cols = badges.length > 1 ? 2 : 1;
           const col = idx % cols;
           const row = Math.floor(idx / cols);
           const bx = onCity
-            ? visibleProjs.length === 1
+            ? badges.length === 1
               ? cx - 25
               : cx - 34 + col * cellW
-            : visibleProjs.length === 1
+            : badges.length === 1
               ? cx - 9
               : cx - 20 + col * cellW;
           const by = onCity
@@ -1071,18 +1117,18 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
           ctx.save();
           drawConstructionIcon(
             ctx,
-            family,
+            badge.family,
             bx + iconSize / 2,
             by + iconSize / 2,
             iconSize,
-            projectColor,
-            stalled
+            badge.color,
+            badge.stalled
           );
 
           ctx.fillStyle = '#1E293B';
           ctx.fillRect(bx + 1, by + iconSize + 1, 16, 2);
-          ctx.fillStyle = stalled ? '#EF4444' : isPrivProj ? '#FACC15' : '#22C55E';
-          ctx.fillRect(bx + 1, by + iconSize + 1, Math.round(16 * matPct), 2);
+          ctx.fillStyle = badge.stalled ? '#EF4444' : badge.private ? '#FACC15' : '#22C55E';
+          ctx.fillRect(bx + 1, by + iconSize + 1, Math.round(16 * badge.progress), 2);
           ctx.restore();
         });
       }
@@ -1808,6 +1854,8 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     roadPreviewPath,
     foundCityHighlight,
     buildingLayouts,
+    assetConstructionsByHex,
+    roadCorridor,
     riverEdgeSet,
     cityKeys,
     terrainHash,

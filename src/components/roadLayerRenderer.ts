@@ -679,7 +679,7 @@ function getCachedRoadHexPaths(
   return tiers;
 }
 
-interface ParsedRoadEdge {
+export interface ParsedRoadEdge {
   ax: number;
   ay: number;
   bx: number;
@@ -689,7 +689,7 @@ interface ParsedRoadEdge {
   tier: RoadTier;
 }
 
-function parseRoadEdges(roadEdges: Record<string, RoadTier> | undefined): ParsedRoadEdge[] {
+export function parseRoadEdges(roadEdges: Record<string, RoadTier> | undefined): ParsedRoadEdge[] {
   if (!roadEdges) return [];
   const parsed: ParsedRoadEdge[] = [];
   for (const [edgeKey, tier] of Object.entries(roadEdges)) {

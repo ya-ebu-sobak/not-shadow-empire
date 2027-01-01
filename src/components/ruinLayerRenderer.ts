@@ -9,6 +9,11 @@ import {
   wrapWorldWidth,
 } from '../game/hexMath';
 import type { GameState, HexTile } from '../game/types';
+import {
+  cutRoadCorridor,
+  EMPTY_ROAD_CORRIDOR,
+  type RoadCorridorGeometry,
+} from './roadCorridor';
 
 /**
  * Organic ruined urban block renderer using a forest-like continuous density field:
@@ -79,6 +84,7 @@ const CHUNK_TARGET_WORLD = 256;
 const CHUNK_PIXEL_SCALE = 3;
 const CHUNK_PAD_PX = 4;
 const WATER_MASK_SCALE = 2;
+const ROAD_CORRIDOR_HALF_WIDTH = 2.8;
 
 // Exact terrainRenderer.ts shoreline constants (ref R=48 coordinate space)
 const REF_R = 48;
@@ -139,6 +145,7 @@ export interface RuinLayerCache {
   /** For coastal hexes, closest dry building index (-1 if none). */
   dryCoreBuilding: Map<number, number>;
   ratio: Float32Array;
+  road: RoadCorridorGeometry;
   /** Chunk cache. */
   chunkCols: number;
   chunkRows: number;
@@ -1107,6 +1114,14 @@ function buildChunk(
     drawBuilding(ctx, b.x, b.y, b.w, b.h, b.seed, b.keepProb);
   }
 
+  cutRoadCorridor(
+    ctx,
+    cache.road,
+    cache.wrapW,
+    { minX: ex0, maxX: ex1, minY: ey0, maxY: ey1 },
+    ROAD_CORRIDOR_HALF_WIDTH
+  );
+
   return chunk;
 }
 
@@ -1126,14 +1141,19 @@ function getChunk(cache: RuinLayerCache, col: number, row: number): RuinChunk {
  */
 export function syncRuinLayerCache(
   prev: RuinLayerCache | null,
-  state: GameState
+  state: GameState,
+  road: RoadCorridorGeometry = EMPTY_ROAD_CORRIDOR
 ): RuinLayerCache {
   const seed = state.config.seed >>> 0;
   const width = state.width;
   const height = state.height;
 
   if (prev && prev.seed === seed && prev.width === width && prev.height === height) {
-    if (prev.tilesRef === state.tiles) return prev;
+    const roadChanged = prev.road.signature !== road.signature;
+    if (prev.tilesRef === state.tiles) {
+      if (!roadChanged) return prev;
+      return { ...prev, road, chunks: new Map() };
+    }
 
     let waterChanged = false;
     let ruinsChanged = false;
@@ -1153,7 +1173,12 @@ export function syncRuinLayerCache(
     }
 
     if (!waterChanged && !ruinsChanged) {
-      return { ...prev, tilesRef: state.tiles };
+      return {
+        ...prev,
+        tilesRef: state.tiles,
+        road,
+        chunks: roadChanged ? new Map() : prev.chunks,
+      };
     }
 
     if (!waterChanged) {
@@ -1176,6 +1201,8 @@ export function syncRuinLayerCache(
         tilesRef: state.tiles,
         ratio,
         dryCoreBuilding,
+        road,
+        chunks: roadChanged ? new Map() : prev.chunks,
       };
     }
 
@@ -1184,6 +1211,8 @@ export function syncRuinLayerCache(
       ...prev,
       tilesRef: state.tiles,
       ...dyn,
+      road,
+      chunks: roadChanged ? new Map() : prev.chunks,
     };
   }
 
@@ -1226,6 +1255,7 @@ export function syncRuinLayerCache(
     tilesRef: state.tiles,
     ...geom,
     ...dyn,
+    road,
     chunkCols,
     chunkRows,
     chunkW,
