@@ -36,8 +36,10 @@ import {
 import {
   canOpenChainedSector,
   checkAssetMaterialCost,
+  computeCityHeatBalance,
   computeCityPropertyPreview,
   countActivePrivateConstructions,
+  estimateLocalMaterialChargeCents,
   evaluateAssetSite,
   findUnfinishedConstructionForTarget,
   getCriticalStateSteelReserveUnitsForOpen,
@@ -69,7 +71,7 @@ import {
   STEEL_UPKEEP_ONLY_MAX_PER_UNIT,
   type CityTurnSummary,
 } from '../propertyEconomy';
-import { getLiveOwnerKeys, toStockUnits } from '../warehouse';
+import { type FreshOutputRegistry, getLiveOwnerKeys, toStockUnits } from '../warehouse';
 import { getWalletBalanceCents, type WalletRef } from '../money';
 import { getPlanetBuildCostMult, getPlanetOrBaseline, getCurrentSeasonTemperature } from '../planet/modifiers';
 import { hexKey } from '../hexMath';
@@ -114,6 +116,8 @@ export interface PlannerOption {
   resource?: string;
   utility: number;
   costCents: number;
+  /** Actual cash outlay required from `owner` after excluding internal own-warehouse material slices. */
+  cashCostCents?: number;
   materialCostCents: number;
   units: number;
   paybackTurns: number | null;
@@ -165,6 +169,8 @@ export interface CatalogPlannerOptions {
   startupBootstrap?: boolean;
   /** Private classes without affordable base consumption this turn; excluded from investment planning. */
   blockedPrivateInvestClasses?: readonly SocialClassKey[];
+  /** Fresh output claims for accurate internal vs paid material charge estimation. */
+  freshOutput?: FreshOutputRegistry;
 }
 
 interface OwnerBudget {
@@ -806,6 +812,7 @@ function resourceShortageSignal(
 }
 
 function computeOutputUrgencyMap(
+  state: GameState,
   city: City,
   cityView: AgentCityView,
   view: AgentView,
@@ -1046,6 +1053,79 @@ function computeOutputUrgencyMap(
       neededRawInputs.add(key);
     }
   }
+  // Independent heating-coal and thermal-generation signal from the unified city heat balance.
+  // Never depends on summary.deficits.coal or an existing steel chain, and never triggers steel_mill.
+  const heatBalance = computeCityHeatBalance(state, city, {
+    civTier: cityView.civTier,
+  });
+  const heatFuelKey = heatBalance.fuelResource;
+  const heatServiceKey = heatBalance.heatServiceKey;
+  const heatFuelStock = cityView.stocks[heatFuelKey]?.total ?? 0;
+  const heatFuelSupply = cityView.balance.supply[heatFuelKey] ?? 0;
+  const heatDemandShort = heatBalance.residualHeatNeed > 0.05;
+  const heatFuelShort =
+    heatBalance.coalNeed > 0.01 &&
+    (heatFuelStock < Math.max(1, heatBalance.coalNeed * 4) ||
+      heatFuelSupply + 0.05 < heatBalance.coalNeed);
+  if (heatDemandShort) {
+    const heatRatio =
+      heatBalance.heatDemand > 1e-6
+        ? Math.min(1, heatBalance.heatSupply / heatBalance.heatDemand)
+        : 1;
+    const heatBoost = Math.max(0.45, Math.min(1.2, 0.45 + (1 - heatRatio) * 0.75));
+    boostOutput(heatServiceKey, heatBoost);
+  }
+  if (heatFuelShort) {
+    const fuelCover =
+      heatBalance.coalNeed > 0.01 ? heatFuelStock / heatBalance.coalNeed : Number.POSITIVE_INFINITY;
+    const fuelHeatBoost = Math.max(0.45, Math.min(1.2, 0.45 + Math.max(0, 1 - fuelCover / 4) * 0.75));
+    boostOutput(heatFuelKey, fuelHeatBoost);
+  }
+
+  // Explicit strategic construction-metal trigger: evaluates actual demand (including
+  // active downstream consumers), deficits and stock cover. Raises output AND raw
+  // inputs even with an empty chain (no existing mill and no existing raw producer).
+  const millEntry = entries.find((candidate) => isSteelChainMillSector(candidate.id));
+  const metalKey = millEntry?.outputResource as PhysicalResourceKey | undefined;
+  if (metalKey) {
+    const metalDemand = Math.max(
+      cityView.balance.demand[metalKey] ?? 0,
+      city.marketStats?.[metalKey]?.localCons ?? 0,
+      city.avgConsumption?.[metalKey] ?? 0
+    );
+    const metalSupply = cityView.balance.supply[metalKey] ?? 0;
+    const metalStock = cityView.stocks[metalKey]?.total ?? 0;
+    const metalCover =
+      metalDemand > 0.01 ? metalStock / metalDemand : metalStock > 0.01 ? Number.POSITIVE_INFINITY : 0;
+    const metalDeficitRecorded =
+      (summary?.deficits?.[metalKey] ?? 0) > 0.05 ||
+      (city.logisticsStats?.deficits?.[metalKey] ?? 0) > 0.05;
+    const hasMetalConsumer = cityView.assets.some(
+      (a) =>
+        a.units > 0 &&
+        !a.paused &&
+        ((SECTOR_DEFS[a.sector]?.inputsPerUnit?.[metalKey] ?? 0) > 0)
+    );
+    const metalStrategicNeed =
+      metalDeficitRecorded ||
+      (metalDemand > 0.05 &&
+        (metalSupply + 0.05 < metalDemand || metalCover < STRONG_SURPLUS_COVER_TURNS)) ||
+      (hasMetalConsumer && metalCover < STRONG_SURPLUS_COVER_TURNS);
+    const metalSig = resourceShortageSignal(city, cityView, metalKey);
+    if (metalStrategicNeed && !metalSig.strongSurplus) {
+      boostOutput(metalKey, Math.max(1.0, metalDeficitRecorded ? 1.4 : 1.1));
+      for (const candidateMill of entries) {
+        if (!isSteelChainMillSector(candidateMill.id)) continue;
+        for (const rawKey of entryInputKeys(candidateMill.id)) {
+          if (!rawKeys.has(rawKey)) continue;
+          if (existingOutputs.has(rawKey)) continue;
+          const sig = resourceShortageSignal(city, cityView, rawKey);
+          if (!sig.strongSurplus) neededRawInputs.add(rawKey);
+        }
+      }
+    }
+  }
+
   for (const rawKey of neededRawInputs) {
     if (existingOutputs.has(rawKey)) continue;
     const hasProducer = entries.some((candidate) => entryOutputKeys(candidate.id).includes(rawKey));
@@ -1265,6 +1345,7 @@ export function enumerateCatalogOptions(
   const turn = context?.turn ?? options.turn ?? state.turn ?? 1;
   const ctx = { view, cityView, profile, owners, turn };
   const { byOutput, measures, priorityNeedIds, crisisNeedIds } = computeOutputUrgencyMap(
+    state,
     city,
     cityView,
     view,
@@ -1374,6 +1455,18 @@ export function enumerateCatalogOptions(
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'strong_surplus');
     }
     if (!options.startupBootstrap && isSteelChainMillSector(sector)) {
+      const rawKeySet = new Set(Object.keys(RAW_MARKET_PRICES));
+      const chainInputKeys = new Set(entryInputKeys(sector).filter((k) => rawKeySet.has(k)));
+      const inputSourceBuilding = getAssetCatalogIndexes().entries.some(
+        (candidate) =>
+          !isSteelChainMillSector(candidate.id) &&
+          entryOutputKeys(candidate.id).some((outKey) => chainInputKeys.has(outKey)) &&
+          hasActiveOrJustCompletedOpenConstruction(state, city.id, candidate.id)
+      );
+      if (inputSourceBuilding) {
+        reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'input_chain_building');
+        continue;
+      }
       const chainGate = canOpenChainedSector(
         state,
         city,
@@ -1385,6 +1478,11 @@ export function enumerateCatalogOptions(
         // A steel_mill cannot open before its connected iron/coal (or kiln) links exist.
         // Skip it in favor of the input-chain options instead of repeatedly selecting it
         // and failing in execution with chained_disconnected every turn.
+        reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'input_chain_missing');
+        continue;
+      }
+      if (!chainGate.ok && chainGate.reason === 'no_free_coal') {
+        reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'no_free_coal');
         continue;
       }
     }
@@ -1459,13 +1557,6 @@ export function enumerateCatalogOptions(
     const lossCd = city.sectorLossClose?.[sector];
     if (lossCd && turn < lossCd.cooldownUntilTurn) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'loss_close_cooldown');
-      continue;
-    }
-    if (
-      entry.effects.some((e) => e.id === 'urbanHeating') &&
-      (city.civTier ?? 0) < 3
-    ) {
-      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'civ_tier_locked');
       continue;
     }
     const pendingSiteTarget = getPendingSiteTargetForSector(city, sector);
@@ -1671,12 +1762,35 @@ export function enumerateCatalogOptions(
             return materialCheck.ok && (materialCheck.remoteSteel ?? 0) <= 0.01;
           })()
         : true;
-      const staged = ob.owner !== 'state' && (ob.budgetCents < cost || !fullMaterialsOk);
+      const openCreditCents = Math.max(0, cost - estimate.materialCostCents);
+      const ownerMaterialCharge = entrySectorDefExists(sector)
+        ? (() => {
+            const matCost = computeAssetMaterialCost(
+              sector,
+              estimate.starterUnits,
+              true,
+              0,
+              1
+            );
+            const charge = estimateLocalMaterialChargeCents(
+              city,
+              ob.owner,
+              matCost,
+              state,
+              ownerWallet(city, ob.owner, city.owner),
+              options.freshOutput,
+              materialAccess
+            );
+            return charge === Number.MAX_SAFE_INTEGER ? estimate.materialCostCents : charge;
+          })()
+        : 0;
+      const ownerCashCost = Math.max(1, openCreditCents + ownerMaterialCharge);
+      const staged = ob.owner !== 'state' && (ob.budgetCents < ownerCashCost || !fullMaterialsOk);
       const firstInstallment = Math.ceil(
-        (cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000
+        (ownerCashCost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000
       );
       if (ob.owner === 'state') {
-        if (ob.budgetCents < cost) {
+        if (ob.budgetCents < ownerCashCost) {
           reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_budget');
           continue;
         }
@@ -1708,7 +1822,7 @@ export function enumerateCatalogOptions(
           reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_materials');
           continue;
         }
-        if (!options.startupBootstrap && totalPrivateInvestFreeCents < cost) {
+        if (!options.startupBootstrap && totalPrivateInvestFreeCents < ownerCashCost) {
           // Never launch a staged private project that current private capital cannot
           // finish: it would drain every investPool to its floor for many turns while
           // still remaining stuck in the budget wait state.
@@ -1730,7 +1844,7 @@ export function enumerateCatalogOptions(
           continue;
         }
       }
-      const openRequiredNow = staged ? firstInstallment : cost;
+      const openRequiredNow = staged ? firstInstallment : ownerCashCost;
       const targetOwnerMatch = pendingSiteTarget?.owner === ob.owner;
       const targetBoost = usedPlannedTarget ? (targetOwnerMatch ? 3 : 1.8) : 1;
       const ownerUtility = utility * targetBoost;
@@ -1793,6 +1907,7 @@ export function enumerateCatalogOptions(
         resource: entry.outputResource ?? undefined,
         utility: ownerUtility,
         costCents: cost,
+        cashCostCents: ownerCashCost,
         materialCostCents: estimate.materialCostCents,
         units: estimate.starterUnits,
         paybackTurns: estimate.payback,
@@ -1831,6 +1946,57 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', crisisEntryNeed.needId, 'crisis_vital_source');
       continue;
     }
+    const needInfo = needUrgencyForEntry(asset.sector, byOutput);
+    const outputShortageForExpand = Boolean(
+      needInfo &&
+        (resourceShortageSignal(city, cityView, needInfo.outputKey).shortage ||
+          needInfo.measure.deficit > 0.05)
+    );
+    const inputRates = SECTOR_DEFS[asset.sector]?.inputsPerUnit ?? {};
+    const physicalInputs = entryInputKeys(asset.sector).filter(
+      (key) =>
+        (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(key) &&
+        (inputRates[key as keyof typeof inputRates] ?? 0) > STEEL_UPKEEP_ONLY_MAX_PER_UNIT
+    );
+    const isSinglePhysicalInputAcute =
+      physicalInputs.length === 1 && outputShortageForExpand;
+    const canSupplyOrExpandInput = (inputKey: string): boolean => {
+      const rate = inputRates[inputKey as keyof typeof inputRates] ?? 0;
+      if (rate <= 0) return true;
+      const stockTotal = cityView.stocks[inputKey as PhysicalResourceKey]?.total ?? 0;
+      const curSupply = cityView.balance.supply[inputKey as PhysicalResourceKey] ?? 0;
+      const curDemand = cityView.balance.demand[inputKey as PhysicalResourceKey] ?? 0;
+      const extraNeeded = rate * 1;
+      if (stockTotal + curSupply >= curDemand + extraNeeded - 1e-6) return true;
+      if (stockTotal >= asset.units * rate + extraNeeded - 1e-6) return true;
+      const hasExpandableProducer = activeAssets.some((producer) => {
+        if (producer.paused) return false;
+        const pOuts = entryOutputKeys(producer.sector);
+        return pOuts.includes(inputKey) && producer.units < getAssetHardCap(producer);
+      });
+      if (hasExpandableProducer) return true;
+      return getEntriesProducingOutput(inputKey).some((candidate) => {
+        if (
+          isSteelChainMillSector(candidate.id) &&
+          !canOpenChainedSector(
+            state,
+            city,
+            candidate.id,
+            options.logisticsSnapshot,
+            options.summary
+          ).ok
+        ) {
+          return false;
+        }
+        const placement = findBestPlacement(state, city, candidate.id);
+        return candidate.isUrban || Boolean(placement.tile);
+      });
+    };
+    const unavailableInput = physicalInputs.find((key) => !canSupplyOrExpandInput(key));
+    if (!options.startupBootstrap && unavailableInput) {
+      reject(rejected, `expand:${asset.id}`, 'expand', null, 'input_unavailable');
+      continue;
+    }
     const factoryExpandBlock =
       options.startupBootstrap
         ? null
@@ -1842,7 +2008,10 @@ export function enumerateCatalogOptions(
               ? pumpStockView.turnsCover
               : undefined
           );
-    if (factoryExpandBlock) {
+    if (
+      factoryExpandBlock &&
+      !(factoryExpandBlock === 'low_input_ratio' && isSinglePhysicalInputAcute && !unavailableInput)
+    ) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, factoryExpandBlock);
       continue;
     }
@@ -1863,13 +2032,12 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'overproduction_cover');
       continue;
     }
-    if (!options.startupBootstrap && (asset.lossStreak ?? 0) >= EXPAND_LOSS_STREAK_LIMIT) {
-      reject(rejected, `expand:${asset.id}`, 'expand', null, 'loss_streak');
-      continue;
-    }
     const assetView = cityView.assets.find((viewAsset) => viewAsset.id === asset.id) ?? asset;
     const expandBlock = options.startupBootstrap ? null : getAssetExpandBlockReason(assetView);
-    if (expandBlock) {
+    if (
+      expandBlock &&
+      !(expandBlock === 'low_input_ratio' && isSinglePhysicalInputAcute && !unavailableInput)
+    ) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, expandBlock);
       continue;
     }
@@ -1900,20 +2068,6 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'energy_priority');
       continue;
     }
-    const inputRates = SECTOR_DEFS[asset.sector]?.inputsPerUnit ?? {};
-    const physicalInputs = entryInputKeys(asset.sector).filter(
-      (key) =>
-        (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(key) &&
-        (inputRates[key as keyof typeof inputRates] ?? 0) > STEEL_UPKEEP_ONLY_MAX_PER_UNIT
-    );
-    if (
-      physicalInputs.length >= 2 &&
-      ((asset.lastInputRatio ?? 1) < 0.9 || (asset.lossStreak ?? 0) > 0)
-    ) {
-      reject(rejected, `expand:${asset.id}`, 'expand', null, 'input_or_loss_block');
-      continue;
-    }
-    const needInfo = needUrgencyForEntry(asset.sector, byOutput);
     if (!needInfo || needInfo.urgency <= 0.001) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'no_need');
       continue;
@@ -2014,19 +2168,41 @@ export function enumerateCatalogOptions(
     for (const ob of owners) {
       if (ob.budgetCents <= 0) continue;
       if (ob.owner === 'state' && isNeutral) continue;
-      const staged = ob.owner !== 'state' && ob.budgetCents < cost;
-      const firstInstallment = Math.ceil((cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000);
-      if (!staged && ob.budgetCents < cost) continue;
-      if (staged && (!options.startupBootstrap && totalPrivateInvestFreeCents < cost)) continue;
+      const expandMaterialAccess = {
+        enforceStateSaleFlag: ob.owner !== 'state',
+        allowStateSurplusAboveReserve: true,
+        privateKeysFirst: true,
+        criticalStateSteelReserveUnits: 0,
+        preservePrivateSteel: false,
+      };
+      const expandMaterialCharge = entrySectorDefExists(asset.sector)
+        ? (() => {
+            const matCost = computeAssetMaterialCost(
+              asset.sector,
+              1,
+              false,
+              asset.units,
+              1
+            );
+            const charge = estimateLocalMaterialChargeCents(
+              city,
+              ob.owner,
+              matCost,
+              state,
+              ownerWallet(city, ob.owner, city.owner),
+              options.freshOutput,
+              expandMaterialAccess
+            );
+            return charge === Number.MAX_SAFE_INTEGER ? materialCost : charge;
+          })()
+        : 0;
+      const ownerExpandCashCost = Math.max(1, unitCost + expandMaterialCharge);
+      const staged = ob.owner !== 'state' && ob.budgetCents < ownerExpandCashCost;
+      const firstInstallment = Math.ceil((ownerExpandCashCost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000);
+      if (!staged && ob.budgetCents < ownerExpandCashCost) continue;
+      if (staged && (!options.startupBootstrap && totalPrivateInvestFreeCents < ownerExpandCashCost)) continue;
       if (staged && (ob.budgetCents < firstInstallment || countActivePrivateConstructions(state, city.id) >= 2)) continue;
       if (!options.startupBootstrap) {
-        const expandMaterialAccess = {
-          enforceStateSaleFlag: ob.owner !== 'state',
-          allowStateSurplusAboveReserve: true,
-          privateKeysFirst: true,
-          criticalStateSteelReserveUnits: 0,
-          preservePrivateSteel: false,
-        };
         const expandMatCheck = checkAssetMaterialCost(
           city,
           ob.owner,
@@ -2067,6 +2243,7 @@ export function enumerateCatalogOptions(
         resource: asset.resource,
         utility,
         costCents: cost,
+        cashCostCents: ownerExpandCashCost,
         materialCostCents: materialCost,
         units: 1,
         paybackTurns: asset.lastPaybackTurns ?? null,
@@ -2619,7 +2796,8 @@ export function planCityEconomy(
       reject(rejected, option.id, option.kind, option.needId ?? null, 'one_open_per_city_per_turn');
       continue;
     }
-    const required = option.staged ? Math.ceil((option.costCents * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000) : option.costCents;
+    const optCashCost = option.cashCostCents ?? option.costCents;
+    const required = option.staged ? Math.ceil((optCashCost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000) : optCashCost;
     if (avail < required) {
       reject(rejected, option.id, option.kind, option.needId ?? null, 'insufficient_budget');
       continue;
@@ -2642,11 +2820,12 @@ export function planCityEconomy(
           reject(rejected, option.id, option.kind, option.needId ?? null, 'paired_open_slot_blocked');
           continue;
         }
-        const roadSpend = Math.min(avail, option.costCents);
+        const roadSpend = Math.min(avail, optCashCost);
         const openAvail = Math.max(0, avail - roadSpend);
+        const pairedCashCost = pairedOpen.cashCostCents ?? pairedOpen.costCents;
         const openRequired = pairedOpen.staged
-          ? Math.ceil((pairedOpen.costCents * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000)
-          : pairedOpen.costCents;
+          ? Math.ceil((pairedCashCost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000)
+          : pairedCashCost;
         if (openAvail < openRequired || chosen.length + 2 > 12) {
           reject(rejected, option.id, option.kind, option.needId ?? null, 'insufficient_paired_open_budget');
           continue;
@@ -2662,7 +2841,7 @@ export function planCityEconomy(
         cityOpenCount++;
         budgets.set(
           pairedOpen.owner,
-          Math.max(0, openAvail - Math.min(openAvail, pairedOpen.costCents))
+          Math.max(0, openAvail - Math.min(openAvail, pairedCashCost))
         );
         continue;
       }
@@ -2675,7 +2854,7 @@ export function planCityEconomy(
       if (option.sector) openedSectors.add(option.sector);
       cityOpenCount++;
     }
-    budgets.set(option.owner, Math.max(0, avail - Math.min(avail, option.costCents)));
+    budgets.set(option.owner, Math.max(0, avail - Math.min(avail, optCashCost)));
     if (chosen.length >= 12) break;
   }
 

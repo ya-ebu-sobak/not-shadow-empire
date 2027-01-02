@@ -141,6 +141,7 @@ import {
   getBuilderWageMultiplier,
   getPublicClassWageRateCents,
   getSectorOfferedWageCents,
+  getSubsistenceFoodWaterNeedPerHead,
   getWorkerMarketWageFloorCents,
   hasCitySectorWageGap,
   isPublicWageMarket,
@@ -803,17 +804,13 @@ function getCityResourceStructuralDemand(
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = getHeatDemandMult(state, city);
-  // Subsistence-covered people satisfy food/water outside the market warehouse;
-  // structural market demand must match the actual paying market population.
-  const subsistencePopK = Math.max(0, (city.subsistenceCovered ?? 0) / 1000);
-  const popK = Math.max(0, city.pop / 1000 - subsistencePopK);
+  const { marketPop, marketPopK, subsistenceCovered } = getCityMarketPopulation(state, city);
   let popBase = 0;
-  if (resource === 'food') popBase = popK * 2.0;
-  else if (resource === 'water') popBase = popK * 1.0;
-  else if (resource === 'fuel') popBase = popK * tMeta.fuelPer1k;
+  if (resource === 'food') popBase = marketPopK * 2.0;
+  else if (resource === 'water') popBase = marketPopK * 1.0;
+  else if (resource === 'fuel') popBase = marketPopK * tMeta.fuelPer1k;
   else if (resource === 'goods') {
-    const wK = (city.classes?.workers?.pop ?? city.pop) / 1000;
+    const wK = Math.max(0, (city.classes?.workers?.pop ?? city.pop) - subsistenceCovered) / 1000;
     const sK = (city.classes?.specialists?.pop ?? 0) / 1000;
     const eK = (city.classes?.elites?.pop ?? 0) / 1000;
     popBase =
@@ -821,7 +818,7 @@ function getCityResourceStructuralDemand(
       sK * CLASS_BASKET_MULT.specialists.goodsPer1k +
       eK * CLASS_BASKET_MULT.elites.goodsPer1k;
   } else if (resource === 'coal') {
-    popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
+    popBase = computeCityHeatBalance(state, city, { marketPop }).coalNeed;
   }
   const prevCons = city.marketStats?.[resource]?.localCons ?? 0;
   const avgCons = city.avgConsumption?.[resource] ?? 0;
@@ -1639,12 +1636,186 @@ export function isAssetInStarterLossProtection(
   return turn < (asset.builtTurn ?? 0) + grace;
 }
 
-export type VitalAssetKind = 'food' | 'water' | 'energy';
+export interface CityMarketPopulation {
+  marketPop: number;
+  marketPopK: number;
+  subsistenceCovered: number;
+  physicalCapacity: number;
+}
+
+/**
+ * Single authoritative split between market population and ruins-backed subsistence population.
+ * Guarantees marketPop + subsistenceCovered === city.pop and never allows subsistenceCovered
+ * to exceed current physical ruins food/water capacity.
+ */
+export function getCityMarketPopulation(
+  state: Pick<GameState, 'tiles'>,
+  city: Pick<City, 'id' | 'x' | 'y' | 'pop' | 'subsistenceCovered'>
+): CityMarketPopulation {
+  const totalPop = Math.max(0, Math.round(Number.isFinite(city.pop) ? city.pop : 0));
+  const physicalCapacity = Math.max(0, Math.round(computeCitySubsistenceCapacity(state, city)));
+  const rawCovered = Math.max(
+    0,
+    Math.round(Number.isFinite(city.subsistenceCovered) ? Number(city.subsistenceCovered) : 0)
+  );
+  const subsistenceCovered = Math.max(0, Math.min(totalPop, rawCovered, physicalCapacity));
+  const marketPop = Math.max(0, totalPop - subsistenceCovered);
+  return {
+    marketPop,
+    marketPopK: marketPop / 1000,
+    subsistenceCovered,
+    physicalCapacity,
+  };
+}
+
+export interface CityHeatBalance {
+  civTier: CivTier;
+  marketPop: number;
+  marketPopK: number;
+  heatPer1k: number;
+  climateHeatMult: number;
+  heatDemand: number;
+  recyclerHeatSupply: number;
+  plantHeatSupply: number;
+  heatSupply: number;
+  residualHeatNeed: number;
+  coalNeed: number;
+  heatTariffCents: number;
+  coalPriceCents: number;
+  assetHeatCostCents: number;
+  coalHeatCostCents: number;
+  estimatedTotalCostCents: number;
+  heatServiceKey: string;
+  fuelResource: PhysicalResourceKey;
+}
+
+/**
+ * Unified single-turn heating balance for a city across demand, turn consumption,
+ * mandatory household baskets, stock targets and AI planning.
+ * Thermal supply sums active recyclers (with ruins fuel) and heating_plants on ALL civ tiers.
+ * Coal demand equals residual uncovered heat / 2.0 (never double-counted with thermal assets).
+ */
+export function computeCityHeatBalance(
+  state: GameState,
+  city: City,
+  opts?: {
+    marketPop?: number;
+    civTier?: CivTier;
+    assetHeatCapacity?: Map<string, number>;
+    riverSet?: Set<string>;
+  }
+): CityHeatBalance {
+  const civTier = opts?.civTier ?? city.civTier ?? computeAssetCityCivTier(state, city);
+  const tMeta = CIV_TIER_META[civTier];
+  const climateHeatMult = getHeatDemandMult(state, city);
+  const marketPop =
+    opts?.marketPop !== undefined
+      ? Math.max(0, Math.round(opts.marketPop))
+      : getCityMarketPopulation(state, city).marketPop;
+  const marketPopK = marketPop / 1000;
+  const heatDemand = marketPopK * tMeta.heatPer1k * climateHeatMult;
+
+  let recyclerHeatSupply = 0;
+  let plantHeatSupply = 0;
+  for (const a of state.assets ?? []) {
+    if (a.cityId !== city.id || a.units <= 0 || isAssetPausedForTurn(a)) continue;
+    if (opts?.assetHeatCapacity) {
+      const cap = Math.max(0, opts.assetHeatCapacity.get(a.id) ?? 0);
+      if (a.sector === 'recycler') recyclerHeatSupply += cap;
+      else if (a.sector === 'heating_plant') plantHeatSupply += cap;
+      continue;
+    }
+    const def = SECTOR_DEFS[a.sector];
+    if (a.sector === 'heating_plant') {
+      plantHeatSupply += (def.heatOutputPerUnit ?? 0) * a.units;
+    } else if (a.sector === 'recycler') {
+      const tile = getTileByHexId(state, a.hexId);
+      if (!tile) continue;
+      const recTiles = getActiveRuinsTilesInRadius(state, tile, getRecyclerRadius(a.units));
+      if (recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0)) {
+        recyclerHeatSupply += (def.heatOutputPerUnit ?? 0) * a.units;
+      }
+    }
+  }
+
+  const heatSupply = recyclerHeatSupply + plantHeatSupply;
+  const residualHeatNeed = Math.max(0, heatDemand - heatSupply);
+  const coalNeed = residualHeatNeed / 2.0;
+  const heatTariffCents = Math.max(0, getCityServicePriceCents(city, 'heat'));
+  const coalPriceCents = Math.max(0, getCityMarketPriceCents(city, 'coal'));
+  const assetHeatCostCents = Math.round(Math.min(heatDemand, heatSupply) * heatTariffCents);
+  const coalHeatCostCents = Math.round(coalNeed * coalPriceCents);
+  return {
+    civTier,
+    marketPop,
+    marketPopK,
+    heatPer1k: tMeta.heatPer1k,
+    climateHeatMult,
+    heatDemand,
+    recyclerHeatSupply,
+    plantHeatSupply,
+    heatSupply,
+    residualHeatNeed,
+    coalNeed,
+    heatTariffCents,
+    coalPriceCents,
+    assetHeatCostCents,
+    coalHeatCostCents,
+    estimatedTotalCostCents: assetHeatCostCents + coalHeatCostCents,
+    heatServiceKey: 'heat',
+    fuelResource: 'coal',
+  };
+}
+
+/** Cooldown window (turns) after an auto-resume during which an asset may not be auto-paused again. */
+export const ASSET_AUTO_PAUSE_COOLDOWN_TURNS = 2;
+/** Protected utilization floor applied to sole vital assets instead of a full loss auto-pause. */
+const VITAL_MIN_UTILIZATION = 0.25;
+
+export function isAssetInAutoResumeCooldown(
+  state: Pick<GameState, 'turn'> | undefined,
+  asset: Pick<PropertyAsset, 'lastAutoResumedTurn'>
+): boolean {
+  const resumedTurn = asset.lastAutoResumedTurn;
+  if (resumedTurn === undefined || !Number.isFinite(resumedTurn)) return false;
+  const turn = state?.turn ?? 1;
+  return turn < resumedTurn + ASSET_AUTO_PAUSE_COOLDOWN_TURNS;
+}
+
+function applyAutoPauseState(
+  state: Pick<GameState, 'turn'>,
+  asset: PropertyAsset,
+  reason: 'idle' | 'loss' | 'surplus',
+  opts?: { bypassCooldown?: boolean }
+): boolean {
+  if (!opts?.bypassCooldown && isAssetInAutoResumeCooldown(state, asset)) return false;
+  asset.autoResumeReadyTurns = 0;
+  asset.paused = true;
+  asset.autoPaused = true;
+  asset.autoPausedReason = reason;
+  asset.lastAutoPausedTurn = state.turn ?? 1;
+  return true;
+}
+
+function applyAutoResumeState(
+  state: Pick<GameState, 'turn'>,
+  asset: PropertyAsset
+): void {
+  asset.paused = false;
+  asset.autoPaused = false;
+  asset.autoPausedReason = undefined;
+  asset.autoResumeReadyTurns = 0;
+  asset.idleTurns = 0;
+  asset.lastAutoResumedTurn = state.turn ?? 1;
+}
+
+export type VitalAssetKind = 'food' | 'water' | 'energy' | 'heat';
 
 function getVitalAssetKind(asset: Pick<PropertyAsset, 'sector'>): VitalAssetKind | null {
   const def = SECTOR_DEFS[asset.sector];
   if (!def) return null;
   if (def.energyProdPerUnit > 0) return 'energy';
+  if (asset.sector === 'heating_plant') return 'heat';
   const outRes = def.outputResource;
   if (outRes === 'food') return 'food';
   if (outRes === 'water') return 'water';
@@ -1677,32 +1848,55 @@ export function isFoodAffordabilityOnlyDeficit(
   return affordability > 0.05 && physical <= 0.01;
 }
 
-/** True when this asset is the only active producer of food/water/energy in the city. */
+/**
+ * True when this asset is the sole working vital producer of food/water/energy/heat in the city.
+ * Aware of paused/idle capacities and pending constructions: pausing the sole active source must
+ * never make it invisible to protection, while another paused/building source does not expose the
+ * last working producer to a shutdown during an active deficit.
+ */
 export function isOnlyWorkingVitalSource(
-  state: Pick<GameState, 'assets' | 'width' | 'height' | 'tiles'>,
+  state: Pick<GameState, 'assets' | 'assetConstructions' | 'width' | 'height' | 'tiles'>,
   city: Pick<City, 'id'>,
   asset: PropertyAsset
 ): boolean {
   const kind = getVitalAssetKind(asset);
   if (!kind) return false;
   for (const other of state.assets ?? []) {
-    if (
-      other.id === asset.id ||
-      other.cityId !== city.id ||
-      other.units <= 0 ||
-      other.paused ||
-      other.autoPaused
-    ) {
+    if (other.id === asset.id || other.cityId !== city.id || other.units <= 0) {
       continue;
     }
+    const isWorking = !other.paused && !other.autoPaused;
+    if (!isWorking) continue;
     if (getVitalAssetKind(other) === kind) return false;
-    if (other.sector === 'recycler' && (kind === 'food' || kind === 'water')) {
+    if (other.sector === 'recycler' && (kind === 'food' || kind === 'water' || kind === 'heat')) {
       const tile =
         Array.isArray(state.tiles) && Number.isFinite(state.width) && Number.isFinite(state.height)
           ? getTileByHexId(state as GameState, other.hexId)
           : undefined;
-      if (tile?.ruins && (tile.ruins[kind] ?? 0) > 0) return false;
+      if (kind === 'heat' && tile?.ruins && (tile.ruins.fuel ?? 0) > 0) return false;
+      if ((kind === 'food' || kind === 'water') && tile?.ruins && (tile.ruins[kind] ?? 0) > 0) {
+        return false;
+      }
     }
+  }
+  return true;
+}
+
+/** True when a vital asset is the only installed or constructing capacity of its kind (even if paused). */
+export function isOnlyExistingOrConstructingVitalSource(
+  state: Pick<GameState, 'assets' | 'assetConstructions' | 'width' | 'height' | 'tiles'>,
+  city: Pick<City, 'id'>,
+  asset: PropertyAsset
+): boolean {
+  const kind = getVitalAssetKind(asset);
+  if (!kind) return false;
+  for (const other of state.assets ?? []) {
+    if (other.id === asset.id || other.cityId !== city.id || other.units <= 0) continue;
+    if (getVitalAssetKind(other) === kind) return false;
+  }
+  for (const c of state.assetConstructions ?? []) {
+    if (c.cityId !== city.id || c.kind !== 'open' || c.status !== 'active') continue;
+    if (getVitalAssetKind({ sector: c.sector }) === kind) return false;
   }
   return true;
 }
@@ -1826,6 +2020,17 @@ export function hasLocalVitalDeficitOrRisk(
     return demand > 1e-6 || demand > capacity + 1e-6;
   }
 
+  if (kind === 'heat') {
+    const heatBal = computeCityHeatBalance(state, city);
+    if ((city.demographics?.heatingFuelDeaths ?? 0) > 0) return true;
+    if (heatBal.heatDemand <= 1e-4) return false;
+    if (heatBal.residualHeatNeed > 0.05) {
+      const coalStock = Math.max(0, getWarehouseTotal(city, 'coal', 'total'));
+      if (coalStock < Math.max(1, heatBal.coalNeed * 2)) return true;
+    }
+    return heatBal.heatDemand > heatBal.heatSupply + 0.05 && (city.lastHeatingSatisfied ?? 1) < 0.99;
+  }
+
   const res: PhysicalResourceKey = kind;
   const demo = city.demographics;
   if (kind === 'food') {
@@ -1838,12 +2043,12 @@ export function hasLocalVitalDeficitOrRisk(
   if ((summary?.deficits?.[res] ?? 0) > 0.05) return true;
 
   const structural = getCityResourceStructuralDemand(state, city, res, summary as never);
-  const popK = Math.max(0, city.pop / 1000);
+  const { marketPopK } = getCityMarketPopulation(state, city);
   const nextTurnNeed = Math.max(
     0.01,
     structural,
     city.avgConsumption?.[res] ?? 0,
-    popK * (kind === 'food' ? 2.0 : 1.0)
+    marketPopK * (kind === 'food' ? 2.0 : 1.0)
   );
   const privStock = Math.max(0, getWarehouseTotal(city, res, 'privateTotal'));
   const totalStock = Math.max(0, getWarehouseTotal(city, res, 'total'));
@@ -1852,7 +2057,7 @@ export function hasLocalVitalDeficitOrRisk(
   return false;
 }
 
-/** True when the asset is the sole working vital source and the city faces a local deficit/risk. */
+/** True when the asset is the sole working vital source (or sole installed/building vital source) and the city faces a local deficit/risk. */
 export function isSoleVitalSourceAtRisk(
   state: GameState,
   city: City,
@@ -1864,7 +2069,12 @@ export function isSoleVitalSourceAtRisk(
   if (kind === 'water' && isSolePrivateWaterSourceAtRisk(state, city, asset, summary)) {
     return true;
   }
-  if (!isOnlyWorkingVitalSource(state, city, asset)) return false;
+  if (
+    !isOnlyWorkingVitalSource(state, city, asset) &&
+    !isOnlyExistingOrConstructingVitalSource(state, city, asset)
+  ) {
+    return false;
+  }
   return hasLocalVitalDeficitOrRisk(state, city, kind, summary);
 }
 
@@ -1874,19 +2084,31 @@ export function isVitalAssetProtectedFromLossPause(
   asset: PropertyAsset,
   summary?: VitalSummaryLike
 ): boolean {
-  return isAssetInLossGracePeriod(state, asset) || isSoleVitalSourceAtRisk(state, city, asset, summary);
+  return (
+    isAssetInLossGracePeriod(state, asset) ||
+    isAssetInAutoResumeCooldown(state, asset) ||
+    isSoleVitalSourceAtRisk(state, city, asset, summary)
+  );
 }
 
 export interface PublicOfferResult {
   pubOffer: number;
   reserve: number;
+  /** True when emergency physical-deficit mode opened sales below the default reserve. */
+  isEmergencyBelowReserve?: boolean;
 }
 
 /**
  * Unified calculation of how much of `city.publicStock` may be offered for sale
  * (`pubOffer`) under the player's "Продажа из госсклада" rule (% of positive
- * balance and "Склад > X"), without ever allowing `pubStock` to drop below
- * threshold X (or the safe default reserve when threshold is off/0).
+ * balance and "Склад > X"):
+ * - Normal mode: sells strictly above reserve (explicit `sellAboveStock` if configured,
+ *   otherwise safe default reserve).
+ * - Emergency mode (`allowEmergencyBelowReserve` or high-price deficit on `goods`):
+ *   an explicitly configured player `sellAboveStock` is ALWAYS respected as a hard floor;
+ *   when `sellAboveStock` is unset (`null`/`undefined`/`0`), confirmed physical goods
+ *   deficit with insufficient private supply may sell below the default reserve down to
+ *   `emergencyReserveFloor` (default 0).
  */
 export function computePublicOffer(params: {
   rule?: AutoTradeRule | null;
@@ -1894,8 +2116,12 @@ export function computePublicOffer(params: {
   pubNet: number;
   city: Pick<City, 'pop' | 'avgConsumption'>;
   resource: PhysicalResourceKey;
-  /** Emergency sale: allow goods above reserve to reach the market during a high-price deficit. */
+  /** Legacy emergency flag: allow goods above reserve to reach the market during a high-price deficit. */
   emergencySellAboveReserve?: boolean;
+  /** Confirmed physical deficit with insufficient private supply: allow selling below default reserve when sellAboveStock is unset. */
+  allowEmergencyBelowReserve?: boolean;
+  /** Optional explicit floor for emergency sales below default reserve (defaults to 0). */
+  emergencyReserveFloor?: number;
 }): PublicOfferResult {
   const { rule, city, resource } = params;
   const pubStock = Math.max(0, params.pubStock);
@@ -1905,13 +2131,32 @@ export function computePublicOffer(params: {
     rawThresh !== null && rawThresh !== undefined && Number.isFinite(rawThresh) && rawThresh > 0;
   const reserve = hasExplicitThreshold ? Math.max(0, rawThresh) : defaultReserve;
   const aboveReserve = Math.max(0, pubStock - reserve);
+  const emergencyBelowDefault =
+    Boolean(params.allowEmergencyBelowReserve) && !hasExplicitThreshold;
+  const emergencyFloor = emergencyBelowDefault
+    ? Math.max(0, params.emergencyReserveFloor ?? 0)
+    : reserve;
+  const emergencyCap = Math.max(0, pubStock - emergencyFloor);
   const emergencyOffer =
-    params.emergencySellAboveReserve && resource === 'goods' ? aboveReserve : 0;
+    emergencyBelowDefault || (params.emergencySellAboveReserve && resource === 'goods')
+      ? emergencyCap
+      : 0;
+  const isEmergencyBelowReserve = emergencyBelowDefault && emergencyCap > aboveReserve + 1e-9;
 
-  if (!rule) return { pubOffer: emergencyOffer, reserve };
+  if (!rule) {
+    return {
+      pubOffer: emergencyOffer,
+      reserve: emergencyBelowDefault ? emergencyFloor : reserve,
+      isEmergencyBelowReserve,
+    };
+  }
   const balPct = Math.max(0, Math.min(100, rule.sellBalancePct ?? 0));
   if (balPct <= 0 && !hasExplicitThreshold) {
-    return { pubOffer: emergencyOffer, reserve };
+    return {
+      pubOffer: emergencyOffer,
+      reserve: emergencyBelowDefault ? emergencyFloor : reserve,
+      isEmergencyBelowReserve,
+    };
   }
   // Positive state stockpile above the reserve must be sellable even when this turn's
   // public net flow is zero/negative; otherwise accumulated goods lock up forever
@@ -1919,9 +2164,12 @@ export function computePublicOffer(params: {
   const positiveBalance = Math.max(0, params.pubNet, aboveReserve);
   const sellFromBal = balPct > 0 ? positiveBalance * (balPct / 100) : 0;
   const desired = hasExplicitThreshold ? Math.max(sellFromBal, aboveReserve) : sellFromBal;
+  const normalOffer = Math.min(aboveReserve, desired);
+  const finalOffer = Math.max(normalOffer, emergencyOffer);
   return {
-    pubOffer: Math.min(aboveReserve, Math.max(emergencyOffer, desired)),
-    reserve,
+    pubOffer: Math.min(emergencyCap, finalOffer),
+    reserve: emergencyBelowDefault ? emergencyFloor : reserve,
+    isEmergencyBelowReserve,
   };
 }
 
@@ -3000,7 +3248,7 @@ function planLocalMaterialSlices(
   freshOutput?: FreshOutputRegistry,
   payerWallet?: WalletRef | null,
   opts?: boolean | MaterialAccessOptions
-): { slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }>; missing: boolean } {
+): { slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; externalCostCents: number; internal: boolean }>; missing: boolean } {
   const access: MaterialAccessOptions =
     typeof opts === 'boolean' ? { enforceStateSaleFlag: opts } : opts ?? {};
   const accessWithReserve: MaterialAccessOptions = {
@@ -3009,7 +3257,7 @@ function planLocalMaterialSlices(
     preservePrivateSteel: Boolean(access.preservePrivateSteel),
     operatingSteelReserveUnits: Math.max(0, Math.trunc(access.operatingSteelReserveUnits ?? 0)),
   };
-  const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; internal: boolean }> = [];
+  const slices: Array<{ resource: PhysicalResourceKey; ownerKey: OwnerKey; units: number; priceCents: number; costCents: number; externalCostCents: number; internal: boolean }> = [];
   let missing = false;
   const needs: Array<[PhysicalResourceKey, number]> = [
     ['steel', toStockUnits(cost.steel)],
@@ -3028,13 +3276,22 @@ function planLocalMaterialSlices(
       if (take <= 0) continue;
       if (key !== 'state') privateAvailUsed += take;
       const revenue = getOwnerRevenueWallet(city, key);
-      const internal =
+      const isSelfSeller =
         payerWallet != null &&
         revenue != null &&
-        walletRefKey(payerWallet) === walletRefKey(revenue) &&
-        getFreshClaimTotal(freshOutput, resource, key) === 0;
+        walletRefKey(payerWallet) === walletRefKey(revenue);
+      const freshUnitsTotal = isSelfSeller ? getFreshClaimTotal(freshOutput, resource, key) : 0;
+      const freshTaken = isSelfSeller ? Math.min(take, freshUnitsTotal) : take;
+      const internal = isSelfSeller && freshTaken === 0;
       const costCents = calcCostCents(take, priceCents);
-      slices.push({ resource, ownerKey: key, units: take, priceCents, costCents, internal });
+      // Matches tradeStockAtomic: for a self-seller with partial fresh claims, only the
+      // fresh-claimed units require external cash; the remainder is an internal settlement.
+      const externalCostCents = isSelfSeller
+        ? freshTaken >= take
+          ? costCents
+          : Math.floor((costCents * freshTaken) / take)
+        : costCents;
+      slices.push({ resource, ownerKey: key, units: take, priceCents, costCents, externalCostCents, internal });
       remaining -= take;
     }
     if (remaining > 0) {
@@ -3123,7 +3380,7 @@ export function consumeAssetMaterialCost(
   if (plan.missing) {
     return { ok: false, cost: check.cost, reason: 'Недостаточно материалов на складе' };
   }
-  const requiredCents = plan.slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.costCents), 0);
+  const requiredCents = plan.slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.externalCostCents), 0);
   if (payerWallet && requiredCents > 0 && getWalletBalanceCents(state, payerWallet) < requiredCents) {
     return { ok: false, cost: check.cost, reason: 'Недостаточно средств на оплату материалов' };
   }
@@ -3184,7 +3441,7 @@ export function estimateLocalMaterialChargeCents(
     opts
   );
   if (plan.missing) return Number.MAX_SAFE_INTEGER;
-  return plan.slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.costCents), 0);
+  return plan.slices.reduce((s, sl) => s + (sl.internal ? 0 : sl.externalCostCents), 0);
 }
 
 /** Starts a queued asset operation atomically: either every shipment and payment is created, or none is. */
@@ -6525,16 +6782,18 @@ export function runCityPropertyTurn(
   const freshOutput = makeFreshOutputRegistry();
   const prevStateRetailRevenueCents = city.lastStateRetailRevenueCents ?? {};
   const stateRetailRevenueCents: Partial<Record<PhysicalResourceKey, number>> = {};
+  const stateProducerPaymentsCents: Partial<Record<PhysicalResourceKey, number>> = {};
 
   // State-owned retail producers must not buy expensive inputs to fill an already
   // over-covered state warehouse when the previous turn had no retail sales demand.
   for (const a of state.assets ?? []) {
     if (a.cityId !== city.id || a.units <= 0 || isAssetPausedForTurn(a)) continue;
     if (!isStateRetailSurplusStalled(city, a, prevStateRetailRevenueCents)) continue;
-    a.paused = true;
-    a.autoPaused = true;
-    a.autoPausedReason = 'surplus';
-    a.autoResumeReadyTurns = 0;
+    if (isSoleVitalSourceAtRisk(state, city, a)) {
+      a.targetUtilization = Math.max(VITAL_MIN_UTILIZATION, Math.min(a.targetUtilization ?? 1, VITAL_MIN_UTILIZATION));
+      continue;
+    }
+    applyAutoPauseState(state, a, 'surplus');
   }
 
   // Idle assets with zero input coverage and zero output last turn must not reserve
@@ -6724,11 +6983,7 @@ export function runCityPropertyTurn(
     }
     if (inputsReady) {
       if (isIdlePowerUnderDeficit) {
-        a.paused = false;
-        a.autoPaused = false;
-        a.autoPausedReason = undefined;
-        a.autoResumeReadyTurns = 0;
-        a.idleTurns = 0;
+        applyAutoResumeState(state, a);
         idleZeroOutputAssetIds.delete(a.id);
         activePowerCapacityForResume +=
           a.units *
@@ -6757,11 +7012,7 @@ export function runCityPropertyTurn(
       if (a.paused) {
         if (a.autoPaused && a.autoPausedReason === 'loss') {
           if (!ampleWaterReserve) {
-            a.paused = false;
-            a.autoPaused = false;
-            a.autoPausedReason = undefined;
-            a.autoResumeReadyTurns = 0;
-            a.idleTurns = 0;
+            applyAutoResumeState(state, a);
           } else {
             a.autoResumeReadyTurns = 0;
           }
@@ -6770,7 +7021,7 @@ export function runCityPropertyTurn(
       }
       if (ampleWaterReserve && (a.lossStreak ?? 0) >= 1) {
         a.targetUtilization = Math.max(
-          0.1,
+          VITAL_MIN_UTILIZATION,
           Number(((a.targetUtilization ?? 1) - 0.25).toFixed(2))
         );
         // Never auto-pause the only working water source while the city faces a
@@ -6779,10 +7030,7 @@ export function runCityPropertyTurn(
           a.autoResumeReadyTurns = 0;
           continue;
         }
-        a.paused = true;
-        a.autoPaused = true;
-        a.autoPausedReason = 'loss';
-        a.autoResumeReadyTurns = 0;
+        applyAutoPauseState(state, a, 'loss');
       }
     }
   }
@@ -6903,12 +7151,18 @@ export function runCityPropertyTurn(
   const tMeta = CIV_TIER_META[civTier];
   const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
   const climateHeatMult = getHeatDemandMult(state, city);
+  const openingMarketPop = getCityMarketPopulation(state, city);
+  const openingHeatBalance = computeCityHeatBalance(state, city, {
+    marketPop: openingMarketPop.marketPop,
+    civTier,
+    riverSet,
+  });
   const popK = city.pop / 1000;
 
-  const foodNeed = popK * 2.0;
-  const waterNeed = popK * 1.0;
-  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
-  const fuelNeed = popK * tMeta.fuelPer1k;
+  const foodNeed = openingMarketPop.marketPopK * 2.0;
+  const waterNeed = openingMarketPop.marketPopK * 1.0;
+  const heatNeed = openingHeatBalance.heatDemand;
+  const fuelNeed = openingMarketPop.marketPopK * tMeta.fuelPer1k;
 
   const getEstDemandPerTurn = (rk: PhysicalResourceKey): number => {
     const prevCons = city.marketStats?.[rk]?.localCons ?? 0;
@@ -6917,7 +7171,7 @@ export function runCityPropertyTurn(
     if (rk === 'food') popBase = foodNeed;
     else if (rk === 'water') popBase = waterNeed;
     else if (rk === 'fuel') popBase = fuelNeed;
-    else if (rk === 'coal') popBase = civTier >= 1 ? heatNeed / 2 : 0;
+    else if (rk === 'coal') popBase = openingHeatBalance.coalNeed;
     return Math.max(popBase, avgCons, prevCons);
   };
   const getOpeningTurnsCover = (rk: PhysicalResourceKey): number => {
@@ -9220,10 +9474,10 @@ export function runCityPropertyTurn(
       if (availableUnits <= 0) continue;
       let allowedUnits = availableUnits;
       if (key === 'state' && usePubOfferLimit) {
-        const reserveUnits = toStockUnits(effectivePubReserve[resource] ?? 0);
         const budgetUnits = toStockUnits(remainingPubOffer[resource] ?? 0);
-        const aboveReserve = Math.max(0, stock - hold - reserveUnits);
-        let offerUnits = Math.min(availableUnits, budgetUnits, aboveReserve);
+        // Single source of truth: remainingPubOffer already reflects the effective
+        // reserve floor (or emergency physical-deficit release below default reserve).
+        let offerUnits = Math.min(availableUnits, budgetUnits);
         if (params.maxPubOffer !== undefined) {
           offerUnits = Math.min(offerUnits, toStockUnits(Math.max(0, params.maxPubOffer)));
         }
@@ -9336,62 +9590,31 @@ export function runCityPropertyTurn(
       ? Math.max(0, Math.round(city.subsistenceBaseIncomeCentsPer1k))
       : SUBSISTENCE_BASE_INCOME_CENTS_PER_1K;
   const subsistenceCandidate = Math.min(unemployedWorkers, preSubsistenceCapacity);
-  const subsistenceBaseFoodNeedPerCovered =
-    (2.0 * CLASS_BASKET_MULT.workers.food * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000;
-  const subsistenceBaseWaterNeedPerCovered =
-    (1.0 * CLASS_BASKET_MULT.workers.water * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000;
-  let ruinsFoodAvailable = 0;
-  let ruinsWaterAvailable = 0;
-  for (const tile of getCityRegionRuinsTiles(state, city)) {
-    ruinsFoodAvailable += Math.max(0, tile.ruins?.food ?? 0);
-    ruinsWaterAvailable += Math.max(0, tile.ruins?.water ?? 0);
-  }
-  const subsistenceFoodNeed = subsistenceCandidate * subsistenceBaseFoodNeedPerCovered;
-  const subsistenceWaterNeed = subsistenceCandidate * subsistenceBaseWaterNeedPerCovered;
-  let subsistenceResourceRatio = 1;
-  if (subsistenceCandidate > 0) {
-    if (subsistenceFoodNeed > 1e-9) {
-      subsistenceResourceRatio = Math.min(
-        subsistenceResourceRatio,
-        Math.max(0, ruinsFoodAvailable) / subsistenceFoodNeed
-      );
-    }
-    if (subsistenceWaterNeed > 1e-9) {
-      subsistenceResourceRatio = Math.min(
-        subsistenceResourceRatio,
-        Math.max(0, ruinsWaterAvailable) / subsistenceWaterNeed
-      );
-    }
-    subsistenceResourceRatio = Math.max(0, Math.min(1, subsistenceResourceRatio));
-  }
-  const rawSubsistenceTarget =
-    subsistenceCandidate > 0
-      ? Math.max(0, Math.min(subsistenceCandidate, Math.floor(subsistenceCandidate * subsistenceResourceRatio + 1e-9)))
-      : 0;
-  // Smooth the informal-sector transition: a depleted ruins food/water stock must
-  // not dump the entire subsistence population into the market in one turn (which
-  // spikes base consumption and triggers affordability/heating deaths). Limit the
-  // per-turn outflow to a share of last turn's coverage; the remainder decays over
-  // subsequent turns as ruins capacity and stock recover or the workers find jobs.
+  const {
+    foodPerHead: subsistenceBaseFoodNeedPerCovered,
+    waterPerHead: subsistenceBaseWaterNeedPerCovered,
+  } = getSubsistenceFoodWaterNeedPerHead();
+  // Smoothing applies strictly when entering subsistence (when physical capacity rises),
+  // never as a way to preserve phantom coverage after ruins food/water are exhausted.
   const previousSubsistenceCovered = Math.max(
     0,
     Math.round(
       Number.isFinite(city.subsistenceCovered) ? Number(city.subsistenceCovered) : 0
     )
   );
-  let subsistenceCovered = rawSubsistenceTarget;
-  if (!startupBootstrap && previousSubsistenceCovered > rawSubsistenceTarget) {
-    const maxDecline = Math.ceil(previousSubsistenceCovered * SUBSISTENCE_MAX_DECLINE_SHARE);
-    subsistenceCovered = Math.max(
-      rawSubsistenceTarget,
-      previousSubsistenceCovered - maxDecline
+  let subsistenceCovered = subsistenceCandidate;
+  if (!startupBootstrap && subsistenceCandidate > previousSubsistenceCovered) {
+    const maxEntry = Math.max(
+      1,
+      Math.ceil(Math.max(previousSubsistenceCovered, subsistenceCandidate) * SUBSISTENCE_MAX_DECLINE_SHARE)
     );
+    subsistenceCovered = Math.min(subsistenceCandidate, previousSubsistenceCovered + maxEntry);
   }
-  // Smoothing may temporarily keep more people in the informal sector than the
-  // current ruins capacity/ratio target, but never more than the actual
-  // unemployed worker pool. This prevents one-turn cliffs when ruins capacity
-  // drops sharply during recycler extraction or depletion.
-  subsistenceCovered = Math.max(0, Math.min(unemployedWorkers, subsistenceCovered));
+  // Hard invariant: never exceed physical ruins food/water capacity or unemployed workers.
+  subsistenceCovered = Math.max(
+    0,
+    Math.min(unemployedWorkers, preSubsistenceCapacity, subsistenceCovered)
+  );
   const subsistenceFoodConsumed = consumeRuinResourceDirectly(
     state,
     city,
@@ -9452,10 +9675,17 @@ export function runCityPropertyTurn(
     specialists: specPop / 1000,
     elites: elitesPop / 1000,
   };
-  const marketPopK = Math.max(0, popK - subsistenceCovered / 1000);
+  const turnMarketPop = Math.max(0, city.pop - subsistenceCovered);
+  const turnHeatBalance = computeCityHeatBalance(state, city, {
+    marketPop: turnMarketPop,
+    civTier,
+    assetHeatCapacity,
+    riverSet,
+  });
+  const marketPopK = turnHeatBalance.marketPopK;
   const marketFoodNeed = marketPopK * 2.0;
   const marketWaterNeed = marketPopK * 1.0;
-  const marketHeatNeed = marketPopK * tMeta.heatPer1k * climateHeatMult;
+  const marketHeatNeed = turnHeatBalance.heatDemand;
   const marketFuelNeed = marketPopK * tMeta.fuelPer1k;
   const marketGoodsNeed =
     classPopK.workers * CLASS_BASKET_MULT.workers.goodsPer1k +
@@ -9467,12 +9697,15 @@ export function runCityPropertyTurn(
   const factionAutoRules = isNeutral ? undefined : state.autoTradeRules?.[city.owner];
   const goodsPriceCentsForOffer = getCityMarketPriceCents(city, 'goods');
   const goodsBasePriceCentsForOffer = Math.max(1, getBaseMarketPriceCents('goods'));
+  const goodsPrivStockForOffer = getWarehouseTotal(city, 'goods', 'privateTotal');
   const goodsTradableStockForOffer = getCityTradableStock(state, city, 'goods');
   const goodsInDeficitForOffer =
     marketGoodsNeed > 1e-4 &&
     (goodsTradableStockForOffer + 1e-4 < marketGoodsNeed ||
       (summary.deficits.goods ?? 0) > 0.01 ||
       city.marketStats?.goods?.pressure === 'deficit');
+  const goodsEmergencyBelowReserve =
+    goodsInDeficitForOffer && goodsPrivStockForOffer + 1e-4 < marketGoodsNeed;
   const emergencyGoodsSurplusSale =
     goodsInDeficitForOffer &&
     goodsPriceCentsForOffer + 1e-6 >=
@@ -9487,6 +9720,7 @@ export function runCityPropertyTurn(
       city,
       resource: rk,
       emergencySellAboveReserve: rk === 'goods' && emergencyGoodsSurplusSale,
+      allowEmergencyBelowReserve: rk === 'goods' && goodsEmergencyBelowReserve,
     });
     remainingPubOffer[rk] = pubOffer;
     effectivePubReserve[rk] = reserve;
@@ -9520,15 +9754,31 @@ export function runCityPropertyTurn(
     specialists: false,
     elites: false,
   };
+  const heatWeightByClass: Record<SocialClassKey, number> = {
+    workers: Math.max(0, classPopK.workers * CLASS_BASKET_MULT.workers.heat),
+    specialists: Math.max(0, classPopK.specialists * CLASS_BASKET_MULT.specialists.heat),
+    elites: Math.max(0, classPopK.elites * CLASS_BASKET_MULT.elites.heat),
+  };
+  const totalHeatWeight =
+    heatWeightByClass.workers + heatWeightByClass.specialists + heatWeightByClass.elites;
+  const totalExpectedHeatCostCents = turnHeatBalance.estimatedTotalCostCents;
   for (const ck of activeClassKeys) {
     const cls = cityClasses[ck];
     if (!cls) continue;
     const pk = classPopK[ck];
     const b = CLASS_BASKET_MULT[ck];
+    const heatShare =
+      totalHeatWeight > 1e-9
+        ? heatWeightByClass[ck] / totalHeatWeight
+        : ck === primaryClassKey
+          ? 1
+          : 0;
+    const expectedHeatCostCents = Math.round(totalExpectedHeatCostCents * heatShare);
     const mandatoryCostCents =
       Math.round(pk * 2.0 * b.food * getCityMarketPriceCents(city, 'food')) +
       Math.round(pk * 1.0 * b.water * getCityMarketPriceCents(city, 'water')) +
-      Math.round(pk * tMeta.fuelPer1k * b.fuel * getCityMarketPriceCents(city, 'fuel'));
+      Math.round(pk * tMeta.fuelPer1k * b.fuel * getCityMarketPriceCents(city, 'fuel')) +
+      expectedHeatCostCents;
     classBaseEstimateCents[ck] = mandatoryCostCents;
     const avail = Math.max(0, Math.trunc(cls.walletCents));
     classBaseScale[ck] = mandatoryCostCents > 0 ? Math.min(1, avail / mandatoryCostCents) : 1;
@@ -9670,54 +9920,78 @@ export function runCityPropertyTurn(
       const availUnits = Math.max(0, getWarehouseQty(city, rk, 'state') - getHoldUnits(rk, 'state'));
       const wantUnits = Math.min(toStockUnits(Math.max(0, requestedDisplay)), availUnits);
       if (wantUnits <= 0) return 0;
+      const countPrivateFreshUnitsOnState = (): number => {
+        const perResource = freshOutput.byResource[rk];
+        if (!perResource) return 0;
+        let privUnits = 0;
+        for (const [assetId, claims] of Object.entries(perResource)) {
+          const u = Math.max(0, Math.trunc(claims?.state ?? 0));
+          if (u <= 0) continue;
+          if (assetId.startsWith(COTTAGE_FRESH_ASSET_PREFIX)) {
+            privUnits += u;
+            continue;
+          }
+          const asset = (state.assets ?? []).find((a) => a.id === assetId);
+          if (!asset || getAssetPrivateShare(asset) > 1e-9) {
+            privUnits += u;
+          }
+        }
+        return privUnits;
+      };
       let movedUnits = 0;
-      let paidCents = 0;
+      let externalProducerPaidCents = 0;
       const rationPriceCents = Math.max(0, getCityMarketPriceCents(city, rk));
-      // Settle the state warehouse/treasury procurement first: this pays current-turn
-      // producer assets for fresh output actually consumed by the city (zero drift:
-      // internal state->state remainder is just a book transfer). If the treasury cannot
-      // cover the fresh output, the remainder is still physically rationed below so
-      // emergency heating/food/water never fails because of a cash shortage.
+      // Treasury -> state warehouse settlement:
+      // - state's own share is an internal bookkeeping settlement (zero cash moved);
+      // - fresh-output claims are paid to producing assets/owners from treasury;
+      // - private fresh claims on mixed assets may NEVER be expropriated for free
+      //   when the treasury runs dry (only pure state stock/share can be rationed free).
       if (stateRef && rationPriceCents > 0) {
         const stateBalanceCents = Math.max(0, Math.trunc(getWalletBalanceCents(state, stateRef)));
-        const hasFreshClaims = getFreshClaimTotal(freshOutput, rk, 'state') > 0;
-        if (stateBalanceCents > 0 || !hasFreshClaims) {
-          const paidRation = tradeStockAtomic(state, {
-            cityId: city.id,
-            resource: rk,
-            qtyUnitsFixed: wantUnits,
-            sellerKey: 'state',
-            buyerWallet: stateRef,
-            consume: true,
-            unitPriceCents: rationPriceCents,
-            reason: `state_ration:${rationReason}:${rk}:paid`,
-            ledger,
-            freshOutput,
-            maxBuyerSpendCents: stateBalanceCents,
-          });
-          if (paidRation.movedUnits > 0) {
-            movedUnits += paidRation.movedUnits;
-            paidCents += paidRation.paidCents;
-            for (const ap of paidRation.assetPayments) {
-              if (ap.assetId.startsWith(COTTAGE_FRESH_ASSET_PREFIX)) continue;
-              creditAssetRev(ap.assetId, ap.cents);
-            }
+        const paidRation = tradeStockAtomic(state, {
+          cityId: city.id,
+          resource: rk,
+          qtyUnitsFixed: wantUnits,
+          sellerKey: 'state',
+          buyerWallet: stateRef,
+          consume: true,
+          unitPriceCents: rationPriceCents,
+          reason: `state_ration:${rationReason}:${rk}:paid`,
+          ledger,
+          freshOutput,
+          maxBuyerSpendCents: stateBalanceCents,
+        });
+        if (paidRation.movedUnits > 0) {
+          movedUnits += paidRation.movedUnits;
+          externalProducerPaidCents += paidRation.freshAssetPaidCents;
+          for (const ap of paidRation.assetPayments) {
+            if (ap.assetId.startsWith(COTTAGE_FRESH_ASSET_PREFIX)) continue;
+            creditAssetRev(ap.assetId, ap.cents);
           }
         }
       }
       const remainingUnits = wantUnits - movedUnits;
       if (remainingUnits > 0) {
-        const freeMoved = consumeStock(
-          state,
-          city,
-          'state',
-          rk,
-          remainingUnits,
-          `state_ration:${rationReason}:${rk}:${city.id}`
+        const curAvailUnits = Math.max(
+          0,
+          getWarehouseQty(city, rk, 'state') - getHoldUnits(rk, 'state')
         );
-        if (freeMoved > 0) {
-          discardFreshOutputForOwner(freshOutput, rk, 'state', freeMoved);
-          movedUnits += freeMoved;
+        const unpaidPrivateFreshUnits = countPrivateFreshUnitsOnState();
+        const freeCapUnits = Math.max(0, curAvailUnits - unpaidPrivateFreshUnits);
+        const freeAskUnits = Math.min(remainingUnits, freeCapUnits);
+        if (freeAskUnits > 0) {
+          const freeMoved = consumeStock(
+            state,
+            city,
+            'state',
+            rk,
+            freeAskUnits,
+            `state_ration:${rationReason}:${rk}:${city.id}`
+          );
+          if (freeMoved > 0) {
+            discardFreshOutputForOwner(freshOutput, rk, 'state', freeMoved);
+            movedUnits += freeMoved;
+          }
         }
       }
       const movedDisplay = fromStockUnits(movedUnits);
@@ -9725,8 +9999,10 @@ export function runCityPropertyTurn(
         summary.publicConsumed[rk] = (summary.publicConsumed[rk] ?? 0) + movedDisplay;
         summary.consumed[rk] = (summary.consumed[rk] ?? 0) + movedDisplay;
         remainingPubOffer[rk] = Math.max(0, (remainingPubOffer[rk] ?? 0) - movedDisplay);
-        if (paidCents > 0) {
-          stateRetailRevenueCents[rk] = (stateRetailRevenueCents[rk] ?? 0) + paidCents;
+        // Track treasury payments to producers separately from retail sales revenue.
+        if (externalProducerPaidCents > 0) {
+          stateProducerPaymentsCents[rk] =
+            (stateProducerPaymentsCents[rk] ?? 0) + externalProducerPaidCents;
         }
         recordFlow(flowBreakdowns.publicSinks, rk, stateLabel, city.name, movedDisplay, 'neg');
       }
@@ -9787,14 +10063,14 @@ export function runCityPropertyTurn(
       return delivered;
     }
 
-    // Non-vital goods: respect the unified pubOffer & reserve floor,
-    // except emergency heating coal/timber when private stock is completely empty.
+    // Non-vital goods: remainingPubOffer from computePublicOffer is the single source
+    // of truth (no duplicate pubAboveReserve clamp), except emergency heating coal when
+    // private stock is completely empty.
     const stateAvail = fromStockUnits(Math.max(0, getWarehouseQty(city, rk, 'state') - getHoldUnits(rk, 'state')));
-    const pubAboveReserve = Math.max(0, stateAvail - (effectivePubReserve[rk] ?? 0));
     const pubAllowed =
       isHeatingFuel && privAvail <= 1e-6
         ? Math.min(remaining, stateAvail)
-        : Math.min(remaining, Math.max(0, remainingPubOffer[rk] ?? 0), pubAboveReserve);
+        : Math.min(remaining, stateAvail, Math.max(0, remainingPubOffer[rk] ?? 0));
     if (pubAllowed > 1e-6) {
       const rationed = rationFromState(pubAllowed, 'essential_heating');
       delivered += rationed;
@@ -10066,16 +10342,11 @@ export function runCityPropertyTurn(
       remHeat = Math.max(0, remHeat - coalUsed * 2.0);
     }
   };
-  // Recyclers with remaining ruin fuel supply heat first on ALL civ tiers.
+  // Recyclers with remaining ruin fuel and active heating_plants supply heat first
+  // on ALL civ tiers; coal serves strictly as residual backup.
   supplyHeatFromAssets(heatRecyclers);
-  // Tier 3+ cities prioritize district heating; otherwise coal goes first.
-  if (civTier >= 3) {
-    supplyHeatFromAssets(heatingPlants);
-    supplyHeatFromCoal();
-  } else {
-    supplyHeatFromCoal();
-    supplyHeatFromAssets(heatingPlants);
-  }
+  supplyHeatFromAssets(heatingPlants);
+  supplyHeatFromCoal();
   const fuelDeficitBeforeConsumer = summary.deficits.fuel ?? 0;
   const fuelDelivered = marketFuelNeed > 1e-4 ? buyEssentialGood('fuel', marketFuelNeed, 'Жители (топливо)', 'Госснабжение жителей (топливо)') : 0;
   const fuelTotalShortfall = marketFuelNeed > 1e-4 ? Math.max(0, marketFuelNeed - fuelDelivered) : 0;
@@ -11825,17 +12096,20 @@ export function runCityPropertyTurn(
         // State/player share is never downsized: pause the asset instead of silently burning loss_call,
         // unless its output is actually consumed by the city or needed by an active construction.
         if (!a.paused && !assetOutputHasRealCityDemand(a)) {
-          a.paused = true;
-          a.autoPaused = true;
-          a.autoPausedReason = 'loss';
-          a.autoResumeReadyTurns = 0;
-          recordSectorLossClose(
-            city,
-            a,
-            a.sector,
-            state.turn ?? 1,
-            'loss_call:auto_paused_protected_share'
-          );
+          if (vitalSoleRiskProtected) {
+            a.targetUtilization = Math.max(
+              VITAL_MIN_UTILIZATION,
+              Math.min(a.targetUtilization ?? 1, VITAL_MIN_UTILIZATION)
+            );
+          } else if (applyAutoPauseState(state, a, 'loss')) {
+            recordSectorLossClose(
+              city,
+              a,
+              a.sector,
+              state.turn ?? 1,
+              'loss_call:auto_paused_protected_share'
+            );
+          }
         }
       } else {
         const step = Math.min(
@@ -11940,10 +12214,7 @@ export function runCityPropertyTurn(
     }
 
     if (!a.paused && chronicUnneededLossPause && a.units > 0) {
-      a.paused = true;
-      a.autoPaused = true;
-      a.autoPausedReason = 'loss';
-      a.autoResumeReadyTurns = 0;
+      applyAutoPauseState(state, a, 'loss');
     }
 
     // Do not auto-pause critical continuity infrastructure or the steel chain on a single
@@ -11962,10 +12233,7 @@ export function runCityPropertyTurn(
       !didDownsize &&
       (a.idleTurns ?? 0) >= ASSET_AUTO_PAUSE_IDLE_TURNS
     ) {
-      a.paused = true;
-      a.autoPaused = true;
-      a.autoPausedReason = 'idle';
-      a.autoResumeReadyTurns = 0;
+      applyAutoPauseState(state, a, 'idle');
     }
 
     a.lastRevenueCents = revPaidCents;
@@ -12363,10 +12631,9 @@ export function runCityPropertyTurn(
   const classSignals: Partial<
     Record<SocialClassKey, { needed: number; employed: number; activePop: number; unemployed: number; subsistenceCovered?: number }>
   > = {};
-  // Refresh subsistence capacity after this turn's ruins salvage before stepping market wage floors.
-  city.subsistenceCapacity = Math.max(0, Math.round(computeCitySubsistenceCapacity(state, city)));
+  // Keep the single pre-consumption subsistence capacity snapshot so market consumption,
+  // rations, mandatory baskets and labor/wage signals all observe the same value.
   const syncClassLaborSignals = () => {
-    const capacity = Math.max(0, Math.round(city.subsistenceCapacity ?? 0));
     for (const ck of activeClassKeys) {
       const cls = cityClasses[ck];
       if (!cls) continue;
@@ -12376,14 +12643,14 @@ export function runCityPropertyTurn(
       cls.employed = employed;
       cls.unemployed = Math.max(0, activePop - employed);
       openJobsByClass[ck] = Math.max(0, needed - employed);
-      const subsistenceCovered =
-        ck === 'workers' ? Math.min(cls.unemployed, capacity) : undefined;
+      const effectiveSubCovered =
+        ck === 'workers' ? Math.min(cls.unemployed, subsistenceCovered) : undefined;
       classSignals[ck] = {
         needed,
         employed,
         activePop,
         unemployed: cls.unemployed,
-        ...(ck === 'workers' ? { subsistenceCovered } : {}),
+        ...(ck === 'workers' ? { subsistenceCovered: effectiveSubCovered } : {}),
       };
     }
   };
@@ -12554,11 +12821,7 @@ export function runCityPropertyTurn(
     if (closedSet.has(id)) continue;
     const a = (state.assets ?? []).find((candidate) => candidate.id === id);
     if (!a || a.units <= 0 || !a.paused || !a.autoPaused) continue;
-    a.paused = false;
-    a.autoPaused = false;
-    a.autoPausedReason = undefined;
-    a.autoResumeReadyTurns = 0;
-    a.idleTurns = 0;
+    applyAutoResumeState(state, a);
   }
   // Clear allocations only for paused assets that did NOT operate/pay this turn.
   for (const a of state.assets ?? []) {
@@ -12577,7 +12840,9 @@ export function runCityPropertyTurn(
   }
 
   if (options?.allowAIExpansion !== false) {
-    updateCityOpenBlockReasons(state, city);
+    updateCityOpenBlockReasons(state, city, {
+      allowStateInvestment: Boolean(options?.allowStateInvestment && !isNeutral),
+    });
   }
 
   // --- STEP 7: Soft-Step Dynamic Market Price Update & authoritative marketStats ---
@@ -12838,28 +13103,26 @@ function getCityResourceStockTarget(
 ): number {
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
-  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = getHeatDemandMult(state, city);
-  const popK = Math.max(0, city.pop / 1000);
-  const foodNeed = popK * 2.0;
-  const waterNeed = popK * 1.0;
-  const heatNeed = popK * tMeta.heatPer1k * climateHeatMult;
-  const fuelNeed = popK * tMeta.fuelPer1k;
+  const { marketPop, marketPopK } = getCityMarketPopulation(state, city);
+  const heatBal = computeCityHeatBalance(state, city, { marketPop, civTier });
+  const foodNeed = marketPopK * 2.0;
+  const waterNeed = marketPopK * 1.0;
+  const fuelNeed = marketPopK * tMeta.fuelPer1k;
   const targets: Partial<Record<PhysicalResourceKey, number>> = {
     food: Math.max(100, foodNeed * 10),
     water: Math.max(100, waterNeed * 10),
-    coal: Math.max(100, (civTier >= 1 ? heatNeed / 2 : 0) * 10),
+    coal: Math.max(100, heatBal.coalNeed * 10),
     fuel: Math.max(100, fuelNeed * 10),
     oil: 150,
     iron: 150,
     steel: 150,
-    goods: Math.max(80, popK * 4),
+    goods: Math.max(80, marketPopK * 4),
     rare: 100,
     uranium: 75,
     hitech: 50,
     ammo: 100,
   };
-  return targets[resource] ?? Math.max(100, popK * 5);
+  return targets[resource] ?? Math.max(100, marketPopK * 5);
 }
 
 function getAssetOutputResource(asset: PropertyAsset): PhysicalResourceKey | null {
@@ -12875,22 +13138,22 @@ function getCityResourceTurnsCover(
   const stock = getCityTradableStock(state, city, resource);
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
-  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = getHeatDemandMult(state, city);
-  const popK = Math.max(0, city.pop / 1000);
+  const { marketPop, marketPopK, subsistenceCovered } = getCityMarketPopulation(state, city);
   let popBase = 0;
-  if (resource === 'food') popBase = popK * 2.0;
-  else if (resource === 'water') popBase = popK * 1.0;
-  else if (resource === 'fuel') popBase = popK * tMeta.fuelPer1k;
+  if (resource === 'food') popBase = marketPopK * 2.0;
+  else if (resource === 'water') popBase = marketPopK * 1.0;
+  else if (resource === 'fuel') popBase = marketPopK * tMeta.fuelPer1k;
   else if (resource === 'goods') {
-    const wK = (city.classes?.workers?.pop ?? city.pop) / 1000;
+    const wK = Math.max(0, (city.classes?.workers?.pop ?? city.pop) - subsistenceCovered) / 1000;
     const sK = (city.classes?.specialists?.pop ?? 0) / 1000;
     const eK = (city.classes?.elites?.pop ?? 0) / 1000;
     popBase =
       wK * CLASS_BASKET_MULT.workers.goodsPer1k +
       sK * CLASS_BASKET_MULT.specialists.goodsPer1k +
       eK * CLASS_BASKET_MULT.elites.goodsPer1k;
-  } else if (resource === 'coal') popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
+  } else if (resource === 'coal') {
+    popBase = computeCityHeatBalance(state, city, { marketPop, civTier }).coalNeed;
+  }
   const prevCons = city.marketStats?.[resource]?.localCons ?? 0;
   const avgCons = city.avgConsumption?.[resource] ?? 0;
   const demand = Math.max(popBase, prevCons, avgCons);
@@ -12948,15 +13211,13 @@ function getCityResourceDemandEstimate(
 ): { demand: number; hasRecordedDeficit: boolean } {
   const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
-  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = getHeatDemandMult(state, city);
-  const popK = Math.max(0, city.pop / 1000);
+  const { marketPop, marketPopK, subsistenceCovered } = getCityMarketPopulation(state, city);
   let popBase = 0;
-  if (resource === 'food') popBase = popK * 2.0;
-  else if (resource === 'water') popBase = popK * 1.0;
-  else if (resource === 'fuel') popBase = popK * tMeta.fuelPer1k;
+  if (resource === 'food') popBase = marketPopK * 2.0;
+  else if (resource === 'water') popBase = marketPopK * 1.0;
+  else if (resource === 'fuel') popBase = marketPopK * tMeta.fuelPer1k;
   else if (resource === 'goods') {
-    const wK = (city.classes?.workers?.pop ?? city.pop) / 1000;
+    const wK = Math.max(0, (city.classes?.workers?.pop ?? city.pop) - subsistenceCovered) / 1000;
     const sK = (city.classes?.specialists?.pop ?? 0) / 1000;
     const eK = (city.classes?.elites?.pop ?? 0) / 1000;
     popBase =
@@ -12964,7 +13225,7 @@ function getCityResourceDemandEstimate(
       sK * CLASS_BASKET_MULT.specialists.goodsPer1k +
       eK * CLASS_BASKET_MULT.elites.goodsPer1k;
   } else if (resource === 'coal') {
-    popBase = civTier >= 1 ? (popK * tMeta.heatPer1k * climateHeatMult) / 2 : 0;
+    popBase = computeCityHeatBalance(state, city, { marketPop, civTier }).coalNeed;
   }
   const prevCons = city.marketStats?.[resource]?.localCons ?? 0;
   const avgCons = city.avgConsumption?.[resource] ?? 0;
@@ -14129,13 +14390,13 @@ export function computeCityFreeCoal(
   summary?: Pick<CityTurnSummary, 'produced' | 'consumed' | 'deficits'>
 ): number {
   const stock = getWarehouseTotal(city, 'coal', 'total');
-  const coalProd = summary
+  const coalProd = summary?.produced
     ? (summary.produced.coal ?? 0)
     : (city.logisticsStats?.publicProd?.coal ?? 0) + (city.logisticsStats?.privateProd?.coal ?? 0);
-  const coalCons = summary
+  const coalCons = summary?.consumed
     ? (summary.consumed.coal ?? 0)
     : (city.logisticsStats?.publicCons?.coal ?? 0) + (city.logisticsStats?.privateCons?.coal ?? 0);
-  const coalDeficit = summary
+  const coalDeficit = summary?.deficits
     ? (summary.deficits.coal ?? 0)
     : (city.logisticsStats?.deficits?.coal ?? 0);
   if (stock > 1e-6) {
@@ -14264,7 +14525,12 @@ export const PROPERTY_ENGINE_OPS = {
 
 export type PropertyEngineOps = typeof PROPERTY_ENGINE_OPS;
 
-function updateCityOpenBlockReasons(state: GameState, city: City): void {
+function updateCityOpenBlockReasons(
+  state: GameState,
+  city: City,
+  opts?: { allowStateInvestment?: boolean }
+): void {
+  const allowState = Boolean(opts?.allowStateInvestment && city.owner >= 0);
   const turn = state.turn ?? 1;
   const entries = Object.values(ASSET_ENTRIES);
   const goodsEntry = entries.find((e) => e.effects.some((x) => x.id === 'consumerGoodsFactory'));
@@ -14289,11 +14555,11 @@ function updateCityOpenBlockReasons(state: GameState, city: City): void {
         city.consumerGoodsOpenBlockReason = 'staged_construction_in_progress';
       } else {
         const def = SECTOR_DEFS[goodsEntry.id];
-        const starter = def?.starterUnits ?? hexOpenTotalCostCents(goodsEntry.id, 0).starterUnits;
+        const starter = hexOpenTotalCostCents(goodsEntry.id, 0).starterUnits;
         let accessOk = false;
         if (def) {
           for (const owner of ALL_OWNERS) {
-            if (owner === 'state' && city.owner < 0) continue;
+            if (owner === 'state' && !allowState) continue;
             if (owner !== 'state' && !getLiveOwnerKeys(city, { includeState: false, state }).includes(owner)) continue;
             const access = {
               enforceStateSaleFlag: owner !== 'state',
@@ -14376,7 +14642,7 @@ function updateCityOpenBlockReasons(state: GameState, city: City): void {
       } else {
         const privateCd = city.privateSectorCooldownUntil?.[millEntry.id] ?? 0;
         const millDef = SECTOR_DEFS[millEntry.id];
-        const millStarter = millDef?.starterUnits ?? 10;
+        const millStarter = hexOpenTotalCostCents(millEntry.id, 0).starterUnits;
         const activePrivateConstructions = (state.assetConstructions ?? []).filter(
           (c) => c.cityId === city.id && c.origin === 'private_ai' && c.status === 'active'
         ).length +
@@ -14389,7 +14655,7 @@ function updateCityOpenBlockReasons(state: GameState, city: City): void {
         let missingDesc = '';
         if (millDef) {
           for (const owner of ALL_OWNERS) {
-            if (owner === 'state' && city.owner < 0) continue;
+            if (owner === 'state' && !allowState) continue;
             if (
               owner !== 'state' &&
               !getLiveOwnerKeys(city, { includeState: false, state }).includes(owner)
@@ -15432,17 +15698,20 @@ export function computeCityFullDemandBalance(
   riverSet?: Set<string>
 ): CityFullDemandBalance {
   const rivers = riverSet ?? new Set(state.riverEdges);
-  const civTier = computeAssetCityCivTier(state, city);
+  const civTier = city.civTier ?? computeAssetCityCivTier(state, city);
   const tMeta = CIV_TIER_META[civTier];
-  const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-  const climateHeatMult = getHeatDemandMult(state, city);
-  const popK = city.pop / 1000;
+  const { marketPop, marketPopK } = getCityMarketPopulation(state, city);
+  const heatBalance = computeCityHeatBalance(state, city, {
+    marketPop,
+    civTier,
+    riverSet: rivers,
+  });
 
   const popDemand = {
-    food: popK * 2.0,
-    water: popK * 1.0,
-    heat: popK * tMeta.heatPer1k * climateHeatMult,
-    fuel: popK * tMeta.fuelPer1k,
+    food: marketPopK * 2.0,
+    water: marketPopK * 1.0,
+    heat: heatBalance.heatDemand,
+    fuel: marketPopK * tMeta.fuelPer1k,
   };
 
   const demand: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>> = {
@@ -15456,7 +15725,7 @@ export function computeCityFullDemandBalance(
   const supply: Partial<Record<PhysicalResourceKey | 'heat' | 'energy' | 'logistics', number>> = {
     food: 0,
     water: 0,
-    heat: 0,
+    heat: heatBalance.heatSupply,
     fuel: 0,
     energy: 0,
     logistics: 0,
@@ -15501,13 +15770,10 @@ export function computeCityFullDemandBalance(
     }
 
     if (a.sector === 'heating_plant') {
-      supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
+      // Heat supply is already populated from unified computeCityHeatBalance.
     } else if (a.sector === 'recycler' && tile) {
       const recTiles = getActiveRuinsTilesInRadius(state, tile, getRecyclerRadius(a.units));
       const adjBonus = getRecyclerAdjacencyBonus(state, tile);
-      if (recTiles.some((t) => (t.ruins?.fuel ?? 0) > 0)) {
-        supply.heat = (supply.heat ?? 0) + (def.heatOutputPerUnit ?? 0) * a.units;
-      }
       const ext = computeRecyclerExtractionInRadius(
         recTiles,
         a.units * (1 + adjBonus),
@@ -15523,6 +15789,12 @@ export function computeCityFullDemandBalance(
         supply[outRes] = (supply[outRes] ?? 0) + def.outputPerUnit * ev.siteMult * a.units;
       }
     }
+  }
+
+  // Add residual heating coal demand AFTER thermal asset supply is accounted for
+  // so coal for heating is never double-counted when covered by heating_plant/recycler.
+  if (heatBalance.coalNeed > 0) {
+    demand.coal = (demand.coal ?? 0) + heatBalance.coalNeed;
   }
 
   // Include local faction units stationed at/adjacent to the city (matches logistics.ts unitWeight)
@@ -16436,7 +16708,7 @@ export function balanceCityStartingEconomy(
           remHeat -= (rec.units - prev) * heatPerUnit;
         }
       }
-      if (remHeat > 1e-4 && bal.civTier >= 3) {
+      if (remHeat > 1e-4) {
         const hp = getAssets().find((a) => a.sector === 'heating_plant');
         const hpOut = SECTOR_DEFS.heating_plant.heatOutputPerUnit ?? 0.45;
         if (hp) {
@@ -16785,13 +17057,11 @@ export function computeResourceFlowBreakdowns(
     const cityHeatFromPlants = new Map<string, number>();
     const cityHeatFromRecyclers = new Map<string, number>();
     for (const city of unrecordedCities) {
-      const popK = city.pop / 1000;
+      const { marketPop } = getCityMarketPopulation(state, city);
       const civTier = computeAssetCityCivTier(state, city);
-      const tierMeta = CIV_TIER_META[civTier];
-      const latitude = state.height > 1 ? Math.abs((city.y / (state.height - 1)) * 2 - 1) : 0;
-      const climateHeatMult = getHeatDemandMult(state, city);
+      const heatBal = computeCityHeatBalance(state, city, { marketPop, civTier });
       cityCivTier.set(city.id, civTier);
-      cityHeatNeed.set(city.id, popK * tierMeta.heatPer1k * climateHeatMult);
+      cityHeatNeed.set(city.id, heatBal.heatDemand);
     }
 
     for (const asset of state.assets ?? []) {

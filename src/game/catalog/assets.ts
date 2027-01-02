@@ -1,4 +1,4 @@
-﻿import type { AssetSector } from '../types';
+import type { AssetSector } from '../types';
 import { HEX_BUILDING_DEFS, CITY_BUILDING_DEFS } from './buildings';
 import { DEFAULT_SECTOR_STAFFING, SECTOR_STAFFING_OVERRIDES } from './staffing';
 import type {
@@ -34,11 +34,11 @@ const META: Record<AssetSector, SectorCatalogMeta> = {
   housing: { tags: ['vital', 'urban', 'growth'], placement: URBAN, requirements: [], effects: [{ id: 'housingCapacity', params: { capacityPerUnit: 2500 } }, { id: 'cityBuilding' }], serviceKey: 'housing', building: { kind: 'city', type: 'housing' }, extraOutputs: { housing: 1 } },
   hospital: { tags: ['vital', 'urban', 'service'], placement: URBAN, requirements: [], effects: [{ id: 'healthService' }, { id: 'cityBuilding' }], serviceKey: 'hospital', building: { kind: 'city', type: 'hospital' }, extraOutputs: { health: 1, hospital: 1 } },
   security_hq: { tags: ['vital', 'urban', 'service', 'defense'], placement: URBAN, requirements: [], effects: [{ id: 'policeService' }, { id: 'cityBuilding' }], serviceKey: 'security', building: { kind: 'city', type: 'security_hq' }, extraOutputs: { safety: 1, security: 1 } },
-  heating_plant: { tags: ['vital', 'urban', 'service'], placement: URBAN, requirements: [{ kind: 'civTier', min: 3 }], effects: [{ id: 'urbanHeating' }], serviceKey: 'heat', building: null },
+  heating_plant: { tags: ['vital', 'urban', 'service'], placement: URBAN, requirements: [], effects: [{ id: 'urbanHeating' }], serviceKey: 'heat', building: null },
   wood_power: { tags: ['energy', 'vital'], placement: [{ kind: 'forestTimber' }], requirements: [], effects: [{ id: 'forestTimberFuel' }, { id: 'fuelEnergyPlant' }], serviceKey: 'energy', building: { kind: 'hex', type: 'wood_power' } },
   coal_power: { tags: ['energy', 'vital'], placement: URBAN, requirements: [], effects: [{ id: 'fuelEnergyPlant' }], serviceKey: 'energy', building: { kind: 'hex', type: 'coal_power' } },
   nuclear_plant: { tags: ['energy', 'growth'], placement: URBAN, requirements: [], effects: [{ id: 'nuclearEnergyPlant' }], serviceKey: 'energy', building: { kind: 'hex', type: 'nuclear_plant' } },
-  solar_panel: { tags: ['energy', 'growth'], placement: URBAN, requirements: [], effects: [{ id: 'renewableEnergy' }], serviceKey: 'energy', building: { kind: 'hex', type: 'solar_panel' } },
+  solar_panel: { tags: ['energy', 'vital', 'growth'], placement: URBAN, requirements: [], effects: [{ id: 'renewableEnergy' }], serviceKey: 'energy', building: { kind: 'hex', type: 'solar_panel' } },
   city_logistics: { tags: ['infrastructure', 'logistics', 'urban'], placement: URBAN, requirements: [], effects: [{ id: 'logisticsHub', params: { travelSpeed: true } }, { id: 'storageBonus', params: { storagePerUnit: 200 } }, { id: 'cityBuilding' }], serviceKey: 'logistics', building: { kind: 'city', type: 'city_logistics' }, extraOutputs: { logisticsCapacity: 1, storage: 200 } },
   warehouse: { tags: ['infrastructure', 'logistics', 'urban'], placement: URBAN, requirements: [], effects: [{ id: 'storageBonus', params: { storagePerUnit: 500 } }, { id: 'cityBuilding' }], serviceKey: 'warehouse', building: { kind: 'city', type: 'warehouse' }, extraOutputs: { storage: 500 } },
   truck_station: { tags: ['infrastructure', 'logistics'], placement: HEX_SITE, requirements: [], effects: [{ id: 'logisticsHub' }], serviceKey: 'logistics', building: { kind: 'hex', type: 'truck_station' }, extraOutputs: { logisticsCapacity: 1 } },
@@ -410,7 +410,7 @@ const RAW_SECTOR_DEFS: Record<AssetSector, RawSectorDef> = {
     upkeepCentsPerUnit: 12,
     serviceTariffCentsPerUnit: 304,
     steelPer10Units: 160,
-    hitechPer10Units: 160,
+    hitechPer10Units: 30,
     iconKey: 'solar_panel',
   },
   city_logistics: {

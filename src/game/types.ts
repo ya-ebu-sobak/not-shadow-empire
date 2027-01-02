@@ -218,6 +218,10 @@ export interface PropertyAsset {
   autoPausedReason?: 'idle' | 'loss' | 'surplus';
   /** Consecutive turns an auto-paused asset has been ready to resume (hysteresis before unpausing). */
   autoResumeReadyTurns?: number;
+  /** Turn when the simulation most recently auto-paused this asset. */
+  lastAutoPausedTurn?: number;
+  /** Turn when the simulation most recently auto-resumed this asset. */
+  lastAutoResumedTurn?: number;
   /** Consecutive turns with zero input coverage (inputRatio === 0). */
   idleTurns?: number;
   /** Accumulated missed steel-upkeep levels (0..3); each level cuts output efficiency by 25% (floor 25%). */

@@ -338,13 +338,14 @@ export function calcCostCents(qtyUnitsFixed: number, unitPriceCents: number): nu
   return Number(cost < 1n ? 1n : cost);
 }
 
-/** Max integer stock units affordable with `balanceCents` at `unitPriceCents`. */
+/** Exact max integer stock units affordable with `balanceCents` at `unitPriceCents`. */
 export function maxAffordableStockUnits(balanceCents: number, unitPriceCents: number): number {
   const bal = Math.max(0, Math.trunc(Number.isFinite(balanceCents) ? balanceCents : 0));
   const price = Math.max(0, Math.trunc(Number.isFinite(unitPriceCents) ? unitPriceCents : 0));
   if (bal <= 0) return 0;
   if (price <= 0) return Number.MAX_SAFE_INTEGER;
-  let units = Number((BigInt(bal) * BigInt(STOCK_SCALE)) / BigInt(price));
+  const maxBig = ((BigInt(bal) + 1n) * BigInt(STOCK_SCALE) - 1n) / BigInt(price);
+  let units = maxBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(maxBig);
   while (units > 0 && calcCostCents(units, price) > bal) units -= 1;
   return Math.max(0, units);
 }
@@ -516,6 +517,12 @@ export interface TradeStockWalletTransfer {
 export interface TradeStockResult {
   movedUnits: number;
   paidCents: number;
+  /** Portion actually transferred between distinct wallets (excludes internal same-wallet settlements). */
+  externalPaidCents: number;
+  /** Portion settled internally between identical buyer and revenue/asset wallets. */
+  internalCents: number;
+  /** Portion transferred externally to fresh-output producing assets or cottages. */
+  freshAssetPaidCents: number;
   costCents: number;
   sellerKey: OwnerKey;
   buyerKey?: OwnerKey;
@@ -547,6 +554,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
   const empty: TradeStockResult = {
     movedUnits: 0,
     paidCents: 0,
+    externalPaidCents: 0,
+    internalCents: 0,
+    freshAssetPaidCents: 0,
     costCents: 0,
     sellerKey,
     buyerKey,
@@ -568,15 +578,17 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
   const revenueWallet = sellerRevenueWallet !== undefined
     ? sellerRevenueWallet
     : getOwnerRevenueWallet(city, sellerKey);
-  // Pure internal settlement: same buyer/revenue wallet and no fresh asset claims to pay.
+  // Pure internal settlement check is evaluated per cash flow below:
+  // a self-owned seller remainder (buyerWallet === revenueWallet) is always an internal
+  // bookkeeping settlement that needs no wallet movement, while fresh-output claims to
+  // distinct asset/cottage wallets are still paid from the buyer's available balance.
+  const isSelfSeller =
+    revenueWallet !== null && walletRefKey(buyerWallet) === walletRefKey(revenueWallet);
   const freshUnitsTotal = getFreshClaimTotal(freshOutput, resource, sellerKey);
   if (price > 0 && revenueWallet === null && freshUnitsTotal === 0) {
     return empty;
   }
-  const isPureInternal =
-    revenueWallet !== null &&
-    walletRefKey(buyerWallet) === walletRefKey(revenueWallet) &&
-    freshUnitsTotal === 0;
+  const isPureInternal = isSelfSeller && freshUnitsTotal === 0;
   const buyerBalance = Math.max(0, Math.trunc(getWalletBalanceCents(state, buyerWallet)));
   const debtCap = Math.max(
     0,
@@ -607,7 +619,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     const nextC = (BigInt(priorUnits + q) * BigInt(price)) / BigInt(STOCK_SCALE);
     return Number(nextC - prevC);
   };
-  if (price > 0 && spendCap <= 0 && !isPureInternal) return empty;
+  // When self-selling with fresh claims, only the fresh portion requires external cash.
+  const canCoverSomeSelfStock = isSelfSeller && stock > freshUnitsTotal;
+  if (price > 0 && spendCap <= 0 && !isPureInternal && !canCoverSomeSelfStock) return empty;
   const affordable = isPureInternal
     ? Number.MAX_SAFE_INTEGER
     : priorUnits !== undefined
@@ -623,17 +637,39 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
             ) - priorUnits
           )
       : maxAffordableStockUnits(spendCap, price);
-  const maxPayableStock = price > 0 && revenueWallet === null ? freshUnitsTotal : stock;
-  let movedUnits = Math.min(requested, stock, maxPayableStock, affordable);
+  const maxPayableStock =
+    price > 0 && revenueWallet === null
+      ? freshUnitsTotal
+      : isSelfSeller && spendCap < calcSliceCost(Math.min(requested, stock))
+        ? Math.max(0, stock - freshUnitsTotal) + affordable
+        : stock;
+  let movedUnits = isSelfSeller
+    ? Math.min(requested, stock, maxPayableStock)
+    : Math.min(requested, stock, maxPayableStock, affordable);
   if (movedUnits <= 0) return empty;
   let costCents = calcSliceCost(movedUnits);
-  while (movedUnits > 0 && costCents > spendCap) {
-    movedUnits -= 1;
-    costCents = calcSliceCost(movedUnits);
+  if (!isSelfSeller) {
+    while (movedUnits > 0 && costCents > spendCap) {
+      movedUnits -= 1;
+      costCents = calcSliceCost(movedUnits);
+    }
+  } else if (!isPureInternal && freshUnitsTotal > 0 && costCents > spendCap) {
+    // Ensure fresh-output portion alone never exceeds spendCap.
+    const maxNonFreshUnits = Math.max(0, stock - freshUnitsTotal);
+    while (movedUnits > maxNonFreshUnits) {
+      const estFreshUnits = Math.min(movedUnits, freshUnitsTotal);
+      const estFreshCents =
+        estFreshUnits >= movedUnits
+          ? costCents
+          : Math.floor((costCents * estFreshUnits) / movedUnits);
+      if (estFreshCents <= spendCap) break;
+      movedUnits -= 1;
+      costCents = calcSliceCost(movedUnits);
+    }
   }
   if (movedUnits <= 0) return empty;
   // Final pre-mutation invariant checks.
-  if (movedUnits > stock || (costCents > spendCap && !isPureInternal)) return empty;
+  if (movedUnits > stock || (!isSelfSeller && costCents > spendCap)) return empty;
 
   // Fresh-output portion of the sale paid to producing assets (claims are consumed even at price 0).
   const freshConsumed = consumeFreshClaims(freshOutput, resource, sellerKey, movedUnits);
@@ -642,6 +678,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
   const walletTransfers: TradeStockWalletTransfer[] = [];
   let internal = false;
   let paidCents = 0;
+  let externalPaidCents = 0;
+  let internalCents = 0;
+  let freshAssetPaidCents = 0;
 
   if (freshUnits > 0 && costCents > 0) {
     const freshCents = freshUnits >= movedUnits
@@ -663,6 +702,7 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
         let paid = share;
         if (walletRefKey(buyerWallet) === walletRefKey(cottageWallet)) {
           internal = true;
+          internalCents += share;
         } else if (share > 0) {
           paid = transfer(state, buyerWallet, cottageWallet, share, `${reason}:cottage`, {
             capToAvailable: false,
@@ -670,6 +710,8 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
             ledger,
           });
           if (paid > 0) {
+            externalPaidCents += paid;
+            freshAssetPaidCents += paid;
             walletTransfers.push({ to: cottageWallet, amountCents: paid, tag: 'cottage' });
           }
         }
@@ -685,6 +727,7 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
       let paid = share;
       if (walletRefKey(buyerWallet) === walletRefKey(assetWallet)) {
         internal = true;
+        internalCents += share;
       } else if (share > 0) {
         paid = transfer(state, buyerWallet, assetWallet, share, `${reason}:fresh`, {
           capToAvailable: false,
@@ -692,6 +735,8 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
           ledger,
         });
         if (paid > 0) {
+          externalPaidCents += paid;
+          freshAssetPaidCents += paid;
           walletTransfers.push({ to: assetWallet, amountCents: paid, tag: 'fresh' });
         }
       }
@@ -700,8 +745,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
     }
     const sellerCents = costCents - paidCents;
     if (sellerCents > 0) {
-      if (revenueWallet && walletRefKey(buyerWallet) === walletRefKey(revenueWallet)) {
+      if (isSelfSeller) {
         internal = true;
+        internalCents += sellerCents;
         paidCents += sellerCents;
       } else if (revenueWallet) {
         const sellerPaid = transfer(state, buyerWallet, revenueWallet, sellerCents, reason, {
@@ -710,14 +756,16 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
           ledger,
         });
         if (sellerPaid > 0) {
+          externalPaidCents += sellerPaid;
           walletTransfers.push({ to: revenueWallet, amountCents: sellerPaid, tag: 'seller' });
         }
         paidCents += sellerPaid;
       }
     }
   } else if (costCents > 0) {
-    if (revenueWallet && walletRefKey(buyerWallet) === walletRefKey(revenueWallet)) {
+    if (isSelfSeller) {
       internal = true;
+      internalCents += costCents;
       paidCents = costCents;
     } else if (revenueWallet) {
       paidCents = transfer(state, buyerWallet, revenueWallet, costCents, reason, {
@@ -726,6 +774,7 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
         ledger,
       });
       if (paidCents > 0) {
+        externalPaidCents += paidCents;
         walletTransfers.push({ to: revenueWallet, amountCents: paidCents, tag: 'seller' });
       }
     }
@@ -760,6 +809,9 @@ export function tradeStockAtomic(state: GameState, params: TradeStockParams): Tr
   return {
     movedUnits,
     paidCents,
+    externalPaidCents,
+    internalCents,
+    freshAssetPaidCents,
     costCents,
     sellerKey,
     buyerKey,

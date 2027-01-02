@@ -1,4 +1,5 @@
 import {
+  CLASS_BASKET_MULT,
   CLASS_WAGE_MULT,
   DEFAULT_SPECIALIST_WAGE_CENTS_PER_1K_SPECIALISTS,
   DEFAULT_WAGE_CENTS_PER_1K_WORKERS,
@@ -11,6 +12,7 @@ import {
   MIN_WORKER_WAGE_CENTS_PER_1K,
   SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
   SUBSISTENCE_CAPACITY_PER_RUIN_UNIT,
+  SUBSISTENCE_SURVIVAL_COVERAGE,
   WAGE_DEADZONE_PCT,
   WAGE_MAX_STEP_CENTS,
   WAGE_MAX_STEP_PCT,
@@ -90,29 +92,39 @@ export function computeCitySubsistenceCapacityFromRuins(ruinsRemaining: number):
   return Math.max(0, Math.round(ruinsRemaining * SUBSISTENCE_CAPACITY_PER_RUIN_UNIT));
 }
 
+/** Physical food and water consumed per subsistence-covered worker per turn. */
+export function getSubsistenceFoodWaterNeedPerHead(): {
+  foodPerHead: number;
+  waterPerHead: number;
+} {
+  return {
+    foodPerHead: (2.0 * CLASS_BASKET_MULT.workers.food * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000,
+    waterPerHead: (1.0 * CLASS_BASKET_MULT.workers.water * SUBSISTENCE_SURVIVAL_COVERAGE) / 1000,
+  };
+}
+
 /**
- * Compute informal/subsistence sector capacity for a city.
- * Currently backed by remaining ruins across the city's tiles.
+ * Compute informal/subsistence sector capacity for a city strictly from physical
+ * food and water reserves remaining in the city's ruins tiles.
+ * Steel, fuel, rare, hitech and credits in ruins never create subsistence places.
  */
 export function computeCitySubsistenceCapacity(
   state: Pick<GameState, 'tiles'>,
   city: Pick<City, 'id' | 'x' | 'y'>
 ): number {
-  let ruinsRemaining = 0;
+  let ruinsFood = 0;
+  let ruinsWater = 0;
   for (const tile of state.tiles) {
     if (tile.regionCityId !== city.id && !(tile.x === city.x && tile.y === city.y)) continue;
     const r = tile.ruins;
     if (!r) continue;
-    ruinsRemaining +=
-      Math.max(0, r.credits ?? 0) +
-      Math.max(0, r.steel ?? 0) +
-      Math.max(0, r.fuel ?? 0) +
-      Math.max(0, r.rare ?? 0) +
-      Math.max(0, r.water ?? 0) +
-      Math.max(0, r.food ?? 0) +
-      Math.max(0, r.hitech ?? 0);
+    ruinsFood += Math.max(0, r.food ?? 0);
+    ruinsWater += Math.max(0, r.water ?? 0);
   }
-  return computeCitySubsistenceCapacityFromRuins(ruinsRemaining);
+  const { foodPerHead, waterPerHead } = getSubsistenceFoodWaterNeedPerHead();
+  const capFood = foodPerHead > 1e-12 ? Math.floor(ruinsFood / foodPerHead + 1e-9) : 0;
+  const capWater = waterPerHead > 1e-12 ? Math.floor(ruinsWater / waterPerHead + 1e-9) : 0;
+  return Math.max(0, Math.min(capFood, capWater));
 }
 
 /**

@@ -2070,6 +2070,7 @@ export function runCatalogEconomyPolicy(
       turn: state.turn ?? 1,
       startupBootstrap: opts.startupBootstrap,
       blockedPrivateInvestClasses: opts.blockedPrivateInvestClasses,
+      freshOutput: opts.freshOutput,
     },
     false
   );

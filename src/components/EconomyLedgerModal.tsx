@@ -420,9 +420,14 @@ export const EconomyLedgerModal: React.FC<EconomyLedgerModalProps> = ({
                 </div>
 
                 <div className="bg-[#141A21] border border-[#2A3441] rounded px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <span className="text-[#8B98A8]">
-                    Продажа из госсклада (для всех ресурсов):
-                  </span>
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[#8B98A8]">
+                      Продажа из госсклада (для всех ресурсов):
+                    </span>
+                    <span className="text-[10px] text-[#6B7785]">
+                      Явный порог «Склад &gt;» соблюдается даже при дефиците; без него при физ. дефиците товаров возможна аварийная продажа ниже дефолтного резерва (до 0).
+                    </span>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2.5">
                     <label className="flex items-center gap-2 text-[#E6EDF3]">
                       <span className="text-[11px] text-[#8B98A8]">% от баланса (+):</span>
