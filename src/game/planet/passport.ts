@@ -681,7 +681,7 @@ export function resolvePlanetConfig(config: PlanetConfig): ResolvedPlanetConfig 
       'solarOutput',
       raw,
       solarOutput,
-      `Светимость вне диапазона ${MIN_SOLAR_OUTPUT}..${MAX_SOLAR_OUTPUT}`
+      `Излучение солнца вне диапазона ${MIN_SOLAR_OUTPUT}..${MAX_SOLAR_OUTPUT}`
     );
   } else {
     solarOutput = round(sampleRange(solarRng, preset.solarOutput), 3);

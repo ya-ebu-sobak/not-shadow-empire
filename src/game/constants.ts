@@ -27,6 +27,7 @@ import type {
 } from './types';
 import { ASSET_ENTRIES, toSectorDef } from './catalog/assets';
 import { ROAD_ENTRIES } from './catalog/roads';
+import { ROAD_RIVER_CROSSING_MULT } from './hexMath';
 import {
   CITY_BUILDING_DEFS,
   HEX_BUILDING_DEFS,
@@ -1081,7 +1082,8 @@ export function getHexUpgradeCost(
 export function getRoadBuildSpec(
   tier: RoadTier,
   _material: BuildMaterial = 'steel',
-  wageMult = 1
+  wageMult = 1,
+  crossesRiver = false
 ): { cost: ResourceCost; buildTurns: number; material: BuildMaterial } {
   // Roads and railways consume credits only; credit cost scales with current builder wages.
   const roadEntry = ROAD_ENTRIES[tier] ?? ROAD_ENTRIES[0];
@@ -1089,17 +1091,23 @@ export function getRoadBuildSpec(
     roadEntry.costs.credits > 0 ? { derived: { credits: roadEntry.costs.credits } } : {};
   const baseCredits = baseCost.derived?.credits ?? 0;
   const safeMult = Number.isFinite(wageMult) && wageMult > 0 ? wageMult : 1;
+  const riverMult = crossesRiver ? ROAD_RIVER_CROSSING_MULT : 1;
   const cost =
-    baseCredits > 0 && Math.abs(safeMult - 1) > 1e-6
+    baseCredits > 0 && (Math.abs(safeMult - 1) > 1e-6 || riverMult !== 1)
       ? {
           ...baseCost,
           derived: {
             ...baseCost.derived,
-            credits: Math.max(1, Math.round(baseCredits * safeMult * 100) / 100),
+            credits:
+              Math.max(1, Math.round(baseCredits * safeMult * riverMult * 100) / 100),
           },
         }
       : baseCost;
-  return { cost, buildTurns: roadEntry.costs.buildTurns, material: 'steel' };
+  return {
+    cost,
+    buildTurns: roadEntry.costs.buildTurns * riverMult,
+    material: 'steel',
+  };
 }
 
 export function getHexUpgradeTurns(
@@ -1693,6 +1701,8 @@ export const PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS = 12;
 export const PRIVATE_CONSTRUCTION_FROZEN_AUTO_CANCEL_TURNS = 12;
 /** Progress (basis points) below which a construction turn counts as stalled rather than resetting the stall counter. */
 export const PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS = 200; // 2%
+/** Recent-turn window in which a failed staged-open material deficit blocks an immediate restart. */
+export const STAGED_OPEN_INPUT_FAILURE_MEMORY_TURNS = 12;
 /** Turns of zero-input idleness before steel-chain loss protection is lifted. */
 export const STEEL_CHAIN_IDLE_PROTECTION_TURNS = 2;
 /** Consecutive zero-input turns after which an asset is automatically paused. */
@@ -1730,6 +1740,10 @@ export const SUBSISTENCE_BASE_INCOME_CENTS_PER_1K = 1000;
 export const SUBSISTENCE_CAPACITY_PER_RUIN_UNIT = 1;
 /** Share of basic food/water minimum covered directly by each subsistence-covered unemployed person (0..1). */
 export const SUBSISTENCE_SURVIVAL_COVERAGE = 0.6;
+/** Max share of previous-turn subsistenceCovered that may enter the market in a single turn. */
+export const SUBSISTENCE_MAX_DECLINE_SHARE = 0.2;
+/** Minimum cents for a police_refund ledger transfer; smaller remainders stay in escrow until they accumulate. */
+export const POLICE_REFUND_MIN_CENTS = 10;
 /** Share of this turn's recycler credits extraction paid as tiny ruin-credit income to residents (0..1). */
 export const SUBSISTENCE_CREDITS_RECYCLER_SHARE = 0.1;
 /** Share of free unemployed workers (beyond subsistence coverage) engaged in cottage/handicraft production. */

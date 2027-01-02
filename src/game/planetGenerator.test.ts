@@ -6,6 +6,8 @@ import { buildRiverNetwork } from '../components/satelliteRivers';
 import { syncForestLayerCache } from '../components/forestLayerRenderer';
 import {
   PLANET_SEASON_LENGTH_TURNS,
+  PRE_FALL_POP_MAX,
+  PRE_FALL_POP_MIN,
   SECTOR_DEFS,
   computeAssetMaterialCost,
 } from './constants';
@@ -41,7 +43,7 @@ import {
   evaluateAssetSite,
   expandAssetForOwner,
 } from './propertyEconomy';
-import { createSetupState, gameReducer, startGameState } from './reducer';
+import { createInitialSetupState, createSetupState, gameReducer, startGameState } from './reducer';
 import {
   FOREST_COVER_THRESHOLDS,
   TERRAIN_NAMES,
@@ -127,6 +129,29 @@ function paletteFields(theme: {
     forestUnderstory: theme.forestUnderstory,
   };
 }
+
+test('default planet setup randomizes pre-fall population and exposes resolved passport axes', () => {
+  const setup = createSetupState();
+  assert.equal(setup.config.randomizePreFallPopulation, true);
+  assert.ok(Number.isFinite(setup.planet.gravity), 'gravity must be resolved for the passport');
+  assert.ok(Number.isFinite(setup.planet.solarOutput), 'solar output must be resolved for the passport');
+  assert.ok(Number.isFinite(setup.planet.axialTilt), 'axial tilt must be resolved for the passport');
+
+  const initial = createInitialSetupState();
+  assert.equal(initial.config.randomizePreFallPopulation, true);
+  assert.ok(
+    (initial.config.preFallPopulation ?? 0) >= PRE_FALL_POP_MIN &&
+      (initial.config.preFallPopulation ?? 0) <= PRE_FALL_POP_MAX,
+    'default app setup must roll a valid pre-fall population'
+  );
+  const rerolled = gameReducer(initial, { type: 'RANDOMIZE_SEED' });
+  assert.equal(rerolled.config.randomizePreFallPopulation, true);
+  assert.ok(
+    (rerolled.config.preFallPopulation ?? 0) >= PRE_FALL_POP_MIN &&
+      (rerolled.config.preFallPopulation ?? 0) <= PRE_FALL_POP_MAX,
+    'new planet reroll must keep population randomized within bounds'
+  );
+});
 
 test('generator is deterministic across all 8 classes and produces clean reports', () => {
   for (const planetClass of CLASSES) {

@@ -3,6 +3,7 @@ import { computeCostMaterialWeight } from '../../economy';
 import { getPlanetBuildCostMult } from '../../planet/modifiers';
 import { getBuilderWageMultiplier } from '../../wages';
 import { syncFactionStockpilesFromCities } from '../../logistics';
+import { isRiverEdgeBetween } from '../../hexMath';
 import { fromCents } from '../../money';
 import {
   cancelAssetConstruction,
@@ -90,14 +91,26 @@ export function handleOpenHexAsset(
   let roadProjectsQueued = 0;
   let roadProjectsBlocked = false;
   if (roadPlan && roadPlan.neededTiles.length > 0) {
+    const riverSet = new Set(next.riverEdges ?? []);
     for (const roadTile of roadPlan.neededTiles) {
       if (roadTile.roadProject) continue;
       const pathIndex = roadPlan.pathTiles.findIndex((p) => p.x === roadTile.x && p.y === roadTile.y);
       const towardAsset = pathIndex > 0 ? roadPlan.pathTiles[pathIndex - 1] : null;
+      const crossesRiver = Boolean(
+        towardAsset &&
+          isRiverEdgeBetween(
+            riverSet,
+            towardAsset.x,
+            towardAsset.y,
+            roadTile.x,
+            roadTile.y
+          )
+      );
       const resolvedRoad = getRoadBuildSpec(
         1,
         'steel',
-        getBuilderWageMultiplier(city) * getPlanetBuildCostMult(next)
+        getBuilderWageMultiplier(city) * getPlanetBuildCostMult(next),
+        crossesRiver
       );
       const roadRes = reserveProjectMaterialsInSectorCity(
         next,

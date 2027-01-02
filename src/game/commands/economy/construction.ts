@@ -12,7 +12,12 @@ import {
   queuePrivateRoadPathForOwner,
   resolveRoadMaterial,
 } from '../../economy';
-import { getRoadEdgeTier, setRoadEdgeTier } from '../../hexMath';
+import {
+  getRoadEdgeTier,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
+  setRoadEdgeTier,
+} from '../../hexMath';
 import {
   canClaimOrControl,
   ensureCityStocks,
@@ -105,7 +110,22 @@ export function handleBuildRoad(
   const tile = next.tiles[action.y * next.width + action.x];
   if (!tile) return { ok: false, state, reason: 'Гекс не найден' };
   const prefMat: BuildMaterial = action.material ?? 'steel';
-  const check = validateBuildRoad(next, tile, action.tier, faction, false, prefMat);
+  const connectTo = action.connectTo ?? [];
+  if (connectTo.some(([nx, ny]) => isCanyonEdgeBetween(next.canyonEdges, tile.x, tile.y, nx, ny))) {
+    return { ok: false, state, reason: 'Каньон нельзя пересечь дорогой' };
+  }
+  const crossesRiver = connectTo.some(([nx, ny]) =>
+    isRiverEdgeBetween(next.riverEdges, tile.x, tile.y, nx, ny)
+  );
+  const check = validateBuildRoad(
+    next,
+    tile,
+    action.tier,
+    faction,
+    false,
+    prefMat,
+    crossesRiver
+  );
   if (!check.ok) return { ok: false, state, reason: check.reason };
   if (tile.roadProject && !tile.roadProject.fundedByPool) {
     refundProjectWithWages(
@@ -127,7 +147,8 @@ export function handleBuildRoad(
     prefMat,
     getPrivateStockpile(next, faction),
     isAutoProcureEnabled(next, faction),
-    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next)
+    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next),
+    crossesRiver
   );
   const meta = ROAD_META[action.tier];
   const rRes = reserveProjectMaterialsInSectorCity(
@@ -207,6 +228,8 @@ export function handleBuildRoadPath(
   }
   const meta = ROAD_META[action.tier];
   const prefMat: BuildMaterial = action.material ?? 'steel';
+  const riverSet = new Set(next.riverEdges ?? []);
+  const canyonSet = new Set(next.canyonEdges ?? []);
   let queuedCount = 0;
   let totalRoadCredits = 0;
   const getPlannedEdgeTier = (a: import('../../types').HexTile, b: import('../../types').HexTile): number => {
@@ -225,6 +248,7 @@ export function handleBuildRoadPath(
     const prevTile = next.tiles[py * next.width + px];
     const tile = next.tiles[ry * next.width + rx];
     if (!prevTile || !tile) break;
+    if (isCanyonEdgeBetween(canyonSet, px, py, rx, ry)) break;
     if (getRoadEdgeTier(next.roadEdges, px, py, rx, ry) >= action.tier) continue;
     if (getPlannedEdgeTier(prevTile, tile) >= action.tier) continue;
     if (!isTilePassable(tile) || !isTilePassable(prevTile)) break;
@@ -238,13 +262,15 @@ export function handleBuildRoadPath(
     if (!hostTile) continue;
     const otherTile = hostTile === tile ? prevTile : tile;
     const roadRegionCity = findRegionCityForTile(next, faction, hostTile.x, hostTile.y, hostTile.regionCityId ?? undefined);
+    const crossesRiver = isRiverEdgeBetween(riverSet, px, py, rx, ry);
     const resolved = resolveRoadMaterial(
       next.stockpiles[faction],
       action.tier,
       prefMat,
       getPrivateStockpile(next, faction),
       isAutoProcureEnabled(next, faction),
-      getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next)
+      getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(next),
+      crossesRiver
     );
     ensureStateMoneyCents(next);
     if (getWalletCents(next, { kind: 'state', faction }) < toCents(resolved.cost.derived?.credits ?? 0)) {
@@ -291,6 +317,7 @@ export function handleBuildRoadPath(
       }
       hostTile.roadProject.cost = addResourceCosts(hostTile.roadProject.cost, resolved.cost);
       hostTile.roadProject.materialsTotal += computeCostMaterialWeight(resolved.cost);
+      hostTile.roadProject.turnsTotal += resolved.buildTurns;
       hostTile.roadProject.turnsDone = 0;
       if (!hostTile.roadProject.requiredMaterials) hostTile.roadProject.requiredMaterials = {};
       if (!hostTile.roadProject.reservedMaterials) hostTile.roadProject.reservedMaterials = {};

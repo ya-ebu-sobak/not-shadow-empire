@@ -352,7 +352,10 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
   const rockRgb = rgbOf(palette.rock);
   const beachRgb = rgbOf(palette.beach);
 
-  const typeAmp = [0, 1.5, 14, 18, 54];
+  // Canyon hexes carry a low base relief: their visual depth comes from the
+  // carved trench applied via the smoothed canyonShare field below, not from
+  // raising them like hills/mountains.
+  const typeAmp = [0, 1.5, 14, 3, 54];
   const tileTerrain = new Uint8Array(width * height);
   const tileCover = new Uint8Array(width * height);
   const tileFrozen = new Uint8Array(width * height);
@@ -450,12 +453,13 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     }
   }
 
-  // Smoothed fields: [amp, R, G, B, mountainShare, hillOrMountainShare, desertShare]
+  // Smoothed fields: [amp, R, G, B, mountainShare, hillOrMountainShare, desertShare, canyonShare]
   const typeColorR = [0, soilRgb[0], hillsRgb[0], canyonRgb[0], mountainRgb[0]];
   const typeColorG = [0, soilRgb[1], hillsRgb[1], canyonRgb[1], mountainRgb[1]];
   const typeColorB = [0, soilRgb[2], hillsRgb[2], canyonRgb[2], mountainRgb[2]];
   const STEP = 8;
-  const CH = 7;
+  const CH = 8;
+  const CANYON_SHARE_CHANNEL = 7;
   const fw = Math.ceil(refW / STEP) + 2;
   const fh = Math.ceil(refH / STEP) + 2;
   const F = new Float32Array(fw * fh * CH);
@@ -474,7 +478,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       const baseX = k * STEP;
       const o = (j * fw + k) * CH;
       let land = 0;
-      let sAmp = 0, sR = 0, sG = 0, sB = 0, sM = 0, sHM = 0, sD = 0;
+      let sAmp = 0, sR = 0, sG = 0, sB = 0, sM = 0, sHM = 0, sD = 0, sC = 0;
       for (let n = 0; n < 13; n++) {
         locateCell(baseX + sampleDx[n], baseY + sampleDy[n]);
         const t = cType;
@@ -506,6 +510,9 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         if (cv === 3) {
           sD++;
         }
+        if (t === 3) {
+          sC++;
+        }
       }
       const invL = land > 0 ? 1 / land : 1;
       F[o] = sAmp * inv13;
@@ -515,6 +522,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
       F[o + 4] = sM * invL;
       F[o + 5] = sHM * invL;
       F[o + 6] = sD * invL;
+      F[o + CANYON_SHARE_CHANNEL] = sC * invL;
     }
   }
   const invStep = 1 / STEP;
@@ -537,6 +545,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
 
   const MT = new Float32Array(total);
   const H = new Float32Array(total);
+  const canyonField = new Float32Array(total);
   const wet = new Uint8Array(total);
   const terrainAt = new Uint8Array(total);
   const coverAt = new Uint8Array(total);
@@ -583,14 +592,6 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         rv += (dune - rv) * desert;
       }
       let hVal = amp * rv + noise(xRef * inv9, y9, 7) * 1.2;
-      if (t === 3) {
-        // Canyons: narrow fracture clefts with steep raised rims, derived from
-        // wrinkle noise rather than generic mountain ridging.
-        const crack = Math.abs(noise(wx * inv70, wy * inv180, 411) * 2 - 1);
-        const rim = smoothstep(0.02, 0.22, crack);
-        const wallNoise = 0.35 + 0.65 * rv;
-        hVal = amp * wallNoise * (0.18 + 0.82 * rim) + noise(xRef * inv9, y9, 7) * 0.8;
-      }
       if (t === 4) {
         const ti = cR * width + cQ;
         const dx = wx - cX - coneOffX[ti];
@@ -598,6 +599,18 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
         const cone = Math.max(0, 1 - Math.hypot(dx, dy) * inv36);
         hVal += cone * cone * 22 * (0.5 + rv);
         if (hVal > peakByHex[ti]) peakByHex[ti] = hVal;
+      }
+      // Canyons are a continuous trench carved BELOW the surrounding relief.
+      // The smoothed canyonShare mask keeps the cliff line unbroken across hex
+      // borders and prevents the old per-hex raised-block artifact.
+      const canyon = field(wx, wy, CANYON_SHARE_CHANNEL);
+      canyonField[i] = canyon;
+      if (canyon > 0.001) {
+        const edgeNoise =
+          (noise(wx * (1 / 34), wy * (1 / 34), 417) - 0.5) * 0.14;
+        const wall = smoothstep(0.2, 0.62, canyon + edgeNoise);
+        const floorNoise = noise(wx * (1 / 18), wy * (1 / 18), 419);
+        hVal -= wall * (30 + floorNoise * 4);
       }
       H[i] = hVal;
     }
@@ -892,7 +905,7 @@ function buildReferenceReliefCache(state: TerrainBakeState, key: string): Styliz
     coastLines: extractContours(landMask, gw, gh, 0.5, refScale * rasterScale),
     shelfLines: [], contourMinor: extractContours(normalizedHeight, gw, gh, 0.24, refScale * rasterScale, landMask, 0.5, 1),
     contourMajor: extractContours(normalizedHeight, gw, gh, 0.55, refScale * rasterScale, landMask, 0.5, 1),
-    plateauRims: [],
+    plateauRims: extractContours(canyonField, gw, gh, 0.5, refScale * rasterScale, landMask, 0.5, 1),
   };
 }
 
@@ -1016,7 +1029,7 @@ export function drawStylizedTerrain(
     ctx.translate(shiftX, 0);
     drawContourLayer(ctx, cache.shelfLines, 'rgba(130, 166, 184, 0.16)', 0.55 * contourScale);
     drawContourLayer(ctx, cache.contourMinor, 'rgba(54, 48, 38, 0.12)', 0.42 * contourScale);
-    drawContourLayer(ctx, cache.plateauRims, 'rgba(72, 62, 46, 0.20)', 0.62 * contourScale);
+    drawContourLayer(ctx, cache.plateauRims, 'rgba(56, 44, 32, 0.30)', 0.72 * contourScale);
     drawContourLayer(ctx, cache.contourMajor, 'rgba(46, 42, 36, 0.18)', 0.56 * contourScale);
     drawContourLayer(ctx, cache.coastLines, 'rgba(28, 42, 52, 0.46)', 0.80 * contourScale);
     ctx.restore();

@@ -45,6 +45,45 @@ export function riverEdgeKey(x1: number, y1: number, x2: number, y2: number): st
   return `${x2},${y2}|${x1},${y1}`;
 }
 
+export type HexEdgeList = ReadonlySet<string> | readonly string[] | undefined;
+
+function hexEdgeListHas(edges: HexEdgeList, key: string): boolean {
+  if (!edges) return false;
+  if (edges instanceof Set) return edges.has(key);
+  return (edges as readonly string[]).includes(key);
+}
+
+/** True when a river runs along the shared edge between two neighboring hexes. */
+export function isRiverEdgeBetween(
+  riverEdges: HexEdgeList,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  return hexEdgeListHas(riverEdges, riverEdgeKey(x1, y1, x2, y2));
+}
+
+/** True when a canyon fissure runs along the shared edge between two neighboring hexes. */
+export function isCanyonEdgeBetween(
+  canyonEdges: HexEdgeList,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): boolean {
+  return hexEdgeListHas(canyonEdges, riverEdgeKey(x1, y1, x2, y2));
+}
+
+/** Extra movement AP for crossing a river edge without a road/bridge. */
+export const RIVER_CROSSING_MOVE_COST = 2;
+/** Extra logistics travel-time cost for crossing a river edge without a road/bridge. */
+export const RIVER_CROSSING_LOGISTICS_COST = 1.5;
+/** Extra LIS flow decay for crossing a river edge without a road/bridge. */
+export const RIVER_CROSSING_FLOW_DRAG = 6;
+/** Road construction cost/time multiplier when an edge crosses a river. */
+export const ROAD_RIVER_CROSSING_MULT = 3;
+
 export function getRoadEdgeTier(
   roadEdges: Record<string, 0 | 1 | 2 | 3> | undefined,
   x1: number,
@@ -278,7 +317,9 @@ export function findRoadPath(
   to: [number, number],
   tier: number,
   faction: number,
-  roadEdges?: Record<string, 0 | 1 | 2 | 3>
+  roadEdges?: Record<string, 0 | 1 | 2 | 3>,
+  riverEdges?: HexEdgeList,
+  canyonEdges?: HexEdgeList
 ): [number, number][] | null {
   const startTile = tiles[from[1] * width + from[0]];
   const endTile = tiles[to[1] * width + to[0]];
@@ -305,9 +346,12 @@ export function findRoadPath(
       const nt = tiles[ny * width + nx];
       if (nt.terrain === 0 || nt.terrain === 3 || nt.terrain === 4) continue;
       if (nt.owner !== faction) continue;
+      if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
 
       // Prefer already built explicit road edges of at least this tier
-      const stepCost = getRoadEdgeTier(roadEdges, cx, cy, nx, ny) >= tier ? 0.25 : 1;
+      const builtEdge = getRoadEdgeTier(roadEdges, cx, cy, nx, ny) >= tier;
+      const crossingRiver = !builtEdge && isRiverEdgeBetween(riverEdges, cx, cy, nx, ny);
+      const stepCost = builtEdge ? 0.25 : crossingRiver ? ROAD_RIVER_CROSSING_MULT : 1;
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
       if (nextCost < (distMap.get(nk) ?? Infinity)) {

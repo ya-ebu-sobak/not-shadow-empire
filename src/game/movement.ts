@@ -1,7 +1,15 @@
 import { isRaiderOwner } from './constants';
 import { computeDetection, type DetectionInfo } from './combat';
 import { getUnitModel } from './design';
-import { getNeighbors, getRoadEdgeTier, hexKey } from './hexMath';
+import {
+  RIVER_CROSSING_MOVE_COST,
+  getNeighbors,
+  getRoadEdgeTier,
+  hexKey,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
+  type HexEdgeList,
+} from './hexMath';
 import {
   getTileMoveCost,
   isTilePassable,
@@ -12,12 +20,16 @@ import type { GameState, HexTile, RoadTier, Unit, UnitModel } from './types';
 export function getUnitStepCost(
   fromTile: HexTile,
   toTile: HexTile,
-  roadEdges?: Record<string, RoadTier>
+  roadEdges?: Record<string, RoadTier>,
+  riverEdges?: HexEdgeList
 ): number {
   let stepCost = getTileMoveCost(toTile);
   const linkRoad = getRoadEdgeTier(roadEdges, fromTile.x, fromTile.y, toTile.x, toTile.y);
   if (linkRoad >= 2) stepCost = 0.5;
   else if (linkRoad === 1) stepCost = Math.min(stepCost, 1);
+  else if (isRiverEdgeBetween(riverEdges, fromTile.x, fromTile.y, toTile.x, toTile.y)) {
+    stepCost += RIVER_CROSSING_MOVE_COST;
+  }
   return stepCost;
 }
 
@@ -112,6 +124,8 @@ export function computeUnitReach(
   const { friendly, enemy, detectedEnemy, raiderCityBlocks } = buildOccupancy(state, unit, detMap);
 
   const startKey = hexKey(unit.x, unit.y);
+  const canyonEdges = new Set(state.canyonEdges ?? []);
+  const riverEdges = state.riverEdges ?? [];
   const best = new Map<string, number>([[startKey, unit.mv]]);
   const maxMvByFuel = fuelPerMv > 0 ? unit.fuel / fuelPerMv : Infinity;
   const effectiveStartMv = Math.min(unit.mv, maxMvByFuel);
@@ -138,10 +152,11 @@ export function computeUnitReach(
       if (nKey === startKey) continue;
       if (detectedEnemy.has(nKey)) continue;
       if (raiderCityBlocks?.has(nKey)) continue;
+      if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const stepCost = getUnitStepCost(fromTile, toTile, state.roadEdges);
+      const stepCost = getUnitStepCost(fromTile, toTile, state.roadEdges, riverEdges);
       const remAvail = mvAvail - stepCost;
       if (remAvail < -0.001 && !allowForcedStep) continue;
       const clampedRemAvail = Math.max(0, Number(remAvail.toFixed(2)));
@@ -204,6 +219,8 @@ export function findUnitPathFrom(
   if (!targetTile || !isTilePassableForUnit(unit, model, targetTile)) return null;
   if (detectedEnemy.has(targetKey) || raiderCityBlocks?.has(targetKey)) return null;
 
+  const canyonEdges = new Set(state.canyonEdges ?? []);
+  const riverEdges = state.riverEdges ?? [];
   const dist = new Map<string, number>([[startKey, 0]]);
   const prev = new Map<string, [number, number] | null>([[startKey, null]]);
   const queue: [number, number, number][] = [[startX, startY, 0]];
@@ -224,10 +241,11 @@ export function findUnitPathFrom(
       const blockedByEnemy = ignoreHiddenEnemies ? false : enemy.has(nKey);
       const occupied = friendly.has(nKey) || blockedByEnemy;
       if (occupied && nKey !== targetKey) continue;
+      if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
       const toTile = state.tiles[ny * state.width + nx];
       if (!isTilePassableForUnit(unit, model, toTile)) continue;
 
-      const nextCost = cost + getUnitStepCost(fromTile, toTile, state.roadEdges);
+      const nextCost = cost + getUnitStepCost(fromTile, toTile, state.roadEdges, riverEdges);
       if (nextCost < (dist.get(nKey) ?? Infinity) - 1e-9) {
         dist.set(nKey, nextCost);
         prev.set(nKey, [cx, cy]);
@@ -325,12 +343,17 @@ export function computeUnitQueueArrow(
     const [tx, ty] = combined[i];
     const fromTile = state.tiles[fy * state.width + fx];
     const toTile = state.tiles[ty * state.width + tx];
-    if (!fromTile || !toTile || !isTilePassableForUnit(unit, model, toTile)) {
+    if (
+      !fromTile ||
+      !toTile ||
+      !isTilePassableForUnit(unit, model, toTile) ||
+      isCanyonEdgeBetween(state.canyonEdges ?? [], fx, fy, tx, ty)
+    ) {
       stillReachable = false;
       segmentReachable.push(false);
       continue;
     }
-    const cost = getUnitStepCost(fromTile, toTile, state.roadEdges);
+    const cost = getUnitStepCost(fromTile, toTile, state.roadEdges, state.riverEdges ?? []);
     const forced =
       i === 1 && !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
     if (stillReachable && (remMv - cost >= -0.001 || forced)) {

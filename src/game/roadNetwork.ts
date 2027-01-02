@@ -5,7 +5,15 @@ import {
   multiplyResourceCost,
 } from './constants';
 import { DEFAULT_ROAD_TIER } from './catalog/roads';
-import { getNeighbors, getRoadEdgeTier, hexKey, setRoadEdgeTier } from './hexMath';
+import {
+  ROAD_RIVER_CROSSING_MULT,
+  getNeighbors,
+  getRoadEdgeTier,
+  hexKey,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
+  setRoadEdgeTier,
+} from './hexMath';
 import { isHillTile, isMountainTile, isTilePassable } from './terrainModel';
 import { getPlanetBuildCostMult } from './planet/modifiers';
 import type {
@@ -180,11 +188,17 @@ export function findRoadConnectionPlan(
       const nt = tiles[ny * width + nx];
       if (!isTilePassable(nt)) continue;
       if (nt.owner !== faction) continue;
+      if (isCanyonEdgeBetween(state.canyonEdges, cx, cy, nx, ny)) continue;
 
       const hasEdgeOrProj =
         getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) >= 1 ||
         hasPlannedRoadConnection(ct, nt);
-      const stepCost = hasEdgeOrProj ? 0.05 : isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
+      const baseStep = isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
+      const stepCost = hasEdgeOrProj
+        ? 0.05
+        : isRiverEdgeBetween(state.riverEdges, cx, cy, nx, ny)
+          ? baseStep * ROAD_RIVER_CROSSING_MULT
+          : baseStep;
 
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
@@ -209,6 +223,7 @@ export function findRoadConnectionPlan(
   }
 
   const neededTiles: HexTile[] = [];
+  let riverCrossings = 0;
   for (let i = 1; i < pathTiles.length; i++) {
     const prevTile = pathTiles[i - 1];
     const t = pathTiles[i];
@@ -217,13 +232,16 @@ export function findRoadConnectionPlan(
       !hasPlannedRoadConnection(prevTile, t)
     ) {
       neededTiles.push(t);
+      if (isRiverEdgeBetween(state.riverEdges, prevTile.x, prevTile.y, t.x, t.y)) {
+        riverCrossings++;
+      }
     }
   }
   const roadSpec = getRoadBuildSpec(tier, material, getPlanetBuildCostMult(state));
+  const billedEdges =
+    neededTiles.length + riverCrossings * (ROAD_RIVER_CROSSING_MULT - 1);
   const cost =
-    neededTiles.length > 0
-      ? multiplyResourceCost(roadSpec.cost, neededTiles.length)
-      : {};
+    billedEdges > 0 ? multiplyResourceCost(roadSpec.cost, billedEdges) : {};
 
   return { pathTiles, neededTiles, cost, connected: true };
 }
@@ -297,6 +315,7 @@ export function planFoundCityRoadConnections(
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nt = tiles[ny * width + nx];
         if (!nt || !isTilePassable(nt)) continue;
+        if (isCanyonEdgeBetween(state.canyonEdges, cx, cy, nx, ny)) continue;
         const nk = hexKey(nx, ny);
         const passable =
           nt.owner === faction ||
@@ -305,7 +324,12 @@ export function planFoundCityRoadConnections(
         const linked =
           getRoadEdgeTier(virtualRoadEdges, cx, cy, nx, ny) >= 1 ||
           hasPlannedRoadConnection(ct, nt);
-        const stepCost = linked ? 0.05 : isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
+        const baseStep = isMountainTile(nt) ? 1.4 : isHillTile(nt) ? 1.15 : 1.0;
+        const stepCost = linked
+          ? 0.05
+          : isRiverEdgeBetween(state.riverEdges, cx, cy, nx, ny)
+            ? baseStep * ROAD_RIVER_CROSSING_MULT
+            : baseStep;
         const nextCost = cost + stepCost;
         if (nextCost < (dist.get(nk) ?? Infinity)) {
           dist.set(nk, nextCost);
@@ -361,7 +385,8 @@ export function planFoundCityRoadConnections(
       cityTile &&
       getNeighbors(cityX, cityY, width, height).some(
         ([nx, ny]) => nx === x && ny === y
-      );
+      ) &&
+      !isCanyonEdgeBetween(state.canyonEdges, cityX, cityY, x, y);
     if (adjacentToCity && cityTile.owner === faction) {
       const directPath = [target, cityTile];
       addPath(directPath);
@@ -390,8 +415,22 @@ export function planFoundCityRoadConnections(
     'steel',
     getPlanetBuildCostMult(state)
   );
-  const cost =
-    edges.length > 0 ? multiplyResourceCost(roadSpec.cost, edges.length) : {};
+  let riverCrossings = 0;
+  for (const edge of edges) {
+    if (
+      isRiverEdgeBetween(
+        state.riverEdges,
+        edge.a[0],
+        edge.a[1],
+        edge.b[0],
+        edge.b[1]
+      )
+    ) {
+      riverCrossings++;
+    }
+  }
+  const billedEdges = edges.length + riverCrossings * (ROAD_RIVER_CROSSING_MULT - 1);
+  const cost = billedEdges > 0 ? multiplyResourceCost(roadSpec.cost, billedEdges) : {};
 
   return {
     edges,

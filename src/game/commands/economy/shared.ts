@@ -60,7 +60,8 @@ export function validateBuildRoad(
   tier: RoadTier,
   faction: number,
   allowEngineerFrontier = false,
-  material: BuildMaterial = 'steel'
+  material: BuildMaterial = 'steel',
+  crossesRiver = false
 ): { ok: boolean; reason?: string } {
   if (!isTilePassable(tile)) {
     return { ok: false, reason: 'Непроходимый рельеф' };
@@ -85,7 +86,8 @@ export function validateBuildRoad(
   const spec = getRoadBuildSpec(
     tier,
     tier === 1 ? material : 'steel',
-    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(state)
+    getBuilderWageMultiplier(roadRegionCity) * getPlanetBuildCostMult(state),
+    crossesRiver
   );
   const creditsNeed = spec.cost.derived?.credits ?? 0;
   if (getWalletBalanceCents(state, { kind: 'state', faction }) + 1e-6 < toCents(creditsNeed)) {

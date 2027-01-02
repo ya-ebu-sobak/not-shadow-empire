@@ -35,7 +35,18 @@ import {
   multiplyResourceCost,
 } from './constants';
 import { getPopulationForSize, getUnitModel } from './design';
-import { getNeighbors, getRoadEdgeTier, hexDistance, hexKey, riverEdgeKey } from './hexMath';
+import {
+  RIVER_CROSSING_FLOW_DRAG,
+  RIVER_CROSSING_LOGISTICS_COST,
+  getNeighbors,
+  getRoadEdgeTier,
+  hexDistance,
+  hexKey,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
+  riverEdgeKey,
+  type HexEdgeList,
+} from './hexMath';
 import {
   isForestTile,
   isHillTile,
@@ -528,17 +539,21 @@ function recordFreshOutputLocal(
 export function getEdgeSpeedStepCost(
   from: HexTile,
   to: HexTile,
-  roadEdges?: Record<string, RoadTier>
+  roadEdges?: Record<string, RoadTier>,
+  riverEdges?: HexEdgeList
 ): number {
   const linkTier = getRoadEdgeTier(roadEdges, from.x, from.y, to.x, to.y);
   if (linkTier === 3) return 0.25;
   if (linkTier === 2) return 0.4;
   if (linkTier === 1) return 0.7;
-  return isMountainTile(to)
+  const base = isMountainTile(to)
     ? 1.8
     : isForestTile(to) || isHillTile(to)
       ? 1.45
       : 1.25;
+  return isRiverEdgeBetween(riverEdges, from.x, from.y, to.x, to.y)
+    ? base + RIVER_CROSSING_LOGISTICS_COST
+    : base;
 }
 
 export function canHexPassLogistics(
@@ -570,12 +585,14 @@ export interface LogisticsRouteResult {
 
 export function findLogisticsRoute(
   state: Pick<GameState, 'width' | 'height' | 'tiles' | 'units' | 'cities' | 'roadEdges'> &
-    Partial<Pick<GameState, 'assets'>>,
+    Partial<Pick<GameState, 'assets' | 'riverEdges' | 'canyonEdges'>>,
   from: [number, number],
   to: [number, number],
   faction: number
 ): LogisticsRouteResult | null {
   const { width, height, tiles } = state;
+  const canyonEdges = new Set(state.canyonEdges ?? []);
+  const riverEdges = state.riverEdges ?? [];
   const startKey = hexKey(from[0], from[1]);
   const endKey = hexKey(to[0], to[1]);
   if (startKey === endKey) {
@@ -610,7 +627,8 @@ export function findLogisticsRoute(
     for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
       const nt = tiles[ny * width + nx];
       if (!nt || !canHexPassLogistics(state, nt, faction)) continue;
-      const stepCost = getEdgeSpeedStepCost(fromTile, nt, state.roadEdges);
+      if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
+      const stepCost = getEdgeSpeedStepCost(fromTile, nt, state.roadEdges, riverEdges);
       const nk = hexKey(nx, ny);
       const nextCost = cost + stepCost;
       if (nextCost < (distMap.get(nk) ?? Infinity) - 1e-6) {
@@ -637,7 +655,7 @@ export function findLogisticsRoute(
     const b = tiles[route[i + 1][1] * width + route[i + 1][0]];
     const linkTier = getRoadEdgeTier(state.roadEdges, a.x, a.y, b.x, b.y);
     if (linkTier < minRoadTier) minRoadTier = linkTier;
-    totalTravelTime += getEdgeSpeedStepCost(a, b, state.roadEdges);
+    totalTravelTime += getEdgeSpeedStepCost(a, b, state.roadEdges, riverEdges);
   }
 
   // City logistics & truck stations speed up dispatch/unloading up to 15%
@@ -960,7 +978,8 @@ function stepNextFlow(
   flow: number,
   from: HexTile,
   to: HexTile,
-  roadEdges?: Record<string, RoadTier>
+  roadEdges?: Record<string, RoadTier>,
+  riverEdges?: HexEdgeList
 ): number {
   if (!isTilePassable(to)) return 0;
   const linkTier = getRoadEdgeTier(roadEdges, from.x, from.y, to.x, to.y);
@@ -973,7 +992,10 @@ function stepNextFlow(
     : isForestTile(to) || isHillTile(to)
       ? 4
       : 0;
-  return Math.min(flow, OFFROAD_ENTRY_CAP) - (ROAD_META[0].baseDecay + terrainDrag);
+  const riverDrag = isRiverEdgeBetween(riverEdges, from.x, from.y, to.x, to.y)
+    ? RIVER_CROSSING_FLOW_DRAG
+    : 0;
+  return Math.min(flow, OFFROAD_ENTRY_CAP) - (ROAD_META[0].baseDecay + terrainDrag + riverDrag);
 }
 
 export function computeFactionLogistics(
@@ -1004,6 +1026,8 @@ export function computeFactionLogistics(
     };
   }
   const { width, height, tiles, cities, units } = state;
+  const canyonEdges = new Set(state.canyonEdges ?? []);
+  const riverEdges = state.riverEdges ?? [];
   const autoProcureLogistics = state.autoProcureLogistics?.[faction] ?? true;
   const cityAt = new Map<string, (typeof cities)[number]>();
   for (const c of cities) cityAt.set(hexKey(c.x, c.y), c);
@@ -1109,10 +1133,11 @@ export function computeFactionLogistics(
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
+        if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
         const linkTier = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny);
         const nextOffroad = linkTier >= 1 ? 0 : offSteps + 1;
         if (nextOffroad > MAX_OFFROAD_LOGISTICS_STEPS) continue;
-        const nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
+        const nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges, riverEdges);
         if (nextFlow <= 1) continue;
         const betterFlow = nextFlow > distMap[nIdx];
         const betterOffroad = nextOffroad < offroadMap[nIdx] && nextFlow >= distMap[nIdx] - 0.001;
@@ -1168,6 +1193,7 @@ export function computeFactionLogistics(
       for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
         const nk = hexKey(nx, ny);
         if (connectedToAnyCity.has(nk)) continue;
+        if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
         const nt = tiles[ny * width + nx];
         if (nt && canHexPassLogistics(state, nt, faction)) {
           connectedToAnyCity.add(nk);
@@ -1203,10 +1229,11 @@ export function computeFactionLogistics(
         const nIdx = ny * width + nx;
         const toTile = tiles[nIdx];
         if (!canHexPassLogistics(state, toTile, faction)) continue;
+        if (isCanyonEdgeBetween(canyonEdges, cx, cy, nx, ny)) continue;
         const linkTier = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny);
         const nextOffroad = linkTier >= 1 ? 0 : offSteps + 1;
         if (nextOffroad > MAX_OFFROAD_LOGISTICS_STEPS) continue;
-        let nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges);
+        let nextFlow = stepNextFlow(flow, fromTile, toTile, state.roadEdges, riverEdges);
         if (nextFlow <= 1) continue;
         connectedToCapital.add(hexKey(nx, ny));
 
@@ -1362,7 +1389,11 @@ export function computeFactionLogistics(
       if (i + 1 < s.route.length) {
         const [nx, ny] = s.route[i + 1];
         const nTile = tiles[ny * width + nx];
-        const edgeCut = blocked || !nTile || !canHexPassLogistics(state, nTile, faction);
+        const edgeCut =
+          blocked ||
+          !nTile ||
+          !canHexPassLogistics(state, nTile, faction) ||
+          isCanyonEdgeBetween(canyonEdges, rx, ry, nx, ny);
         addEdgeLoad(rx, ry, nx, ny, weight, edgeCut);
       }
     }

@@ -269,6 +269,7 @@ export function classifyPoliceMaterialShortage(params: {
   privateSteel: number;
   stateSteel: number;
   stateSteelReserve: number;
+  criticalStateSteelReserve?: number;
   stateSteelPurchasable?: number;
   stateSaleEnabled: boolean;
   remoteSteel: number;
@@ -280,6 +281,8 @@ export function classifyPoliceMaterialShortage(params: {
 }): PoliceMaterialShortageDetail {
   const stateSteel = Math.max(0, params.stateSteel);
   const stateSteelReserve = Math.max(0, params.stateSteelReserve);
+  const criticalStateSteelReserve = Math.max(0, params.criticalStateSteelReserve ?? 0);
+  const effectiveStateSteelReserve = Math.max(stateSteelReserve, criticalStateSteelReserve);
   const stateSteelPurchasable = params.stateSteelPurchasable === undefined
     ? computeStateSteelPurchasable(stateSteel, stateSteelReserve, params.stateSaleEnabled)
     : Math.max(0, Number(params.stateSteelPurchasable.toFixed(2)));
@@ -310,7 +313,11 @@ export function classifyPoliceMaterialShortage(params: {
     cause = 'remote_steel_only';
   } else if (missingSteel > 1e-6 && params.privateSteel > 0 && params.privateSteel < params.requiredSteel - 1e-6) {
     cause = 'private_partial_steel';
-  } else if (stateSteel > 0 && stateSteelPurchasable <= 1e-6 && stateSteel <= stateSteelReserve + 1e-6) {
+  } else if (
+    stateSteel > 0 &&
+    stateSteelPurchasable <= 1e-6 &&
+    stateSteel <= effectiveStateSteelReserve + 1e-6
+  ) {
     cause = 'state_steel_below_reserve';
   } else {
     cause = 'no_steel';
@@ -322,8 +329,12 @@ export function classifyPoliceMaterialShortage(params: {
     `Полиция (${actionLabel} +${params.chunkUnits} ед., ${clsLabel}):`,
   ];
   if (missingSteel > 1e-6 || cause === 'state_steel_below_reserve') {
+    const criticalSuffix =
+      criticalStateSteelReserve > stateSteelReserve + 1e-6
+        ? `, критический резерв цепочки ${criticalStateSteelReserve.toFixed(1)}`
+        : '';
     parts.push(
-      `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (требуемый резерв ${stateSteelReserve.toFixed(1)}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
+      `нужно стали ${params.requiredSteel}, частная ${params.privateSteel.toFixed(1)}, гос. доступно ${stateSteelPurchasable.toFixed(1)} из ${stateSteel.toFixed(1)} (требуемый резерв ${stateSteelReserve.toFixed(1)}${criticalSuffix}, продажа ${params.stateSaleEnabled ? 'вкл' : 'выкл'})`
     );
     if (params.remoteSteel > 0.01) {
       parts.push(`в др. городах ${params.remoteSteel.toFixed(1)}`);
@@ -353,6 +364,9 @@ export function classifyPoliceMaterialShortage(params: {
     privateSteel: Number(params.privateSteel.toFixed(2)),
     stateSteel: Number(stateSteel.toFixed(2)),
     stateSteelReserve: Number(stateSteelReserve.toFixed(2)),
+    ...(criticalStateSteelReserve > stateSteelReserve + 1e-6
+      ? { criticalStateSteelReserve: Number(criticalStateSteelReserve.toFixed(2)) }
+      : {}),
     stateSteelPurchasable,
     stateSaleEnabled: params.stateSaleEnabled,
     remoteSteel: Number(params.remoteSteel.toFixed(2)),

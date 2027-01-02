@@ -1,8 +1,63 @@
 import type { AiDecisionRecord, GameState } from '../types';
 
 export const AI_DECISION_JOURNAL_LIMIT = 240;
+/** Minimum turn gap between repeated open_rejected summaries for the same city need. */
+export const OPEN_REJECTED_JOURNAL_REPEAT_TURNS = 12;
+/** Suppress repeated open_blocked:low_utility records for the same city need within this window. */
+export const OPEN_BLOCKED_LOW_UTILITY_REPEAT_TURNS = 12;
 
 export type { AiDecisionRecord } from '../types';
+
+function rejectedSignature(record: AiDecisionRecord): string {
+  return record.rejected
+    .map((r) => `${r.id}:${r.reason}`)
+    .sort()
+    .join('|');
+}
+
+function isDuplicateOpenRejected(
+  journal: readonly AiDecisionRecord[] | undefined,
+  record: AiDecisionRecord
+): boolean {
+  if (!record.note?.endsWith(':open_rejected')) return false;
+  if (!journal || journal.length === 0) return false;
+  const nextRejected = rejectedSignature(record);
+  for (let i = journal.length - 1; i >= 0; i--) {
+    const prev = journal[i];
+    if (
+      prev.note?.endsWith(':open_rejected') &&
+      prev.faction === record.faction &&
+      prev.profile === record.profile &&
+      prev.note === record.note &&
+      prev.needId === record.needId &&
+      rejectedSignature(prev) === nextRejected
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDuplicateOpenBlockedLowUtility(
+  journal: readonly AiDecisionRecord[] | undefined,
+  record: AiDecisionRecord
+): boolean {
+  if (!record.note?.endsWith(':open_blocked:low_utility')) return false;
+  if (!journal || journal.length === 0) return false;
+  for (let i = journal.length - 1; i >= 0; i--) {
+    const prev = journal[i];
+    if (
+      prev.note === record.note &&
+      prev.faction === record.faction &&
+      prev.profile === record.profile &&
+      prev.needId === record.needId &&
+      Math.abs(record.turn - prev.turn) <= OPEN_BLOCKED_LOW_UTILITY_REPEAT_TURNS
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function appendAiDecisionRecord(
   state: GameState,
@@ -10,6 +65,8 @@ export function appendAiDecisionRecord(
   limit = AI_DECISION_JOURNAL_LIMIT
 ): void {
   if (!state.aiDecisionJournal) state.aiDecisionJournal = [];
+  if (isDuplicateOpenRejected(state.aiDecisionJournal, record)) return;
+  if (isDuplicateOpenBlockedLowUtility(state.aiDecisionJournal, record)) return;
   state.aiDecisionJournal.push(record);
   if (state.aiDecisionJournal.length > limit) {
     state.aiDecisionJournal.splice(0, state.aiDecisionJournal.length - limit);

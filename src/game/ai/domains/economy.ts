@@ -17,12 +17,24 @@ import {
   getConstructionBlockedMaterial,
   getStagedAvailableMaterialUnits,
   getStagedNextMilestoneMaterialUnits,
+  getStagedOpenInputFailureBlock,
+  getTotalPrivateInvestFreeCents,
+  INVEST_POOL_RESERVE_FLOORS_CENTS,
+  evaluateStateOrServiceMarginGate,
+  getFactoryExpandBlockReason,
   isAssetInStarterLossProtection,
   isChainBlockedWithoutRawInput,
   isExpensiveNonCoreSector,
+  isHitechFabBlockedBySteelPriority,
+  isHitechFabSector,
   isProjectFrozenUnprofitable,
+  isSectorSurplusAutoPauseBlockedForOwner,
+  isServiceAssetSector,
   isSoleVitalSourceAtRisk,
   isSteelChainMillSector,
+  recordStagedOpenInputFailure,
+  resolveStagedOpenDeficitResource,
+  MIN_STATE_SERVICE_OPTION_UTILITY,
   PROPERTY_ENGINE_OPS,
   type CityTurnSummary,
 } from '../../propertyEconomy';
@@ -79,7 +91,7 @@ import {
   type CatalogPlannerOptions,
   type PlannerOption,
 } from '../planner';
-import { appendAiDecisionRecord } from '../journal';
+import { appendAiDecisionRecord, OPEN_REJECTED_JOURNAL_REPEAT_TURNS } from '../journal';
 import { createDecisionRng } from '../rng';
 
 export interface CatalogPolicyOptions {
@@ -113,6 +125,12 @@ const CLASS_ORDER: SocialClassKey[] = ['workers', 'specialists', 'elites'];
 const PRIVATE_OPEN_RETRY_COOLDOWN_TURNS = 8;
 /** Short pause before retrying co-investment for the same object after a rollback. */
 const CO_INVEST_ROLLBACK_COOLDOWN_TURNS = 2;
+/** Minimum rollback amount; smaller dust (e.g. 0.07–0.13 Cr) must not spam co_invest_rollback ledger entries. */
+const CO_INVEST_ROLLBACK_MIN_CENTS = 25;
+
+function isCoInvestRollbackDust(cents: number): boolean {
+  return cents > 0 && cents < CO_INVEST_ROLLBACK_MIN_CENTS;
+}
 
 function getCityCoInvestCooldownUntil(city: City, key: string): number {
   return Math.max(0, Math.trunc(city.coInvestCooldownUntil?.[key] ?? 0));
@@ -231,10 +249,7 @@ function emptyEquity(): EquityMap {
 }
 
 function reserveFloor(owner: OwnerKey): number {
-  if (owner === 'state') return 25000;
-  if (owner === 'workers') return 1000;
-  if (owner === 'specialists') return 2000;
-  return 5000;
+  return INVEST_POOL_RESERVE_FLOORS_CENTS[owner] ?? 0;
 }
 
 function walletRefForOwner(city: City, owner: OwnerKey, faction: number): WalletRef | null {
@@ -426,13 +441,14 @@ function collectCoInvestToLead(
       { capToAvailable: true, ledger }
     );
     if (paid < amt) {
-      if (paid > 0) {
+      if (paid > 0 && !isCoInvestRollbackDust(paid)) {
         exec.transfer(leadWallet, { kind: 'investPool', cityId: city.id, classKey: ck }, paid, `co_invest_rollback:${tag}:${ck}`, {
           capToAvailable: true,
           ledger,
         });
       }
       for (const [k, v] of Object.entries(applied) as Array<[SocialClassKey, number]>) {
+        if (isCoInvestRollbackDust(v)) continue;
         exec.transfer(leadWallet, { kind: 'investPool', cityId: city.id, classKey: k }, v, `co_invest_rollback:${tag}:${k}`, {
           capToAvailable: true,
           ledger,
@@ -457,7 +473,7 @@ function rollbackCollected(
   for (const ck of CLASS_ORDER) {
     if (ck === lead) continue;
     const amt = Math.max(0, Math.trunc(applied[ck] ?? 0));
-    if (amt <= 0) continue;
+    if (amt <= 0 || isCoInvestRollbackDust(amt)) continue;
     exec.transfer(leadWallet, { kind: 'investPool', cityId: city.id, classKey: ck }, amt, `co_invest_rollback:${tag}:${ck}`, {
       capToAvailable: true,
       ledger,
@@ -479,7 +495,27 @@ function startStagedPrivateConstruction(
   if (isPrivateInvestBlocked(owner, opts)) {
     return { ok: false, spentCents: 0, completed: false };
   }
+  if (
+    option.sector &&
+    isHitechFabSector(option.sector) &&
+    isHitechFabBlockedBySteelPriority(state, city, opts.summary)
+  ) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
+  if (
+    option.sector &&
+    !opts.startupBootstrap &&
+    isSectorSurplusAutoPauseBlockedForOwner(city, option.sector, owner)
+  ) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   if (countPrivateConstructions(state, city.id) >= MAX_ACTIVE_PRIVATE_CONSTRUCTIONS_PER_CITY) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
+  if (
+    !opts.startupBootstrap &&
+    getTotalPrivateInvestFreeCents(state, city) < Math.max(0, option.costCents)
+  ) {
     return { ok: false, spentCents: 0, completed: false };
   }
   const sector = option.sector!;
@@ -493,6 +529,19 @@ function startStagedPrivateConstruction(
   if (!sectorDefExists(sector)) return { ok: false, spentCents: 0, completed: false };
   const sectorDef = SECTOR_DEFS[sector];
   const starterUnits = option.units > 0 ? option.units : sectorDef.starterUnits;
+  if (!opts.startupBootstrap) {
+    const recentInputBlock = getStagedOpenInputFailureBlock(
+      state,
+      city,
+      owner,
+      sector,
+      starterUnits,
+      state.turn ?? 1
+    );
+    if (recentInputBlock.blocked) {
+      return { ok: false, spentCents: 0, completed: false };
+    }
+  }
   const materialCheck = checkAssetMaterialCost(
     city,
     owner,
@@ -536,6 +585,15 @@ function startStagedPrivateConstruction(
     allowRemoteSteel: true,
   });
   if (!adv.progressed) {
+    const blockedResource = getConstructionBlockedMaterial(adv.waitReason);
+    if (blockedResource) {
+      recordStagedOpenInputFailure(
+        city,
+        sector,
+        blockedResource,
+        state.turn ?? 1
+      );
+    }
     // A steel_mill can legitimately wait for its first steel delivery after the
     // iron/coal chain links exist. Keeping the staged order preserves the chain
     // launch instead of falling back to the misleading "awaiting launch" state;
@@ -590,6 +648,15 @@ function executeOpenOption(
   if (owner !== 'state' && isPrivateInvestBlocked(owner, opts)) {
     return fail('base_unaffordable');
   }
+  if (isHitechFabSector(sector) && isHitechFabBlockedBySteelPriority(state, city, opts.summary)) {
+    return fail('steel_deficit_priority');
+  }
+  if (
+    !opts.startupBootstrap &&
+    isSectorSurplusAutoPauseBlockedForOwner(city, sector, owner)
+  ) {
+    return fail('strong_surplus');
+  }
   if (openedInCityThisTurn >= 1) {
     return fail('city_open_limit');
   }
@@ -601,6 +668,32 @@ function executeOpenOption(
   const wallet = walletRefForOwner(city, owner, city.owner);
   if (!wallet) return fail('no_wallet');
   if (!sectorDefExists(sector)) return fail('no_sector_def');
+  if (!opts.startupBootstrap) {
+    const marginGate = evaluateStateOrServiceMarginGate({
+      state,
+      city,
+      sector,
+      tile,
+      existingAsset: null,
+      owner,
+    });
+    if (!marginGate.allowed) return fail(marginGate.reason ?? 'unprofitable');
+    if (
+      isServiceAssetSector(sector) &&
+      option.utility < MIN_STATE_SERVICE_OPTION_UTILITY
+    ) {
+      return fail('low_utility');
+    }
+    const recentInputBlock = getStagedOpenInputFailureBlock(
+      state,
+      city,
+      owner,
+      sector,
+      option.units > 0 ? option.units : SECTOR_DEFS[sector].starterUnits,
+      turn
+    );
+    if (recentInputBlock.blocked) return fail('recent_input_deficit', option.costCents, true);
+  }
   const def = SECTOR_DEFS[sector];
   const x = tile.x;
   const y = tile.y;
@@ -934,6 +1027,9 @@ function executePrivateBufferExpansion(
   if (!opts.startupBootstrap && (asset.lossStreak ?? 0) > 1) {
     return { ok: false, spentCents: 0, completed: false };
   }
+  if (!opts.startupBootstrap && getFactoryExpandBlockReason(state, city, asset)) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   const sector = asset.sector;
   if (!sectorDefExists(sector)) return { ok: false, spentCents: 0, completed: false };
   const cap = getAssetHardCap(asset);
@@ -1138,6 +1234,19 @@ function executePrivateBufferExpansion(
     totalSpent += bufSpent;
   }
   if (converted > 0) {
+    const leftover = Math.max(0, Math.trunc(asset.investmentBufferCents ?? 0));
+    if (!opts.startupBootstrap && leftover > 0) {
+      // A successful expansion deposits a whole next step; once units are converted,
+      // any remainder below the next unit price must not sit idle until the timeout.
+      exec.returnInvestmentBufferCents(
+        asset,
+        leftover,
+        'return_buffer_excess',
+        opts.ledger,
+        'unspent_expand_remainder'
+      );
+      exec.updateAsset(asset.id, { bufferIdleTurns: 0 }, 'buffer_remainder_reset');
+    }
     exec.updateAsset(asset.id, { lastExpandedTurn: state.turn ?? 1, bufferIdleTurns: 0 }, 'buffer_expand');
     return { ok: true, spentCents: totalSpent, completed: true };
   }
@@ -1225,8 +1334,31 @@ function executeExpandOption(
   if (!opts.startupBootstrap && getAssetExpandBlockReason(asset)) {
     return { ok: false, spentCents: 0, completed: false };
   }
+  if (!opts.startupBootstrap && getFactoryExpandBlockReason(state, city, asset)) {
+    return { ok: false, spentCents: 0, completed: false };
+  }
   const sector = asset.sector;
   if (!sectorDefExists(sector)) return { ok: false, spentCents: 0, completed: false };
+  if (!opts.startupBootstrap) {
+    const expandTile = SECTOR_DEFS[sector].isUrban
+      ? null
+      : getTileByHexId(state, asset.hexId) ?? null;
+    const marginGate = evaluateStateOrServiceMarginGate({
+      state,
+      city,
+      sector,
+      tile: expandTile,
+      existingAsset: asset,
+      owner,
+    });
+    if (!marginGate.allowed) return { ok: false, spentCents: 0, completed: false };
+    if (
+      isServiceAssetSector(sector) &&
+      option.utility < MIN_STATE_SERVICE_OPTION_UTILITY
+    ) {
+      return { ok: false, spentCents: 0, completed: false };
+    }
+  }
   const wallet = walletRefForOwner(city, owner, city.owner);
   if (!wallet) return { ok: false, spentCents: 0, completed: false };
   const cap = getAssetHardCap(asset);
@@ -1371,39 +1503,95 @@ function advanceStagedWithCoInvestment(
   const currentTurn = state.turn ?? 1;
   const coInvestOnCooldown =
     currentTurn < Math.max(0, Math.trunc(c.coInvestCooldownUntilTurn ?? 0));
-  const hasMaterialsForNextStep = stagedConstructionHasMaterialsForNextStep(state, city, c);
-  const nextStepCostCents = estimateStagedNextMilestoneCostCents(city, c);
-  const materialSupportedCostCents = hasMaterialsForNextStep
-    ? estimateStagedMaterialSupportedCostCents(state, city, c)
-    : 0;
-  const availableForNextStepCents = leadDesired + otherFree;
-  const hasBudgetForNextStep = availableForNextStepCents + 1e-6 >= nextStepCostCents;
-  const coInvestUsefulBudgetCents = Math.min(remainingCost, materialSupportedCostCents);
-  if (
+  if (opts.startupBootstrap) {
+    // Preserve legacy deterministic bootstrap co-investment behavior.
+    const remainingCost = estimateStagedRemainingCostCents(city, c);
+    const hasMaterialsForNextStep = stagedConstructionHasMaterialsForNextStep(state, city, c);
+    const nextStepCostCents = estimateStagedNextMilestoneCostCents(city, c);
+    const materialSupportedCostCents = hasMaterialsForNextStep
+      ? estimateStagedMaterialSupportedCostCents(state, city, c)
+      : 0;
+    const availableForNextStepCents = leadDesired + otherFree;
+    const hasBudgetForNextStep = availableForNextStepCents + 1e-6 >= nextStepCostCents;
+    const coInvestUsefulBudgetCents = Math.min(remainingCost, materialSupportedCostCents);
+    if (
+      !skipCoInvestForMaterialBlock &&
+      !coInvestOnCooldown &&
+      hasMaterialsForNextStep &&
+      hasBudgetForNextStep &&
+      coInvestUsefulBudgetCents > leadDesired + 1e-6 &&
+      otherFree > 0 &&
+      remainingCost > leadDesired
+    ) {
+      const target = Math.min(coInvestUsefulBudgetCents, leadDesired + otherFree);
+      const plan = planCoInvestment(
+        state,
+        city,
+        lead,
+        leadDesired,
+        target,
+        opts.blockedPrivateInvestClasses
+      );
+      if (plan?.hasOthers) {
+        const collected = collectCoInvestToLead(state, city, exec, lead, plan.contributions, tag, opts.ledger);
+        if (collected.ok) {
+          applied = collected.applied;
+          collectedTotal = CLASS_ORDER.reduce((sum, ck) => sum + Math.max(0, Math.trunc(applied[ck] ?? 0)), 0);
+        } else {
+          setConstructionCoInvestCooldown(exec, state, c.id, currentTurn);
+        }
+      }
+    }
+  } else if (
     !skipCoInvestForMaterialBlock &&
     !coInvestOnCooldown &&
-    hasMaterialsForNextStep &&
-    hasBudgetForNextStep &&
-    coInvestUsefulBudgetCents > leadDesired + 1e-6 &&
-    otherFree > 0 &&
-    remainingCost > leadDesired
+    otherFree > 0
   ) {
-    const target = Math.min(coInvestUsefulBudgetCents, leadDesired + otherFree);
-    const plan = planCoInvestment(
-      state,
-      city,
-      lead,
-      leadDesired,
-      target,
-      opts.blockedPrivateInvestClasses
-    );
-    if (plan?.hasOthers) {
-      const collected = collectCoInvestToLead(state, city, exec, lead, plan.contributions, tag, opts.ledger);
-      if (collected.ok) {
-        applied = collected.applied;
-        collectedTotal = CLASS_ORDER.reduce((sum, ck) => sum + Math.max(0, Math.trunc(applied[ck] ?? 0)), 0);
-      } else {
-        setConstructionCoInvestCooldown(exec, state, c.id, currentTurn);
+    // Ask the real construction engine (dry-run) how much external budget this turn's
+    // materials can actually consume and how many cents it needs. This avoids the old
+    // rough market-cost estimate over-collecting co-investment and rolling the surplus
+    // back as noisy co_invest_rollback ledger entries.
+    const dry = exec.advanceAssetConstruction(c, {
+      dryRun: true,
+      ignorePayerWalletBalance: true,
+      summary: opts.summary,
+      maxBudgetCents: Math.max(0, leadDesired + otherFree),
+      reserveFloorCents: 0,
+      criticalStateSteelReserveUnits: 0,
+      requireMinFirstInstallment: !c.downPaymentDone,
+      allowRemoteSteel: true,
+    });
+    const meaningfulStep =
+      dry.progressed &&
+      (dry.completed || dry.deltaBps >= PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS);
+    let neededCents = Math.max(0, Math.trunc(dry.plannedRequiredCents ?? 0));
+    if (dry.completed) {
+      // Keep legacy over-collection accounting for a completing order that uses
+      // internally owned materials: the market-valued surplus is returned to
+      // contributors by the existing rollback path after completion.
+      const estimatedCompletion = Math.min(
+        estimateStagedRemainingCostCents(city, c),
+        estimateStagedMaterialSupportedCostCents(state, city, c)
+      );
+      neededCents = Math.max(neededCents, Math.max(0, Math.trunc(estimatedCompletion)));
+    }
+    if (meaningfulStep && neededCents > leadDesired + 1) {
+      const plan = planCoInvestment(
+        state,
+        city,
+        lead,
+        leadDesired,
+        neededCents,
+        opts.blockedPrivateInvestClasses
+      );
+      if (plan?.hasOthers) {
+        const collected = collectCoInvestToLead(state, city, exec, lead, plan.contributions, tag, opts.ledger);
+        if (collected.ok) {
+          applied = collected.applied;
+          collectedTotal = CLASS_ORDER.reduce((sum, ck) => sum + Math.max(0, Math.trunc(applied[ck] ?? 0)), 0);
+        } else {
+          setConstructionCoInvestCooldown(exec, state, c.id, currentTurn);
+        }
       }
     }
   }
@@ -1502,7 +1690,7 @@ function advanceStagedWithCoInvestment(
     const amt = Math.max(0, Math.trunc(applied[ck] ?? 0));
     const spent = spentByClass[ck] ?? 0;
     const refund = Math.max(0, amt - spent);
-    if (refund <= 0) continue;
+    if (refund <= 0 || isCoInvestRollbackDust(refund)) continue;
     exec.transfer(
       leadWallet,
       { kind: 'investPool', cityId: city.id, classKey: ck },
@@ -1573,6 +1761,12 @@ function processPrivateConstructions(
     if (c.waitReason !== 'frozen_stalled' && c.waitReason !== 'frozen_unprofitable') continue;
     const nextFrozen = Math.max(0, Math.trunc(c.frozenTurns ?? 0)) + 1;
     if (nextFrozen >= PRIVATE_CONSTRUCTION_FROZEN_AUTO_CANCEL_TURNS) {
+      if (c.kind === 'open' && c.waitReason === 'frozen_stalled') {
+        const deficitResource = resolveStagedOpenDeficitResource(state, city, c);
+        if (deficitResource) {
+          recordStagedOpenInputFailure(city, c.sector, deficitResource, state.turn ?? 1);
+        }
+      }
       exec.removeConstruction(c.id);
     } else {
       exec.updateConstruction(c.id, { frozenTurns: nextFrozen });
@@ -1608,6 +1802,16 @@ function processPrivateConstructions(
       continue;
     }
     if ((c.stalledTurns ?? 0) >= PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS) {
+      const blockedResource =
+        c.coInvestMaterialBlockedResource ?? getConstructionBlockedMaterial(c.waitReason);
+      if (c.kind === 'open' && blockedResource) {
+        recordStagedOpenInputFailure(
+          city,
+          c.sector,
+          blockedResource,
+          state.turn ?? 1
+        );
+      }
       exec.updateConstruction(c.id, { status: 'frozen', waitReason: 'frozen_stalled', frozenTurns: 0 });
       justFrozen.add(c.id);
     }
@@ -1624,6 +1828,22 @@ function processPrivateConstructions(
     const owner = current.owner;
     if (owner === 'state') continue;
     if (isPrivateInvestBlocked(owner, opts)) continue;
+    if (
+      current.kind === 'open' &&
+      isHitechFabSector(current.sector) &&
+      isHitechFabBlockedBySteelPriority(state, city, opts.summary)
+    ) {
+      // Do not feed staged hitech_fab with co-investment/steel while steel is at
+      // the deficit ceiling and hitech stock already covers many turns of demand.
+      continue;
+    }
+    if (
+      current.kind === 'open' &&
+      !opts.startupBootstrap &&
+      isSectorSurplusAutoPauseBlockedForOwner(city, current.sector, owner)
+    ) {
+      continue;
+    }
     const wallet = walletRefForOwner(city, owner, city.owner);
     if (!wallet) continue;
     const key = `${owner}:${city.id}`;
@@ -1710,6 +1930,76 @@ function reclaimIdleBuffers(
         continue;
       }
     }
+    const factoryBlock = opts.startupBootstrap
+      ? null
+      : getFactoryExpandBlockReason(state, city, a);
+    if (factoryBlock) {
+      returned += exec.returnInvestmentBufferCents(
+        a,
+        buffer,
+        'expand_rollback',
+        opts.ledger,
+        factoryBlock
+      );
+      exec.updateAsset(a.id, { bufferIdleTurns: 0 }, 'buffer_rollback_reset');
+      continue;
+    }
+    // Pre-check construction material availability before the buffer can sit idle
+    // until timeout or be repeatedly charged and rolled back on failed expands.
+    if (!opts.startupBootstrap) {
+      const liveOwners = getLiveOwnerKeys(city, { includeState: city.owner >= 0, state });
+      let materialOwner: OwnerKey = 'workers';
+      let bestOwnerScore = -1;
+      for (const candidate of liveOwners) {
+        if (candidate === 'state' && city.owner < 0) continue;
+        const bufferShare = Math.max(0, Math.trunc(a.investmentBufferByOwnerCents?.[candidate] ?? 0));
+        const equityShare = Math.max(0, Math.trunc(a.equityCents?.[candidate] ?? 0));
+        const score = bufferShare * 2 + equityShare;
+        if (score > bestOwnerScore) {
+          bestOwnerScore = score;
+          materialOwner = candidate;
+        }
+      }
+      const [ax, ay] = a.hexId ? a.hexId.split(',').map(Number) : [city.x, city.y];
+      const access = materialAccessFor(materialOwner);
+      const stepCheck = checkAssetMaterialCost(
+        city,
+        materialOwner,
+        a.sector,
+        1,
+        false,
+        state,
+        Number.isFinite(ax) ? ax : city.x,
+        Number.isFinite(ay) ? ay : city.y,
+        a.units,
+        1,
+        access
+      );
+      const bufRef: WalletRef = { kind: 'assetBuffer', assetId: a.id };
+      const materialCharge =
+        stepCheck.ok && (stepCheck.remoteSteel ?? 0) <= 0.01
+          ? estimateLocalMaterialChargeCents(
+              city,
+              materialOwner,
+              stepCheck.cost,
+              state,
+              bufRef,
+              opts.freshOutput,
+              access
+            )
+          : Number.MAX_SAFE_INTEGER;
+      if (materialCharge === Number.MAX_SAFE_INTEGER) {
+        returned += exec.returnInvestmentBufferCents(
+          a,
+          buffer,
+          'expand_rollback',
+          opts.ledger,
+          'materials_unavailable'
+        );
+        exec.updateAsset(a.id, { bufferIdleTurns: 0 }, 'buffer_rollback_reset');
+        continue;
+      }
+    }
     const nextIdle = Math.max(0, Math.trunc(a.bufferIdleTurns ?? 0)) + 1;
     exec.updateAsset(a.id, { bufferIdleTurns: nextIdle }, 'buffer_idle_tick');
     const full = a.units >= getAssetHardCap(a);
@@ -1783,7 +2073,6 @@ export function runCatalogEconomyPolicy(
     },
     false
   );
-
   const runPoliceInvestmentPass = (): void => {
     if (city.owner < 0 || !opts.summary) return;
     const hasStartedSteelChain = (state.assets ?? []).some((a) => {
@@ -1794,7 +2083,7 @@ export function runCatalogEconomyPolicy(
       return Boolean(entry.outputResource && rawKeysForStrategic.has(entry.outputResource));
     });
     const policeCriticalReserveUnits =
-      planHasStrategicOpening && hasStartedSteelChain
+      planHasProductiveInvestment && hasStartedSteelChain
         ? Math.max(0, Math.trunc(opts.earlySteelChainReserveUnits ?? 0)) +
           Math.max(0, Math.trunc(opts.earlyCgfReserveUnits ?? 0))
         : 0;
@@ -1828,11 +2117,6 @@ export function runCatalogEconomyPolicy(
     }
   };
 
-  const isPureServiceOpening = (sector: AssetSector): boolean => {
-    const entry = ASSET_ENTRIES[sector];
-    if (!entry) return false;
-    return entry.tags.includes('service') && entry.io.energyProdPerUnit <= 0;
-  };
   const rawKeysForStrategic = new Set(Object.keys(RAW_MARKET_PRICES));
   const strategicProcessingSectors = new Set<AssetSector>();
   for (const entry of getAssetCatalogIndexes().entries) {
@@ -1842,36 +2126,17 @@ export function runCatalogEconomyPolicy(
       strategicProcessingSectors.add(entry.id);
     }
   }
-  const isStrategicOrVitalProductionOpening = (sector: AssetSector): boolean => {
-    const entry = ASSET_ENTRIES[sector];
-    if (!entry) return false;
-    if (entry.effects.some((e) => e.id === 'policeService')) return false;
-    if (entry.io.energyProdPerUnit > 0) return true;
-    if (strategicProcessingSectors.has(sector)) return true;
-    if (entry.tags.includes('extraction')) return true;
-    if (entry.tags.includes('vital') && !isPureServiceOpening(sector)) return true;
-    return false;
-  };
-  const optionHasUrgentScarceOutput = (option: PlannerOption): boolean => {
-    if (option.urgency >= 1.39) return true;
-    if (
-      option.category &&
-      (PHYSICAL_RESOURCE_KEYS as readonly string[]).includes(option.category)
-    ) {
-      const resource = option.category as PhysicalResourceKey;
-      const price = getCityMarketPriceCents(city, resource);
-      const base = Math.max(1, getBaseMarketPriceCents(resource));
-      if (price / base > 1.4) return true;
-    }
-    return false;
-  };
-  const planHasStrategicOpening = plan.chosen.some(
+  // Any productive plan action (opens, expansions, roads, new settlements) must be
+  // funded before police expansion can take priority; otherwise an under-covered
+  // security_hq grows every turn while vital/service/warehouse investment starves.
+  const planHasProductiveInvestment = plan.chosen.some(
     (o) =>
-      o.kind === 'open' &&
-      o.sector &&
-      (isStrategicOrVitalProductionOpening(o.sector) || optionHasUrgentScarceOutput(o))
+      o.kind === 'open' ||
+      o.kind === 'expand' ||
+      o.kind === 'road' ||
+      o.kind === 'foundCity'
   );
-  const policeBeforePlan = city.owner >= 0 && Boolean(opts.summary) && !planHasStrategicOpening;
+  const policeBeforePlan = city.owner >= 0 && Boolean(opts.summary) && !planHasProductiveInvestment;
   if (policeBeforePlan) {
     runPoliceInvestmentPass();
   }
@@ -1907,6 +2172,7 @@ export function runCatalogEconomyPolicy(
 
   let cityOpenedThisTurn = result.openedCount;
   const openedBeforePlanLoop = result.openedCount;
+  const expandedBeforePlanLoop = result.expandedCount;
   for (const option of plan.chosen) {
     if (option.kind === 'close') {
       const assetId = option.assetId!;
@@ -2128,25 +2394,47 @@ export function runCatalogEconomyPolicy(
     }
   }
   const openedByPlan = result.openedCount - openedBeforePlanLoop;
+  const expandedByPlan = result.expandedCount - expandedBeforePlanLoop;
   if (
     !policeBeforePlan &&
     openedByPlan === 0 &&
-    result.openedCount === 0
+    result.openedCount === 0 &&
+    (opts.startupBootstrap || (expandedByPlan === 0 && result.expandedCount === 0))
   ) {
     // The planned strategic opening failed to materialize this turn (e.g. zero
-    // steel): fall back to police priority using the actual opening outcome.
+    // steel) and no productive expansion happened: fall back to police priority
+    // using the actual opening outcome.
     runPoliceInvestmentPass();
   }
 
   if (!opts.suppressJournal) {
     const hadOpenChoice = plan.chosen.some((o) => o.kind === 'open');
-    const openRejections = plan.rejected.filter((r) => r.kind === 'open');
-    if (!hadOpenChoice && openRejections.length > 0) {
+    const openRejections = plan.rejected.filter(
+      (r) => r.kind === 'open' && r.needId !== null && r.needId !== undefined
+    );
+    const turnNow = state.turn ?? 1;
+    const openRejectedNote = `${city.id}:open_rejected`;
+    const recentlyLoggedNeeds = new Set(
+      (state.aiDecisionJournal ?? [])
+        .filter(
+          (rec) =>
+            rec.faction === city.owner &&
+            rec.profile === profileId &&
+            rec.note === openRejectedNote &&
+            turnNow - rec.turn <= OPEN_REJECTED_JOURNAL_REPEAT_TURNS
+        )
+        .map((rec) => rec.needId)
+    );
+    const freshOpenRejections = openRejections.filter(
+      (r) => !recentlyLoggedNeeds.has(r.needId as string)
+    );
+    if (!hadOpenChoice && freshOpenRejections.length > 0) {
+      const representative = freshOpenRejections[0];
       appendAiDecisionRecord(state, {
-        turn: state.turn ?? 1,
+        turn: turnNow,
         faction: city.owner,
         profile: profileId,
-        needId: openRejections[0].needId,
+        needId: representative.needId,
         options: plan.options
           .filter((o) => o.kind === 'open')
           .slice(0, 6)
@@ -2154,7 +2442,7 @@ export function runCatalogEconomyPolicy(
         chosen: null,
         rejected: openRejections.slice(0, 8).map((r) => ({ id: r.id, reason: r.reason })),
         budgets: Object.fromEntries([...initialBudgets].map(([k, v]) => [k, v])),
-        note: `${city.id}:open_rejected`,
+        note: openRejectedNote,
       });
     }
   }

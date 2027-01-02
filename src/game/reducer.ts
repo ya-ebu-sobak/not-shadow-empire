@@ -76,7 +76,17 @@ import {
   resolveCostWithProcurement,
   resolveRoadMaterial,
 } from './economy';
-import { computeTotalRoadLevel, getNeighbors, getRoadEdgeTier, hexDistance, hexKey, planetName, setRoadEdgeTier } from './hexMath';
+import {
+  computeTotalRoadLevel,
+  getNeighbors,
+  getRoadEdgeTier,
+  hexDistance,
+  hexKey,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
+  planetName,
+  setRoadEdgeTier,
+} from './hexMath';
 import {
   addResourceToCityWarehouse,
   advanceCargoShipments,
@@ -366,7 +376,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     noEnemies: false,
     noNeutrals: false,
     preFallPopulation: PRE_FALL_POP_DEFAULT,
-    randomizePreFallPopulation: false,
+    randomizePreFallPopulation: true,
   };
   const randomizePreFall = Boolean(baseConfig.randomizePreFallPopulation);
   const config: PlanetConfig = {
@@ -409,6 +419,7 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
     players,
     tiles: world.tiles,
     riverEdges: world.riverEdges,
+    canyonEdges: world.canyonEdges,
     roadEdges: world.roadEdges,
     totalRoadLevel: computeTotalRoadLevel(world.roadEdges),
     cities: world.cities,
@@ -446,6 +457,30 @@ export function createSetupState(prevConfig?: PlanetConfig): GameState {
   return setupState;
 }
 
+/**
+ * Initial setup state used by the app: keeps population randomization enabled by
+ * default and rolls the hidden pre-fall population once for the generated world.
+ * `createSetupState()` without arguments intentionally stays deterministic for
+ * characterization tests and tooling.
+ */
+export function createInitialSetupState(): GameState {
+  const seed = Math.floor(Math.random() * 1_000_000_000);
+  return createSetupState({
+    seed,
+    size: 1,
+    planetClass: 'terran',
+    water: 1,
+    climate: 1,
+    ruggedness: 1,
+    players: 1,
+    debugLogEnabled: false,
+    noEnemies: false,
+    noNeutrals: false,
+    preFallPopulation: rollLogPreFallPopulation(Math.random),
+    randomizePreFallPopulation: true,
+  });
+}
+
 export function startGameState(state: GameState): GameState {
   const config: PlanetConfig = {
     ...state.config,
@@ -454,6 +489,7 @@ export function startGameState(state: GameState): GameState {
     climate: state.config.climate ?? 1,
     ruggedness: state.config.ruggedness ?? 1,
     players: 1,
+    randomizePreFallPopulation: false,
   };
   const world = generatePlanetWorld(config);
   const players = Array.from({ length: 1 }, (_, i) => ({
@@ -515,6 +551,7 @@ export function startGameState(state: GameState): GameState {
     currentFaction: 0,
     tiles: world.tiles,
     riverEdges: world.riverEdges,
+    canyonEdges: world.canyonEdges,
     roadEdges: world.roadEdges,
     totalRoadLevel: computeTotalRoadLevel(world.roadEdges),
     cities: world.cities,
@@ -584,6 +621,14 @@ export function startGameState(state: GameState): GameState {
   spawnInitialRaiders(next);
   syncHqInvariants(next);
   attachOptionalFoundCityFields(next);
+  // Preserve the setup-only population randomization preference for RESET_TO_SETUP
+  // without adding an enumerable field to the deterministic play-state snapshot.
+  Object.defineProperty(next, 'setupRandomizePreFallPopulation', {
+    value: Boolean(state.config.randomizePreFallPopulation),
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
   return next;
 }
 
@@ -974,7 +1019,7 @@ function moveUnitStepToTile(
       const [tx, ty] = walkedPath[i];
       const fTile = next.tiles[fy * next.width + fx];
       const tTile = next.tiles[ty * next.width + tx];
-      const segCost = fTile && tTile ? getUnitStepCost(fTile, tTile, next.roadEdges) : 1;
+      const segCost = fTile && tTile ? getUnitStepCost(fTile, tTile, next.roadEdges, next.riverEdges) : 1;
       const edgeRoad = getRoadEdgeTier(next.roadEdges, fx, fy, tx, ty);
       const nearRoad = edgeRoad > 0 || isTileNearRoad(next, tx, ty);
       const mult = nearRoad ? 1 : 3;
@@ -1578,6 +1623,7 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
     for (const order of completedAssetOrders) {
       if (!order.roadPlan?.neededTiles.length) continue;
       const pathTiles = order.roadPlan.pathTiles;
+      const roadRiverSet = new Set(next.riverEdges ?? []);
       for (const point of order.roadPlan.neededTiles) {
         const roadTile = next.tiles[point.y * next.width + point.x];
         if (!roadTile) {
@@ -1594,7 +1640,22 @@ function beginActiveFactionTurn(next: GameState, active: number): void {
         }
         const pathIndex = pathTiles.findIndex((p) => p.x === point.x && p.y === point.y);
         const towardAsset = pathIndex > 0 ? pathTiles[pathIndex - 1] : null;
-        const resolvedRoad = getRoadBuildSpec(1, 'steel', getPlanetBuildCostMult(next));
+        const crossesRiver = Boolean(
+          towardAsset &&
+            isRiverEdgeBetween(
+              roadRiverSet,
+              towardAsset.x,
+              towardAsset.y,
+              roadTile.x,
+              roadTile.y
+            )
+        );
+        const resolvedRoad = getRoadBuildSpec(
+          1,
+          'steel',
+          getPlanetBuildCostMult(next),
+          crossesRiver
+        );
         const roadRes = reserveProjectMaterialsInSectorCity(
           next, active, resolvedRoad.cost, roadTile.x, roadTile.y,
           roadTile.regionCityId ?? undefined, false
@@ -1716,7 +1777,12 @@ function advanceUnitMoveQueue(next: GameState, unit: Unit): boolean {
 
     const fromTile = next.tiles[unit.y * next.width + unit.x];
     const toTile = next.tiles[ny * next.width + nx];
-    if (!fromTile || !toTile || !isTilePassableForUnit(unit, model, toTile)) {
+    if (
+      !fromTile ||
+      !toTile ||
+      !isTilePassableForUnit(unit, model, toTile) ||
+      isCanyonEdgeBetween(next.canyonEdges, unit.x, unit.y, nx, ny)
+    ) {
       unit.moveQueue = null;
       break;
     }
@@ -1765,7 +1831,7 @@ function advanceUnitMoveQueue(next: GameState, unit: Unit): boolean {
       break;
     }
 
-    const stepCost = getUnitStepCost(fromTile, toTile, next.roadEdges);
+    const stepCost = getUnitStepCost(fromTile, toTile, next.roadEdges, next.riverEdges);
     const rem = unit.mv - stepCost;
     const allowForcedStep = !unit.movedThisTurn && !unit.attacked && unit.mv >= 1;
     if (rem < -0.001 && !allowForcedStep) {
@@ -1981,7 +2047,7 @@ function runBasicMilitaryAI(state: GameState, faction: number): void {
           const ty = target.y;
           const fromTile = state.tiles[unit.y * state.width + unit.x];
           const toTile = state.tiles[ty * state.width + tx];
-          const stepCost = fromTile && toTile ? getUnitStepCost(fromTile, toTile, state.roadEdges) : 1;
+          const stepCost = fromTile && toTile ? getUnitStepCost(fromTile, toTile, state.roadEdges, state.riverEdges) : 1;
           const res = applyResolvedBattle(state, unit.id, target.id, false);
           detMap = computeDetection(state, faction);
           // Advance into cleared hex if melee and attacker still has AP
@@ -1990,6 +2056,7 @@ function runBasicMilitaryAI(state: GameState, faction: number): void {
             res.defenderCleared &&
             model.range === 1 &&
             unit.mv >= stepCost &&
+            !isCanyonEdgeBetween(state.canyonEdges, unit.x, unit.y, tx, ty) &&
             !state.units.some((u) => u.carriedBy === null && u.x === tx && u.y === ty)
           ) {
             moveUnitStepToTile(state, unit, tx, ty, Math.max(0, Number((unit.mv - stepCost).toFixed(2))));
@@ -2182,7 +2249,14 @@ function gameReducerCore(
       return startGameState(state);
     }
     case 'RESET_TO_SETUP': {
-      return createSetupState(state.config);
+      const rememberedRandomize = (
+        state as GameState & { setupRandomizePreFallPopulation?: boolean }
+      ).setupRandomizePreFallPopulation;
+      return createSetupState({
+        ...state.config,
+        randomizePreFallPopulation:
+          rememberedRandomize ?? Boolean(state.config.randomizePreFallPopulation),
+      });
     }
     case 'CANCEL_HEX_PROJECT': {
       return executeEconomicCommand(state, state.currentFaction, action as EconomicCommandAction).state;

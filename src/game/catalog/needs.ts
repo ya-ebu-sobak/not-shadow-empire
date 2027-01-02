@@ -323,3 +323,38 @@ export function measureNeed(needId: NeedId, view: AgentView, city: AgentCityView
 export function isFoodNeed(needId: NeedId): boolean {
   return needId === 'food';
 }
+
+/** Identifies the water/vital-stock need without hardcoding catalog names in AI modules. */
+export function isWaterNeed(needId: NeedId): boolean {
+  return needId === 'water';
+}
+
+/**
+ * Vital needs that must be prioritized when mortality from unaffordable baskets
+ * or missing heating fuel is being recorded in a city. Kept in the catalog layer
+ * so AI modules do not hardcode need/resource names.
+ */
+export function getCrisisVitalNeedIds(signals: {
+  affordabilityDeaths?: number;
+  heatingFuelDeaths?: number;
+  starvationDeaths?: number;
+  waterShortageDeaths?: number;
+}): Set<NeedId> {
+  const ids = new Set<NeedId>();
+  if ((signals.heatingFuelDeaths ?? 0) > 0) {
+    // City heating is supplied by heat plants / coal, not liquid vehicle fuel.
+    ids.add('heat');
+    ids.add('energy');
+    ids.add('coal');
+  }
+  if ((signals.affordabilityDeaths ?? 0) > 0) {
+    ids.add('food');
+    ids.add('water');
+    ids.add('heat');
+    ids.add('fuel');
+    ids.add('energy');
+  }
+  if ((signals.starvationDeaths ?? 0) > 0) ids.add('food');
+  if ((signals.waterShortageDeaths ?? 0) > 0) ids.add('water');
+  return ids;
+}

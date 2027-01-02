@@ -9,6 +9,9 @@ import {
 } from './constants';
 import { createCityRecord } from './cityInit';
 import {
+  EDGE_TO_DIR,
+  HEX_SIZE,
+  ROAD_RIVER_CROSSING_MULT,
   createRng,
   DIRS_ODD_R,
   generateCityName,
@@ -17,6 +20,8 @@ import {
   hexCenter,
   hexDistance,
   hexKey,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
   riverEdgeKey,
   setRoadEdgeTier,
   tileHasRiver,
@@ -72,6 +77,7 @@ export interface GeneratedWorld {
   height: number;
   tiles: HexTile[];
   riverEdges: string[];
+  canyonEdges: string[];
   roadEdges: Record<string, RoadTier>;
   cities: City[];
   villages: Village[];
@@ -547,6 +553,246 @@ function generateHydrology(
 }
 
 // ---------------------------------------------------------------------------
+// Pass 1 helpers: edge-based canyon fissures
+// ---------------------------------------------------------------------------
+
+interface CanyonEdgeCandidate {
+  ek: string;
+  p1x: number;
+  p1y: number;
+  p2x: number;
+  p2y: number;
+  v1Key: string;
+  v2Key: string;
+}
+
+/**
+ * Generates canyon fissures as chains of hex EDGES (not hex tiles).
+ * A canyon blocks crossings between neighboring hexes while leaving both
+ * hexes themselves passable.
+ */
+function generateCanyonEdgeChains(
+  width: number,
+  height: number,
+  terrains: TerrainType[],
+  planet: ResolvedPlanet,
+  ageTectonic: number,
+  ruggednessLevel: 0 | 1 | 2,
+  scale: number,
+  rng: () => number
+): Set<string> {
+  const canyonBase = [1, 2, 3][ruggednessLevel];
+  const canyonCount = Math.max(
+    1,
+    Math.round(
+      canyonBase * scale * CLASS_CANYON_MULT[planet.planetClass] * ageTectonic
+    )
+  );
+  const wrapW = wrapWorldWidth(width);
+  const normVKey = (x: number, y: number): string => {
+    const nx = ((x % wrapW) + wrapW) % wrapW;
+    return `${Math.round(nx * 2)},${Math.round(y * 2)}`;
+  };
+
+  const edges: CanyonEdgeCandidate[] = [];
+  const seen = new Set<string>();
+  for (let y = 0; y < height; y++) {
+    const dirs = DIRS_ODD_R[y & 1];
+    for (let x = 0; x < width; x++) {
+      const tA = terrains[y * width + x];
+      if (tA === 0) continue;
+      for (let e = 0; e < 6; e++) {
+        const [dx, dy] = dirs[EDGE_TO_DIR[e]];
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        const nx = wrapX(x + dx, width);
+        const tB = terrains[ny * width + nx];
+        if (tB === 0) continue;
+        if (tA === 4 && tB === 4) continue;
+        const ek = riverEdgeKey(x, y, nx, ny);
+        if (seen.has(ek)) continue;
+        seen.add(ek);
+
+        const [cx, cy] = hexCenter(x, y);
+        const a1 = (Math.PI / 180) * (60 * e - 30);
+        const a2 = (Math.PI / 180) * (60 * ((e + 1) % 6) - 30);
+        const p1x = cx + HEX_SIZE * Math.cos(a1);
+        const p1y = cy + HEX_SIZE * Math.sin(a1);
+        const p2x = cx + HEX_SIZE * Math.cos(a2);
+        const p2y = cy + HEX_SIZE * Math.sin(a2);
+        edges.push({
+          ek,
+          p1x,
+          p1y,
+          p2x,
+          p2y,
+          v1Key: normVKey(p1x, p1y),
+          v2Key: normVKey(p2x, p2y),
+        });
+      }
+    }
+  }
+  if (edges.length === 0) return new Set<string>();
+
+  const byVertex = new Map<string, number[]>();
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    for (const vk of [e.v1Key, e.v2Key]) {
+      const arr = byVertex.get(vk);
+      if (arr) arr.push(i);
+      else byVertex.set(vk, [i]);
+    }
+  }
+
+  const canyonSet = new Set<string>();
+  const otherVertexKey = (edge: CanyonEdgeCandidate, vk: string): string =>
+    edge.v1Key === vk ? edge.v2Key : edge.v1Key;
+  const pointAtVertex = (
+    edge: CanyonEdgeCandidate,
+    vk: string
+  ): { x: number; y: number } =>
+    edge.v1Key === vk
+      ? { x: edge.p1x, y: edge.p1y }
+      : { x: edge.p2x, y: edge.p2y };
+
+  const extendChain = (
+    startIdx: number,
+    startVk: string,
+    maxSteps: number
+  ): void => {
+    let ei = startIdx;
+    let vk = startVk;
+    for (let step = 0; step < maxSteps; step++) {
+      const curEdge = edges[ei];
+      const nextVk = otherVertexKey(curEdge, vk);
+      const curPt = pointAtVertex(curEdge, vk);
+      const otherPt = pointAtVertex(curEdge, nextVk);
+      const arriveLen = Math.hypot(curPt.x - otherPt.x, curPt.y - otherPt.y) || 1;
+      const arriveX = (curPt.x - otherPt.x) / arriveLen;
+      const arriveY = (curPt.y - otherPt.y) / arriveLen;
+      const incident = byVertex.get(vk) ?? [];
+      let bestIdx = -1;
+      let bestScore = -Infinity;
+      for (const candIdx of incident) {
+        if (candIdx === ei) continue;
+        const cand = edges[candIdx];
+        if (canyonSet.has(cand.ek)) continue;
+        const outPt = pointAtVertex(cand, otherVertexKey(cand, vk));
+        const outLen = Math.hypot(outPt.x - curPt.x, outPt.y - curPt.y) || 1;
+        const outX = (outPt.x - curPt.x) / outLen;
+        const outY = (outPt.y - curPt.y) / outLen;
+        const score = arriveX * outX + arriveY * outY + rng() * 0.55;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = candIdx;
+        }
+      }
+      if (bestIdx < 0 || bestScore < -0.15) break;
+      const chosen = edges[bestIdx];
+      canyonSet.add(chosen.ek);
+      vk = otherVertexKey(chosen, vk);
+      ei = bestIdx;
+    }
+  };
+
+  for (let i = 0; i < canyonCount; i++) {
+    let startIdx = -1;
+    for (let tries = 0; tries < 60; tries++) {
+      const candidate = Math.floor(rng() * edges.length);
+      if (!canyonSet.has(edges[candidate].ek)) {
+        startIdx = candidate;
+        break;
+      }
+    }
+    if (startIdx < 0) break;
+    const startEdge = edges[startIdx];
+    canyonSet.add(startEdge.ek);
+    const targetLen = 5 + Math.floor(rng() * 8);
+    const firstHalf = Math.max(1, Math.floor((targetLen - 1) / 2));
+    extendChain(startIdx, startEdge.v2Key, firstHalf);
+    extendChain(startIdx, startEdge.v1Key, targetLen - 1 - firstHalf);
+  }
+  return canyonSet;
+}
+
+function isCanyonPassableTile(terrain: TerrainType): boolean {
+  return terrain !== 0 && terrain !== 3 && terrain !== 4;
+}
+
+/** Guarantees capitals/neutrals stay connected after carving canyon edges. */
+function ensureCanyonConnectivity(
+  width: number,
+  height: number,
+  terrains: TerrainType[],
+  anchors: [number, number][],
+  canyonSet: Set<string>
+): void {
+  if (anchors.length === 0) return;
+  const bfs = (
+    start: [number, number],
+    allowCanyon: boolean
+  ): Set<string> => {
+    const seen = new Set<string>([hexKey(start[0], start[1])]);
+    const queue: [number, number][] = [start];
+    let head = 0;
+    while (head < queue.length) {
+      const [cx, cy] = queue[head++];
+      for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
+        if (!isCanyonPassableTile(terrains[ny * width + nx])) continue;
+        const nk = hexKey(nx, ny);
+        if (seen.has(nk)) continue;
+        if (!allowCanyon && isCanyonEdgeBetween(canyonSet, cx, cy, nx, ny)) continue;
+        seen.add(nk);
+        queue.push([nx, ny]);
+      }
+    }
+    return seen;
+  };
+
+  let reachable = bfs(anchors[0], false);
+  for (const target of anchors) {
+    const targetKey = hexKey(target[0], target[1]);
+    if (reachable.has(targetKey)) continue;
+    if (!isCanyonPassableTile(terrains[target[1] * width + target[0]])) continue;
+
+    const prev = new Map<string, { from: string; edge: string }>();
+    const seen = new Set<string>([targetKey]);
+    const queue: [number, number][] = [target];
+    let head = 0;
+    let endKey: string | null = null;
+    while (head < queue.length && !endKey) {
+      const [cx, cy] = queue[head++];
+      const ck = hexKey(cx, cy);
+      for (const [nx, ny] of getNeighbors(cx, cy, width, height)) {
+        if (!isCanyonPassableTile(terrains[ny * width + nx])) continue;
+        const nk = hexKey(nx, ny);
+        if (seen.has(nk)) continue;
+        seen.add(nk);
+        prev.set(nk, {
+          from: ck,
+          edge: riverEdgeKey(cx, cy, nx, ny),
+        });
+        if (reachable.has(nk)) {
+          endKey = nk;
+          break;
+        }
+        queue.push([nx, ny]);
+      }
+    }
+    if (endKey) {
+      let cur = endKey;
+      while (cur !== targetKey) {
+        const step = prev.get(cur);
+        if (!step) break;
+        canyonSet.delete(step.edge);
+        cur = step.from;
+      }
+    }
+    reachable = bfs(anchors[0], false);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Pass 4 helpers: fertility
 // ---------------------------------------------------------------------------
 
@@ -789,8 +1035,6 @@ function buildPlanetWorldAttempt(
       reason: 'Высокая гравитация зажимает пиковые высоты и хребты',
     });
   }
-  const fault = new Uint8Array(totalTiles);
-
   // Impassable mountain chains.
   const mountainChainCount = Math.max(
     1,
@@ -837,40 +1081,17 @@ function buildPlanetWorldAttempt(
     }
   }
 
-  // Fault corridors / canyons: new impassable rifts carved along fault lines.
-  const canyonBase = [1, 2, 3][ruggednessLevel];
-  const canyonCount = Math.max(
-    1,
-    Math.round(
-      canyonBase * scale * CLASS_CANYON_MULT[planet.planetClass] * ageTectonic
-    )
+  // Fault corridors / canyons: edge-based fissures along fault lines.
+  const canyonEdgeSet = generateCanyonEdgeChains(
+    width,
+    height,
+    terrains,
+    planet,
+    ageTectonic,
+    ruggednessLevel,
+    scale,
+    terrainRng
   );
-  for (let i = 0; i < canyonCount; i++) {
-    let x = Math.floor(terrainRng() * width);
-    let y = Math.floor(terrainRng() * height);
-    let attempts = 0;
-    while (terrains[y * width + x] === 0 && attempts++ < 40) {
-      x = Math.floor(terrainRng() * width);
-      y = Math.floor(terrainRng() * height);
-    }
-    let d = Math.floor(terrainRng() * 6);
-    for (let len = 4 + Math.floor(terrainRng() * 7); len > 0; len--) {
-      const idx = y * width + x;
-      if (terrains[idx] !== 0) {
-        terrains[idx] = 3;
-        fault[idx] = 1;
-        // Canyons are eroded down relative to surrounding ridges.
-        elev[idx] = Math.max(0, elev[idx] - 0.08);
-      }
-      const dir = DIRS_ODD_R[y & 1][d];
-      const nx = wrapX(x + dir[0], width);
-      const ny = y + dir[1];
-      if (ny < 0 || ny >= height) break;
-      x = nx;
-      y = ny;
-      if (terrainRng() < 0.4) d = (d + (terrainRng() < 0.5 ? 1 : 5)) % 6;
-    }
-  }
 
   // Polar land shelves become plains (ice cover is applied in pass 5).
   for (let y = 0; y < height; y++) {
@@ -1128,6 +1349,31 @@ function buildPlanetWorldAttempt(
   const riverSet = new Set(riverEdges);
   const shapes = hydrology.shapes;
   const distanceToCoast = hydrology.distanceToCoast;
+
+  // Reconcile canyon fissures with hydrology: never run along a river edge,
+  // touch liquid lakes created in pass 3, or split the starting anchors.
+  for (const ek of Array.from(canyonEdgeSet)) {
+    const [aStr, bStr] = ek.split('|');
+    const [ax, ay] = aStr.split(',').map(Number);
+    const [bx, by] = bStr.split(',').map(Number);
+    const tA = terrains[ay * width + ax];
+    const tB = terrains[by * width + bx];
+    if (
+      riverSet.has(ek) ||
+      !isCanyonPassableTile(tA) ||
+      !isCanyonPassableTile(tB)
+    ) {
+      canyonEdgeSet.delete(ek);
+    }
+  }
+  ensureCanyonConnectivity(
+    width,
+    height,
+    terrains,
+    [...activeCaps, ...neutralSpots],
+    canyonEdgeSet
+  );
+  const canyonEdges = Array.from(canyonEdgeSet);
 
   // =======================================================================
   // PASS 4 — Resources, timber, fertility, ruins
@@ -2197,14 +2443,16 @@ function buildPlanetWorldAttempt(
         if (cur.cost >= maxCost) continue;
         for (const [nx, ny] of getNeighbors(cur.x, cur.y, width, height)) {
           if (!isPassableForRoad(nx, ny)) continue;
+          if (isCanyonEdgeBetween(canyonEdgeSet, cur.x, cur.y, nx, ny)) continue;
           const existingTier =
             roadEdges[riverEdgeKey(cur.x, cur.y, nx, ny)] ?? 0;
+          const baseStep = tiles[ny * width + nx].ruins ? 0.95 : 1.05;
           const stepCost =
             existingTier > 0
               ? 0.55
-              : tiles[ny * width + nx].ruins
-                ? 0.95
-                : 1.05;
+              : isRiverEdgeBetween(riverEdges, cur.x, cur.y, nx, ny)
+                ? baseStep * ROAD_RIVER_CROSSING_MULT
+                : baseStep;
           const nc = cur.cost + stepCost;
           if (nc > maxCost) continue;
           const nk = hexKey(nx, ny);
@@ -2227,6 +2475,7 @@ function buildPlanetWorldAttempt(
         const [ax, ay] = path[i];
         const [bx, by] = path[i + 1];
         if (path.length >= 4 && roadsRng() < breakProb) continue;
+        if (isCanyonEdgeBetween(canyonEdgeSet, ax, ay, bx, by)) continue;
         const delta = setRoadEdgeTier(roadEdges, ax, ay, bx, by, 1);
         if (
           delta > 0 ||
@@ -2437,11 +2686,27 @@ function buildPlanetWorldAttempt(
         reason: 'Руины на liquid-террейне',
       });
     }
-    if (tile.terrain === 3 && fault[tile.y * width + tile.x] === 0) {
+  }
+
+  // Validate canyon edge fissures: only between two passable land hexes and
+  // never sharing a river edge.
+  for (const edge of canyonEdges) {
+    const [aStr, bStr] = edge.split('|');
+    const [ax, ay] = aStr.split(',').map(Number);
+    const [bx, by] = bStr.split(',').map(Number);
+    const tA = tiles[ay * width + ax];
+    const tB = tiles[by * width + bx];
+    if (
+      !tA ||
+      !tB ||
+      !isTilePassable(tA) ||
+      !isTilePassable(tB) ||
+      riverSet.has(edge)
+    ) {
       invalidTiles.push({
-        x: tile.x,
-        y: tile.y,
-        reason: 'Каньон вне разломной линии',
+        x: Number.isFinite(ax) ? ax : 0,
+        y: Number.isFinite(ay) ? ay : 0,
+        reason: 'Некорректный каньон на ребре',
       });
     }
   }
@@ -2526,6 +2791,7 @@ function buildPlanetWorldAttempt(
     height,
     tiles,
     riverEdges,
+    canyonEdges,
     roadEdges,
     cities,
     villages,

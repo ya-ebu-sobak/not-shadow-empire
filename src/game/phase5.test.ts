@@ -198,7 +198,7 @@ test('phase 5 autoplay matrix: single faction stays drift-free, deterministic an
       config: { size: 0 as const, water: 0 as const, climate: 0 as const, ruggedness: 0 as const },
       expected: {
         before: { cities: 1, pop: 54272, qol: 18, assets: 4, units: 94, money: 1633140, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
-        after: { cities: 1, pop: 54597, qol: 18, assets: 7, units: 103, money: 1657935, treasury0: 135668, constructions: 1, pendingOrders: 0, foundProjects: 0, journal: 8 },
+        after: { cities: 1, pop: 54597, qol: 18, assets: 7, units: 102, money: 1657935, treasury0: 139216, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 7 },
       },
     },
     {
@@ -206,7 +206,7 @@ test('phase 5 autoplay matrix: single faction stays drift-free, deterministic an
       config: { size: 0 as const, water: 1 as const, climate: 1 as const, ruggedness: 1 as const },
       expected: {
         before: { cities: 1, pop: 51408, qol: 18, assets: 4, units: 59, money: 2782102, treasury0: 50000, constructions: 0, pendingOrders: 0, foundProjects: 0, journal: 0 },
-        after: { cities: 1, pop: 51696, qol: 18, assets: 6, units: 66, money: 2798042, treasury0: 121294, constructions: 1, pendingOrders: 0, foundProjects: 0, journal: 8 },
+        after: { cities: 1, pop: 51696, qol: 18, assets: 6, units: 65, money: 2798042, treasury0: 134398, constructions: 1, pendingOrders: 0, foundProjects: 0, journal: 7 },
       },
     },
   ];

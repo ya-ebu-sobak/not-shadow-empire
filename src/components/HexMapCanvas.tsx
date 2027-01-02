@@ -39,6 +39,11 @@ import {
 } from './ruinLayerRenderer';
 import { buildRiverNetwork, drawSatelliteRivers, type RiverNetworkCache } from './satelliteRivers';
 import {
+  buildCanyonLayerCache,
+  drawCanyonLayer,
+  type CanyonLayerCache,
+} from './canyonLayerRenderer';
+import {
   buildingCountsSignature,
   computeHexBuildingFamilyCounts,
   computeHexBuildingLayout,
@@ -345,6 +350,7 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
   const forestCacheRef = useRef<ForestLayerCache | null>(null);
   const ruinsCacheRef = useRef<RuinLayerCache | null>(null);
   const riverCacheRef = useRef<RiverNetworkCache | null>(null);
+  const canyonCacheRef = useRef<CanyonLayerCache | null>(null);
   const buildingLayoutCacheRef = useRef<
     Map<string, { signature: string; layout: HexBuildingLayout }>
   >(new Map());
@@ -858,6 +864,22 @@ export const HexMapCanvas: React.FC<HexMapCanvasProps> = ({
     // Forest canopy and ruins terrain overlap rivers; draw the grid above them for legibility.
     drawForestLayer(ctx, forestCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
     drawRuinLayer(ctx, ruinsCache, shifts, visMinWx, visMaxWx, visMinWy, visMaxWy);
+
+    // 1.6 Edge-based canyon fissures: impassable rifts along shared hex edges.
+    // Drawn above canopy/ruins so the blocked boundary stays readable.
+    const canyonSig = `${state.config.seed}|${state.width}|${state.height}|${state.planetVisualTheme?.signature ?? 'default'}|${(state.canyonEdges ?? []).join(';')}`;
+    let canyonCache = canyonCacheRef.current;
+    if (!canyonCache || canyonCache.key !== canyonSig) {
+      canyonCache = buildCanyonLayerCache(
+        state.canyonEdges,
+        state.width,
+        state.height,
+        state.config.seed,
+        state.planetVisualTheme
+      );
+      canyonCacheRef.current = canyonCache;
+    }
+    drawCanyonLayer(ctx, canyonCache, visible, shifts, visMinWx, visMaxWx);
 
     if (hasVisGrid) {
       ctx.strokeStyle =

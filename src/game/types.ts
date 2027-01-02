@@ -261,6 +261,8 @@ export interface PropertyAsset {
   lastFundingSource?: string;
   /** Dynamic target utilization (0.1..1.0) lowered when asset is unprofitable & heavily overstocked. */
   targetUtilization?: number;
+  /** Earliest turn when targetUtilization may be lowered again (hysteresis pause for demand/price recovery). */
+  utilThrottleCooldownUntilTurn?: number;
   /** Consecutive turns operating at a loss (hysteresis against premature closing/reopening). */
   lossStreak?: number;
   /** Short retry cooldown after a co-invest rollback for this asset's expansion. */
@@ -309,8 +311,10 @@ export interface PoliceMaterialShortageDetail {
   requiredHitech: number;
   privateSteel: number;
   stateSteel: number;
-  /** Required reserve threshold (ordinary floor or critical chain reserve), not physical warehouse stock. */
+  /** Required ordinary state reserve floor (30/40/50 policy), not physical warehouse stock. */
   stateSteelReserve: number;
+  /** Additional critical steel-chain reserve when it exceeds the ordinary floor. */
+  criticalStateSteelReserve?: number;
   stateSteelPurchasable: number;
   stateSaleEnabled: boolean;
   remoteSteel: number;
@@ -874,6 +878,15 @@ export interface CityBootstrapSupport {
   prevEssentialSupplySharePct?: number;
 }
 
+export interface StagedOpenInputFailure {
+  /** Construction material that was unavailable when the previous staged open froze/cancelled. */
+  resource: PhysicalResourceKey;
+  /** Turn when the failure was recorded. */
+  turn: number;
+  /** Required stock units for launching the sector (cached for diagnostics). */
+  requiredUnits: number;
+}
+
 export interface City {
   id: string;
   name: string;
@@ -912,6 +925,8 @@ export interface City {
   pendingSiteTargets?: PendingSiteRoadTarget[];
   /** Short cooldown per investment object after a co-invest rollback. */
   coInvestCooldownUntil?: Partial<Record<string, number>>;
+  /** Recent staged-open material failures (freeze/cancel); blocks restart until stock covers launch. */
+  stagedOpenInputFailures?: Partial<Record<AssetSector, StagedOpenInputFailure>>;
   /** Recorded loss-driven sector closures (turn, reason, hard reopen cooldown). */
   sectorLossClose?: Partial<Record<AssetSector, SectorLossCloseState>>;
   /** Soft repeat-penalty memory per investment need category (AI need equalization). */
@@ -1730,6 +1745,8 @@ export interface GameState {
   players: PlayerSlot[];
   tiles: HexTile[];
   riverEdges: string[]; // Normalized "x1,y1|x2,y2" hex-edge river segments
+  /** Normalized "x1,y1|x2,y2" hex-edge canyon fissures. Impassable: units, logistics and roads cannot cross these edges. */
+  canyonEdges?: string[];
   roadEdges?: Record<string, RoadTier>; // Normalized "x1,y1|x2,y2" explicit road connections -> RoadTier
   /** Cached sum of all road edge tiers on the map (updated on build/upgrade/demolish). */
   totalRoadLevel?: number;

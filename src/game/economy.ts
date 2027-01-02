@@ -77,6 +77,8 @@ import {
   hasUsableSurfaceWater,
 } from './planet/modifiers';
 import {
+  RIVER_CROSSING_MOVE_COST,
+  ROAD_RIVER_CROSSING_MULT,
   findRoadPath,
   getNeighbors,
   getRoadEdgeTier,
@@ -84,6 +86,8 @@ import {
   hexDistance,
   hexKey,
   applyRoadEdgeDelta,
+  isCanyonEdgeBetween,
+  isRiverEdgeBetween,
   setRoadEdgeTier,
   tileHasRiver,
 } from './hexMath';
@@ -683,9 +687,10 @@ export function resolveRoadMaterial(
   _preferredMaterial: BuildMaterial,
   privateStockpile?: FactionStockpile,
   autoProcure = true,
-  wageMult = 1
+  wageMult = 1,
+  crossesRiver = false
 ): ResolvedRoadOption {
-  const spec = getRoadBuildSpec(tier, 'steel', wageMult);
+  const spec = getRoadBuildSpec(tier, 'steel', wageMult, crossesRiver);
   const proc = resolveCostWithProcurement(stockpile, privateStockpile, spec.cost, autoProcure);
   return { material: 'steel', autoSwitched: false, buildTurns: spec.buildTurns, cost: spec.cost,
     affordable: proc.affordable, procurementCredits: proc.procurementCredits };
@@ -5495,7 +5500,7 @@ export function queuePrivateRoadPathForOwner(
   const { width, height, tiles } = state;
   ensureCityStocks(city);
   ensureStateMoneyCents(state);
-  const spec = getRoadBuildSpec(tier, material, getPlanetBuildCostMult(state));
+  const buildCostMult = getPlanetBuildCostMult(state);
   const hasPlannedEdge = (a: HexTile, b: HexTile, neededTier: RoadTier) =>
     Boolean(
       a.roadProject?.roadConnectTo?.some(([px, py]) => px === b.x && py === b.y && (a.roadProject?.targetRoad ?? 0) >= neededTier) ||
@@ -5511,10 +5516,13 @@ export function queuePrivateRoadPathForOwner(
     if (!prevT || !t) break;
     if (!isTilePassable(t) || !isTilePassable(prevT)) break;
     if (t.owner !== faction || prevT.owner !== faction) break;
+    if (isCanyonEdgeBetween(state.canyonEdges, px, py, tx, ty)) break;
     if (getRoadEdgeTier(state.roadEdges, px, py, tx, ty) >= tier) continue;
     if (hasPlannedEdge(prevT, t, tier)) continue;
     if (t.roadProject && (!t.roadProject.fundedByPool || (t.roadProject.targetRoad ?? 0) < tier)) continue;
 
+    const crossesRiver = isRiverEdgeBetween(state.riverEdges, px, py, tx, ty);
+    const spec = getRoadBuildSpec(tier, material, buildCostMult, crossesRiver);
     const privStock = getStockView(city, 'privateTotal');
     const stateStock = getStockView(city, 'state');
     const curPoolCredits = fromCents(getCityLivePrivatePoolTotalCents(state, city));
@@ -5536,6 +5544,7 @@ export function queuePrivateRoadPathForOwner(
       mergeRoadConnectTo(t.roadProject, prevT.x, prevT.y);
       t.roadProject.cost = addResourceCosts(t.roadProject.cost, res.cost);
       t.roadProject.materialsTotal += mat;
+      t.roadProject.turnsTotal += res.buildTurns;
       if (!t.roadProject.requiredMaterials) t.roadProject.requiredMaterials = {};
       if (!t.roadProject.reservedMaterials) t.roadProject.reservedMaterials = {};
       for (const [mk, mv] of Object.entries(reqMap) as [PhysicalResourceKey, number][]) {
@@ -5929,10 +5938,15 @@ function getMigrationRouteCosts(
     for (const [nx, ny] of getNeighbors(current.x, current.y, state.width, state.height)) {
       const tile = state.tiles[ny * state.width + nx];
       if (!tile || !isTilePassable(tile)) continue;
+      if (isCanyonEdgeBetween(state.canyonEdges, current.x, current.y, nx, ny)) continue;
       const terrainCost = Math.max(1, getTileMoveCost(tile));
-      const roadFactor =
-        getRoadEdgeTier(state.roadEdges, current.x, current.y, nx, ny) > 0 ? 0.58 : 1;
-      const nextCost = current.cost + terrainCost * roadFactor;
+      const hasRoad = getRoadEdgeTier(state.roadEdges, current.x, current.y, nx, ny) > 0;
+      const riverExtra =
+        !hasRoad && isRiverEdgeBetween(state.riverEdges, current.x, current.y, nx, ny)
+          ? RIVER_CROSSING_MOVE_COST
+          : 0;
+      const roadFactor = hasRoad ? 0.58 : 1;
+      const nextCost = current.cost + terrainCost * roadFactor + riverExtra;
       const key = hexKey(nx, ny);
       if (nextCost <= maxCost && nextCost < (costs.get(key) ?? Infinity)) {
         costs.set(key, nextCost);
@@ -6108,13 +6122,15 @@ function connectNeutralRoadBFS(
     for (const [nx, ny] of getNeighbors(cx, cy, state.width, state.height)) {
       const nt = state.tiles[ny * state.width + nx];
       if (!nt || nt.owner !== -1 || !isTilePassable(nt)) continue;
+      if (isCanyonEdgeBetween(state.canyonEdges, cx, cy, nx, ny)) continue;
       const nk = hexKey(nx, ny);
       const hasEdge = getRoadEdgeTier(state.roadEdges, cx, cy, nx, ny) > 0;
+      const baseStep = nt.regionCityId === preferredCityId ? 1 : 2.5;
       const stepCost = hasEdge
         ? 0.25
-        : nt.regionCityId === preferredCityId
-          ? 1
-          : 2.5;
+        : isRiverEdgeBetween(state.riverEdges, cx, cy, nx, ny)
+          ? baseStep * ROAD_RIVER_CROSSING_MULT
+          : baseStep;
       const nextCost = curCost + stepCost;
       if (nextCost < (dist.get(nk) ?? Infinity)) {
         dist.set(nk, nextCost);

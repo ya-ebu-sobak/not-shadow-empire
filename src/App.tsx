@@ -74,6 +74,7 @@ import {
   computeUnitReach,
   computeUnitTargets,
   computeVisibility,
+  createInitialSetupState,
   createSetupState,
   gameReducer,
   syncHqInvariants,
@@ -750,7 +751,7 @@ function loadSavedState(): GameState | null {
 }
 
 export default function App() {
-  const [state, setState] = useState<GameState>(() => createSetupState());
+  const [state, setState] = useState<GameState>(() => createInitialSetupState());
   const [hasSavedGame, setHasSavedGame] = useState<boolean>(() => Boolean(loadSavedState()));
   const [layer, setLayer] = useState<MapLayerMode>('terrain');
   const [godMode, setGodMode] = useState(false);
@@ -1127,9 +1128,11 @@ export default function App() {
       hoveredHex,
       roadTool.tier,
       state.currentFaction,
-      state.roadEdges
+      state.roadEdges,
+      state.riverEdges,
+      state.canyonEdges
     );
-  }, [roadTool, hoveredHex, state.phase, state.tiles, state.width, state.height, state.currentFaction, state.roadEdges]);
+  }, [roadTool, hoveredHex, state.phase, state.tiles, state.width, state.height, state.currentFaction, state.roadEdges, state.riverEdges, state.canyonEdges]);
 
   const roadPreviewNewSegments = useMemo(() => {
     if (!roadPreviewPath || !roadTool) return 0;
@@ -1206,7 +1209,9 @@ export default function App() {
         [x, y],
         roadTool.tier,
         state.currentFaction,
-        state.roadEdges
+        state.roadEdges,
+        state.riverEdges,
+        state.canyonEdges
       );
       if (path && path.length > 0) {
         dispatch({

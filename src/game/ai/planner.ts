@@ -26,30 +26,46 @@ import { evaluateFoundCity } from '../foundCityEvaluation';
 import {
   NEED_DEFS,
   NEED_IDS,
+  getCrisisVitalNeedIds,
   isFoodNeed,
+  isWaterNeed,
   measureNeed,
   type NeedId,
   type NeedMeasure,
 } from '../catalog/needs';
 import {
+  canOpenChainedSector,
   checkAssetMaterialCost,
   computeCityPropertyPreview,
   countActivePrivateConstructions,
   evaluateAssetSite,
   findUnfinishedConstructionForTarget,
   getCriticalStateSteelReserveUnitsForOpen,
+  getFactoryExpandBlockReason,
+  getTotalPrivateInvestFreeCents,
+  hasFullStagedOpenHitechAvailability,
+  isPowerPlantOperationalFuelAvailable,
   getStagedAvailableMaterialUnits,
   getStagedNextMilestoneMaterialUnits,
+  getStagedOpenInputFailureBlock,
   getTileByHexId,
   hasActiveOrJustCompletedOpenConstruction,
   hasStalledDuplicateSectorAsset,
   isAssetInStarterLossProtection,
+  isCharcoalKilnSector,
   isFoodAffordabilityOnlyDeficit,
+  isHitechFabBlockedBySteelPriority,
+  isHitechFabSector,
   isResourceInStrongOverproduction,
+  isSectorSurplusAutoPauseBlockedForOwner,
+  isServiceAssetSector,
   isChainBlockedWithoutRawInput,
   isSoleVitalSourceAtRisk,
   isSteelChainMillSector,
   isWaterPumpSector,
+  evaluateStateOrServiceMarginGate,
+  shouldBlockNewCharcoalKilnOpen,
+  MIN_STATE_SERVICE_OPTION_UTILITY,
   STEEL_UPKEEP_ONLY_MAX_PER_UNIT,
   type CityTurnSummary,
 } from '../propertyEconomy';
@@ -117,6 +133,10 @@ export interface PlannerOption {
   targetResource?: string;
   /** Open option targets a previously planned road site or a chain-connected site. */
   pendingTarget?: boolean;
+  /** Option addresses the scarce side of a sharp vital-resource availability skew. */
+  priorityNeed?: boolean;
+  /** Option addresses a vital need during recorded mortality (affordability/heating deaths). */
+  crisisPriority?: boolean;
 }
 
 export interface PlannerRejection {
@@ -790,18 +810,168 @@ function computeOutputUrgencyMap(
   cityView: AgentCityView,
   view: AgentView,
   profile: AgentProfile,
-  summary?: CityTurnSummary
-): { byOutput: Map<string, { urgency: number; needId: NeedId; measure: NeedMeasure }>; measures: Map<NeedId, NeedMeasure> } {
+  summary?: CityTurnSummary,
+  startupBootstrap = false
+): {
+  byOutput: Map<string, { urgency: number; needId: NeedId; measure: NeedMeasure }>;
+  measures: Map<NeedId, NeedMeasure>;
+  priorityNeedIds: Set<NeedId>;
+  crisisNeedIds: Set<NeedId>;
+} {
   const measures = new Map<NeedId, NeedMeasure>();
   const byOutput = new Map<string, { urgency: number; needId: NeedId; measure: NeedMeasure }>();
+  const priorityNeedIds = new Set<NeedId>();
+  const suppressedVitalNeeds = new Set<NeedId>();
+  const crisisDeathSignal = (
+    currentFromSummary: number | undefined,
+    currentFromCity: number | undefined,
+    prevFromSummary: number | undefined
+  ): number => {
+    const current = Math.max(currentFromSummary ?? 0, currentFromCity ?? 0);
+    if (current <= 0) return 0;
+    if (!summary) return current;
+    // During a live turn summary carries the previous-turn counter captured before
+    // demographics were overwritten. Treat mortality as an ongoing crisis only when
+    // deaths persist from the prior turn (not a one-turn transient in a new city).
+    if (prevFromSummary === undefined) return current;
+    // "Growing" mortality: require a positive previous-turn baseline and a
+    // current increase, so a one-turn startup transient does not hijack planning.
+    return prevFromSummary > 0 && current > prevFromSummary ? current : 0;
+  };
+  const crisisSignals = {
+    affordabilityDeaths: crisisDeathSignal(
+      summary?.affordabilityDeaths,
+      city.demographics?.affordabilityDeaths,
+      summary?.prevAffordabilityDeaths
+    ),
+    heatingFuelDeaths: crisisDeathSignal(
+      summary?.heatingFuelDeaths,
+      city.demographics?.heatingFuelDeaths,
+      summary?.prevHeatingFuelDeaths
+    ),
+    starvationDeaths: crisisDeathSignal(
+      summary?.starvationDeaths,
+      city.demographics?.starvationDeaths,
+      summary?.prevStarvationDeaths
+    ),
+    waterShortageDeaths: crisisDeathSignal(
+      summary?.waterShortageDeaths,
+      city.demographics?.waterShortageDeaths,
+      summary?.prevWaterShortageDeaths
+    ),
+  };
+  const heatingDeathsCrisis = (crisisSignals.heatingFuelDeaths ?? 0) > 0;
+  const affordabilityCrisis = (crisisSignals.affordabilityDeaths ?? 0) > 0;
+  const rawCrisisNeedIds =
+    startupBootstrap || city.owner < 0
+      ? new Set<NeedId>()
+      : getCrisisVitalNeedIds(crisisSignals);
+  const crisisNeedIds = new Set<NeedId>();
+  for (const needId of rawCrisisNeedIds) {
+    if (heatingDeathsCrisis && !affordabilityCrisis) {
+      const measure = measureNeed(needId, view, cityView);
+      const actuallyShort =
+        measure.deficit > 0.01 ||
+        measure.ratio < 0.95 ||
+        resourceShortageSignal(city, cityView, NEED_DEFS[needId].relatedOutputs[0] ?? '').shortage;
+      if (!actuallyShort) continue;
+    }
+    crisisNeedIds.add(needId);
+  }
+  for (const needId of crisisNeedIds) priorityNeedIds.add(needId);
   const affordabilityOnlyFoodDeficit = isFoodAffordabilityOnlyDeficit(city, summary);
+  const waterAffordabilityOnly =
+    Boolean(summary) &&
+    (summary!.waterAffordabilityDeficit ?? 0) > 0.05 &&
+    (summary!.waterPhysicalDeficit ?? 0) <= 0.01;
+  const foodNeedId = NEED_IDS.find((id) => isFoodNeed(id));
+  const waterNeedId: NeedId | undefined = NEED_IDS.find((id) => isWaterNeed(id));
+  const vitalResources: Array<{ needId: NeedId; outputKey: string; measure: NeedMeasure }> = [];
+  for (const id of [foodNeedId, waterNeedId].filter(Boolean) as NeedId[]) {
+    const outputKey = NEED_DEFS[id].relatedOutputs[0];
+    if (!outputKey) continue;
+    vitalResources.push({ needId: id, outputKey, measure: measureNeed(id, view, cityView) });
+  }
+  for (const item of vitalResources) {
+    const outputKey = item.outputKey;
+    const isPhysical = isPhysicalResourceKey(outputKey);
+    const priceCents = isPhysical ? getCityMarketPriceCents(city, outputKey) : 0;
+    const baseCents = isPhysical
+      ? Math.max(1, getBaseMarketPriceCents(outputKey))
+      : 1;
+    if (crisisNeedIds.has(item.needId)) continue;
+    if (item.needId === foodNeedId && affordabilityOnlyFoodDeficit) {
+      suppressedVitalNeeds.add(item.needId);
+      continue;
+    }
+    if (item.needId === waterNeedId && waterAffordabilityOnly) {
+      suppressedVitalNeeds.add(item.needId);
+      continue;
+    }
+    if (
+      !startupBootstrap &&
+      item.measure.deficit <= 0.01 &&
+      priceCents < baseCents
+    ) {
+      suppressedVitalNeeds.add(item.needId);
+    }
+  }
+  const foodEntry = vitalResources.find((x) => x.needId === foodNeedId);
+  const waterEntry = vitalResources.find((x) => x.needId === waterNeedId);
+  if (!startupBootstrap && foodEntry && waterEntry) {
+    const priceAtMostBase = (outputKey: string): boolean => {
+      if (!isPhysicalResourceKey(outputKey)) return false;
+      return (
+        getCityMarketPriceCents(city, outputKey) <=
+        Math.max(1, getBaseMarketPriceCents(outputKey))
+      );
+    };
+    const entryDeficit = (
+      entry: { outputKey: string },
+      measure: NeedMeasure
+    ): number => {
+      const key = entry.outputKey as PhysicalResourceKey;
+      const summaryDeficit = Number(
+        (summary?.deficits as Partial<Record<PhysicalResourceKey, number>> | undefined)?.[key] ?? 0
+      );
+      return Math.max(summaryDeficit, measure.deficit);
+    };
+    const foodScarce =
+      !suppressedVitalNeeds.has(foodEntry.needId) &&
+      (entryDeficit(foodEntry, foodEntry.measure) > 0.05 || foodEntry.measure.ratio < 0.75);
+    const waterScarce =
+      !suppressedVitalNeeds.has(waterEntry.needId) &&
+      (entryDeficit(waterEntry, waterEntry.measure) > 0.05 || waterEntry.measure.ratio < 0.75);
+    const foodAmple =
+      foodEntry.measure.deficit <= 0.01 &&
+      foodEntry.measure.ratio >= 0.95 &&
+      priceAtMostBase(foodEntry.outputKey);
+    const waterAmple =
+      waterEntry.measure.deficit <= 0.01 &&
+      waterEntry.measure.ratio >= 0.95 &&
+      priceAtMostBase(waterEntry.outputKey);
+    const ratioGap = Math.abs(foodEntry.measure.ratio - waterEntry.measure.ratio);
+    const sharpSkew =
+      ratioGap >= 0.25 &&
+      ((foodScarce && waterAmple) || (waterScarce && foodAmple));
+    if (sharpSkew) {
+      // Sharp vital-resource availability skew: prioritize the scarce need and
+      // do not spend the turn on the abundant one, unless an active mortality
+      // crisis requires simultaneous attention to both vital resources.
+      if (foodScarce) {
+        priorityNeedIds.add(foodEntry.needId);
+        if (!crisisNeedIds.has(waterEntry.needId)) suppressedVitalNeeds.add(waterEntry.needId);
+      } else {
+        priorityNeedIds.add(waterEntry.needId);
+        if (!crisisNeedIds.has(foodEntry.needId)) suppressedVitalNeeds.add(foodEntry.needId);
+      }
+    }
+  }
   for (const needId of NEED_IDS) {
     const def = NEED_DEFS[needId];
     const measure = measureNeed(needId, view, cityView);
     measures.set(needId, measure);
-    if (isFoodNeed(needId) && affordabilityOnlyFoodDeficit) {
-      // Affordability-driven shortfall is not a physical supply shortage:
-      // do not trigger production/infrastructure need while physical deficit is zero.
+    if (suppressedVitalNeeds.has(needId)) {
       continue;
     }
     let weight = 1;
@@ -810,6 +980,8 @@ function computeOutputUrgencyMap(
       if (typeof w === 'number' && Number.isFinite(w)) weight = Math.max(weight, w);
     }
     let urgency = Math.max(0, def.urgency(measure)) * weight;
+    if (priorityNeedIds.has(needId)) urgency *= 1.5;
+    if (crisisNeedIds.has(needId)) urgency = Math.max(1.4, urgency * 1.5);
     for (const output of def.relatedOutputs) {
       const signal = resourceShortageSignal(city, cityView, output);
       if (signal.boost > 0) urgency = Math.max(urgency, signal.boost * weight);
@@ -835,6 +1007,7 @@ function computeOutputUrgencyMap(
   const boostOutput = (outKey: string, minUrgency: number) => {
     const needId = NEED_IDS.find((id) => NEED_DEFS[id].relatedOutputs.includes(outKey));
     if (!needId) return;
+    if (suppressedVitalNeeds.has(needId)) return;
     const measure = measures.get(needId)!;
     const prev = byOutput.get(outKey);
     if (!prev || minUrgency > prev.urgency) {
@@ -886,9 +1059,14 @@ function computeOutputUrgencyMap(
       const ins = entryInputKeys(entry.id);
       if (outs.length === 0 || ins.length === 0) continue;
       let bestOut = 0;
+      let bestOutNeedId: NeedId | undefined;
       for (const key of outs) {
-        const u = byOutput.get(key)?.urgency ?? 0;
-        if (u > bestOut) bestOut = u;
+        const entryUrgency = byOutput.get(key);
+        const u = entryUrgency?.urgency ?? 0;
+        if (u > bestOut) {
+          bestOut = u;
+          bestOutNeedId = entryUrgency?.needId;
+        }
       }
       if (bestOut <= 0) continue;
       for (const inputKey of ins) {
@@ -897,8 +1075,22 @@ function computeOutputUrgencyMap(
         if (!prev || derived > prev.urgency) {
           const needId = NEED_IDS.find((id) => NEED_DEFS[id].relatedOutputs.includes(inputKey));
           if (needId) {
+            if (suppressedVitalNeeds.has(needId)) continue;
+            // Do not let a mortality-crisis vital need spill urgency into
+            // non-crisis consumer/growth needs through the input graph.
+            if (
+              bestOutNeedId &&
+              crisisNeedIds.has(bestOutNeedId) &&
+              !crisisNeedIds.has(needId)
+            ) {
+              continue;
+            }
             byOutput.set(inputKey, {
-              urgency: derived,
+              urgency: crisisNeedIds.has(needId)
+                ? Math.max(1.4, derived * 1.5)
+                : priorityNeedIds.has(needId)
+                  ? derived * 1.5
+                  : derived,
               needId,
               measure: measures.get(needId)!,
             });
@@ -907,7 +1099,7 @@ function computeOutputUrgencyMap(
       }
     }
   }
-  return { byOutput, measures };
+  return { byOutput, measures, priorityNeedIds, crisisNeedIds };
 }
 
 function needUrgencyForEntry(
@@ -1072,12 +1264,13 @@ export function enumerateCatalogOptions(
   const owners = context?.owners ?? buildOwnerBudgets(state, city, profileId, options);
   const turn = context?.turn ?? options.turn ?? state.turn ?? 1;
   const ctx = { view, cityView, profile, owners, turn };
-  const { byOutput, measures } = computeOutputUrgencyMap(
+  const { byOutput, measures, priorityNeedIds, crisisNeedIds } = computeOutputUrgencyMap(
     city,
     cityView,
     view,
     profile,
-    options.summary
+    options.summary,
+    Boolean(options.startupBootstrap)
   );
   const cityAssets = (state.assets ?? []).filter((a) => a.cityId === city.id);
   const activeAssets = cityAssets.filter((a) => a.units > 0);
@@ -1089,10 +1282,35 @@ export function enumerateCatalogOptions(
     return Boolean(e && e.io.energyProdPerUnit > 0);
   });
   const energyShortage = Boolean(energyInfo && energyInfo.measure.ratio < 0.95);
+  const summaryEnergyRatio =
+    typeof options.summary?.energyRatio === 'number' &&
+    Number.isFinite(options.summary.energyRatio)
+      ? options.summary.energyRatio
+      : undefined;
+  const currentEnergyRatio = summaryEnergyRatio ?? energyInfo?.measure.ratio ?? 1;
+  const energyTight =
+    energyShortage ||
+    (!options.startupBootstrap &&
+      summaryEnergyRatio !== undefined &&
+      summaryEnergyRatio < 0.95);
+  // A mild shortfall must not blacklist every energy consumer: vital services and
+  // (during mild deficits) infrastructure such as warehouses and logistics remain
+  // buildable, while discretionary factories still wait for new power capacity.
+  const ENERGY_PRIORITY_MILD_DEFICIT_RATIO = 0.85;
+  const energyPriorityExempt = (
+    entry: (typeof ASSET_ENTRIES)[AssetSector]
+  ): boolean =>
+    !options.startupBootstrap &&
+    currentEnergyRatio >= ENERGY_PRIORITY_MILD_DEFICIT_RATIO &&
+    (entry.tags.includes('vital') || entry.tags.includes('infrastructure'));
   const needsPowerToOpen = (entry: (typeof ASSET_ENTRIES)[AssetSector]): boolean =>
     entry.effects.some((e) => e.id === 'closedAgriculture') &&
-    energyShortage &&
-    !energyProducerPresent;
+    energyTight &&
+    !energyProducerPresent &&
+    currentEnergyRatio < ENERGY_PRIORITY_MILD_DEFICIT_RATIO;
+  const totalPrivateInvestFreeCents = options.startupBootstrap
+    ? Number.POSITIVE_INFINITY
+    : getTotalPrivateInvestFreeCents(state, city);
   const result: PlannerOption[] = [];
   const rejected: PlannerRejection[] = [];
 
@@ -1101,12 +1319,75 @@ export function enumerateCatalogOptions(
     const sector = entry.id;
     const needInfo = needUrgencyForEntry(sector, byOutput);
     if (!needInfo || needInfo.urgency <= 0.001) continue;
+    if (
+      crisisNeedIds.has(needInfo.needId) &&
+      entry.effects.some((effect) => effect.id === 'ruinRecycling')
+    ) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'crisis_vital_source');
+      continue;
+    }
     if (needsPowerToOpen(entry)) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'requires_power');
       continue;
     }
+    if (
+      !options.startupBootstrap &&
+      isCharcoalKilnSector(sector) &&
+      shouldBlockNewCharcoalKilnOpen(state, city, options.summary)
+    ) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'low_profitability');
+      continue;
+    }
+    if (
+      !options.startupBootstrap &&
+      energyTight &&
+      entry.io.energyNeedPerUnit > 0 &&
+      entry.io.energyProdPerUnit <= 0 &&
+      !isSteelChainMillSector(sector) &&
+      !energyPriorityExempt(entry)
+    ) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'energy_priority');
+      continue;
+    }
+    if (
+      !options.startupBootstrap &&
+      entry.io.energyProdPerUnit > 0 &&
+      !isPowerPlantOperationalFuelAvailable(state, city, sector)
+    ) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'input_chain_missing');
+      continue;
+    }
     const existingSame = activeAssets.filter((a) => a.sector === sector);
     if (existingSame.length > 0) continue;
+    if (isHitechFabSector(sector) && isHitechFabBlockedBySteelPriority(state, city, options.summary)) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'steel_deficit_priority');
+      continue;
+    }
+    const stateSurplusAutoPaused =
+      !options.startupBootstrap &&
+      owners.some((ob) =>
+        isSectorSurplusAutoPauseBlockedForOwner(city, sector, ob.owner)
+      );
+    if (stateSurplusAutoPaused) {
+      // Opening a fuel/resource factory into an already stalled public surplus
+      // would immediately autoPause next turn (reason "surplus").
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'strong_surplus');
+    }
+    if (!options.startupBootstrap && isSteelChainMillSector(sector)) {
+      const chainGate = canOpenChainedSector(
+        state,
+        city,
+        sector,
+        options.logisticsSnapshot,
+        options.summary
+      );
+      if (!chainGate.ok && chainGate.reason === 'disconnected') {
+        // A steel_mill cannot open before its connected iron/coal (or kiln) links exist.
+        // Skip it in favor of the input-chain options instead of repeatedly selecting it
+        // and failing in execution with chained_disconnected every turn.
+        continue;
+      }
+    }
     if (
       entrySectorDefExists(sector) &&
       entry.outputResource &&
@@ -1121,7 +1402,8 @@ export function enumerateCatalogOptions(
     }
     const needSignal = resourceShortageSignal(city, cityView, needInfo.outputKey);
     const needShortage = needSignal.shortage || needSignal.lowCover;
-    const allowUrgentStrongSurplusOpen = needInfo.urgency >= 1.39;
+    const allowUrgentStrongSurplusOpen =
+      needInfo.urgency >= 1.39 || crisisNeedIds.has(needInfo.needId);
     const entryStrongSurplus = entryInStrongSurplus(state, city, cityView, entry);
     const waterPumpStrongSurplus =
       !options.startupBootstrap &&
@@ -1265,6 +1547,10 @@ export function enumerateCatalogOptions(
         ? Math.max(1, Math.round((siteRoadPlan?.cost.derived?.credits ?? 0) * 100))
         : 0;
     const shortage = needShortage;
+    if (!options.startupBootstrap && isCharcoalKilnSector(sector) && estimate.netPerUnit <= 0) {
+      reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'low_profitability');
+      continue;
+    }
     if (estimate.netPerUnit <= 0 && needInfo.urgency < 0.65 && !shortage) {
       reject(rejected, `open:${sector}`, 'open', needInfo.needId, 'unprofitable');
       continue;
@@ -1318,9 +1604,41 @@ export function enumerateCatalogOptions(
     for (const ob of owners) {
       if (ob.budgetCents <= 0) continue;
       if (ob.owner === 'state' && isNeutral) continue;
+      if (
+        !options.startupBootstrap &&
+        isSectorSurplusAutoPauseBlockedForOwner(city, sector, ob.owner)
+      ) {
+        continue;
+      }
       if (ob.owner !== 'state' && (city.privateSectorCooldownUntil?.[sector] ?? 0) > turn) {
         reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'private_cooldown');
         continue;
+      }
+      if (!options.startupBootstrap) {
+        const marginGate = evaluateStateOrServiceMarginGate({
+          state,
+          city,
+          sector,
+          tile: placementTile,
+          existingAsset: null,
+          owner: ob.owner,
+        });
+        if (!marginGate.allowed) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, marginGate.reason ?? 'unprofitable');
+          continue;
+        }
+        const recentInputBlock = getStagedOpenInputFailureBlock(
+          state,
+          city,
+          ob.owner,
+          sector,
+          estimate.starterUnits,
+          turn
+        );
+        if (recentInputBlock.blocked) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'recent_input_deficit');
+          continue;
+        }
       }
       const openX = placement.tile?.x ?? city.x;
       const openY = placement.tile?.y ?? city.y;
@@ -1376,6 +1694,28 @@ export function enumerateCatalogOptions(
           continue;
         }
         if (
+          !options.startupBootstrap &&
+          entrySectorDefExists(sector) &&
+          !hasFullStagedOpenHitechAvailability(
+            state,
+            city,
+            ob.owner,
+            sector,
+            estimate.starterUnits,
+            criticalReserveForPrivate
+          )
+        ) {
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_materials');
+          continue;
+        }
+        if (!options.startupBootstrap && totalPrivateInvestFreeCents < cost) {
+          // Never launch a staged private project that current private capital cannot
+          // finish: it would drain every investPool to its floor for many turns while
+          // still remaining stuck in the budget wait state.
+          reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_budget');
+          continue;
+        }
+        if (
           !isSteelChainMillSector(sector) &&
           !openFirstInstallmentMaterialsAvailable(
             state,
@@ -1394,6 +1734,15 @@ export function enumerateCatalogOptions(
       const targetOwnerMatch = pendingSiteTarget?.owner === ob.owner;
       const targetBoost = usedPlannedTarget ? (targetOwnerMatch ? 3 : 1.8) : 1;
       const ownerUtility = utility * targetBoost;
+      if (
+        !options.startupBootstrap &&
+        !entry.tags.includes('vital') &&
+        (isServiceAssetSector(sector) || ob.owner === 'state') &&
+        ownerUtility < MIN_STATE_SERVICE_OPTION_UTILITY
+      ) {
+        reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'low_utility');
+        continue;
+      }
       if (siteRoadNeededTiles > 0 && ob.budgetCents < siteRoadCostCents + openRequiredNow) {
         reject(rejected, `open:${ob.owner}:${sector}`, 'open', needInfo.needId, 'insufficient_road_budget');
         continue;
@@ -1426,6 +1775,11 @@ export function enumerateCatalogOptions(
           roadNeededTiles: siteRoadNeededTiles,
           targetSector: sector,
           targetResource: entry.outputResource ?? undefined,
+          priorityNeed: priorityNeedIds.has(needInfo.needId) || undefined,
+          crisisPriority:
+            (crisisNeedIds.has(needInfo.needId) &&
+              !entry.effects.some((effect) => effect.id === 'ruinRecycling')) ||
+            undefined,
         });
       }
       result.push({
@@ -1449,6 +1803,11 @@ export function enumerateCatalogOptions(
         entryId: sector,
         requiresOptionId: roadOptionId,
         pendingTarget: usedPlannedTarget || undefined,
+        priorityNeed: priorityNeedIds.has(needInfo.needId) || undefined,
+        crisisPriority:
+          (crisisNeedIds.has(needInfo.needId) &&
+            !entry.effects.some((effect) => effect.id === 'ruinRecycling')) ||
+          undefined,
       });
     }
   }
@@ -1463,6 +1822,30 @@ export function enumerateCatalogOptions(
     }
     const assetOutputRes = entry.outputResource as PhysicalResourceKey | null;
     const pumpStockView = assetOutputRes ? cityView.stocks[assetOutputRes] : undefined;
+    const crisisEntryNeed = needUrgencyForEntry(asset.sector, byOutput);
+    if (
+      crisisEntryNeed &&
+      crisisNeedIds.has(crisisEntryNeed.needId) &&
+      entry.effects.some((effect) => effect.id === 'ruinRecycling')
+    ) {
+      reject(rejected, `expand:${asset.id}`, 'expand', crisisEntryNeed.needId, 'crisis_vital_source');
+      continue;
+    }
+    const factoryExpandBlock =
+      options.startupBootstrap
+        ? null
+        : getFactoryExpandBlockReason(
+            state,
+            city,
+            asset,
+            pumpStockView && typeof pumpStockView.turnsCover === 'number'
+              ? pumpStockView.turnsCover
+              : undefined
+          );
+    if (factoryExpandBlock) {
+      reject(rejected, `expand:${asset.id}`, 'expand', null, factoryExpandBlock);
+      continue;
+    }
     const waterPumpStrongSurplus =
       !options.startupBootstrap &&
       isWaterPumpSector(asset.sector) &&
@@ -1503,7 +1886,17 @@ export function enumerateCatalogOptions(
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'construction_in_progress');
       continue;
     }
-    if (energyShortage && entry.io.energyNeedPerUnit > 0) {
+    if (
+      !options.startupBootstrap &&
+      isCharcoalKilnSector(asset.sector) &&
+      shouldBlockNewCharcoalKilnOpen(state, city, options.summary)
+    ) {
+      reject(rejected, `expand:${asset.id}`, 'expand', null, 'low_profitability');
+      continue;
+    }
+    const energyExpandExempt =
+      isSteelChainMillSector(asset.sector) || energyPriorityExempt(entry);
+    if (energyTight && entry.io.energyNeedPerUnit > 0 && !energyExpandExempt) {
       reject(rejected, `expand:${asset.id}`, 'expand', null, 'energy_priority');
       continue;
     }
@@ -1539,10 +1932,30 @@ export function enumerateCatalogOptions(
         );
         continue;
       }
+      if (!options.startupBootstrap) {
+        const expandGateOwner: OwnerKey =
+          (asset.equityCents.state ?? 0) > 0 ? 'state' : 'workers';
+        const marginGate = evaluateStateOrServiceMarginGate({
+          state,
+          city,
+          sector: asset.sector,
+          tile: tile ?? null,
+          existingAsset: asset,
+          owner: expandGateOwner,
+        });
+        if (!marginGate.allowed) {
+          reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, marginGate.reason ?? 'unprofitable');
+          continue;
+        }
+      }
       if (hasOpenFarmEnvironmentalStress(state, tile ?? null)) {
         effectiveExpandOutput = preview.site.outputPerUnit;
       }
       const shortage = resourceShortageSignal(city, cityView, needInfo.outputKey).shortage;
+      if (!options.startupBootstrap && isCharcoalKilnSector(asset.sector) && preview.expectedNetPerUnitCents <= 0) {
+        reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, 'low_profitability');
+        continue;
+      }
       if (preview.expectedNetPerUnitCents <= 0 && needInfo.urgency < 0.65 && !shortage) {
         reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, 'unprofitable');
         continue;
@@ -1580,14 +1993,65 @@ export function enumerateCatalogOptions(
     const utility =
       (Math.max(0.05, closure.closureRatio) * needInfo.urgency * tagWeight * penalty * vitalShortageBoost * pricePremiumBoost) /
       (1 + cost / 1200 + 0.1);
+    const serviceOrStateAsset =
+      isServiceAssetSector(asset.sector) ||
+      (asset.equityCents.state ?? 0) > 0 ||
+      Boolean(ASSET_ENTRIES[asset.sector]?.serviceKey);
+    if (
+      !options.startupBootstrap &&
+      !entry.tags.includes('vital') &&
+      serviceOrStateAsset &&
+      utility < MIN_STATE_SERVICE_OPTION_UTILITY
+    ) {
+      reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, 'low_utility');
+      continue;
+    }
+    const [assetX, assetY] = asset.hexId
+      ? asset.hexId.split(',').map(Number)
+      : [city.x, city.y];
     let expandedOwnerFound = false;
+    let ownerMaterialBlocked = false;
     for (const ob of owners) {
       if (ob.budgetCents <= 0) continue;
       if (ob.owner === 'state' && isNeutral) continue;
       const staged = ob.owner !== 'state' && ob.budgetCents < cost;
       const firstInstallment = Math.ceil((cost * PRIVATE_CONSTRUCTION_MIN_FIRST_INSTALLMENT_BPS) / 10000);
       if (!staged && ob.budgetCents < cost) continue;
+      if (staged && (!options.startupBootstrap && totalPrivateInvestFreeCents < cost)) continue;
       if (staged && (ob.budgetCents < firstInstallment || countActivePrivateConstructions(state, city.id) >= 2)) continue;
+      if (!options.startupBootstrap) {
+        const expandMaterialAccess = {
+          enforceStateSaleFlag: ob.owner !== 'state',
+          allowStateSurplusAboveReserve: true,
+          privateKeysFirst: true,
+          criticalStateSteelReserveUnits: 0,
+          preservePrivateSteel: false,
+        };
+        const expandMatCheck = checkAssetMaterialCost(
+          city,
+          ob.owner,
+          asset.sector,
+          1,
+          false,
+          state,
+          assetX,
+          assetY,
+          asset.units,
+          1,
+          expandMaterialAccess
+        );
+        if (!expandMatCheck.ok || (expandMatCheck.remoteSteel ?? 0) > 0.01) {
+          ownerMaterialBlocked = true;
+          reject(
+            rejected,
+            `expand:${ob.owner}:${asset.id}`,
+            'expand',
+            needInfo.needId,
+            'materials_unavailable'
+          );
+          continue;
+        }
+      }
       expandedOwnerFound = true;
       result.push({
         id: `expand:${ob.owner}:${asset.id}`,
@@ -1611,11 +2075,22 @@ export function enumerateCatalogOptions(
         staged,
         summary: `${entry.name} +1 (${ob.owner})`,
         entryId: asset.sector,
+        priorityNeed: priorityNeedIds.has(needInfo.needId) || undefined,
+        crisisPriority:
+          (crisisNeedIds.has(needInfo.needId) &&
+            !entry.effects.some((effect) => effect.id === 'ruinRecycling')) ||
+          undefined,
       });
       break;
     }
     if (!expandedOwnerFound) {
-      reject(rejected, `expand:${asset.id}`, 'expand', needInfo.needId, 'insufficient_budget');
+      reject(
+        rejected,
+        `expand:${asset.id}`,
+        'expand',
+        needInfo.needId,
+        ownerMaterialBlocked ? 'materials_unavailable' : 'insufficient_budget'
+      );
     }
   }
 
@@ -1882,6 +2357,9 @@ export function enumerateCatalogOptions(
     }
     const strategic =
       ((needInfo?.urgency ?? 0) >= 0.4 && (needInfo?.measure ? needInfo.measure.ratio < 0.95 : false)) ||
+      (needInfo?.needId !== null &&
+        needInfo?.needId !== undefined &&
+        crisisNeedIds.has(needInfo.needId)) ||
       entry.tags.includes('vital') ||
       entry.tags.includes('infrastructure') ||
       needTags.includes('vital') ||
@@ -1998,6 +2476,8 @@ export function planCityEconomy(
     (ASSET_ENTRIES[sector]?.io.energyProdPerUnit ?? 0) > 0;
   const baseOptionTier = (option: PlannerOption): number => {
     if (option.kind === 'close' || option.kind === 'pause') return 4;
+    if (option.crisisPriority) return -2;
+    if (option.priorityNeed) return 0.5;
     if (option.kind === 'open' && option.pendingTarget) return 0;
     if (option.kind === 'road') return 3;
     if (option.kind === 'open' && option.sector) {

@@ -48,6 +48,7 @@ import {
   PRIVATE_CONSTRUCTION_PROGRESS_RESET_BPS,
   PRIVATE_CONSTRUCTION_STALL_FREEZE_TURNS,
   PRIVATE_STEEL_ROUNDING_TOLERANCE_UNITS,
+  STAGED_OPEN_INPUT_FAILURE_MEMORY_TURNS,
   PRICE_HISTORY_LIMIT,
   PRICE_MAX_MULT,
   PRICE_MIN_MULT,
@@ -77,7 +78,9 @@ import {
   STARTING_SURVIVAL_TARGET_RATIO,
   SUBSISTENCE_BASE_INCOME_CENTS_PER_1K,
   SUBSISTENCE_CREDITS_RECYCLER_SHARE,
+  SUBSISTENCE_MAX_DECLINE_SHARE,
   SUBSISTENCE_SURVIVAL_COVERAGE,
+  POLICE_REFUND_MIN_CENTS,
   VILLAGE_BUY_ALLOWLIST,
   VILLAGE_DEMAND_PER_1K,
   VILLAGE_SELL_ALLOWLIST,
@@ -322,6 +325,115 @@ function buildStarterHexEquity(sector: AssetSector, bookVal: number, isPriv: boo
 
 export const ALL_OWNERS: readonly OwnerKey[] = ['state', 'workers', 'specialists', 'elites'];
 export const ALL_CLASSES: readonly SocialClassKey[] = ['workers', 'specialists', 'elites'];
+
+/** Protected liquidity floor for each investPool, in integer cents. */
+export const INVEST_POOL_RESERVE_FLOORS_CENTS: Record<OwnerKey, number> = {
+  state: 25000,
+  workers: 1000,
+  specialists: 2000,
+  elites: 5000,
+};
+
+export function getInvestPoolFreeCents(
+  state: GameState,
+  city: City,
+  ownerKey: SocialClassKey
+): number {
+  const wallet = getOwnerWallet(city, ownerKey);
+  if (!wallet) return 0;
+  return Math.max(
+    0,
+    getWalletBalanceCents(state, wallet) - (INVEST_POOL_RESERVE_FLOORS_CENTS[ownerKey] ?? 0)
+  );
+}
+
+export function getTotalPrivateInvestFreeCents(
+  state: GameState,
+  city: City
+): number {
+  const live = getLiveOwnerKeys(city, { includeState: false, state });
+  let total = 0;
+  for (const ck of ALL_CLASSES) {
+    if (!live.includes(ck)) continue;
+    total += getInvestPoolFreeCents(state, city, ck);
+  }
+  return total;
+}
+
+/** True when the city has an active, non-paused producer of `resourceKey`. */
+export function hasActiveResourceProducer(
+  state: Pick<GameState, 'assets'>,
+  city: Pick<City, 'id'>,
+  resourceKey: string
+): boolean {
+  return (state.assets ?? []).some(
+    (a) =>
+      a.cityId === city.id &&
+      a.units > 0 &&
+      !a.paused &&
+      !a.autoPaused &&
+      getAssetOutputResource(a) === resourceKey &&
+      (a.lastOutput === undefined || a.lastOutput > 0.05)
+  );
+}
+
+/**
+ * Power plants whose only fuel inputs are missing from both stock and active local
+ * production must not be built: they would immediately idle while still triggering
+ * energy-priority restrictions and wasting construction steel.
+ */
+export function isPowerPlantOperationalFuelAvailable(
+  state: Pick<GameState, 'assets'>,
+  city: City,
+  sector: AssetSector
+): boolean {
+  const def = SECTOR_DEFS[sector];
+  if (!def || def.energyProdPerUnit <= 0) return true;
+  for (const [rawKey, perUnit] of Object.entries(def.inputsPerUnit ?? {})) {
+    if (!perUnit || perUnit <= 0) continue;
+    if (rawKey === 'steel') continue;
+    if (rawKey === 'forestTimber') continue; // placement already requires live forest
+    const rk = rawKey as PhysicalResourceKey;
+    if (hasActiveResourceProducer(state, city, rk)) continue;
+    if (getWarehouseTotal(city, rk, 'total') > 0.05) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * A staged open requiring hitech should only start when the full hitech requirement
+ * is accessible or a live hitech producer exists; otherwise it freezes forever once
+ * starting stock is consumed.
+ */
+export function hasFullStagedOpenHitechAvailability(
+  state: GameState,
+  city: City,
+  owner: OwnerKey,
+  sector: AssetSector,
+  starterUnits: number,
+  criticalStateSteelReserveUnits = 0
+): boolean {
+  const needed = computeAssetMaterialCost(
+    sector,
+    Math.max(1, Math.trunc(starterUnits)),
+    true,
+    0,
+    1
+  ).hitech;
+  const neededUnits = toStockUnits(Math.max(0, needed));
+  if (neededUnits <= 0) return true;
+  if (hasActiveResourceProducer(state, city, 'hitech')) return true;
+  const available = getAccessibleStagedMaterialUnits(state, city, owner, 'hitech', {
+    sector,
+    origin: owner === 'state' ? 'player' : 'private_ai',
+    criticalStateSteelReserveUnits,
+  });
+  return available + 1e-6 >= neededUnits;
+}
+
+/** Turns to wait after lowering targetUtilization before another cut may happen. */
+const UTIL_THROTTLE_COOLDOWN_TURNS = 3;
 
 /** Deterministic equity-trade guardrails (prevents buy/sell ping-pong between classes). */
 export const EQUITY_TRADE_MIN_CENTS = 1000;
@@ -636,6 +748,11 @@ const PROTECTED_CORE_SECTORS = new Set<AssetSector>([
   'city_logistics', 'warehouse', 'truck_station', 'security_hq',
   'recycler', 'heating_plant',
 ]);
+const AGRICULTURE_PRODUCTION_SECTORS = new Set<AssetSector>(['farm', 'hydroponics']);
+function isProtectedCoreSector(sector: AssetSector, startupBootstrap: boolean): boolean {
+  if (!PROTECTED_CORE_SECTORS.has(sector)) return false;
+  return startupBootstrap || !AGRICULTURE_PRODUCTION_SECTORS.has(sector);
+}
 
 const STEEL_CHAIN_SECTORS = new Set<AssetSector>([
   'iron', 'coal', 'charcoal_kiln', 'steel_mill',
@@ -1975,6 +2092,42 @@ export function isSteelChainMillSector(sector: AssetSector): boolean {
   return sector === 'steel_mill';
 }
 
+/** True for the consumer-goods factory sector without hardcoding its name in AI modules. */
+export function isConsumerGoodsFactorySector(sector: AssetSector): boolean {
+  return Boolean(
+    ASSET_ENTRIES[sector]?.effects.some((effect) => effect.id === 'consumerGoodsFactory')
+  );
+}
+
+/** Turns of finished-goods stock cover above which a factory must not expand. */
+export const FACTORY_EXPAND_MAX_OUTPUT_COVER_TURNS = 10;
+
+/**
+ * Expansion guard for loss-prone processing factories (consumer goods factory,
+ * steel mill): never expand while inputs are critically under-supplied, a loss
+ * streak is active, or finished-goods stock already covers many turns of demand.
+ */
+export function getFactoryExpandBlockReason(
+  state: GameState,
+  city: City,
+  asset: PropertyAsset,
+  turnsCoverOverride?: number
+): string | null {
+  if (!isSteelChainMillSector(asset.sector) && !isConsumerGoodsFactorySector(asset.sector)) {
+    return null;
+  }
+  if ((asset.lossStreak ?? 0) > 0) return 'loss_streak';
+  if ((asset.lastInputRatio ?? 1) < 0.5) return 'low_input_ratio';
+  const outRes = getAssetOutputResource(asset);
+  if (!outRes) return null;
+  const cover =
+    typeof turnsCoverOverride === 'number'
+      ? turnsCoverOverride
+      : getCityResourceTurnsCover(state, city, outRes);
+  if (cover > FACTORY_EXPAND_MAX_OUTPUT_COVER_TURNS) return 'overproduction_cover';
+  return null;
+}
+
 /**
  * State steel reserve needed for pending critical openings of other downstream
  * consumers that require the opening sector's output. Catalog-driven and generic
@@ -2090,6 +2243,111 @@ export function getStagedAvailableMaterialUnits(
     }) +
     (resource === 'steel' ? Math.max(0, construction.bufferedSteelUnits ?? 0) : 0)
   );
+}
+
+/** Record that a staged open of `sector` failed/froze due to a real material deficit. */
+export function recordStagedOpenInputFailure(
+  city: City,
+  sector: AssetSector,
+  resource: PhysicalResourceKey,
+  turn: number,
+  requiredUnits?: number
+): void {
+  let required = requiredUnits;
+  if (required === undefined || !Number.isFinite(required) || required <= 0) {
+    const mat = computeAssetMaterialCost(sector, 1, true, 0, 1);
+    required = toStockUnits(resource === 'steel' ? mat.steel : resource === 'hitech' ? mat.hitech : 0);
+  }
+  if (!city.stagedOpenInputFailures) city.stagedOpenInputFailures = {};
+  city.stagedOpenInputFailures[sector] = {
+    resource,
+    turn: Math.max(1, Math.trunc(turn)),
+    requiredUnits: Math.max(0, Math.trunc(required)),
+  };
+}
+
+/**
+ * True when a recent staged-open freeze/cancellation was caused by a material deficit
+ * (e.g. steel) and currently accessible stock still does not cover a full launch.
+ */
+export function getStagedOpenInputFailureBlock(
+  state: Pick<GameState, 'assets' | 'autoTradeRules'> | undefined,
+  city: City,
+  owner: OwnerKey,
+  sector: AssetSector,
+  starterUnits: number,
+  turn: number
+): {
+  blocked: boolean;
+  resource?: PhysicalResourceKey;
+  requiredUnits?: number;
+  availableUnits?: number;
+} {
+  const rec = city.stagedOpenInputFailures?.[sector];
+  if (!rec) return { blocked: false };
+  if (turn - rec.turn > STAGED_OPEN_INPUT_FAILURE_MEMORY_TURNS) {
+    delete city.stagedOpenInputFailures![sector];
+    return { blocked: false };
+  }
+  const resource = rec.resource;
+  const mat = computeAssetMaterialCost(sector, Math.max(1, Math.trunc(starterUnits)), true, 0, 1);
+  const requiredUnits = toStockUnits(
+    resource === 'steel' ? mat.steel : resource === 'hitech' ? mat.hitech : 0
+  );
+  if (requiredUnits <= 0) return { blocked: false };
+  const availableUnits = getAccessibleStagedMaterialUnits(state, city, owner, resource, {
+    sector,
+    origin: owner === 'state' ? 'player' : 'private_ai',
+  });
+  if (availableUnits + 1e-6 >= requiredUnits) return { blocked: false };
+  return { blocked: true, resource, requiredUnits, availableUnits };
+}
+
+/** Whether a recent staged-open input failure of `sector` is still remembered (diagnostics). */
+export function hasRecentStagedOpenInputFailure(city: City, sector: AssetSector, turn: number): boolean {
+  const rec = city.stagedOpenInputFailures?.[sector];
+  if (!rec) return false;
+  return turn - rec.turn <= STAGED_OPEN_INPUT_FAILURE_MEMORY_TURNS;
+}
+
+/**
+ * Best-effort resolution of the material that blocked a staged open/frozen order.
+ * Falls back to the live accessibility shortfall when only a generic frozen state remains.
+ */
+export function resolveStagedOpenDeficitResource(
+  state: Pick<GameState, 'assets' | 'autoTradeRules'> | undefined,
+  city: City,
+  construction: Pick<AssetConstruction, 'kind' | 'sector' | 'owner' | 'origin'> &
+    Partial<AssetConstruction>,
+  explicitResource?: PhysicalResourceKey | null
+): PhysicalResourceKey | null {
+  if (explicitResource) return explicitResource;
+  if (construction.coInvestMaterialBlockedResource) {
+    return construction.coInvestMaterialBlockedResource;
+  }
+  if (construction.kind !== 'open') return null;
+  const mat = computeAssetMaterialCost(construction.sector, 1, true, 0, 1);
+  const candidates: Array<[PhysicalResourceKey, number, number]> = [
+    ['steel', mat.steel, construction.requiredSteelUnits ?? 0],
+    ['hitech', mat.hitech, construction.requiredHitechUnits ?? 0],
+  ];
+  for (const [resource, requiredDisplay, storedRequired] of candidates) {
+    const requiredUnits =
+      storedRequired > 0 ? Math.trunc(storedRequired) : toStockUnits(Math.max(0, requiredDisplay));
+    if (requiredUnits <= 0) continue;
+    const available = getAccessibleStagedMaterialUnits(
+      state,
+      city,
+      construction.owner,
+      resource,
+      {
+        sector: construction.sector,
+        origin: construction.origin,
+      }
+    );
+    if (available + 1e-6 < requiredUnits) return resource;
+  }
+  return null;
 }
 
 /** Units of `resource` needed for the construction's next actionable progress milestone. */
@@ -5219,7 +5477,8 @@ export function computeCityPropertyPreview(
   city: City,
   sector: AssetSector,
   tile: HexTile | null,
-  existingAsset?: PropertyAsset | null
+  existingAsset?: PropertyAsset | null,
+  ownerKey?: OwnerKey
 ): {
   site: SiteEvaluation;
   currentUnits: number;
@@ -5232,6 +5491,8 @@ export function computeCityPropertyPreview(
   expectedUpkeepPerUnitCents: number;
   /** Total projected operating cost (wages, upkeep, tax, inputs, energy, logistics). */
   expectedOperatingCostPerUnitCents: number;
+  /** Raw projected operating margin per unit (can be negative; not clamped to zero). */
+  expectedOperatingMarginPerUnitCents: number;
   expectedNetPerUnitCents: number;
   paybackTurns: number | null;
 } {
@@ -5282,7 +5543,9 @@ export function computeCityPropertyPreview(
         const eqTot = totalEquityCents(existingAsset.equityCents);
         return eqTot > 0 ? Math.max(0, Math.min(1, existingAsset.equityCents.state / eqTot)) : 0;
       })()
-    : 0;
+    : ownerKey === 'state'
+      ? 1
+      : 0;
   const expectedWagePerUnitCents = computeBuildingWageDueCents(
     city,
     sector,
@@ -5300,10 +5563,9 @@ export function computeCityPropertyPreview(
       energyCostPerUnitCents +
       lisCostPerUnitCents
   );
-  const expectedNetPerUnitCents = Math.max(
-    0,
-    expectedRevenuePerUnitCents - expectedOperatingCostPerUnitCents
-  );
+  const expectedOperatingMarginPerUnitCents =
+    expectedRevenuePerUnitCents - expectedOperatingCostPerUnitCents;
+  const expectedNetPerUnitCents = Math.max(0, expectedOperatingMarginPerUnitCents);
   const paybackTurns = computeAssetPaybackTurns(
     existingAsset ? expandUnitCostCents : effectiveOpenPerUnitCents,
     existingAsset?.lastDividendPerUnitCents && existingAsset.lastDividendPerUnitCents > 0
@@ -5322,9 +5584,95 @@ export function computeCityPropertyPreview(
     expectedWagePerUnitCents,
     expectedUpkeepPerUnitCents,
     expectedOperatingCostPerUnitCents,
+    expectedOperatingMarginPerUnitCents,
     expectedNetPerUnitCents,
     paybackTurns,
   };
+}
+
+/** Minimum planner utility for opening/expanding state or service assets. */
+export const MIN_STATE_SERVICE_OPTION_UTILITY = 0.01;
+
+/** Identifies the charcoal_kiln catalog sector without hardcoding its name in AI modules. */
+export function isCharcoalKilnSector(sector: AssetSector): boolean {
+  return sector === 'charcoal_kiln';
+}
+
+/** True for service-producing urban/defense assets (entertainment_hub, hospital, security_hq, etc.). */
+export function isServiceAssetSector(sector: AssetSector): boolean {
+  const entry = ASSET_ENTRIES[sector];
+  if (!entry) return false;
+  if (entry.tags.includes('service') || entry.effects.some((e) => e.id.endsWith('Service'))) {
+    return true;
+  }
+  return (
+    entry.serviceKey !== null &&
+    entry.serviceKey !== undefined &&
+    entry.serviceKey !== 'energy' &&
+    entry.serviceKey !== 'logistics' &&
+    entry.serviceKey !== 'heat'
+  );
+}
+
+/**
+ * Operating-margin gate for knowingly unprofitable state/service openings and expansions.
+ * Uses the raw (unclamped) revenue-cost margin at current prices/tariffs and the actual
+ * state wage policy for state-owned assets.
+ */
+export function evaluateStateOrServiceMarginGate(params: {
+  state: GameState;
+  city: City;
+  sector: AssetSector;
+  tile: HexTile | null;
+  existingAsset?: PropertyAsset | null;
+  owner: OwnerKey;
+}): { allowed: boolean; marginPerUnitCents: number; marginRatio: number; reason?: string } {
+  const { state, city, sector, tile, existingAsset = null, owner } = params;
+  const entry = ASSET_ENTRIES[sector];
+  const def = SECTOR_DEFS[sector];
+  const isPowerPlant = Boolean(def && def.energyProdPerUnit > 0);
+  const stateOwnedExisting =
+    Boolean(existingAsset) &&
+    totalEquityCents(existingAsset!.equityCents) > 0 &&
+    (existingAsset!.equityCents.state ?? 0) > 0;
+  const isEssentialVitalService = Boolean(entry?.tags.includes('vital'));
+  const applies =
+    !isEssentialVitalService &&
+    (isServiceAssetSector(sector) || owner === 'state' || stateOwnedExisting);
+  if (!entry || !def) {
+    return { allowed: true, marginPerUnitCents: 0, marginRatio: 0 };
+  }
+  const preview = computeCityPropertyPreview(
+    state,
+    city,
+    sector,
+    tile,
+    existingAsset,
+    owner
+  );
+  const marginPerUnitCents = preview.expectedOperatingMarginPerUnitCents;
+  const marginRatio =
+    preview.expectedRevenuePerUnitCents > 0
+      ? marginPerUnitCents / preview.expectedRevenuePerUnitCents
+      : 0;
+  if (!applies) return { allowed: true, marginPerUnitCents, marginRatio };
+  if (isPowerPlant && !isServiceAssetSector(sector)) {
+    return { allowed: true, marginPerUnitCents, marginRatio };
+  }
+  if (
+    !entry ||
+    preview.site.valid === false ||
+    preview.expectedRevenuePerUnitCents <= 0 ||
+    marginPerUnitCents <= 0
+  ) {
+    return {
+      allowed: false,
+      marginPerUnitCents,
+      marginRatio,
+      reason: 'unprofitable',
+    };
+  }
+  return { allowed: true, marginPerUnitCents, marginRatio };
 }
 
 export function computeConsumerGoodsOvertimeFactor(
@@ -5390,16 +5738,16 @@ function getStateRetailOutputResource(
 }
 
 /**
- * True when a state asset would produce into an already over-covered state warehouse
- * while the previous turn brought essentially zero retail revenue from that resource.
+ * True when a state-owned retail resource producer would be classified as stalled
+ * on surplus at the next turn start: state stock is above its default public reserve,
+ * last turn had no real public consumption, and no retail revenue was booked.
  */
-function isStateRetailSurplusStalled(
+function isRetailResourceSurplusStalled(
   city: City,
-  asset: Pick<PropertyAsset, 'sector' | 'resource' | 'equityCents'>,
+  outRes: PhysicalResourceKey,
   prevStateRetailRevenueCents: Partial<Record<PhysicalResourceKey, number>> | undefined
 ): boolean {
-  const outRes = getStateRetailOutputResource(city, asset);
-  if (!outRes) return false;
+  if (!STATE_RETAIL_SALE_RESOURCES.has(outRes)) return false;
   const stateStock = getWarehouseTotal(city, outRes, 'state');
   const coverageThreshold = getDefaultPublicStockReserve(city, outRes);
   if (stateStock <= coverageThreshold + 1e-6) return false;
@@ -5416,6 +5764,55 @@ function isStateRetailSurplusStalled(
     Math.trunc(prevStateRetailRevenueCents?.[outRes] ?? 0)
   );
   return prevRevenue <= STATE_RETAIL_ZERO_REVENUE_MAX_CENTS;
+}
+
+/** True when producing `resource` next turn would immediately hit autoPause reason "surplus". */
+export function isPhysicalResourceSurplusAutoPaused(
+  city: City,
+  resource: PhysicalResourceKey
+): boolean {
+  return isRetailResourceSurplusStalled(city, resource, city.lastStateRetailRevenueCents);
+}
+
+/** True when a new asset of `sector` would produce into an autoPause "surplus" state. */
+export function isSectorSurplusAutoPaused(city: City, sector: AssetSector): boolean {
+  const def = SECTOR_DEFS[sector];
+  const outRes = def?.outputResource;
+  if (!outRes) return false;
+  return isPhysicalResourceSurplusAutoPaused(city, outRes);
+}
+
+/**
+ * True when opening `sector` for `owner` would immediately hit autoPause "surplus".
+ * State retail producers are directly auto-paused; private fuel/resource factories
+ * are also blocked to avoid wasting steel/treasury into a stalled public surplus.
+ * Consumer-goods factories stay allowed for private owners because the public
+ * warehouse reserve does not satisfy private goods demand/supply chains.
+ */
+export function isSectorSurplusAutoPauseBlockedForOwner(
+  city: City,
+  sector: AssetSector,
+  owner: OwnerKey
+): boolean {
+  if (!isSectorSurplusAutoPaused(city, sector)) return false;
+  if (owner === 'state') return true;
+  const entry = ASSET_ENTRIES[sector];
+  if (entry?.effects.some((effect) => effect.id === 'consumerGoodsFactory')) return false;
+  return true;
+}
+
+/**
+ * True when a state asset would produce into an already over-covered state warehouse
+ * while the previous turn brought essentially zero retail revenue from that resource.
+ */
+function isStateRetailSurplusStalled(
+  city: City,
+  asset: Pick<PropertyAsset, 'sector' | 'resource' | 'equityCents'>,
+  prevStateRetailRevenueCents: Partial<Record<PhysicalResourceKey, number>> | undefined
+): boolean {
+  const outRes = getStateRetailOutputResource(city, asset);
+  if (!outRes) return false;
+  return isRetailResourceSurplusStalled(city, outRes, prevStateRetailRevenueCents);
 }
 
 /**
@@ -5572,6 +5969,15 @@ export interface CityTurnSummary {
   foodAffordabilityDeficit: number;
   waterPhysicalDeficit: number;
   waterAffordabilityDeficit: number;
+  starvationDeaths?: number;
+  waterShortageDeaths?: number;
+  affordabilityDeaths?: number;
+  heatingFuelDeaths?: number;
+  /** Previous-turn death counters captured before demographics were overwritten. */
+  prevStarvationDeaths?: number;
+  prevWaterShortageDeaths?: number;
+  prevAffordabilityDeaths?: number;
+  prevHeatingFuelDeaths?: number;
   lisGenerated: number;
   lisUsed: number;
   totalRevenueCents: number;
@@ -5886,6 +6292,54 @@ function findConnectedVillagesForCity(
  * 6) Run payback-driven investment scaled by privateConfidence.
  * 7) Soft-step dynamic market prices & authoritative marketStats.
  */
+export interface PlannedPoliceRefund {
+  owner: OwnerKey;
+  amountCents: number;
+}
+
+/**
+ * Split a police escrow remainder into refund transfers while suppressing ledger
+ * dust: shares below `minCents` are folded into the largest payable refund, and a
+ * total remainder below the threshold is kept in escrow (empty plan).
+ */
+export function planPoliceRemainderRefunds(
+  remCash: number,
+  paidByOwner: Record<OwnerKey, number>,
+  contributors: OwnerKey[],
+  minCents = POLICE_REFUND_MIN_CENTS
+): PlannedPoliceRefund[] {
+  const cash = Math.max(0, Math.trunc(remCash));
+  if (cash <= 0 || contributors.length === 0) return [];
+  const threshold = Math.max(1, Math.trunc(minCents));
+  const split = splitProportionalCents(cash, paidByOwner, { order: contributors });
+  const entries: PlannedPoliceRefund[] = [];
+  for (const owner of contributors) {
+    const amountCents = Math.max(0, Math.trunc(split[owner] ?? 0));
+    if (amountCents <= 0) continue;
+    entries.push({ owner, amountCents });
+  }
+  if (entries.length === 0) return [];
+  const total = entries.reduce((sum, entry) => sum + entry.amountCents, 0);
+  if (total < threshold) return [];
+  const payable = entries.filter((entry) => entry.amountCents >= threshold);
+  if (payable.length > 0) {
+    const primary = payable.reduce(
+      (best, entry) => (entry.amountCents > best.amountCents ? entry : best),
+      payable[0]
+    );
+    const dust = entries
+      .filter((entry) => entry.amountCents < threshold)
+      .reduce((sum, entry) => sum + entry.amountCents, 0);
+    if (dust > 0) primary.amountCents += dust;
+    return payable;
+  }
+  const primary = entries.reduce(
+    (best, entry) => (entry.amountCents > best.amountCents ? entry : best),
+    entries[0]
+  );
+  return [{ ...primary, amountCents: total }];
+}
+
 export function runCityPropertyTurn(
   state: GameState,
   city: City,
@@ -6595,6 +7049,36 @@ export function runCityPropertyTurn(
       persistentOverstockLoss ||
       highSurplus ||
       neutralPersistentLoss;
+    const outputPriceRatio =
+      outRes
+        ? getCityMarketPriceCents(city, outRes) / Math.max(1, getBaseMarketPriceCents(outRes))
+        : 0;
+    const demandPerTurnForSafety = outRes ? getEstDemandPerTurn(outRes) : 0;
+    const privateStockNow = outRes ? Math.max(0, openingPriv[outRes] ?? 0) : 0;
+    const prevPrivSnapshot = outRes ? prevPrivateStockSnapshot?.[outRes] : undefined;
+    const prevMarketStatForOut = outRes ? city.marketStats?.[outRes] : undefined;
+    const prevPrivateFlowKnown =
+      prevMarketStatForOut !== undefined &&
+      (prevMarketStatForOut.privateProd !== undefined ||
+        prevMarketStatForOut.privateCons !== undefined);
+    const prevPrivateFlowDrawdown =
+      Boolean(outRes) &&
+      prevMarketStatForOut !== undefined &&
+      (prevMarketStatForOut.privateCons ?? 0) >
+        (prevMarketStatForOut.privateProd ?? 0) + 1e-6;
+    const privateStockDeclining =
+      Boolean(outRes) &&
+      privateStockNow > 0.01 &&
+      (prevPrivateFlowDrawdown ||
+        ((prevPrivateFlowKnown || prevMarketStatForOut === undefined) &&
+          typeof prevPrivSnapshot === 'number' &&
+          privateStockNow < Math.max(0, prevPrivSnapshot) - 1e-6));
+    const outputPriceAboveBaseThreshold =
+      Boolean(outRes) && outputPriceRatio > 1.1 + 1e-9;
+    const marketDemandRecoverySignal =
+      !startupBootstrap &&
+      Boolean(outRes) &&
+      (outputPriceAboveBaseThreshold || privateStockDeclining);
     if (logisticsThrottleActive) {
       util =
         !startupBootstrap && logisticsThrottleRatio < 0.1
@@ -6608,21 +7092,57 @@ export function runCityPropertyTurn(
                 )
               )
           : Number(logisticsThrottleRatio.toFixed(2));
+    } else if (
+      !startupBootstrap &&
+      Boolean(outRes) &&
+      outputPriceAboveBaseThreshold &&
+      util < 1
+    ) {
+      // When the market price is clearly above base (>110%), do not strangulate
+      // a working producer because the public warehouse is large. Recover instead
+      // of dropping into the 0.1-0.35 band.
+      const step = util <= 0.35 + 1e-9 ? 0.5 : 0.25;
+      util = Math.min(1, Number((util + step).toFixed(2)));
     } else if (!startupBootstrap && scarceOutput && util < 1) {
       // Real scarcity (including a recorded deficit) takes priority over loss
       // throttling: recover targetUtilization instead of strangling supply.
       util = Math.min(1, Number((util + 0.25).toFixed(2)));
     } else if (lossThrottleActive) {
-      // A sole working vital source must keep a baseline operational capacity
-      // instead of being throttled down to zero while still losing money.
-      const floor = !startupBootstrap && vitalSoleRisk ? 0.5 : 0.1;
-      util = Math.max(floor, Number((util - 0.25).toFixed(2)));
+      if (marketDemandRecoverySignal) {
+        // Demand is recovering (price above base / private stock falling): hold or
+        // raise load instead of cutting again against a large public stockpile.
+        if (util < 1) {
+          const step = util <= 0.100001 ? 0.5 : 0.25;
+          util = Math.min(1, Number((util + step).toFixed(2)));
+        }
+      } else {
+        const throttleTurn = state.turn ?? 1;
+        const cooldownUntil = Math.max(
+          0,
+          Math.trunc(a.utilThrottleCooldownUntilTurn ?? 0)
+        );
+        // Hysteresis: after one downward step, wait for demand/price recovery
+        // before allowing another cut. A sole working vital source keeps its floor.
+        if (util > 0.1 + 1e-9 && (startupBootstrap || throttleTurn >= cooldownUntil)) {
+          const floor = !startupBootstrap && vitalSoleRisk ? 0.5 : 0.1;
+          const nextUtil = Math.max(floor, Number((util - 0.25).toFixed(2)));
+          if (nextUtil < util - 1e-9) {
+            util = nextUtil;
+            if (!startupBootstrap) {
+              a.utilThrottleCooldownUntilTurn = throttleTurn + UTIL_THROTTLE_COOLDOWN_TURNS;
+            }
+          }
+        }
+      }
     } else if (!startupBootstrap && vitalSoleRisk) {
       // The only working vital source (food/water/energy) must not be paused or
       // starved while the city has a local deficit/risk; throttle load instead.
       util = Math.max(0.1, Math.min(util, 0.5));
     } else if (util < 1 && (!outRes || cover < 12 || (!prevLoss && cover < 15))) {
       util = Math.min(1, Number((util + 0.25).toFixed(2)));
+    }
+    if (util >= 1 - 1e-9) {
+      a.utilThrottleCooldownUntilTurn = undefined;
     }
     a.targetUtilization = util;
     const loadInfo = getAssetEffectiveLoadRatio(a, isNeutral, allowZeroLogisticsUtilization);
@@ -7944,60 +8464,174 @@ export function runCityPropertyTurn(
     }
   }
 
-  // 2d. Allocate energy with protected reserve for core extraction & processing
-  let energyLeft = energyPool;
-  const coreEnergyAssets = [...byPriority[3], ...byPriority[4]];
-  const allocateEnergyGroup = (group: PropertyAsset[], budget: number) => {
-    let groupEnergyNeed = 0;
-    for (const a of group) {
-      const def = SECTOR_DEFS[a.sector];
-      if (def.energyNeedPerUnit <= 0) continue;
-      if (idleZeroOutputAssetIds.has(a.id)) {
-        neededEnergy.set(a.id, 0);
-        allocatedEnergy.set(a.id, 0);
-        continue;
+  // 2d. Allocate energy across all consumer priorities with weighted deficit sharing.
+  // A strict sequential priority list can let priority 1 consume the entire pool and
+  // starve priority 2 (logistics) completely even under a small total shortfall; that
+  // collapses LIS efficiency for every building. Water-fill by priority weight instead,
+  // so every consumer keeps a non-zero share while higher priorities still receive more.
+  // World-generation bootstrap keeps the legacy sequential allocator so generated
+  // starting states stay deterministic and unchanged.
+  if (startupBootstrap) {
+    const coreEnergyAssets = [...byPriority[3], ...byPriority[4]];
+    const allocateEnergyGroup = (group: PropertyAsset[], budget: number) => {
+      let groupEnergyNeed = 0;
+      for (const a of group) {
+        const def = SECTOR_DEFS[a.sector];
+        if (def.energyNeedPerUnit <= 0) continue;
+        if (idleZeroOutputAssetIds.has(a.id)) {
+          neededEnergy.set(a.id, 0);
+          allocatedEnergy.set(a.id, 0);
+          continue;
+        }
+        const rRatio = assetReserveRatio.get(a.id) ?? 1;
+        const laborRatio = getAssetLaborRatio(a);
+        const otK = overtimeFactorByAsset.get(a.id) ?? 1;
+        const eNeed = a.units * otK * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
+        neededEnergy.set(a.id, eNeed);
+        summary.energyRequired += eNeed;
+        groupEnergyNeed += eNeed;
       }
-      const rRatio = assetReserveRatio.get(a.id) ?? 1;
+      const eRatio = groupEnergyNeed <= 0 ? 1 : Math.min(1, budget / groupEnergyNeed);
+      let used = 0;
+      for (const a of group) {
+        const eNeed = neededEnergy.get(a.id) ?? 0;
+        const eAlloc = eNeed * eRatio;
+        allocatedEnergy.set(a.id, eAlloc);
+        used += eAlloc;
+      }
+      return used;
+    };
+    const coreEnergyNeed = coreEnergyAssets.reduce((sum, a) => {
+      const def = SECTOR_DEFS[a.sector];
+      if (def.energyNeedPerUnit <= 0) return sum;
+      if (idleZeroOutputAssetIds.has(a.id)) return sum;
       const laborRatio = getAssetLaborRatio(a);
+      const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
       const otK = overtimeFactorByAsset.get(a.id) ?? 1;
-      const eNeed = a.units * otK * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
-      neededEnergy.set(a.id, eNeed);
-      summary.energyRequired += eNeed;
-      groupEnergyNeed += eNeed;
+      return sum + a.units * otK * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
+    }, 0);
+    const coreEnergyReserve = computeProtectedReserve(energyPool, coreEnergyNeed);
+    let energyLeft = energyPool;
+    for (const p of [1, 2] as AssetPriority[]) {
+      const group = byPriority[p];
+      if (group.length === 0) continue;
+      const used = allocateEnergyGroup(group, Math.max(0, energyLeft - coreEnergyReserve));
+      energyLeft = Math.max(0, energyLeft - used);
     }
-    const eRatio = groupEnergyNeed <= 0 ? 1 : Math.min(1, budget / groupEnergyNeed);
-    let used = 0;
-    for (const a of group) {
-      const eNeed = neededEnergy.get(a.id) ?? 0;
-      const eAlloc = eNeed * eRatio;
-      allocatedEnergy.set(a.id, eAlloc);
-      used += eAlloc;
+    if (coreEnergyAssets.length > 0) {
+      const used = allocateEnergyGroup(coreEnergyAssets, energyLeft);
+      energyLeft = Math.max(0, energyLeft - used);
     }
-    return used;
+    {
+      const used = allocateEnergyGroup(byPriority[5], energyLeft);
+      energyLeft = Math.max(0, energyLeft - used);
+    }
+  } else {
+  const ENERGY_PRIORITY_WEIGHTS: Record<AssetPriority, number> = {
+    1: 1.4,
+    2: 1.25,
+    3: 1.0,
+    4: 1.0,
+    5: 0.65,
   };
-  const coreEnergyNeed = coreEnergyAssets.reduce((sum, a) => {
+  const energyConsumers: Array<{
+    asset: PropertyAsset;
+    need: number;
+    weight: number;
+    alloc: number;
+  }> = [];
+  let totalEnergyNeed = 0;
+  for (const a of cityAssets) {
     const def = SECTOR_DEFS[a.sector];
-    if (def.energyNeedPerUnit <= 0) return sum;
-    if (idleZeroOutputAssetIds.has(a.id)) return sum;
+    if (def.energyNeedPerUnit <= 0) continue;
+    if (idleZeroOutputAssetIds.has(a.id)) {
+      neededEnergy.set(a.id, 0);
+      allocatedEnergy.set(a.id, 0);
+      continue;
+    }
+    const rRatio = assetReserveRatio.get(a.id) ?? 1;
     const laborRatio = getAssetLaborRatio(a);
-    const reserveRatio = assetReserveRatio.get(a.id) ?? 1;
     const otK = overtimeFactorByAsset.get(a.id) ?? 1;
-    return sum + a.units * otK * assetEnergyNeedPerUnit(a.sector, reserveRatio) * laborRatio;
-  }, 0);
-  const coreEnergyReserve = computeProtectedReserve(energyPool, coreEnergyNeed);
-  for (const p of [1, 2] as AssetPriority[]) {
-    const group = byPriority[p];
-    if (group.length === 0) continue;
-    const used = allocateEnergyGroup(group, Math.max(0, energyLeft - coreEnergyReserve));
-    energyLeft = Math.max(0, energyLeft - used);
+    const eNeed = a.units * otK * assetEnergyNeedPerUnit(a.sector, rRatio) * laborRatio;
+    neededEnergy.set(a.id, eNeed);
+    summary.energyRequired += eNeed;
+    totalEnergyNeed += eNeed;
+    energyConsumers.push({
+      asset: a,
+      need: eNeed,
+      weight: ENERGY_PRIORITY_WEIGHTS[def.priority] ?? 1,
+      alloc: 0,
+    });
   }
-  if (coreEnergyAssets.length > 0) {
-    const used = allocateEnergyGroup(coreEnergyAssets, energyLeft);
-    energyLeft = Math.max(0, energyLeft - used);
+  if (totalEnergyNeed <= 1e-9) {
+    for (const c of energyConsumers) allocatedEnergy.set(c.asset.id, 0);
+  } else if (energyPool >= totalEnergyNeed - 1e-9) {
+    for (const c of energyConsumers) {
+      c.alloc = c.need;
+      allocatedEnergy.set(c.asset.id, c.alloc);
+    }
+  } else {
+    let remainingPool = Math.max(0, energyPool);
+    let active = energyConsumers.filter((c) => c.need > 1e-9);
+    for (let iter = 0; iter <= energyConsumers.length && remainingPool > 1e-9 && active.length > 0; iter++) {
+      const weightedNeed = active.reduce((s, c) => s + c.need * c.weight, 0);
+      if (weightedNeed <= 1e-9) break;
+      const scale = remainingPool / weightedNeed;
+      let saturatedNeed = 0;
+      const stillActive: typeof active = [];
+      for (const c of active) {
+        const tentative = c.need * c.weight * scale;
+        if (tentative >= c.need - 1e-9) {
+          c.alloc = c.need;
+          saturatedNeed += c.need;
+        } else {
+          stillActive.push(c);
+        }
+      }
+      if (saturatedNeed <= 1e-9) {
+        for (const c of active) {
+          c.alloc = Math.min(c.need, c.need * c.weight * scale);
+        }
+        remainingPool = 0;
+        break;
+      }
+      remainingPool = Math.max(0, remainingPool - saturatedNeed);
+      active = stillActive;
+    }
+    // Distribute any tiny leftover from saturation/rounding to consumers with headroom.
+    let allocated = energyConsumers.reduce((s, c) => s + c.alloc, 0);
+    let leftover = Math.max(0, energyPool - allocated);
+    if (leftover > 1e-9) {
+      const headroom = energyConsumers
+        .map((c) => ({ c, room: Math.max(0, c.need - c.alloc) }))
+        .filter((x) => x.room > 1e-9);
+      const totalRoom = headroom.reduce((s, x) => s + x.room, 0);
+      if (totalRoom > 1e-9) {
+        for (const { c, room } of headroom) {
+          const add = Math.min(room, (leftover * room) / totalRoom);
+          c.alloc += add;
+        }
+        allocated = energyConsumers.reduce((s, c) => s + c.alloc, 0);
+        leftover = Math.max(0, energyPool - allocated);
+        if (leftover > 1e-9) {
+          for (const c of energyConsumers) {
+            const room = Math.max(0, c.need - c.alloc);
+            if (room <= 1e-12) continue;
+            const add = Math.min(room, leftover);
+            c.alloc += add;
+            leftover -= add;
+            if (leftover <= 1e-9) break;
+          }
+        }
+      }
+    }
+    for (const c of energyConsumers) {
+      allocatedEnergy.set(c.asset.id, Math.max(0, Math.min(c.need, c.alloc)));
+    }
   }
-  {
-    const used = allocateEnergyGroup(byPriority[5], energyLeft);
-    energyLeft = Math.max(0, energyLeft - used);
+  for (const c of energyConsumers) {
+    if (!neededEnergy.has(c.asset.id)) neededEnergy.set(c.asset.id, c.need);
+  }
   }
 
   // Project a producer's fresh output immediately after its own inputs are
@@ -8730,10 +9364,34 @@ export function runCityPropertyTurn(
     }
     subsistenceResourceRatio = Math.max(0, Math.min(1, subsistenceResourceRatio));
   }
-  const subsistenceCovered =
+  const rawSubsistenceTarget =
     subsistenceCandidate > 0
       ? Math.max(0, Math.min(subsistenceCandidate, Math.floor(subsistenceCandidate * subsistenceResourceRatio + 1e-9)))
       : 0;
+  // Smooth the informal-sector transition: a depleted ruins food/water stock must
+  // not dump the entire subsistence population into the market in one turn (which
+  // spikes base consumption and triggers affordability/heating deaths). Limit the
+  // per-turn outflow to a share of last turn's coverage; the remainder decays over
+  // subsequent turns as ruins capacity and stock recover or the workers find jobs.
+  const previousSubsistenceCovered = Math.max(
+    0,
+    Math.round(
+      Number.isFinite(city.subsistenceCovered) ? Number(city.subsistenceCovered) : 0
+    )
+  );
+  let subsistenceCovered = rawSubsistenceTarget;
+  if (!startupBootstrap && previousSubsistenceCovered > rawSubsistenceTarget) {
+    const maxDecline = Math.ceil(previousSubsistenceCovered * SUBSISTENCE_MAX_DECLINE_SHARE);
+    subsistenceCovered = Math.max(
+      rawSubsistenceTarget,
+      previousSubsistenceCovered - maxDecline
+    );
+  }
+  // Smoothing may temporarily keep more people in the informal sector than the
+  // current ruins capacity/ratio target, but never more than the actual
+  // unemployed worker pool. This prevents one-turn cliffs when ruins capacity
+  // drops sharply during recycler extraction or depletion.
+  subsistenceCovered = Math.max(0, Math.min(unemployedWorkers, subsistenceCovered));
   const subsistenceFoodConsumed = consumeRuinResourceDirectly(
     state,
     city,
@@ -9804,6 +10462,46 @@ export function runCityPropertyTurn(
   const preTotalLisUtilized = Math.min(preTotalLisGen, summary.lisUsed);
   const preLisUtilRatio = summary.lisUsed > 1e-6 ? Math.min(1, preTotalLisUtilized / summary.lisUsed) : 0;
 
+  /**
+   * Refund police escrow remainder to contributors without emitting sub-threshold
+   * ledger dust (e.g. 0.01 Cr). Tiny shares are folded into the largest payable
+   * refund; if the whole remainder is below the threshold it stays in escrow until
+   * later turns accumulate enough to refund in one meaningful entry.
+   */
+  const refundPoliceRemainder = (
+    asset: PropertyAsset,
+    assetRef: WalletRef,
+    remCash: number,
+    paidByOwner: Record<OwnerKey, number>,
+    contributors: OwnerKey[]
+  ): number => {
+    const planned = planPoliceRemainderRefunds(
+      remCash,
+      paidByOwner,
+      contributors,
+      POLICE_REFUND_MIN_CENTS
+    );
+    let refunded = 0;
+    for (const entry of planned) {
+      const wRef: WalletRef | null =
+        entry.owner === 'state'
+          ? stateRef
+          : cityClasses[entry.owner]
+            ? classWalletRef(entry.owner)
+            : null;
+      if (!wRef) continue;
+      refunded += transfer(
+        state,
+        assetRef,
+        wRef,
+        entry.amountCents,
+        makePoliceRefundReason(asset.id, entry.owner),
+        { capToAvailable: true, ledger }
+      );
+    }
+    return refunded;
+  };
+
   for (const a of cityAssets) {
     if (!isPoliceAsset(a)) continue;
     const def = SECTOR_DEFS[a.sector];
@@ -9816,34 +10514,16 @@ export function runCityPropertyTurn(
       const staleSplit = splitEquityCentsForCity(city, stale, a.equityCents, liveOwners, {
         excludeState: isNeutral,
       });
-      let returnedStale = 0;
-      let fallbackRef: WalletRef | null = null;
-      let fallbackOwner: OwnerKey | null = null;
-      for (const owner of OWNER_STOCK_ORDER) {
-        const share = staleSplit[owner];
-        if (share <= 0) continue;
-        const wRef =
-          owner === 'state'
-            ? stateRef
-            : cityClasses[owner]
-              ? classWalletRef(owner)
-              : null;
-        if (!wRef) continue;
-        if (!fallbackRef) {
-          fallbackRef = wRef;
-          fallbackOwner = owner;
-        }
-        returnedStale += transfer(state, assetRef, wRef, share, makePoliceRefundReason(a.id, owner), {
-          capToAvailable: true,
-          ledger,
-        });
-      }
-      if (a.cashCents > 0 && fallbackRef && fallbackOwner) {
-        transfer(state, assetRef, fallbackRef, a.cashCents, makePoliceRefundReason(a.id, fallbackOwner), {
-          capToAvailable: true,
-          ledger,
-        });
-      }
+      const staleContributors = OWNER_STOCK_ORDER.filter(
+        (owner) => Math.max(0, Math.trunc(staleSplit[owner] ?? 0)) > 0
+      );
+      const returnedStale = refundPoliceRemainder(
+        a,
+        assetRef,
+        stale,
+        staleSplit,
+        staleContributors
+      );
       void returnedStale;
     }
 
@@ -10098,13 +10778,26 @@ export function runCityPropertyTurn(
         getLiveOwnerKeys(city, { includeState: false, state }).includes(k) &&
         !classBaseUnaffordable[k]
     );
-    const totalPrivatePoolSpendable = livePrivateBuyers.reduce((sum, k) => {
+    // Keep a protected pool floor and cap each class's village purchase budget so a
+    // food shortage cannot sequentially drain the workers' investPool to zero while
+    // elites keep accumulating. Remaining budgets are shared proportionally.
+    const protectPools = !options?.startupBootstrap;
+    const villagePoolBudgetByClass: Partial<Record<SocialClassKey, number>> = {};
+    for (const k of livePrivateBuyers) {
       const balance = Math.max(
         0,
         Math.trunc(getWalletBalanceCents(state, { kind: 'investPool', cityId: city.id, classKey: k }))
       );
-      return sum + Math.max(0, balance - getReservedInputPoolBalanceCents(k));
-    }, 0);
+      const spendable = Math.max(0, balance - getReservedInputPoolBalanceCents(k));
+      const protectedFloor = protectPools
+        ? Math.min(spendable, Math.max(1000, Math.floor(spendable * 0.25)))
+        : 0;
+      villagePoolBudgetByClass[k] = Math.max(0, spendable - protectedFloor);
+    }
+    const totalPrivatePoolSpendable = livePrivateBuyers.reduce(
+      (sum, k) => sum + (villagePoolBudgetByClass[k] ?? 0),
+      0
+    );
     if (totalPrivatePoolSpendable > 200) {
       for (const rk of VILLAGE_SELL_ALLOWLIST) {
         const pubStockUnits = getWarehouseTotalUnits(city, rk, 'state');
@@ -10132,19 +10825,37 @@ export function runCityPropertyTurn(
         if (turnsCover >= 10 || foodSurplusNoNeed) continue;
         const maxOffer = vPopK * 0.35;
         const unitPriceCents = Math.max(1, Math.round(getCityMarketPriceCents(city, rk) * VILLAGE_TRADE_PRICE_MULT));
-        let remainingUnits = Math.min(toStockUnits(maxOffer), maxAffordableStockUnits(totalPrivatePoolSpendable, unitPriceCents));
+        const buyersWithBudget = livePrivateBuyers
+          .map((k) => ({ key: k, cap: Math.max(0, villagePoolBudgetByClass[k] ?? 0) }))
+          .filter((b) => b.cap > 0);
+        const availableBudget = buyersWithBudget.reduce((sum, b) => sum + b.cap, 0);
+        if (availableBudget <= 0) continue;
+        let remainingUnits = Math.min(
+          toStockUnits(maxOffer),
+          maxAffordableStockUnits(availableBudget, unitPriceCents)
+        );
         if (remainingUnits <= 0) continue;
+        const totalUnitsForResource = remainingUnits;
+        const totalBudgetForResource = availableBudget;
         let acquiredDisplay = 0;
         let paidTotalCents = 0;
-        for (const payerKey of livePrivateBuyers) {
-          if (remainingUnits <= 0) break;
-          const poolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: payerKey };
-          const av = Math.max(
-            0,
-            Math.trunc(getWalletBalanceCents(state, poolRef)) - getReservedInputPoolBalanceCents(payerKey)
+        for (let i = 0; i < buyersWithBudget.length && remainingUnits > 0; i++) {
+          const { key: payerKey } = buyersWithBudget[i];
+          const cap = Math.max(0, villagePoolBudgetByClass[payerKey] ?? 0);
+          const isLast = i === buyersWithBudget.length - 1;
+          const proportionalUnits = isLast
+            ? remainingUnits
+            : Math.floor((totalUnitsForResource * cap) / Math.max(1, totalBudgetForResource));
+          const plannedUnits = protectPools
+            ? proportionalUnits
+            : remainingUnits;
+          const askUnits = Math.min(
+            remainingUnits,
+            plannedUnits,
+            maxAffordableStockUnits(cap, unitPriceCents)
           );
-          const askUnits = Math.min(remainingUnits, maxAffordableStockUnits(av, unitPriceCents));
           if (askUnits <= 0) continue;
+          const poolRef: WalletRef = { kind: 'investPool', cityId: city.id, classKey: payerKey };
           const costCents = calcCostCents(askUnits, unitPriceCents);
           const paid = transfer(state, poolRef, vRef, costCents, `village_sell:${village.id}:${rk}:${payerKey}`, {
             capToAvailable: true,
@@ -10160,6 +10871,7 @@ export function runCityPropertyTurn(
             }
             continue;
           }
+          villagePoolBudgetByClass[payerKey] = Math.max(0, cap - paid);
           const dep = addResourceToCityWarehouse(state, city, payerKey, rk, askUnits, true, {
             reason: `village_sell:${village.id}`,
           });
@@ -10275,8 +10987,8 @@ export function runCityPropertyTurn(
     // private investPool draws stop so a chronic loss-maker cannot drain owners forever.
     // Preserve legacy startup-bootstrap behavior so generated starting worlds stay stable.
     const protectedPoolLifeline = options?.startupBootstrap
-      ? PROTECTED_CORE_SECTORS.has(a.sector)
-      : PROTECTED_CORE_SECTORS.has(a.sector) &&
+      ? isProtectedCoreSector(a.sector, startupBootstrap)
+      : isProtectedCoreSector(a.sector, startupBootstrap) &&
         !isNeutral &&
         a.sector !== 'glacier_water';
     const allowPoolLossCall =
@@ -10686,40 +11398,17 @@ export function runCityPropertyTurn(
       }
       citizenGrossIncomeCents += wagesPaidCents + upkeepPaidCents;
 
-      // Exact rounding remainder refund to payers -> police account ends strictly at 0.
+      // Refund rounding remainder to payers; sub-threshold dust is folded/kept in escrow.
       let refundedCents = 0;
       const remCash = Math.max(0, Math.trunc(a.cashCents));
       if (remCash > 0 && rec && rec.contributors.length > 0) {
-        const refundSplit = splitProportionalCents(remCash, rec.paidByOwner, {
-          order: rec.contributors,
-        });
-        let fallbackRef: WalletRef | null = null;
-        let fallbackOwner: OwnerKey | null = null;
-        for (const owner of rec.contributors) {
-          const share = refundSplit[owner];
-          if (share <= 0) continue;
-          const wRef: WalletRef | null =
-            owner === 'state'
-              ? stateRef
-              : cityClasses[owner]
-                ? classWalletRef(owner)
-                : null;
-          if (!wRef) continue;
-          if (!fallbackRef) {
-            fallbackRef = wRef;
-            fallbackOwner = owner;
-          }
-          refundedCents += transfer(state, assetRef, wRef, share, makePoliceRefundReason(a.id, owner), {
-            capToAvailable: true,
-            ledger,
-          });
-        }
-        if (a.cashCents > 0 && fallbackRef && fallbackOwner) {
-          refundedCents += transfer(state, assetRef, fallbackRef, a.cashCents, makePoliceRefundReason(a.id, fallbackOwner), {
-            capToAvailable: true,
-            ledger,
-          });
-        }
+        refundedCents = refundPoliceRemainder(
+          a,
+          assetRef,
+          remCash,
+          rec.paidByOwner,
+          rec.contributors
+        );
       }
 
       const spentCents = Math.max(0, collectedCents - refundedCents);
@@ -11105,7 +11794,7 @@ export function runCityPropertyTurn(
     // downsizing of genuinely surplus units. Neutral cities still keep a minimum
     // operational unit for vital producers below.
     const protectedFromLossDownsize =
-      PROTECTED_CORE_SECTORS.has(a.sector) && !isNeutral;
+      (isProtectedCoreSector(a.sector, startupBootstrap) || vitalSoleRiskProtected) && !isNeutral;
     if (recyclerRuinsExhausted || woodAssetExhausted) {
       // Automatically dismiss recyclers on depleted ruins and wood_power/charcoal_kiln when
       // all forest timber within their radius is gone. Zero-drift liquidation returns cash/buffer.
@@ -11261,7 +11950,7 @@ export function runCityPropertyTurn(
     // temporary input shortage: haltedByZeroInput already waives their wages/upkeep/losses,
     // and keeping them active lets them resume automatically as soon as inputs reappear.
     const autoPauseProtected =
-      PROTECTED_CORE_SECTORS.has(a.sector) ||
+      isProtectedCoreSector(a.sector, startupBootstrap) ||
       STEEL_CHAIN_SECTORS.has(a.sector);
     if (
       !a.paused &&
@@ -11357,7 +12046,7 @@ export function runCityPropertyTurn(
   // --- STEP 5b: Per-Class Income Tax, Savings Transfer, Profit Reinvest & Policy Subsidies ---
   // Keep a liquidity cushion in every class wallet for the next base basket and normal extra consumption.
   // Only truly free wallet surplus above that cushion may flow to investPool.
-  const getClassLiquidityReserveCents = (ck: SocialClassKey): number => {
+  const getClassLiquidityBaseCents = (ck: SocialClassKey): number => {
     const cls = cityClasses[ck];
     let baseCents = classBaseEstimateCents[ck] ?? 0;
     if (CLASS_BASKET_MULT[ck].usesHousing) {
@@ -11366,7 +12055,11 @@ export function runCityPropertyTurn(
     const actualBaseCents =
       Math.max(0, Math.trunc(cls.lastBaseConsumptionCents ?? 0)) +
       (CLASS_BASKET_MULT[ck].usesHousing ? Math.max(0, Math.trunc(cls.lastHousingPaidCents ?? 0)) : 0);
-    const effectiveBaseCents = Math.max(baseCents, actualBaseCents);
+    return Math.max(baseCents, actualBaseCents);
+  };
+  const getClassLiquidityReserveCents = (ck: SocialClassKey): number => {
+    const cls = cityClasses[ck];
+    const effectiveBaseCents = getClassLiquidityBaseCents(ck);
     const spendRate = Math.max(0, Math.min(0.9, cls.spendRate));
     // Keep a 3-turn effective base basket cushion plus normal extra spending before sweeping surplus into investPool.
     return Math.round(effectiveBaseCents * (3 + spendRate));
@@ -11408,7 +12101,18 @@ export function runCityPropertyTurn(
       classCanCoverBaseFromIncomeAndWallet(ck, { incomeAlreadyCredited: true });
     if (canCoverBaseForOptionalSpending) {
       if (netInflow > 0 && !poolSaturated) {
-        transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger, reserveCents);
+        // Workers have the thinnest wallets: if their wallet fell below the full
+        // 3-turn cushion, keep a partial savings sweep above a 1-turn base cushion
+        // so their investPool is replenished instead of receiving zero forever.
+        const effectiveBaseCents = getClassLiquidityBaseCents(ck);
+        const spendRate = Math.max(0, Math.min(0.9, cls.spendRate));
+        const recoveryReserveCents = Math.round(effectiveBaseCents * (1 + spendRate));
+        const walletNow = Math.max(0, Math.trunc(cls.walletCents));
+        const savingsReserveCents =
+          !options?.startupBootstrap && ck === 'workers' && walletNow <= reserveCents
+            ? Math.min(reserveCents, recoveryReserveCents)
+            : reserveCents;
+        transferClassSavings(state, city, ck, netInflow, `savings:${ck}`, ledger, savingsReserveCents);
       }
       // Reinvest an extra slice of equity dividend profits, only from free surplus above the liquidity cushion
       // and never into an already stagnant/saturated investPool.
@@ -11592,6 +12296,10 @@ export function runCityPropertyTurn(
   city.health = health;
   city.safety = safety;
   city.entertainment = entertainment;
+  const prevStarvationDeaths = city.demographics?.starvationDeaths ?? 0;
+  const prevWaterShortageDeaths = city.demographics?.waterShortageDeaths ?? 0;
+  const prevAffordabilityDeaths = city.demographics?.affordabilityDeaths ?? 0;
+  const prevHeatingFuelDeaths = city.demographics?.heatingFuelDeaths ?? 0;
   city.qol = qol;
   city.qolBreakdown = qolBreakdown;
   city.demographics = {
@@ -11609,6 +12317,14 @@ export function runCityPropertyTurn(
     migrationIn: 0,
     netChange: births - deaths,
   };
+  summary.starvationDeaths = starvationDeaths;
+  summary.waterShortageDeaths = waterShortageDeaths;
+  summary.heatingFuelDeaths = heatingFuelDeaths;
+  summary.affordabilityDeaths = affordabilityDeaths;
+  summary.prevStarvationDeaths = prevStarvationDeaths;
+  summary.prevWaterShortageDeaths = prevWaterShortageDeaths;
+  summary.prevAffordabilityDeaths = prevAffordabilityDeaths;
+  summary.prevHeatingFuelDeaths = prevHeatingFuelDeaths;
   const nextCityPop = Math.max(500, city.pop + births - deaths);
   applyCityPopDelta(city, nextCityPop - city.pop);
   // Pre-compute class labor demand so mobility and wage dynamics react to this turn's market.
@@ -12530,6 +13246,45 @@ export function checkChainedProductionPreflight(
   return { ok: true };
 }
 
+/** True for the hitech_fab catalog sector (kept out of AI-domain literals). */
+export function isHitechFabSector(sector: AssetSector): boolean {
+  return sector === 'hitech_fab';
+}
+
+/** Hitech stock cover (turns) above which new hitech_fab capacity is deprioritized. */
+const HITECH_FAB_STEEL_PRIORITY_MIN_COVER_TURNS = 15;
+/** Near-ceiling fraction of PRICE_MAX_MULT treated as an active steel deficit. */
+const STEEL_PRIORITY_CEILING_RATIO = 0.95;
+
+/**
+ * True when private/state steel is scarce enough to be at the 200% price ceiling
+ * while hitech already has a comfortable (>15 turns) stockpile. New hitech_fab
+ * orders must not start or consume scarce steel while this holds.
+ */
+export function isHitechFabBlockedBySteelPriority(
+  _state: Pick<GameState, 'assets' | 'autoTradeRules'>,
+  city: City,
+  _summary?: Pick<CityTurnSummary, 'deficits' | 'produced' | 'consumed'>
+): boolean {
+  const steelBase = Math.max(1, getBaseMarketPriceCents('steel'));
+  const steelPrice = getCityMarketPriceCents(city, 'steel');
+  const steelAtCeiling =
+    steelPrice >= Math.round(steelBase * PRICE_MAX_MULT * STEEL_PRIORITY_CEILING_RATIO);
+  if (!steelAtCeiling) return false;
+  const hitechDemand = Math.max(
+    city.marketStats?.hitech?.localCons ?? 0,
+    city.avgConsumption?.hitech ?? 0
+  );
+  const hitechStock = Math.max(0, getWarehouseTotal(city, 'hitech', 'total'));
+  const hitechCover =
+    hitechDemand > 0.01
+      ? hitechStock / hitechDemand
+      : hitechStock > 0.01
+        ? Number.POSITIVE_INFINITY
+        : 0;
+  return hitechCover > HITECH_FAB_STEEL_PRIORITY_MIN_COVER_TURNS;
+}
+
 function recordCitySteelBuildConsumption(
   city: City,
   steelUnits: number,
@@ -13095,7 +13850,7 @@ export function attemptPoliceInvestmentForClass(
     const criticalStateSteelReserve = fromStockUnits(
       Math.max(0, Math.trunc(policeMatAccess.criticalStateSteelReserveUnits ?? 0))
     );
-    const stateSteelReserve = Math.max(ordinaryStateSteelReserve, criticalStateSteelReserve);
+    const stateSteelReserve = ordinaryStateSteelReserve;
     const estMatCharge =
       matCheck.cost.steel * getCityMarketPriceCents(city, 'steel') +
       matCheck.cost.hitech * getCityMarketPriceCents(city, 'hitech');
@@ -13108,6 +13863,8 @@ export function attemptPoliceInvestmentForClass(
       privateSteel,
       stateSteel,
       stateSteelReserve,
+      criticalStateSteelReserve:
+        criticalStateSteelReserve > stateSteelReserve ? criticalStateSteelReserve : undefined,
       stateSteelPurchasable,
       stateSaleEnabled,
       remoteSteel: matCheck.remoteSteel ?? 0,
@@ -13147,6 +13904,25 @@ export function attemptPoliceInvestmentForClass(
       1,
       policeMatAccess
     );
+    // Check budget sufficiency first/on equal footing with materials so an
+    // unaffordable chunk reports insufficient_invest_pool instead of a misleading
+    // private_partial_steel shortage diagnosis.
+    const estimatedMaterialCents =
+      calcCostCents(
+        toStockUnits(Math.max(0, matCheck.cost.steel)),
+        getCityMarketPriceCents(city, 'steel')
+      ) +
+      calcCostCents(
+        toStockUnits(Math.max(0, matCheck.cost.hitech)),
+        getCityMarketPriceCents(city, 'hitech')
+      );
+    if (investPoolAvailCents < candCostCents + estimatedMaterialCents) {
+      if (!classStopReason || candChunk === 1) {
+        classStopReason = 'insufficient_invest_pool';
+        classStopDetail = undefined;
+      }
+      continue;
+    }
     const localSteelAvail = matCheck.localAvail?.steel ?? matCheck.avail.steel;
     const localHitechAvail = matCheck.localAvail?.hitech ?? matCheck.avail.hitech;
     const steelShortfall = Math.max(0, matCheck.cost.steel - localSteelAvail);

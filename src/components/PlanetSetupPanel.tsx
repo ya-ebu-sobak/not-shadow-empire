@@ -250,7 +250,7 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
         <div className="grid grid-cols-2 gap-2">
           <OptionalNumberInput
             label="Гравитация"
-            value={cfg.gravity}
+            value={cfg.gravity ?? planet.gravity}
             min={MIN_GRAVITY}
             max={MAX_GRAVITY}
             step={0.05}
@@ -258,8 +258,8 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
             onCommit={(v) => update('gravity', v)}
           />
           <OptionalNumberInput
-            label="Светимость"
-            value={cfg.solarOutput}
+            label="Излучение солнца"
+            value={cfg.solarOutput ?? planet.solarOutput}
             min={MIN_SOLAR_OUTPUT}
             max={MAX_SOLAR_OUTPUT}
             step={0.05}
@@ -270,7 +270,7 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
 
         <OptionalNumberInput
           label="Наклон оси"
-          value={cfg.axialTilt}
+          value={cfg.axialTilt ?? planet.axialTilt}
           min={0}
           max={MAX_AXIAL_TILT}
           step={1}
@@ -545,8 +545,8 @@ export const PlanetSetupPanel: React.FC<PlanetSetupPanelProps> = ({
           <div>Класс: {presetLabel}</div>
           <div>Возраст: {AGE_LABELS[planet.planetAge]}</div>
           <div>Гравитация: {planet.gravity.toFixed(2)} g</div>
-          <div>Светимость: {planet.solarOutput.toFixed(2)}</div>
-          <div>Наклон: {planet.axialTilt.toFixed(1)}°</div>
+          <div>Излучение солнца: {planet.solarOutput.toFixed(2)}</div>
+          <div>Наклон оси: {planet.axialTilt.toFixed(1)}°</div>
           <div>Атмосфера: {ATMOSPHERE_LABELS[planet.atmosphere]}</div>
           <div>Сезонов: {planet.seasons}</div>
           <div>Темп.: {planet.seasonTemperatures.map((t) => `${Math.round(t)}°`).join(' / ')}</div>

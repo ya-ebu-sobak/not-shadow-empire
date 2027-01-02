@@ -66,6 +66,7 @@ export interface AgentCityView {
   housingCap: number;
   publicCapacity: number;
   privateCapacity: number;
+  demographics?: City['demographics'];
   buildings: City['buildings'];
   pausedBuildings?: City['pausedBuildings'];
   buildingRates?: City['buildingRates'];
@@ -207,6 +208,7 @@ function buildCityView(
     housingCap,
     publicCapacity: getCityPublicCapacity(state, city),
     privateCapacity: getCityPrivateCapacity(city),
+    demographics: city.demographics,
     buildings: city.buildings,
     pausedBuildings: city.pausedBuildings,
     buildingRates: city.buildingRates,
